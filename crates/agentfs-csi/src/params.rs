@@ -105,8 +105,14 @@ pub enum ParamError {
         "unknown StorageClass parameter {0:?} (known: profile, volumeName, onDelete, fork, homeRemote, serverMirror)"
     )]
     UnknownKey(String),
-    #[error("unknown volume attribute {0:?} (known: profile, identity)")]
+    #[error(
+        "unknown volume attribute {0:?} (known: profile, identity; from a release before \
+         identity records: profile, volume, volumeName, onDelete)"
+    )]
     UnknownAttribute(String),
+    /// A context from a release before identity records names two volumes.
+    #[error("the volume attributes name two volumes: {a:?} and {b:?}")]
+    ConflictingNames { a: String, b: String },
     #[error("homeRemote {0:?} is not a valid remote name")]
     BadHomeRemote(String),
     /// A server-homed create without the install it is made under.
@@ -317,6 +323,20 @@ impl VolumeParams {
         })
     }
 
+    /// A node-homed volume's settings from its state's own identity: a
+    /// volume of a release before identity records, adopted.
+    pub fn node_homed(profile: String, volume: VolumeIdentity) -> Self {
+        Self {
+            profile,
+            identity: ClaimIdentity {
+                version: IDENTITY_VERSION,
+                volume,
+                home: VolumeHome::Node,
+                server_mirror: None,
+            },
+        }
+    }
+
     /// The volume context CreateVolume returns, which every node call
     /// carries back: `profile` and `identity`, nothing else. It reads back
     /// with [`VolumeParams::from_context`].
@@ -350,6 +370,91 @@ impl VolumeParams {
     /// Whether it is remote-backed (any home but the node).
     pub fn is_remote(&self) -> bool {
         !matches!(self.identity.home, VolumeHome::Node)
+    }
+}
+
+/// A volume context written by a release before identity records (or a
+/// static PV of one): `profile`, `volume` or `volumeName` (a literal name;
+/// default the handle) and `onDelete` (`retain` only). Every such volume is
+/// node-homed: those releases built no homes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyVolume {
+    pub profile: String,
+    pub name: VolumeName,
+}
+
+/// Every volume context any release wrote, read by one parser so the
+/// attach step, the node and the controller cannot disagree on one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeContext {
+    /// `profile` and `identity`: what CreateVolume writes today.
+    Claim(VolumeParams),
+    /// A fork claim's: the source volume's handle.
+    Fork { source: String },
+    /// A release before identity records: node-homed.
+    Legacy(LegacyVolume),
+}
+
+impl VolumeContext {
+    /// The context's kind: an `identity` key makes it a [`Claim`] (read by
+    /// [`VolumeParams::from_context`]), a `source` key a fork claim's, and
+    /// anything else must be a context of a release before identity
+    /// records, whose keys are refused outside that release's set, so a
+    /// typo fails loudly.
+    ///
+    /// [`Claim`]: VolumeContext::Claim
+    pub fn parse(handle: &str, context: &HashMap<String, String>) -> Result<Self, ParamError> {
+        if context.contains_key(IDENTITY_KEY) {
+            return VolumeParams::from_context(handle, context).map(Self::Claim);
+        }
+        if let Some(source) = context.get("source") {
+            return Ok(Self::Fork {
+                source: source.clone(),
+            });
+        }
+        LegacyVolume::from_context(handle, context).map(Self::Legacy)
+    }
+
+    /// Whether the context names a remote-backed volume.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Claim(params) if params.is_remote())
+    }
+}
+
+impl LegacyVolume {
+    fn from_context(handle: &str, context: &HashMap<String, String>) -> Result<Self, ParamError> {
+        let mut profile = None;
+        let mut names: Vec<&str> = Vec::new();
+        let mut keys: Vec<&String> = context.keys().collect();
+        keys.sort();
+        for key in keys {
+            let value = &context[key];
+            match key.as_str() {
+                "profile" => profile = Some(value.clone()),
+                "volume" | "volumeName" => names.push(value),
+                "onDelete" => on_delete(value)?,
+                k if CO_CONTEXT_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
+                other => return Err(ParamError::UnknownAttribute(other.to_owned())),
+            }
+        }
+        let profile = profile.ok_or(ParamError::MissingProfile)?;
+        validate_profile(&profile)?;
+        let name = match names.as_slice() {
+            [] => handle,
+            [one] => *one,
+            [a, b] if a == b => *a,
+            [a, b, ..] => {
+                return Err(ParamError::ConflictingNames {
+                    a: (*a).to_owned(),
+                    b: (*b).to_owned(),
+                });
+            }
+        };
+        let name = VolumeName::parse(name).map_err(|_| ParamError::BadVolumeName {
+            template: "volumeName".into(),
+            value: name.to_owned(),
+        })?;
+        Ok(Self { profile, name })
     }
 }
 
@@ -928,5 +1033,70 @@ mod tests {
             VolumeParams::from_create("pvc-1", &both, Some(&east)),
             Err(ParamError::MirrorOfServerHome)
         );
+    }
+
+    #[test]
+    fn legacy_contexts_parse_as_node_homed() {
+        let legacy = |ctx: &[(&str, &str)]| VolumeContext::parse("pvc-1", &map(ctx));
+        let named = |name: &str| {
+            Ok(VolumeContext::Legacy(LegacyVolume {
+                profile: "p".into(),
+                name: VolumeName::parse(name).unwrap(),
+            }))
+        };
+        // CreateVolume of a release before identity records.
+        assert_eq!(legacy(&[("profile", "p"), ("volume", "x")]), named("x"));
+        // Its static PVs: volumeName, onDelete, the handle as the default.
+        assert_eq!(
+            legacy(&[
+                ("profile", "p"),
+                ("volumeName", "x"),
+                ("onDelete", "retain")
+            ]),
+            named("x")
+        );
+        assert_eq!(legacy(&[("profile", "p")]), named("pvc-1"));
+        assert_eq!(
+            legacy(&[("profile", "p"), ("volume", "x"), ("volumeName", "x")]),
+            named("x")
+        );
+        // With the kubelet's pod keys.
+        assert_eq!(
+            legacy(&[("profile", "p"), ("volume", "x"), (POD_NAME, "w")]),
+            named("x")
+        );
+        assert!(
+            !legacy(&[("profile", "p"), ("volume", "x")])
+                .unwrap()
+                .is_remote()
+        );
+        // Still refused: two names, a typo, onDelete: delete, no profile.
+        assert!(matches!(
+            legacy(&[("profile", "p"), ("volume", "x"), ("volumeName", "y")]),
+            Err(ParamError::ConflictingNames { .. })
+        ));
+        assert_eq!(
+            legacy(&[("profile", "p"), ("volumee", "x")]),
+            Err(ParamError::UnknownAttribute("volumee".into()))
+        );
+        assert_eq!(
+            legacy(&[("profile", "p"), ("onDelete", "delete")]),
+            Err(ParamError::OnDeleteNotBuilt)
+        );
+        assert_eq!(legacy(&[("volume", "x")]), Err(ParamError::MissingProfile));
+        // A fork claim's, and today's.
+        assert_eq!(
+            legacy(&[("source", "v")]),
+            Ok(VolumeContext::Fork { source: "v".into() })
+        );
+        let p = VolumeParams::from_create("pvc-1", &map(&[("profile", "p")]), None).unwrap();
+        assert_eq!(
+            VolumeContext::parse(&p.handle(), &p.to_context()),
+            Ok(VolumeContext::Claim(p.clone()))
+        );
+        // An identity record decides: no legacy key is read beside it.
+        let mut mixed = p.to_context();
+        mixed.insert("volume".into(), "x".into());
+        assert!(VolumeContext::parse(&p.handle(), &mixed).is_err());
     }
 }

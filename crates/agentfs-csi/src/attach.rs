@@ -14,9 +14,10 @@
 //!
 //! - A remote-backed volume is attached to any node: a context whose
 //!   identity record names a home, or this node's claim record of a
-//!   remote-backed claim. The context is read by the identity's one parser
-//!   (`VolumeParams::from_context`): a record that does not parse, or whose
-//!   volume id is not the handle, names no volume. The controller
+//!   remote-backed claim. The context is read by the one reader of every
+//!   context a release wrote (`VolumeContext::parse`): an identity record
+//!   that does not parse, or whose volume id is not the handle, names no
+//!   volume; a context of a release before identity records is node-homed. The controller
 //!   Deployment fails closed: a context that names no volume is
 //!   `NOT_FOUND`, never attached to any node.
 //! - A node-homed volume, or a fork claim, is attached only to the node
@@ -48,7 +49,7 @@ use crate::csi::v1::{
 };
 use crate::error::Error;
 use crate::layout::{Layout, validate_handle};
-use crate::params::VolumeParams;
+use crate::params::{ParamError, VolumeContext};
 use crate::records::{self, ClaimKind};
 use crate::volume;
 
@@ -70,15 +71,14 @@ enum Context {
     Unknown,
 }
 
-fn context(handle: &str, attributes: &HashMap<String, String>) -> Context {
-    // A fork claim's context names its source volume.
-    if attributes.contains_key("source") {
-        return Context::OnNode;
-    }
-    match VolumeParams::from_context(handle, attributes) {
-        Ok(params) if params.is_remote() => Context::Remote,
-        Ok(_) => Context::OnNode,
-        Err(_) => Context::Unknown,
+/// Read by [`VolumeContext::parse`], the one reader of every context a
+/// release wrote: a fork claim's, and a context of a release before
+/// identity records (always node-homed), are on one node.
+fn context(handle: &str, attributes: &HashMap<String, String>) -> (Context, Option<ParamError>) {
+    match VolumeContext::parse(handle, attributes) {
+        Ok(context) if context.is_remote() => (Context::Remote, None),
+        Ok(_) => (Context::OnNode, None),
+        Err(e) => (Context::Unknown, Some(e)),
     }
 }
 
@@ -115,7 +115,7 @@ pub fn publish(
     if validate_handle(handle).is_err() {
         return Err(Error::NotFound(format!("volume {handle} does not exist")));
     }
-    let context = context(handle, &req.volume_context);
+    let (context, refused) = context(handle, &req.volume_context);
     // A context whose identity names a home decides; else this node's
     // claim record names the volume's kind where it has one (only a node
     // plugin's own attach, `held`, reads it). The controller Deployment
@@ -156,9 +156,10 @@ pub fn publish(
         }
     }
     if context == Context::Unknown {
+        let why = refused.map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(Error::NotFound(format!(
             "volume {handle} does not exist: it is on no disk this plugin sees, and its volume \
-             context names no agentfs volume"
+             context names no agentfs volume{why}"
         )));
     }
     // Its PV's node affinity names its node, and that node's NodePublish
@@ -256,6 +257,7 @@ mod tests {
     use crate::csi::v1::VolumeCapability;
     use crate::csi::v1::volume_capability::access_mode::Mode;
     use crate::csi::v1::volume_capability::{AccessMode, AccessType, MountVolume};
+    use crate::params::VolumeParams;
 
     fn layout(base: PathBuf) -> Layout {
         Layout {
@@ -437,5 +439,51 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+    }
+
+    #[test]
+    fn controller_attaches_a_volume_from_main() {
+        // CreateVolume of a release before identity records wrote this.
+        let ctx = [("profile", "p"), ("volume", "x-data-pvc-1")];
+        assert_eq!(code(publish(None, &request("pvc-1", "a", &ctx))), "ok");
+        // So does the node plugin that holds it, on its node.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path().into());
+        std::fs::create_dir_all(layout.volume_dir("pvc-1")).unwrap();
+        let on_a = Held {
+            layout: &layout,
+            node_id: "a",
+        };
+        assert_eq!(
+            code(publish(Some(on_a), &request("pvc-1", "a", &ctx))),
+            "ok"
+        );
+        assert_eq!(
+            code(publish(Some(on_a), &request("pvc-1", "b", &ctx))),
+            "not found"
+        );
+    }
+
+    #[test]
+    fn controller_attaches_a_static_pv_from_main() {
+        let ctx = [
+            ("profile", "p"),
+            ("volumeName", "kept"),
+            ("onDelete", "retain"),
+        ];
+        assert_eq!(code(publish(None, &request("pv-kept", "a", &ctx))), "ok");
+        assert_eq!(
+            code(publish(None, &request("pv-kept", "a", &[("profile", "p")]))),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn a_legacy_context_with_an_unknown_key_is_not_found() {
+        let ctx = [("profile", "p"), ("volumee", "x")];
+        match publish(None, &request("pvc-1", "a", &ctx)) {
+            Err(Error::NotFound(m)) => assert!(m.contains("\"volumee\""), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

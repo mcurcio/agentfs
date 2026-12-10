@@ -93,7 +93,9 @@ use crate::error::Error;
 use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use crate::kube::{Kube, KubeError, Made};
 use crate::layout::{Layout, validate_handle};
-use crate::params::{ForkClass, ParamError, VolumeParams, is_fork_class, is_server_class};
+use crate::params::{
+    ForkClass, ParamError, VolumeContext, VolumeParams, is_fork_class, is_server_class,
+};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::server_home::{
     AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
@@ -565,7 +567,7 @@ pub async fn revoke_on_server<O: ServerOps>(
 
 /// [`ServerOps`] on the real server, the Kubernetes API and `agentfs init`.
 struct LiveServer<'a> {
-    supervisor: &'a Supervisor,
+    supervisor: &'a Arc<Supervisor>,
     /// The volume's handle, its id.
     handle: &'a str,
     /// The claim being created; none for a delete.
@@ -1220,8 +1222,8 @@ pub(crate) fn validate(
     // A remote-backed volume is on its home, not on a node: the answer for
     // a context naming one is optimistic, since no node holds a record of
     // it and the home is not asked.
-    let remote = VolumeParams::from_context(handle, &req.volume_context)
-        .is_ok_and(|params| params.is_remote());
+    let remote =
+        VolumeContext::parse(handle, &req.volume_context).is_ok_and(|context| context.is_remote());
     if !remote && records::load_claim(layout, handle)?.is_none() {
         return Err(not_found());
     }

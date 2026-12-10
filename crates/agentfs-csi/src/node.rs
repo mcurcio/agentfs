@@ -33,7 +33,7 @@ use crate::layout::validate_handle;
 use agentfs_contracts::identity::{IDENTITY_KEY, LoginKind};
 use agentfs_contracts::volume::VolumeHome;
 
-use crate::params::{VolumeParams, is_ephemeral, pod_context};
+use crate::params::{LegacyVolume, VolumeContext, VolumeParams, is_ephemeral, pod_context};
 use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
 use crate::server_home::Login;
 use crate::supervisor::{Supervisor, ViewSpec};
@@ -94,16 +94,39 @@ fn node_capability(t: rpc::Type) -> NodeServiceCapability {
     }
 }
 
-/// The claim a volume context names: none for a context with no identity
-/// record (a fork claim's names its source); a record that does not parse,
-/// or whose volume id is not the handle, is `INVALID_ARGUMENT`.
-fn claim(handle: &str, context: &HashMap<String, String>) -> Result<Option<VolumeParams>, Error> {
-    if !context.contains_key(IDENTITY_KEY) {
-        return Ok(None);
+/// What a volume context tells NodePublish, read by
+/// [`VolumeContext::parse`].
+#[derive(Debug, Clone)]
+enum NodeClaim {
+    /// An identity record: today's claim.
+    Claim(VolumeParams),
+    /// A context of a release before identity records: node-homed, its
+    /// claim record (or, with none, its state's name) decides.
+    Legacy(LegacyVolume),
+    /// A fork claim's, or a context with no identity record that names no
+    /// volume: the claim record decides.
+    None,
+}
+
+impl NodeClaim {
+    fn params(&self) -> Option<&VolumeParams> {
+        match self {
+            Self::Claim(params) => Some(params),
+            Self::Legacy(_) | Self::None => None,
+        }
     }
-    VolumeParams::from_context(handle, context)
-        .map(Some)
-        .map_err(|e| Error::InvalidArgument(e.to_string()))
+}
+
+/// The claim a volume context names. An identity record that does not
+/// parse, or whose volume id is not the handle, is `INVALID_ARGUMENT`.
+fn claim(handle: &str, context: &HashMap<String, String>) -> Result<NodeClaim, Error> {
+    match VolumeContext::parse(handle, context) {
+        Ok(VolumeContext::Claim(params)) => Ok(NodeClaim::Claim(params)),
+        Ok(VolumeContext::Legacy(legacy)) => Ok(NodeClaim::Legacy(legacy)),
+        Ok(VolumeContext::Fork { .. }) => Ok(NodeClaim::None),
+        Err(e) if context.contains_key(IDENTITY_KEY) => Err(Error::InvalidArgument(e.to_string())),
+        Err(_) => Ok(NodeClaim::None),
+    }
 }
 
 impl NodeService {
@@ -151,11 +174,8 @@ impl NodeService {
     /// its host lays the cache out; or a static PV over a kept volume,
     /// adopted (its `csi.json` written) only over a tree volume of the
     /// identity's name and id.
-    async fn resolve(
-        &self,
-        handle: &str,
-        params: Option<&VolumeParams>,
-    ) -> Result<(String, TreeRef), Error> {
+    async fn resolve(&self, handle: &str, claim: &NodeClaim) -> Result<(String, TreeRef), Error> {
+        let params = claim.params();
         let config = self.supervisor.config();
         let layout = &config.layout;
         let found = inspect(layout, handle)?;
@@ -231,12 +251,28 @@ impl NodeService {
                 layout.base.display()
             )));
         };
-        let params = params.ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "volume {handle}: its volume context has no {IDENTITY_KEY} record, so names no \
-                 claim"
-            ))
-        })?;
+        let adopted;
+        let (params, from) = match claim {
+            NodeClaim::Claim(params) => (params, "through a static PV"),
+            // A release before identity records: its state's name is the
+            // context's (its id is the state's own, which it chose).
+            NodeClaim::Legacy(legacy) => {
+                if identity.name != legacy.name {
+                    return Err(Error::AlreadyExists(format!(
+                        "volume {handle} holds agentfs volume {}, not {}",
+                        identity.name, legacy.name
+                    )));
+                }
+                adopted = VolumeParams::node_homed(legacy.profile.clone(), identity.clone());
+                (&adopted, "from a release before identity records")
+            }
+            NodeClaim::None => {
+                return Err(Error::InvalidArgument(format!(
+                    "volume {handle}: its volume context has no {IDENTITY_KEY} record, so names \
+                     no claim"
+                )));
+            }
+        };
         if identity.name != *params.name() || identity.id != params.id() {
             return Err(Error::AlreadyExists(format!(
                 "volume {handle} holds agentfs volume {} ({}), not {} ({})",
@@ -260,7 +296,7 @@ impl NodeService {
             },
         )?;
         eprintln!(
-            "adopted volume {handle} (agentfs volume {}, profile {}) through a static PV",
+            "adopted volume {handle} (agentfs volume {}, profile {}) {from}",
             params.name(),
             params.profile
         );
@@ -302,11 +338,11 @@ impl Node for NodeService {
         let handle = handle(&req.volume_id)?.to_owned();
         let pod = pod_context(&req.volume_context, &self.supervisor.config().node_id)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let params = claim(&handle, &req.volume_context)?;
-        if let Some(params) = &params {
+        let claim = claim(&handle, &req.volume_context)?;
+        if let Some(params) = claim.params() {
             self.store_server_login(&handle, params, &req.secrets)?;
         }
-        let (volume, tree) = self.resolve(&handle, params.as_ref()).await?;
+        let (volume, tree) = self.resolve(&handle, &claim).await?;
         self.supervisor
             .publish(ViewSpec {
                 handle,

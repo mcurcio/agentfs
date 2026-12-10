@@ -800,6 +800,7 @@ async fn views_at_the_kubelet_target() {
         return;
     }
     a_pod_view_at_the_kubelet_target().await;
+    volumes_of_main_are_served().await;
     a_fork_claims_view_beside_its_source().await;
     a_held_close_stalls_only_its_claim().await;
     the_tracer_through_the_plugin().await;
@@ -921,6 +922,76 @@ async fn a_pod_view_at_the_kubelet_target() {
     d.until(&format!("exit host {v1} exit code 0"), 2).await;
     assert_eq!(d.count(&format!("exit host {v1} exit code 0")), 2);
     let _ = &d.dir;
+    d.stop().await;
+}
+
+/// `agentfs init` as a release before identity records ran it: the state
+/// of handle `pvc-<n>` named `name`, with no volume id given.
+fn init_as_main(d: &Driver, handle: &str, name: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_agentfs"))
+        .arg("--state")
+        .arg(d.layout.state(handle))
+        .args(["init", "--volume", name, "--include"])
+        .arg(d.layout.profiles.join("p.config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// Volumes a release before identity records made (handle `pvc-<uid>`,
+/// context `{profile, volume}`, node-homed) are served after the upgrade:
+/// one with the `csi.json` that release wrote, and a static PV's with
+/// none, adopted when its state's name is the context's.
+async fn volumes_of_main_are_served() {
+    let d = Driver::start().await;
+    let mut n = d.node();
+    for (handle, name, record) in [
+        ("pvc-main-1", "apps.data.pvc-main-1", true),
+        ("pvc-main-2", "kept", false),
+    ] {
+        init_as_main(&d, handle, name);
+        if record {
+            fs::write(
+                d.layout.csi_json(handle),
+                format!(
+                    r#"{{"v":1,"capacity_bytes":1073741824,"claim":{{"kind":"volume","name":"{name}","profile":"p"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let context: HashMap<String, String> = [("profile", "p"), ("volume", name)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        let target = d.target(handle);
+        n.node_publish_volume(publish_claim_req(handle, &target, pod_info(&context)))
+            .await
+            .unwrap();
+        fs::write(target.join("after-upgrade.md"), "kept\n").unwrap();
+        n.node_unpublish_volume(unpublish_claim_req(handle, &target))
+            .await
+            .unwrap();
+        d.until(&format!("exit host {handle} exit code 0"), 1).await;
+        assert!(
+            messages(&d.layout.state(handle), "after-upgrade.md").contains("Agentfs-Pod: writer-0")
+        );
+        assert!(d.layout.csi_json(handle).exists(), "{handle}");
+    }
+    // A static PV whose name is not its state's is still refused.
+    init_as_main(&d, "pvc-main-3", "one");
+    let context: HashMap<String, String> = [("profile", "p"), ("volume", "another")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let err = n
+        .node_publish_volume(publish_claim_req(
+            "pvc-main-3",
+            &d.target("pvc-main-3"),
+            pod_info(&context),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
     d.stop().await;
 }
 
