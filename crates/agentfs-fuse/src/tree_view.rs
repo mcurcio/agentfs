@@ -3982,7 +3982,7 @@ mod tests {
 
     /// Set in a worker process: `<state>\n<mount point>`.
     const STALE_WORKER: &str = "AGENTFS_STALE_VIEW_WORKER";
-    /// What a worker prints once its view is up and written.
+    /// What a worker prints once its view is up.
     const STALE_READY: &str = "agentfs-stale-view-ready";
 
     /// Fails loudly unless this process may mount and stack.
@@ -3993,8 +3993,14 @@ mod tests {
     }
 
     /// In a worker: serves the volume at `state` with a writable root view
-    /// at the mount point, writes `kept`, says so, and waits to be killed.
-    /// Outside one: nothing.
+    /// at the mount point, says so, and waits to be killed. Outside one:
+    /// nothing.
+    ///
+    /// A serving process never holds a file on its own mount: a tree Git
+    /// child it forks inherits the open file, and after the kill that
+    /// child's close sends a FLUSH that waits forever, on a connection the
+    /// child's own inherited `/dev/fuse` keeps alive while it holds the
+    /// lease. So the test writes through the view, not the worker.
     fn stale_worker() {
         let Ok(spec) = std::env::var(STALE_WORKER) else {
             return;
@@ -4008,7 +4014,6 @@ mod tests {
         binding.grant = Grant::live_read_write(TreeId::Root, Consistency::PerFile);
         host.open(MountPoint(PathBuf::from(at)), binding, OPTIONS)
             .unwrap();
-        std::fs::write(Path::new(at).join("kept"), b"kept\n").unwrap();
         println!("{STALE_READY}");
         loop {
             std::thread::park();
@@ -4016,8 +4021,10 @@ mod tests {
     }
 
     /// Leaves a stale view of the volume at `state` on `at`: a worker
-    /// process serves it, and is killed once it said it wrote. Returns once
-    /// the volume's lease is free ([`kill_worker`]).
+    /// process serves it, this process writes `kept` through it, and the
+    /// worker is killed. The write is this process's, never the worker's
+    /// ([`stale_worker`]). Returns once the volume's lease is free
+    /// ([`kill_worker`]).
     fn leave_stale_view(test: &str, state: &Path, at: &Path) {
         use std::io::BufRead as _;
         let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4040,8 +4047,13 @@ mod tests {
             .lines()
             .map_while(io::Result::ok)
             .any(|l| l.contains(STALE_READY));
+        let wrote = ready.then(|| std::fs::write(at.join("kept"), b"kept\n"));
         kill_worker(&mut worker, state);
         assert!(ready, "the worker never served its view");
+        assert!(
+            matches!(wrote, Some(Ok(()))),
+            "kept was written through the view: {wrote:?}"
+        );
         assert!(
             matches!(stale::mount_state(at).unwrap(), MountState::Stale { .. }),
             "the killed worker's view is stale"
