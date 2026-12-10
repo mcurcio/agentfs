@@ -4,10 +4,11 @@
 image:
   # -- The agentfs image: `agentfs-csi` and the `agentfs` it starts.
   repository: ghcr.io/mcurcio/agentfs
-  # -- Its tag; empty means the chart's appVersion (a published chart's
-  # commit id).
+  # -- Its tag; empty means the chart's appVersion: a release's version
+  # (`X.Y.Z`), or a main preview's commit id.
   tag: ""
-  # -- A digest (`sha256:...`); when set, it pins the image.
+  # -- A digest (`sha256:...`), optional; when set, it pins the image's
+  # content too, whatever its tag.
   digest: ""
   # -- The pull policy; empty leaves the Kubernetes default.
   pullPolicy: ""
@@ -107,9 +108,8 @@ node:
 
 # The hosts pod: `agentfs-csi hosts`, the host keeper, on every node of the
 # node plugin. It starts and parents each volume's `agentfs host`, so a
-# restart of the node plugin keeps every view open. It holds no API token,
-# has no liveness probe (a restart would cut every host) and no resources
-# (an out-of-memory kill would take every host of the node at once).
+# restart of the node plugin keeps every view open. It holds no API token
+# and has no liveness probe (a restart would cut every host).
 hosts:
   # -- The hosts pod's priority class.
   priorityClassName: system-node-critical
@@ -123,6 +123,12 @@ hosts:
   env:
     - name: OTEL_SDK_DISABLED
       value: "true"
+  # -- The host keeper's container resources, one bound for every
+  # volume's `agentfs host` on the node together. Empty: no limit. A memory
+  # limit keeps a runaway host from starving its node, but its
+  # out-of-memory kill stops every host of the node at once; set it well
+  # above the node's hosts together.
+  resources: {}
   # -- Annotations on the hosts pods.
   podAnnotations: {}
 
@@ -221,9 +227,10 @@ server:
   image:
     # -- The server's image (examples/docker/git-server).
     repository: ghcr.io/mcurcio/agentfs-git-server
-    # -- Empty: the chart's appVersion.
+    # -- Empty: the chart's appVersion, as `image.tag`.
     tag: ""
-    # -- A digest (`sha256:...`); when set, it pins the image.
+    # -- A digest (`sha256:...`), optional; when set, it pins the image's
+    # content too.
     digest: ""
     # -- The pull policy; empty leaves the Kubernetes default.
     pullPolicy: ""

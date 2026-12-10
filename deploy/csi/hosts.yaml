@@ -62,8 +62,9 @@ spec:
             # your collector.
             - { name: OTEL_SDK_DISABLED, value: "true" }
           # No liveness probe: restarting the keeper would cut every host.
-          # No resources: a limit's out-of-memory kill would take every
-          # host of the node at once.
+          # No resources by default: a limit keeps a runaway host from
+          # starving the node, but its out-of-memory kill stops every host
+          # of the node at once (the chart's hosts.resources sets one).
           # FUSE mounts and Bidirectional propagation into the kubelet's
           # directory need privileged.
           securityContext:

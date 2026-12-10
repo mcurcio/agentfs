@@ -20,11 +20,13 @@ plugin_log() { kubectl -n agentfs-csi logs "$(plugin_pod "$1")" -c agentfs-csi; 
 
 ## Before
 
-1. **Pick the image by commit**, `ghcr.io/mcurcio/agentfs:<sha>` or a
-   digest, never `latest`. The plugin and the hosts pod must run the same
-   image: the plugin drives only a keeper whose `agentfs-csi` binary has its
-   own SHA-256, so a re-tagged image is the same release and a rebuilt one
-   is not.
+1. **Pick the release by version**: a release's chart, whose images default
+   to its version, `ghcr.io/mcurcio/agentfs:X.Y.Z`; with `deploy/csi`, that
+   tag, or a main preview's commit tag; never `latest`. A digest
+   (`image.digest`) is optional and pins the content as well. The plugin
+   and the hosts pod must run the same image: the plugin drives only a
+   keeper whose `agentfs-csi` binary has its own SHA-256, so a re-tagged
+   image is the same release and a rebuilt one is not.
 2. **Know which nodes are busy.** A node switches only once no pod on it
    uses an agentfs volume. Each host's `agentfs.host.open_files` and
    `agentfs.host.quiet` ([telemetry](../telemetry.md)) show how often its

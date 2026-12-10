@@ -284,7 +284,8 @@ The documentation is published at <https://mcurcio.github.io/agentfs/>;
 
 agentfs is young: version 0.1.0, with no tagged release yet. The image
 `ghcr.io/mcurcio/agentfs` is published from every commit of `main` that
-passes its tests, and the Helm charts as `<version>-main.<run>`.
+passes its tests, and the Helm charts as `<version>-main.<run>`; a tag
+`vX.Y.Z` publishes both as `X.Y.Z` ([Helm](docs/helm.md#7-publishing)).
 
 | Area | State |
 |---|---|

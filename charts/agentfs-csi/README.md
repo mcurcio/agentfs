@@ -42,11 +42,12 @@ Kubernetes: `>=1.30.0-0`
 | hosts.env | list | `[{"name":"OTEL_SDK_DISABLED","value":"true"}]` | Environment of the host keeper, inherited by every volume's `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which export the `agentfs.not_built` gauge. Point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on. |
 | hosts.podAnnotations | object | `{}` | Annotations on the hosts pods. |
 | hosts.priorityClassName | string | `"system-node-critical"` | The hosts pod's priority class. |
+| hosts.resources | object | `{}` | The host keeper's container resources, one bound for every volume's `agentfs host` on the node together. Empty: no limit. A memory limit keeps a runaway host from starving its node, but its out-of-memory kill stops every host of the node at once; set it well above the node's hosts together. |
 | hosts.terminationGracePeriodSeconds | int | `60` | A stopping keeper sends SIGTERM to each host: the hosts drain, making their last commits, and exit within this grace. |
-| image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
+| image.digest | string | `""` | A digest (`sha256:...`), optional; when set, it pins the image's content too, whatever its tag. |
 | image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | image.repository | string | `"ghcr.io/mcurcio/agentfs"` | The agentfs image: `agentfs-csi` and the `agentfs` it starts. |
-| image.tag | string | `""` | Its tag; empty means the chart's appVersion (a published chart's commit id). |
+| image.tag | string | `""` | Its tag; empty means the chart's appVersion: a release's version (`X.Y.Z`), or a main preview's commit id. |
 | imagePullSecrets | list | `[]` | Pull secrets for every image, as `[{name: ...}]`. |
 | kubeletDir | string | `"/var/lib/kubelet"` | The kubelet's directory on the nodes. Some distributions move it (k0s: `/var/lib/k0s/kubelet`). |
 | node.affinity | object | `{}` | The affinity of the node plugin and the hosts pod. |
@@ -62,10 +63,10 @@ Kubernetes: `>=1.30.0-0`
 | profiles | object | `{}` | Profiles: every setting of a volume, by name (docs/csi.md "Profiles and credentials"). Each is `{config, exclude, attributes}`: the git-config fragment and the optional rule files. A StorageClass picks one with the parameter `profile: <name>`. Load files with `--set-file profiles.<name>.config=<path>`. |
 | server.affinity | object | `{}` | The server's affinity. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |
-| server.image.digest | string | `""` | A digest (`sha256:...`); when set, it pins the image. |
+| server.image.digest | string | `""` | A digest (`sha256:...`), optional; when set, it pins the image's content too. |
 | server.image.pullPolicy | string | `""` | The pull policy; empty leaves the Kubernetes default. |
 | server.image.repository | string | `"ghcr.io/mcurcio/agentfs-git-server"` | The server's image (examples/docker/git-server). |
-| server.image.tag | string | `""` | Empty: the chart's appVersion. |
+| server.image.tag | string | `""` | Empty: the chart's appVersion, as `image.tag`. |
 | server.install | string | `"local"` | This install's name on the server: its install login's username, a DNS label unique on the server. Every repository of this install is `<install>/<id>.git`. |
 | server.networkPolicy.enabled | bool | `true` | A NetworkPolicy admitting traffic to the server's pod only from this chart's node plugin and hosts pods (the only ones that reach it), on its HTTPS port. It holds only on a CNI that enforces NetworkPolicy. |
 | server.networkPolicy.extraPeers | list | `[]` | More peers admitted to the server's HTTPS port, each a NetworkPolicyPeer (`ipBlock`, `namespaceSelector`, `podSelector`): the nodes or pods of another cluster or install that reach this server. |

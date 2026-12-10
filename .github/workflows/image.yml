@@ -2,10 +2,12 @@ name: image
 
 # The container image (Dockerfile) and the Kubernetes deployment
 # (deploy/sidecar): built on every push and pull request, tested in a kind
-# cluster, and published to ghcr.io/mcurcio/agentfs from main once the
-# test passes (docs/deployment.md). The CSI chart's git server image
-# (examples/docker/git-server) likewise, published to
-# ghcr.io/mcurcio/agentfs-git-server (docs/helm.md).
+# cluster, and published to ghcr.io/mcurcio/agentfs from main and v* tags
+# once the test passes (docs/deployment.md). The CSI chart's git server
+# image (examples/docker/git-server) likewise, published to
+# ghcr.io/mcurcio/agentfs-git-server (docs/helm.md). A tag vX.Y.Z publishes
+# both as X.Y.Z, the appVersion of its CSI chart, which helm.yml publishes
+# only once this workflow's run has passed.
 
 on:
   push:
@@ -46,6 +48,9 @@ jobs:
           tags: |
             type=sha,format=long,prefix=
             type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+          # latest only from main, as ci/publish-image.sh pushes it.
+          flavor: latest=false
           # The repository has no description: keep the Dockerfile's.
           labels: |
             org.opencontainers.image.description=Records every change an agent makes to a directory, in git history the agent cannot see
@@ -455,12 +460,15 @@ jobs:
           path: ${{ runner.temp }}/git-server-image.tar
           retention-days: 1
 
-  # Pushes the git server image the job above tested, from main only, as
-  # ghcr.io/mcurcio/agentfs-git-server:<commit> (the chart's appVersion)
-  # and :latest.
+  # Pushes the git server image the job above tested, from main and v*
+  # tags, as ghcr.io/mcurcio/agentfs-git-server:<commit>, and :latest from
+  # main or :X.Y.Z from a tag vX.Y.Z (ci/publish-image.sh): the chart's
+  # appVersion either way.
   publish-git-server:
     needs: git-server
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -483,13 +491,17 @@ jobs:
       - name: push
         env:
           SHA: ${{ github.sha }}
-        run: ci/publish-image.sh agentfs-git-server:ci ghcr.io/mcurcio/agentfs-git-server "$SHA"
+          REF: ${{ github.ref }}
+        run: ci/publish-image.sh agentfs-git-server:ci ghcr.io/mcurcio/agentfs-git-server "$SHA" "$REF"
 
   # Pushes the image e2e-kind, e2e-csi and e2e-csi-forks
-  # tested (the same tar, not a rebuild), from main only.
+  # tested (the same tar, not a rebuild), from main and v* tags, tagged as
+  # the job above tags the git server's.
   publish:
     needs: [build, e2e-kind, e2e-csi, e2e-csi-forks]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -512,4 +524,5 @@ jobs:
       - name: push
         env:
           SHA: ${{ github.sha }}
-        run: ci/publish-image.sh agentfs:ci ghcr.io/mcurcio/agentfs "$SHA"
+          REF: ${{ github.ref }}
+        run: ci/publish-image.sh agentfs:ci ghcr.io/mcurcio/agentfs "$SHA" "$REF"

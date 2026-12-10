@@ -4,7 +4,7 @@ name: helm
 # deploy/ on every push and pull request, the CSI chart installed with
 # chart-testing on kind and put through ci/e2e-csi.sh, and both charts
 # published to oci://ghcr.io/mcurcio/charts from main and v* tags once
-# that passes.
+# that passes and image.yml has published the images the CSI chart names.
 
 on:
   push:
@@ -130,15 +130,20 @@ jobs:
           kind delete cluster --name agentfs-csi || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
-  # From main: <version>-main.<run number>; from a tag vX.Y.Z: X.Y.Z. The
-  # CSI chart's appVersion is the commit, the image tag image.yml publishes.
+  # From main: <version>-main.<run number>, its CSI chart's appVersion the
+  # commit; from a tag vX.Y.Z: X.Y.Z, its appVersion X.Y.Z. The appVersion
+  # is the default tag of both images the CSI chart runs, which image.yml
+  # publishes from the same push: this job waits for that run to finish,
+  # then publishes nothing unless both images exist under that tag.
   publish:
     needs: [lint, e2e]
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
@@ -146,23 +151,59 @@ jobs:
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: ${{ env.HELM_VERSION }}
-      - name: package and push
+      - name: versions
+        id: versions
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
           SHA: ${{ github.sha }}
           REF: ${{ github.ref }}
           RUN: ${{ github.run_number }}
         run: |
           base=$(sed -n 's/^version: //p' charts/agentfs-csi/Chart.yaml)
           case "$REF" in
-          refs/tags/v*) version=${REF#refs/tags/v} ;;
-          *) version=$base-main.$RUN ;;
+          refs/tags/v*) version=${REF#refs/tags/v} app=$version ;;
+          *) version=$base-main.$RUN app=$SHA ;;
           esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "app=$app" >>"$GITHUB_OUTPUT"
+      - name: wait for image.yml's run of this push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          id=$(gh api "repos/$REPO/actions/workflows/image.yml/runs?head_sha=$SHA&event=push&branch=$REF_NAME" \
+            --jq '.workflow_runs[0].id // empty')
+          if [ -z "$id" ]; then
+            echo "::error::no image.yml run for $SHA on $REF_NAME"
+            exit 1
+          fi
+          # Its end, pass or fail: whether the images exist is the next step's.
+          gh run watch "$id" -R "$REPO"
+      - name: the chart's images exist
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          APP: ${{ steps.versions.outputs.app }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for image in ghcr.io/mcurcio/agentfs ghcr.io/mcurcio/agentfs-git-server; do
+            docker manifest inspect "$image:$APP" >/dev/null || {
+              echo "::error::$image:$APP is not published: the chart would point at a missing image"
+              exit 1
+            }
+          done
+      - name: package and push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ steps.versions.outputs.version }}
+          APP: ${{ steps.versions.outputs.app }}
+        run: |
           echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
           mkdir dist
-          helm package charts/agentfs-csi --version "$version" --app-version "$SHA" -d dist
-          helm package charts/agentfs-sidecar --version "$version" -d dist
+          helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
+          helm package charts/agentfs-sidecar --version "$VERSION" -d dist
           {
             echo "### Published"
             echo

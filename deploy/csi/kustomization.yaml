@@ -46,8 +46,8 @@ configMapGenerator:
       - profiles/example.attributes
 
 images:
-  # Pin a commit tag (ghcr.io/mcurcio/agentfs:<40-char sha>) or a digest in
-  # production; `latest` follows main.
+  # Pin a release's version (ghcr.io/mcurcio/agentfs:X.Y.Z), a commit tag
+  # (<40-char sha>) or a digest in production; `latest` follows main.
   - name: ghcr.io/mcurcio/agentfs
     newTag: latest
   # The CSI sidecars, pinned by digest (the tag is informational).

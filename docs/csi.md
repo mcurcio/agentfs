@@ -258,8 +258,9 @@ With Helm instead: `charts/agentfs-csi`, published at
 `oci://ghcr.io/mcurcio/charts/agentfs-csi` ([helm.md](helm.md)).
 
 `deploy/csi` installs only the driver; `deploy/csi/example` is a workload. Pin
-the agentfs image to a commit tag or digest in production (the
-kustomization's `images`).
+the agentfs image to a release's version tag (`X.Y.Z`), a commit tag or a
+digest in production (the kustomization's `images`); a published chart
+pins its version by default ([helm.md](helm.md#7-publishing)).
 
 **Profiles.** A profile is a set of files in the `agentfs-csi-profiles`
 ConfigMap, mounted into the driver's pods at `/etc/agentfs-csi/profiles`:
@@ -852,8 +853,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   (§9). Handing a live FUSE session to a new host, and running hosts of
   another release than the plugin, are not built.
 - One more always-on privileged pod per node, the hosts pod, with no resource
-  limit: an out-of-memory kill of a limit would take every host of the node
-  at once.
+  limit by default. The chart's `hosts.resources` sets one for every host of
+  the node together: it keeps a runaway host from starving the node, and its
+  out-of-memory kill stops every host of the node at once.
 - No inline ephemeral volumes: a pod author would choose the parameters.
 - Recording-format volumes made by an older driver are never served
   ([moving](runbooks/moving.md)).

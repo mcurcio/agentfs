@@ -77,7 +77,10 @@ Two DaemonSets run on every node: the node plugin (`agentfs-csi-node`) and
 the hosts pod (`agentfs-csi-hosts`), whose host keeper parents every
 volume's `agentfs host`, so the plugin restarts without cutting a pod's open
 files (csi.md §2). The hosts pod takes the plugin's paths, image and
-`OTEL_*` settings, mounts no API token and sets no resources. Each node's csi-provisioner
+`OTEL_*` settings and mounts no API token. It sets no resources unless
+`hosts.resources` does: one bound for every host of the node together, so
+a memory limit keeps a runaway host from starving its node, and its
+out-of-memory kill stops every host of the node at once. Each node's csi-provisioner
 (`--node-deployment`) provisions the claims whose pods are scheduled there,
 on that node's disk under `basePath.path` (csi.md §2, §11). The controller
 Deployment (`controller.*`, unprivileged) runs csi-attacher and livenessprobe beside
@@ -212,7 +215,7 @@ The defaults are those of `deploy/`, with these differences:
 
 | Value | Default | Why |
 |---|---|---|
-| `image.tag` (CSI) | the chart's appVersion | a published chart pins the image of its own commit (§7); in the repository it is `latest` |
+| `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is `latest` |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
 | `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, which each host pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |
@@ -404,18 +407,21 @@ After lint and e2e pass on a push to `main` or a `v*` tag, the `publish`
 job packages both charts and pushes them with the workflow's
 `GITHUB_TOKEN` (`packages: write`) to `oci://ghcr.io/mcurcio/charts`:
 
-| Push | Chart version | `agentfs-csi` appVersion |
-|---|---|---|
-| `main` | `<Chart.yaml version>-main.<run number>` | the commit |
-| tag `vX.Y.Z` | `X.Y.Z` | the commit |
+| Push | Chart version | `agentfs-csi` appVersion | Images image.yml publishes |
+|---|---|---|---|
+| `main` | `<Chart.yaml version>-main.<run number>` | the commit | `:<commit>` and `:latest` |
+| tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `:<commit>` and `:X.Y.Z` |
 
-The appVersion is the default image tag, `ghcr.io/mcurcio/agentfs:<commit>`,
-which image.yml publishes from `main` once its own tests pass; the two
-workflows run side by side, so the image can appear a few minutes after
-the chart, or not at all if image.yml fails. The git server's default
-tag is the same appVersion: image.yml publishes
-`ghcr.io/mcurcio/agentfs-git-server:<commit>` and `:latest` from `main`
-once its own test passes. Nothing here creates tags.
+The appVersion is the default tag of both images the CSI chart runs,
+`ghcr.io/mcurcio/agentfs` and `ghcr.io/mcurcio/agentfs-git-server`, which
+image.yml publishes from the same push once its own tests pass. A release
+chart pins its images by its version. A main preview keeps the commit: the
+run number in its version is helm.yml's, which image.yml's run cannot
+know, while both runs know the commit. The `publish` job waits for
+image.yml's run of the same push to end, then checks that both images
+exist under the appVersion, and publishes nothing if either is missing.
+A digest (`image.digest`, `server.image.digest`) stays optional: it pins
+an image's content as well as its tag. Nothing here creates tags.
 
 ```sh
 helm show values oci://ghcr.io/mcurcio/charts/agentfs-csi --version <version>

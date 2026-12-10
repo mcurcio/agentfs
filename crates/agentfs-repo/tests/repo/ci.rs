@@ -935,10 +935,10 @@ fn early_exit_readers_are_found() {
     }
 }
 
-/// `ci/publish-image.sh` against a stand-in `docker` whose first `fails`
-/// pushes answer "unknown blob", as GHCR did in image run 39047451574:
-/// its exit status and the `docker` calls it made.
-fn publish_image(fails: usize) -> (bool, Vec<String>) {
+/// `ci/publish-image.sh` for the pushed `git_ref` against a stand-in
+/// `docker` whose first `fails` pushes answer "unknown blob", as GHCR did
+/// in image run 39047451574: its exit status and the `docker` calls it made.
+fn publish_image(git_ref: &str, fails: usize) -> (bool, Vec<String>) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let docker = dir.path().join("docker");
@@ -957,7 +957,7 @@ fn publish_image(fails: usize) -> (bool, Vec<String>) {
         std::env::var("PATH").unwrap_or_default()
     );
     let status = std::process::Command::new(root().join("ci/publish-image.sh"))
-        .args(["img:ci", "ghcr.io/x", "abc"])
+        .args(["img:ci", "ghcr.io/x", "abc", git_ref])
         .env("PATH", path)
         .env("LOG", &log)
         .env("PUBLISH_RETRY_DELAY", "0")
@@ -975,7 +975,7 @@ fn publish_image(fails: usize) -> (bool, Vec<String>) {
 /// image.yml's publish jobs retry a push GHCR fails, up to three attempts.
 #[test]
 fn publishing_an_image_retries_a_failed_push() {
-    let (ok, calls) = publish_image(1);
+    let (ok, calls) = publish_image("refs/heads/main", 1);
     assert!(ok, "{calls:?}");
     assert_eq!(
         calls,
@@ -988,9 +988,31 @@ fn publishing_an_image_retries_a_failed_push() {
             "inspect --format {{index .RepoDigests 0}} ghcr.io/x:abc",
         ]
     );
-    let (ok, calls) = publish_image(3);
+    let (ok, calls) = publish_image("refs/heads/main", 3);
     assert!(!ok, "{calls:?}");
     assert_eq!(calls.iter().filter(|c| c.starts_with("push")).count(), 3);
+}
+
+/// A tag vX.Y.Z publishes the image as X.Y.Z, its CSI chart's appVersion
+/// (docs/helm.md), and leaves `latest` to main; any other ref publishes
+/// nothing.
+#[test]
+fn publishing_a_release_tags_the_image_with_its_version() {
+    let (ok, calls) = publish_image("refs/tags/v1.2.3", 0);
+    assert!(ok, "{calls:?}");
+    assert_eq!(
+        calls,
+        [
+            "tag img:ci ghcr.io/x:abc",
+            "push ghcr.io/x:abc",
+            "tag img:ci ghcr.io/x:1.2.3",
+            "push ghcr.io/x:1.2.3",
+            "inspect --format {{index .RepoDigests 0}} ghcr.io/x:abc",
+        ]
+    );
+    let (ok, calls) = publish_image("refs/heads/feature", 0);
+    assert!(!ok, "{calls:?}");
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 /// The one home of a killed agentfs's end in the CI scripts:

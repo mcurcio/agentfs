@@ -79,8 +79,13 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           # No liveness probe: restarting the keeper would cut every host.
-          # No resources: a limit's out-of-memory kill would take every
-          # host of the node at once.
+          # Its resources bound every host of the node together: a limit
+          # keeps a runaway host from starving the node, and its
+          # out-of-memory kill stops every host of the node at once.
+          {{- with .Values.hosts.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           # FUSE mounts and Bidirectional propagation into the kubelet's
           # directory need privileged.
           securityContext:
