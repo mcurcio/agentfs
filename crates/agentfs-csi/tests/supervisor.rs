@@ -25,8 +25,8 @@ use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 use agentfs_csi::error::Error;
 use agentfs_csi::hosts::{Generation, HostSpec, Hosts, HostsError, HostsFuture, KeptHost};
 use agentfs_csi::launcher::{
-    Exit, Launcher, PluginIdentity, ProcessSpec, RecentLog, Spawned, home_host_spec, host_spec,
-    push_line,
+    Exit, HomeHost, Launcher, PluginIdentity, ProcessSpec, RecentLog, Spawned, home_host_spec,
+    host_spec, push_line,
 };
 use agentfs_csi::layout::{Layout, target_key};
 use agentfs_csi::mounter::Mounter;
@@ -1876,4 +1876,152 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     );
     assert!(!state.exists(), "the scratch state area is removed");
     assert!(!n.layout.volume_dir("v").exists());
+}
+
+/// One CSI call that asks its volume's host one request.
+#[derive(Debug, Clone, Copy)]
+enum Call {
+    Publish,
+    Unpublish,
+    ForkCreate,
+    ForkEnd,
+    /// A remote-backed claim's NodePublish (`publish`, then `open`).
+    HomePublish,
+    /// A remote-backed claim's NodeUnpublish (`unpublish`).
+    HomeUnpublish,
+}
+
+impl Call {
+    fn home(self) -> bool {
+        matches!(self, Call::HomePublish | Call::HomeUnpublish)
+    }
+
+    /// The host request it asks, as `describe` names it, for the view at
+    /// `at`.
+    fn asks(self, at: &Path) -> String {
+        match self {
+            Call::Publish => format!("open {}", at.display()),
+            Call::Unpublish => format!("close {}", at.display()),
+            Call::ForkCreate => "fork_create f".to_owned(),
+            Call::ForkEnd => "fork_end f".to_owned(),
+            Call::HomePublish => "publish".to_owned(),
+            Call::HomeUnpublish => "unpublish".to_owned(),
+        }
+    }
+
+    async fn run(self, sup: &Arc<Supervisor>, view: &ViewSpec) -> Result<(), Error> {
+        match self {
+            Call::Publish | Call::HomePublish => sup.publish(view.clone()).await,
+            Call::Unpublish | Call::HomeUnpublish => {
+                sup.unpublish(&view.handle, &view.target).await
+            }
+            Call::ForkCreate => sup
+                .create_fork(&view.volume, TreeRef::Root, key("f"), automatic())
+                .await
+                .map(drop),
+            Call::ForkEnd => sup.end_fork(&view.volume, key("f")).await,
+        }
+    }
+}
+
+/// Every host request a CSI call asks (open, close, fork create, fork end,
+/// publish, unpublish), its reply lost with a plugin that stopped while
+/// the host carried it out: the kubelet's retry on the restarted plugin,
+/// reconnected to the same host, answers OK as the first would have, and
+/// so does the retry after it, with the node's records as that answer
+/// leaves them.
+///
+/// Mutation: NodeUnpublish of a target no record names (its close done
+/// already) refused → red.
+#[tokio::test(start_paused = true)]
+async fn every_call_repeated_after_a_dropped_connection_answers_as_the_first() {
+    for call in [
+        Call::Publish,
+        Call::Unpublish,
+        Call::ForkCreate,
+        Call::ForkEnd,
+        Call::HomePublish,
+        Call::HomeUnpublish,
+    ] {
+        let n = Node::new();
+        if call.home() {
+            n.remote("v");
+            write_phase(&n, HOME_ID, serving());
+        } else {
+            n.volume("v");
+        }
+        let a = n.target("a");
+        let view = n.view("v", "v", &a);
+        match call {
+            Call::Unpublish | Call::HomeUnpublish => n.sup.publish(view.clone()).await.unwrap(),
+            Call::ForkEnd => Call::ForkCreate.run(&n.sup, &view).await.unwrap(),
+            _ => {}
+        }
+        let asked = call.asks(&a);
+        n.fake.hold(&asked);
+        let first = {
+            let (sup, view) = (n.sup.clone(), view.clone());
+            tokio::spawn(async move { call.run(&sup, &view).await })
+        };
+        n.fake.until(&asked, 1).await;
+        n.sup.shutdown().await;
+        let lost = first.await.unwrap();
+        assert!(lost.is_err(), "{call:?}: its reply was lost: {lost:?}");
+        n.fake.release(&asked);
+        let restarted = n.restart();
+        restarted.reconcile(n.fake.running()).await;
+        for retry in 1..=2 {
+            let again = call.run(&restarted, &view).await;
+            assert!(again.is_ok(), "{call:?}, retry {retry}: {again:?}");
+        }
+        let records = records::load_published(&n.layout).0;
+        match call {
+            Call::Publish | Call::HomePublish => {
+                assert_eq!(records.len(), 1, "{call:?}");
+                assert_eq!(records[0].target, a, "{call:?}");
+            }
+            Call::Unpublish | Call::HomeUnpublish => {
+                assert!(records.is_empty(), "{call:?}: {records:?}");
+                assert!(!a.exists(), "{call:?}: the target goes");
+            }
+            Call::ForkCreate | Call::ForkEnd => assert!(records.is_empty(), "{call:?}"),
+        }
+    }
+}
+
+/// A plugin restart's reconnect to a remote-backed host opens the recorded
+/// view the host does not serve and asks no `publish`: only the kubelet's
+/// NodePublish takes the line. The host is not started again.
+///
+/// Mutation: adoption replays through `open_remote` → red.
+#[tokio::test(start_paused = true)]
+async fn a_remote_backed_hosts_adoption_asks_no_publish() {
+    let n = Node::new();
+    n.remote("v");
+    write_phase(&n, HOME_ID, serving());
+    let a = n.target("a");
+    fs::create_dir_all(&a).unwrap();
+    published(&n, "v", &a);
+    // The keeper's host of the volume, serving no view (as after the
+    // previous plugin's open of it was lost).
+    n.fake.start_host(HostSpec {
+        volume: "v".into(),
+        name: VolumeName::parse("n-v").unwrap(),
+        home: Some(HomeHost {
+            home: RemoteName::parse("server").unwrap(),
+            id: HOME_ID.parse().unwrap(),
+            includes: Vec::new(),
+            exclude: None,
+            attributes: None,
+        }),
+    });
+    let report = n.sup.reconcile(n.fake.running()).await;
+    assert_eq!((report.reconnected, report.hosts), (1, 0), "{report:?}");
+    n.fake.until("reconcile", 1).await;
+    assert_eq!(n.fake.hosts(), 1, "no host was started");
+    let asked: Vec<String> = n.fake.requests(0).iter().map(describe).collect();
+    assert_eq!(
+        asked,
+        [format!("open {}", a.display()), "reconcile".to_owned()]
+    );
 }

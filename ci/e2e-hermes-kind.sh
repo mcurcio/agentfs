@@ -51,12 +51,21 @@
 #                whose take follows A's release at A's last point, where
 #                state.db passes integrity_check and holds every turn
 #                Hermes answered before the drain;
-#             2. B's node plugin restarted (its pod deleted): Hermes' pod
-#                keeps answering and its line, the new plugin opens its
-#                view again and sends no Publish and no Unpublish (no
+#             2. B's node plugin restarted (its pod deleted): the volume's
+#                host in B's hosts pod runs on (the same pid), the new
+#                plugin reconnects to it (its reconnect line, one view
+#                served) and opens no view again, Hermes' pod keeps
+#                answering through it with no `Errno 107` (ENOTCONN) in its
+#                log, and the plugin sends no Publish and no Unpublish (no
 #                `published` or `unpublished` line, no new take, no
-#                VolumeStaged or VolumeReleased on the home), and a new turn
+#                VolumeStaged or VolumeReleased on the home); a new turn
 #                reaches the home;
+#             2b. B's hosts pod deleted: the cut and its recovery. The old
+#                host ends with it, the plugin exits on the keeper's loss,
+#                a new host resumes the cache under the same take and the
+#                restarted plugin opens Hermes' view again over its stale
+#                mount; Hermes' container, restarted in place, answers
+#                from the live view and a new turn reaches the home;
 #             3. a forced detach: B stopped (`docker stop`) and tainted
 #                node.kubernetes.io/out-of-service; the pod starts on A,
 #                whose take replaces B's pod's hold at the root the home
@@ -461,6 +470,47 @@ new_plugin() {
 # B's plugin opened the view of Hermes' pod on B again (its target is the
 # kubelet's, under the pod's directory).
 reopened() { plugin_log "$NODE_B" | grep -F "opened the view at /var/lib/kubelet/pods/$P2_UID/" >/dev/null; }
+# B's plugin's current container logged its reconnect to the volume's
+# running host, serving Hermes' one view.
+reconnected() {
+  kd logs "$(plugin_on "$NODE_B")" -c agentfs-csi 2>/dev/null |
+    grep -E "reconnected to the host of volume $HANDLE \(generation [0-9]+\): 1 view\(s\) served" >/dev/null
+}
+# B's plugin's previous container exited on the host keeper's loss.
+keeper_lost() {
+  kd logs "$(plugin_on "$NODE_B")" -c agentfs-csi --previous 2>/dev/null |
+    grep -F "the host keeper is gone: every host with it; exiting to open the views again" >/dev/null
+}
+# The hosts pod on <node> that is not being deleted.
+hosts_on() { # node
+  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts --field-selector "spec.nodeName=$1" -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+# A hosts pod on B other than $OLD_HOSTS is Ready.
+new_hosts() {
+  local pod
+  pod=$(hosts_on "$NODE_B")
+  [ -n "$pod" ] && [ "$pod" != "$OLD_HOSTS" ] && kd wait --for=condition=Ready "pod/$pod" --timeout=5s
+}
+# The pids of the volume's hosts on <node>, one per line: each `agentfs
+# host --volume-id <id>` process. (The node image has no pgrep.)
+home_host_pids() { # node
+  docker exec "$1" sh -c '
+    for d in /proc/[0-9]*; do
+      [ "${d#/proc/}" = $$ ] && continue
+      c=$(tr "\\0" " " <"$d/cmdline" 2>/dev/null) || continue
+      case "$c" in
+        *" host "*"--volume-id $1 --cache "*) echo "${d#/proc/}" ;;
+      esac
+    done' sh "$HANDLE"
+}
+# The lines of Hermes' container log in <pod> naming ENOTCONN, the error a
+# process meets on a file of a cut view.
+enotconn() { k logs "$1" -c hermes 2>/dev/null | grep -F "Errno 107" || true; } # pod
+# Hermes' container's restarts in its pod on B.
+hermes_restarts() { k get pod "$P2" -o jsonpath='{.status.containerStatuses[?(@.name=="hermes")].restartCount}'; }
+hermes_restarted() { [ "$(hermes_restarts)" -ge 1 ]; }
 # B's plugin removed its cache of the volume.
 left() { plugin_log "$NODE_B" | grep -F "volume $HANDLE left this node" >/dev/null; }
 # Whatever happens, the live writer stops and B runs again, for the
@@ -592,12 +642,19 @@ if [ "$MODE" = csi-home ]; then
   assert_eq serving "$(cache_phase "$NODE_B" "$NODE_STATE" "$HANDLE")" "B's cache is serving"
   until_ok 300 "Hermes on B answers the live writer" answered_since "$P2" 0 1
 
-  step "2. B's node plugin restarted under the live writer"
+  step "2. B's node plugin restarted under the live writer: it reconnects to the running host"
   OLD_PLUGIN=$(plugin_on "$NODE_B")
+  HOST_B=$(home_host_pids "$NODE_B")
+  assert_eq 1 "$(printf '%s\n' "$HOST_B" | grep -c .)" "one host of the volume runs on B"
   ROW_BEFORE=$(rgit rev-parse "$ROW")
   kd delete pod "$OLD_PLUGIN" --wait=true --timeout=180s
   until_ok 300 "a new node plugin runs on B" new_plugin
-  until_ok 180 "the new plugin opened Hermes' view again" reopened
+  until_ok 180 "the new plugin reconnected to the volume's running host, serving Hermes' view" reconnected
+  if reopened; then
+    fail "the new plugin opened Hermes' view again: it reopened rather than reconnected"
+  fi
+  pass "the new plugin opened no view again"
+  assert_eq "$HOST_B" "$(home_host_pids "$NODE_B")" "the volume's host kept its pid through the plugin's restart"
   AFTER=$(wc -l <"$TURNS")
   assert_eq "$P2" "$(current_pod "$APP")" "Hermes' pod is the one it was"
   k wait --for=condition=Ready "pod/$P2" --timeout=300s >/dev/null || fail "Hermes' pod is not Ready after the restart"
@@ -605,6 +662,8 @@ if [ "$MODE" = csi-home ]; then
   POD=$P2
   NONCE=$(hermes_ask hello)
   until_ok 180 "a new turn is recorded: the home's root holds it in Hermes' session store" root_holds "$NONCE"
+  assert_eq "" "$(enotconn "$P2")" "Hermes met no Errno 107 (ENOTCONN): its open files outlived the plugin"
+  assert_eq 0 "$(hermes_restarts)" "Hermes' container was never restarted"
   logs=$(plugin_log "$NODE_B")
   if grep -E "^(un)?published volume $HANDLE " <<<"$logs"; then
     fail "the new plugin published or unpublished the volume"
@@ -615,6 +674,41 @@ if [ "$MODE" = csi-home ]; then
     "the line stays held by Hermes' pod"
   assert_eq "" "$(rgit log --format=%s "$ROW_BEFORE..$ROW" | grep -E '^Volume(Staged|Released)' || true)" \
     "the home's volume row gained no VolumeStaged and no VolumeReleased: no Publish, no Unpublish"
+
+  step "2b. B's hosts pod deleted: Hermes' view is cut, opened again over its stale mount, and recovers"
+  OLD_HOSTS=$(hosts_on "$NODE_B")
+  [ -n "$OLD_HOSTS" ] || fail "no hosts pod runs on B"
+  kd delete pod "$OLD_HOSTS" --wait=true --timeout=180s
+  if [ -n "$(home_host_pids "$NODE_B" | grep -Fx "$HOST_B" || true)" ]; then
+    fail "the old keeper's host of the volume (pid $HOST_B) outlived its hosts pod"
+  fi
+  pass "the volume's host ended with its hosts pod"
+  until_ok 300 "B's plugin exited on the host keeper's loss" keeper_lost
+  until_ok 300 "a new hosts pod runs on B" new_hosts
+  until_ok 300 "B's restarted plugin opened Hermes' view again, over its stale mount" reopened
+  HOST_B2=$(home_host_pids "$NODE_B")
+  assert_eq 1 "$(printf '%s\n' "$HOST_B2" | grep -c .)" "one new host of the volume runs on B"
+  [ "$HOST_B2" != "$HOST_B" ] || fail "the volume's host on B kept its pid through its hosts pod's deletion"
+  pass "a new host of the volume runs on B (pid $HOST_B2)"
+  assert_eq serving "$(cache_phase "$NODE_B" "$NODE_STATE" "$HANDLE")" "B's cache resumed serving"
+  assert_eq "$TAKE_B" "$(line_take_of "$LINE" "$P2_UID")" "the line's take is still B's: the new host took nothing"
+  assert_eq "$P2_UID held" "$(line_field "$LINE" Hold) $(line_field "$LINE" State)" \
+    "the line stays held by Hermes' pod"
+  # Hermes' open files went with the old host; its container, restarted
+  # in place (unless it already exited on its own), opens them again on
+  # the live view (HostToContainer).
+  if ! hermes_restarted; then
+    cid=$(docker exec "$NODE_B" crictl ps -q --name '^hermes$' --label "io.kubernetes.pod.uid=$P2_UID")
+    [ -n "$cid" ] || fail "no running hermes container of $P2 on B"
+    docker exec "$NODE_B" crictl stop "$cid" >/dev/null
+  fi
+  until_ok 120 "Hermes' container was restarted in place" hermes_restarted
+  k wait --for=condition=Ready "pod/$P2" --timeout=300s >/dev/null || fail "Hermes' pod is not Ready after its container's restart"
+  assert_eq "$P2" "$(current_pod "$APP")" "Hermes' pod is still the one on B"
+  AFTER=$(wc -l <"$TURNS")
+  until_ok 300 "Hermes answers the live writer again" answered_since "$P2" "$AFTER" 3
+  NONCE=$(hermes_ask hello)
+  until_ok 180 "a new turn is recorded through the reopened view: the home's root holds it" root_holds "$NONCE"
 
   step "3. a forced detach: B stopped under the live writer, tainted out of service"
   soul=$(in_hermes "cat $HERMES_DIR/SOUL.md")
@@ -642,7 +736,7 @@ if [ "$MODE" = csi-home ]; then
   home_db "$R_STOP" "$W/stop" || fail "the root B left holds no state.db"
   assert_eq ok "$(sqlite_integrity "$W/stop/state.db")" "state.db at the root B left passes integrity_check"
   printf '%s\n' "$NONCE" >"$W/step-2"
-  assert_eq "" "$(turns_missing "$W/stop" "$W/step-2")" "it holds the turn recorded in step 2"
+  assert_eq "" "$(turns_missing "$W/stop" "$W/step-2")" "it holds the turn recorded in step 2b"
   assert_eq "$soul" "$(in_hermes "cat $HERMES_DIR/SOUL.md")" "Hermes on A reads the SOUL.md it had"
   NONCE=$(hermes_ask hello)
   until_ok 180 "Hermes on A serves and records: the home's root holds its turn" root_holds "$NONCE"

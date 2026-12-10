@@ -486,7 +486,14 @@ impl HomeHost {
 
     /// The plugin's Publish for `pod`: a `TakeGrant::attached` minted for its
     /// uid and `PhaseEvent::Published` stepped. The answer is the step's, at
-    /// once: a lay-out goes on through the host's wakes.
+    /// once: a lay-out goes on through the host's wakes. The grant is kept
+    /// only by the step that begins a lay-out.
+    ///
+    /// Safe to repeat (a plugin that died before the answer reached the
+    /// kubelet asks again): repeated with the uid it already took for, it
+    /// answers what it answered first, `unavailable` while the lay-out runs
+    /// and `ok` once the cache serves, nothing granted again and no lay-out
+    /// begun again.
     ///
     /// # Errors
     ///
@@ -543,7 +550,8 @@ impl HomeHost {
     }
 
     /// The plugin's Unpublish: `PhaseEvent::Unpublished` stepped, its answer
-    /// by the NodeUnpublish table.
+    /// by the NodeUnpublish table. Safe to repeat: repeated after `ok`, it
+    /// answers `ok` again and asks for nothing.
     ///
     /// # Errors
     ///

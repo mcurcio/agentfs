@@ -935,6 +935,73 @@ impl Node {
     }
 }
 
+/// Every request a plugin may ask again (a reply lost with a dead plugin):
+/// a Publish repeated for the pod the cache was taken for answers what it
+/// answered first, `unavailable` while the lay-out runs and `ok` once it
+/// serves, with no work asked and nothing granted again: one take on the
+/// home's line, one lay-out, the views opened once, and later writes
+/// staged on the first take. An Unpublish repeated after `ok` answers `ok`
+/// again, asking for nothing, on the host that answered and on the next.
+///
+/// Mutation: begin a lay-out on every Publish of a laying-out cache (drop
+/// `!was_laying_out`) → red.
+#[test]
+fn a_repeated_publish_or_unpublish_answers_as_the_first() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    let repeat = |node: &mut Node| {
+        let pod = PodContext {
+            pod_uid: Some(node.uid.clone()),
+            ..PodContext::default()
+        };
+        let turn = node.host().publish(pod).unwrap();
+        let work = turn.work.clone();
+        let answer = turn.answer.clone().expect("an answer").answer;
+        node.handle(turn);
+        (answer, work)
+    };
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    node.until("the take landed", |n| {
+        matches!(
+            n.phase(),
+            Some(Phase::LayingOut {
+                line: Some(_),
+                pending: None,
+                ..
+            })
+        )
+    });
+    let laying_out = node.phase();
+    assert_eq!(repeat(&mut node), (Answer::Unavailable(None), vec![]));
+    assert_eq!(node.phase(), laying_out, "the repeat changed nothing");
+    node.until("serving", Node::serving);
+    for _ in 0..2 {
+        assert_eq!(repeat(&mut node), (Answer::Ok, vec![]));
+    }
+    node.write_staged(&made, "a.txt", b"one\n");
+    let kinds: Vec<LineKind> = made.line_values().iter().map(LineCommit::kind).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == LineKind::Take).count(),
+        1,
+        "one take: {kinds:?}"
+    );
+    assert_eq!(node.opens, 1, "the views were opened once");
+    let (_, line) = made.line();
+    assert_eq!(line.hold(), Some(&label("pod-a")));
+
+    node.settle();
+    let settled = node.phase();
+    for _ in 0..2 {
+        assert_eq!(node.unpublish(), (Answer::Ok, vec![]));
+        assert_eq!(node.phase(), settled);
+    }
+    node.restart(&made);
+    for _ in 0..2 {
+        assert_eq!(node.unpublish(), (Answer::Ok, vec![]));
+    }
+    assert_eq!(made.line().1.kind(), LineKind::Release);
+}
+
 /// A cache kept at the line its home still holds is served again with no
 /// lay-out: the same state area, the take's previous value the release
 /// that settled it. Mutation: lay the kept cache out anew (emit `LayOut`
