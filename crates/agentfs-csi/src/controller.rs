@@ -4,18 +4,27 @@
 //!
 //! - Every volume's CSI handle is its volume id, `claim_id(<PV name>)`
 //!   ([`agentfs_contracts::identity::claim_id`]), and its volume context is
-//!   `profile` and its identity record, `identity`
-//!   ([`VolumeParams::to_context`]): a retried create names the same
-//!   volume, and a claim made again a new one.
+//!   its six keys ([`VolumeParams::to_context`]): a retried create names
+//!   the same volume, and a claim made again a new one.
+//! - CreateVolume reads the claim once ([`ClaimReader`], from the
+//!   provisioner's `--extra-create-metadata` keys; a PV name that does not
+//!   end in the claim's uid is a claim made again, `FAILED_PRECONDITION`),
+//!   checks its `agentfs.mcurcio.github.io/` annotations with the Rules
+//!   domain (`INVALID_ARGUMENT`, naming the annotation and its line, which
+//!   the provisioner's `ProvisioningFailed` event carries) and every remote
+//!   definition the class names (`FAILED_PRECONDITION`), and freezes the
+//!   settings into the volume context, at most 4 KiB (`INVALID_ARGUMENT`).
+//!   Without the metadata (csi-sanity) the claim has the defaults.
 //! - CreateVolume makes `<base>/<id>/state` a tree volume on this node
 //!   with `agentfs init --volume-id <id>` (Volume's ensure), which the
 //!   request's accessibility requirements must include (`RESOURCE_EXHAUSTED`
-//!   otherwise), installs the profile's rule files, writes `csi.json`, and
+//!   otherwise), installs the claim's composed rules, writes `csi.json`, and
 //!   answers with this node's topology. Clones go only into fork classes.
 //! - CreateVolume of a fork class makes a fork claim: a keyed fork, under
 //!   the claim's handle (its PV name), of its `dataSource` claim's tree,
-//!   made by Trees on the source volume's host on this node. It writes only
-//!   `csi.json` (`ClaimKind::Fork`). A fork of a fork claim and `landing:
+//!   made by Trees on the source volume's host on this node, recording with
+//!   its source's rules: an annotated fork claim is `INVALID_ARGUMENT`. It
+//!   writes only `csi.json` (`ClaimKind::Fork`). A fork of a fork claim and `landing:
 //!   approval` are refused by Trees (`INVALID_ARGUMENT`).
 //! - CreateVolume of a remote-backed class (`homeRemote`) makes the volume
 //!   on its home (`agentfs init --home`, which adopts a prefix whose root
@@ -69,7 +78,7 @@ use agentfs_contracts::host::TreeRef;
 use agentfs_contracts::identity::{
     ClaimIdentity, InstallId, LoginUser, SERVER_REMOTE, ServerPath, ServerRepo,
 };
-use agentfs_contracts::name::ForkKey;
+use agentfs_contracts::name::{ForkKey, Label};
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::volume::{VolumeHome, VolumeId};
 use agentfs_engine::state_area::TreeStateArea;
@@ -77,6 +86,7 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 use crate::attach;
+use crate::claim::{self, ClaimError, ClaimSettings};
 use crate::csi::v1::controller_server::Controller;
 use crate::csi::v1::controller_service_capability::rpc;
 use crate::csi::v1::validate_volume_capabilities_response::Confirmed;
@@ -94,9 +104,11 @@ use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use crate::kube::{Kube, KubeError, Made};
 use crate::layout::{Layout, validate_handle};
 use crate::params::{
-    ForkClass, ParamError, VolumeContext, VolumeParams, is_fork_class, is_server_class,
+    ForkClass, PVC_NAME, PVC_NAMESPACE, ParamError, VolumeContext, VolumeParams, is_fork_class,
+    is_server_class,
 };
-use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
+use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord};
+use crate::remotes::RemoteDefinitions;
 use crate::server_home::{
     AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
     REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached, VolumeLogins,
@@ -111,16 +123,90 @@ pub struct ControllerService {
     node_id: Arc<str>,
     supervisor: Arc<Supervisor>,
     serial: Arc<Mutex<()>>,
+    claims: Arc<dyn ClaimReader>,
 }
 
 impl ControllerService {
+    /// Reads claims through the Kubernetes API ([`LiveClaims`]).
     pub fn new(layout: Layout, node_id: String, supervisor: Arc<Supervisor>) -> Self {
         Self {
             layout: Arc::new(layout),
             node_id: node_id.into(),
             supervisor,
             serial: Arc::new(Mutex::new(())),
+            claims: Arc::new(LiveClaims),
         }
+    }
+
+    /// Reads claims through `claims` instead (a test's fake).
+    #[must_use]
+    pub fn with_claims(mut self, claims: Arc<dyn ClaimReader>) -> Self {
+        self.claims = claims;
+        self
+    }
+}
+
+/// What CreateVolume reads of a claim: its uid and annotations.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaimObject {
+    pub uid: String,
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// How CreateVolume reads the claim it provisions, once: the provisioner
+/// passes only its name and namespace (`--extra-create-metadata`), never
+/// its annotations.
+#[tonic::async_trait]
+pub trait ClaimReader: Send + Sync {
+    /// The claim, `None` when there is none. An unreached API is
+    /// `UNAVAILABLE`; a refusal `FAILED_PRECONDITION`.
+    async fn claim(&self, namespace: &Label, name: &Label) -> Result<Option<ClaimObject>, Error>;
+}
+
+/// [`ClaimReader`] through the Kubernetes API, with the node plugin's own
+/// token (its account may `get` claims).
+pub struct LiveClaims;
+
+#[tonic::async_trait]
+impl ClaimReader for LiveClaims {
+    async fn claim(&self, namespace: &Label, name: &Label) -> Result<Option<ClaimObject>, Error> {
+        let kube = Kube::in_cluster().map_err(|e| Error::Unavailable(e.to_string()))?;
+        let path = format!(
+            "/api/v1/namespaces/{}/persistentvolumeclaims/{}",
+            namespace.as_str(),
+            name.as_str()
+        );
+        let Some(object) = kube.get(&path).await.map_err(kube_error)? else {
+            return Ok(None);
+        };
+        let metadata = &object["metadata"];
+        let uid = metadata["uid"].as_str().unwrap_or_default().to_owned();
+        let annotations = metadata["annotations"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(ClaimObject { uid, annotations }))
+    }
+}
+
+/// The gRPC error of a claim's settings or a remote definition: a setting
+/// the claim must change is `INVALID_ARGUMENT`; a definition the operator
+/// must add or fix is `FAILED_PRECONDITION`, retried.
+pub fn claim_error(e: ClaimError) -> Error {
+    match e {
+        ClaimError::UndefinedRemote { .. }
+        | ClaimError::PublishedBranch { .. }
+        | ClaimError::Definition { .. } => Error::FailedPrecondition(e.to_string()),
+        ClaimError::Rules { .. }
+        | ClaimError::BadSwitch { .. }
+        | ClaimError::TooLarge { .. }
+        | ClaimError::OnForkClaim { .. }
+        | ClaimError::MissingKey { .. }
+        | ClaimError::UnknownAnnotation { .. } => Error::InvalidArgument(e.to_string()),
     }
 }
 
@@ -764,6 +850,43 @@ fn install_login(
 }
 
 impl ControllerService {
+    /// The claim CreateVolume provisions, read once when the provisioner
+    /// names it (`--extra-create-metadata`); `None` without the metadata. A
+    /// claim that is gone, or whose uid the PV name does not end in (the
+    /// claim was made again), is `FAILED_PRECONDITION`.
+    async fn read_claim(&self, req: &CreateVolumeRequest) -> Result<Option<ClaimObject>, Error> {
+        let (Some(name), Some(namespace)) = (
+            req.parameters.get(PVC_NAME),
+            req.parameters.get(PVC_NAMESPACE),
+        ) else {
+            return Ok(None);
+        };
+        let label = |what: &str, value: &str| {
+            Label::parse(value).map_err(|_| {
+                Error::InvalidArgument(format!("the claim's {what} {value:?} is not a valid label"))
+            })
+        };
+        let (namespace, name) = (label("namespace", namespace)?, label("name", name)?);
+        let claim = self.claims.claim(&namespace, &name).await?.ok_or_else(|| {
+            Error::FailedPrecondition(format!(
+                "claim {}/{} is gone: nothing to provision",
+                namespace.as_str(),
+                name.as_str()
+            ))
+        })?;
+        if claim.uid.is_empty() || !req.name.ends_with(&claim.uid) {
+            return Err(Error::FailedPrecondition(format!(
+                "claim {}/{} has uid {:?}, and PV {} was named for another: the claim was made \
+                 again",
+                namespace.as_str(),
+                name.as_str(),
+                claim.uid,
+                req.name
+            )));
+        }
+        Ok(Some(claim))
+    }
+
     async fn create_volume(
         &self,
         req: &CreateVolumeRequest,
@@ -790,10 +913,24 @@ impl ControllerService {
                 ));
             }
         };
+        let claim = self.read_claim(req).await?;
         if fork_class {
             let source = source.ok_or_else(|| Error::InvalidArgument(FORK_NEEDS_SOURCE.into()))?;
+            if let Some(claim) = &claim
+                && ClaimSettings::has_annotations(&claim.annotations)
+            {
+                return Err(claim_error(ClaimError::OnForkClaim {
+                    of: source.to_owned(),
+                }));
+            }
             return self.create_fork(req, source).await;
         }
+        let settings = match &claim {
+            Some(claim) => {
+                ClaimSettings::from_annotations(&claim.annotations).map_err(claim_error)?
+            }
+            None => ClaimSettings::default(),
+        };
         let install = if is_server_class(&req.parameters) {
             Some(
                 install_login(&req.secrets)?
@@ -803,9 +940,17 @@ impl ControllerService {
             None
         };
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
-        let params =
-            VolumeParams::from_create(&req.name, &req.parameters, install.as_ref().map(|i| &i.1))
-                .map_err(invalid)?;
+        let params = VolumeParams::from_create(
+            &req.name,
+            &req.parameters,
+            install.as_ref().map(|i| &i.1),
+            settings,
+        )
+        .map_err(invalid)?;
+        claim::check_size(&params.to_context()).map_err(claim_error)?;
+        RemoteDefinitions::new(&layout.remotes)
+            .definitions(&params.definitions())
+            .map_err(claim_error)?;
         let handle = params.handle();
         let handle = handle.as_str();
         let capacity_bytes = capacity(req)?;
@@ -814,11 +959,10 @@ impl ControllerService {
                 .create_on_home(req, &params, capacity_bytes, install.map(|i| i.0))
                 .await;
         }
-        volume::profile_config(layout, &params.profile)?;
         check_accessible(req, node_id)?;
         let claim = ClaimKind::Volume {
             name: params.name().clone(),
-            profile: params.profile.clone(),
+            settings: params.settings(),
         };
         let response = |capacity_bytes| CreateVolumeResponse {
             volume: Some(Volume {
@@ -843,16 +987,15 @@ impl ControllerService {
             layout,
             handle,
             &ClaimRecord {
-                v: RECORD_VERSION,
+                v: CLAIM_RECORD_VERSION,
                 capacity_bytes,
                 claim,
             },
         )?;
         eprintln!(
-            "created volume {handle} for claim {} on node {node_id} (agentfs volume {}, profile {})",
+            "created volume {handle} for claim {} on node {node_id} (agentfs volume {})",
             req.name,
             params.name(),
-            params.profile
         );
         Ok(response(capacity_bytes))
     }
@@ -943,11 +1086,9 @@ impl ControllerService {
             .map(|r| r.as_str().to_owned())
             .unwrap_or_default();
         eprintln!(
-            "created volume {handle} for claim {} on its home {home} (agentfs volume {}, profile \
-             {})",
+            "created volume {handle} for claim {} on its home {home} (agentfs volume {})",
             req.name,
             params.name(),
-            params.profile
         );
         Ok(CreateVolumeResponse {
             volume: Some(Volume {
@@ -1026,7 +1167,7 @@ impl ControllerService {
             layout,
             handle,
             &ClaimRecord {
-                v: RECORD_VERSION,
+                v: CLAIM_RECORD_VERSION,
                 capacity_bytes,
                 claim,
             },
@@ -1495,14 +1636,18 @@ mod tests {
     /// `pv` (its volume `apps.data.<pv>`).
     fn server_claim(pv: &str) -> ClaimIdentity {
         let parameters = std::collections::HashMap::from([
-            ("profile".to_owned(), "p".to_owned()),
             ("homeRemote".to_owned(), "agentfs-server".to_owned()),
             (crate::params::PVC_NAME.to_owned(), "data".to_owned()),
             (crate::params::PVC_NAMESPACE.to_owned(), "apps".to_owned()),
         ]);
-        VolumeParams::from_create(pv, &parameters, Some(&InstallId::parse("east").unwrap()))
-            .unwrap()
-            .identity
+        VolumeParams::from_create(
+            pv,
+            &parameters,
+            Some(&InstallId::parse("east").unwrap()),
+            Default::default(),
+        )
+        .unwrap()
+        .identity
     }
 
     /// A server-homed create's calls, all of them: the start lock held
@@ -1532,14 +1677,15 @@ mod tests {
     /// commit, and no init, so its home stays where the class put it.
     #[tokio::test]
     async fn a_server_mirror_is_a_plain_follower() {
-        let parameters = std::collections::HashMap::from([
-            ("profile".to_owned(), "p".to_owned()),
-            (crate::params::SERVER_MIRROR.to_owned(), "true".to_owned()),
-        ]);
+        let parameters = std::collections::HashMap::from([(
+            crate::params::SERVER_MIRROR.to_owned(),
+            "true".to_owned(),
+        )]);
         let identity = VolumeParams::from_create(
             "pvc-1",
             &parameters,
             Some(&InstallId::parse("east").unwrap()),
+            Default::default(),
         )
         .unwrap()
         .identity;

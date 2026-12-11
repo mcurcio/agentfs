@@ -1,28 +1,26 @@
 #!/usr/bin/env bash
-# The upgrade from main's driver (docs/runbooks/upgrading-the-csi-driver.md,
-# "From a release without the hosts pod"; docs/csi.md "Upgrading from a
-# driver without the attach step"). In a one-node kind cluster, main's
-# deploy/csi and CI overlay (ci/k8s-csi/driver) from the last commit of main
-# without the hosts pod (FROM_MAIN, fixed: every later commit has one, so a
-# merge base would stop being that release once this path merged), with
-# main's image of that commit
-# (ghcr.io/mcurcio/agentfs:<commit>, built from the commit when it cannot
-# be pulled), a claim on main's class agentfs-ci and a pod `across` that
-# writes and syncs before.txt and then reads it once a second. Then the
-# upgrade as the runbook says: the CSIDriver deleted (its attachRequired
-# changes), this tree's overlay applied, and the node's old plugin pod
-# deleted and its replacement waited for. It passes when
+# The upgrade from main's driver, which had named profiles
+# (docs/runbooks/upgrading-the-csi-driver.md, "From a release with named
+# profiles"). In a one-node kind cluster, main's deploy/csi and CI overlay
+# (ci/k8s-csi/driver) from the last commit of main with named profiles
+# (FROM_MAIN, fixed: every later commit has none, so a merge base would stop
+# being that release once this path merged), with main's image of that
+# commit (ghcr.io/mcurcio/agentfs:<commit>, built from the commit when it
+# cannot be pulled), a claim on main's class agentfs-ci (`profile: ci`) and
+# a pod that writes before.txt. Then the upgrade as the runbook says: the
+# pod stopped, this tree's overlay applied, and the idle node switching by
+# itself. It passes when
 #
-#   (1) the VolumeAttachment of main's PV is attached (main's volume
-#       context reads as a volume on its node);
-#   (2) the pod `across`, running through the upgrade, is deleted, and a
-#       new pod on the old claim reads before.txt and writes after.txt;
-#   (3) no FailedAttachVolume event names the claim's pods;
+#   (1) the node runs this tree's plugin and hosts pod, and a pod on the
+#       old claim is refused with an event naming the deleted `profile`
+#       (the attach step's);
+#   (2) after the runbook's rebind (the PV retained and deleted with its
+#       claim, the class replaced by this tree's, a static PV of the same
+#       handle and node with the six keys, the claim made again on it), a
+#       new pod on the claim reads before.txt and writes after.txt;
+#   (3) the volume's claim record on the node is version 2, its settings
+#       the static PV's;
 #   (4) the volume's history holds both writes.
-#
-# What `across` saw while the plugin was replaced (its reads failing, and
-# whether they came back before it was deleted) is printed and written to
-# the step summary: the runbook states it, the test does not gate on it.
 #
 # Needs docker, kind, kubectl and git with FROM_MAIN fetched, a kind
 # cluster $KIND_CLUSTER (default agentfs-from-main) with the image
@@ -105,19 +103,17 @@ ready_pod() { # label
 }
 hgit() { kd exec "$(hosts_pod)" -c agentfs-csi-hosts -- git --git-dir "$BASE/$HANDLE/state/history.git" "$@"; }
 file_rev() { echo "root:files/$(tree_git_fanned "$1")"; }
-summary() { # line
-  echo "$1"
-  [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$1" >>"$GITHUB_STEP_SUMMARY"
-}
+plugin_image() { kd get pod "$(pod_of "$PLUGIN_LABEL")" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}' 2>/dev/null; }
+hosts_image() { kd get pod "$(pod_of "$HOSTS_LABEL")" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi-hosts")].image}' 2>/dev/null; }
 
 step "main's commit and image"
-# The release without the hosts pod this path upgrades from.
-FROM_MAIN=b797cf308466f3d6d2d02ede2fccec30f0072fce
+# The release with named profiles this path upgrades from.
+FROM_MAIN=ba1a4fe3de2dbc90597da37447283d5953b99202
 MAIN=$(git rev-parse --verify "$FROM_MAIN^{commit}") || fail "no commit $FROM_MAIN: fetch the full history"
 echo "main: $(git log -1 --format='%h %s' "$MAIN")"
 git archive "$MAIN" deploy/csi ci/k8s-csi | tar -x -C "$WORK"
-[ ! -e "$WORK/deploy/csi/hosts.yaml" ] ||
-  fail "main's deploy/csi at $MAIN has a hosts pod: this upgrade path is ci/e2e-csi-upgrade.sh's"
+[ -d "$WORK/deploy/csi/profiles" ] ||
+  fail "main's deploy/csi at $MAIN has no profiles: this is not the release with named profiles"
 if docker pull -q "ghcr.io/mcurcio/agentfs:$MAIN"; then
   docker tag "ghcr.io/mcurcio/agentfs:$MAIN" agentfs:main
   pass "main's image ghcr.io/mcurcio/agentfs:$MAIN pulled"
@@ -152,7 +148,7 @@ GW=$(gateway)
 
 step "main's driver, a claim and a pod writing to it"
 kubectl apply -f "$WORK/deploy/csi/namespace.yaml"
-# Both releases' remote: main's profile over http, this tree's over https.
+# Both releases' remote `origin` on the runner's git server, over https.
 kubectl apply -f - <<EOF
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
@@ -177,11 +173,11 @@ runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
 kubectl apply -k "$WORK/main-driver"
 # Both DaemonSets are OnDelete, which `kubectl rollout status` refuses.
 OLD_PLUGIN=$(ready_pod "$PLUGIN_LABEL")
-assert_eq agentfs:main "$(kd get pod "$OLD_PLUGIN" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}')" \
-  "main's node plugin $OLD_PLUGIN runs main's image"
-assert_eq false "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
-  "main's CSIDriver has no attach step"
+ready_pod "$HOSTS_LABEL" >/dev/null
+assert_eq agentfs:main "$(plugin_image)" "main's node plugin $OLD_PLUGIN runs main's image"
 kubectl apply -f "$WORK/ci/k8s-csi/apps/storageclass.yaml"
+assert_eq ci "$(kubectl get storageclass agentfs-ci -o jsonpath='{.parameters.profile}')" \
+  "main's class agentfs-ci names the profile ci"
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Namespace
@@ -189,15 +185,20 @@ metadata:
   name: $APPS
   labels:
     pod-security.kubernetes.io/enforce: restricted
----
+EOF
+# The claim `old` on the class agentfs-ci; `volumeName` binds it to a static PV.
+claim_old() { # [volumeName]
+  ka apply -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: { name: old, namespace: $APPS }
+metadata: { name: old }
 spec:
   storageClassName: agentfs-ci
   accessModes: [ReadWriteOnce]
   resources: { requests: { storage: 1Gi } }
+${1:+  volumeName: $1}
 EOF
+}
 # A pod on the claim: <script> after the volume is mounted at /data.
 pod_on_old() { # name script
   ka apply -f - <<EOF
@@ -232,78 +233,106 @@ $(sed 's/^/          /' <<<"$2")
     - name: data
       persistentVolumeClaim: { claimName: old }
 EOF
-  ka wait --for=condition=Ready "pod/$1" --timeout=300s >/dev/null || fail "the pod $1 on claim old never became Ready"
 }
-# Writes before.txt, syncs it, then reads it once a second: `read ok`, or
-# `read failed: <error>` with the error the read saw.
-pod_on_old across "trap 'exit 0' TERM
-printf 'from main' >/data/before.txt && sync /data/before.txt && echo written || echo 'write failed'
-while :; do
-  if out=\$(cat /data/before.txt 2>&1); then echo 'read ok'; else echo \"read failed: \$out\"; fi
-  sleep 1
-done"
-ka logs -f across >"$LOGS/across.log" 2>&1 &
-seen_write() { grep -qx written "$LOGS/across.log"; }
-wait_for 60 seen_write || fail "the pod across never wrote before.txt: $(cat "$LOGS/across.log")"
+claim_old
+pod_on_old before "trap 'exit 0' TERM
+printf 'from main' >/data/before.txt && sync /data/before.txt
+while :; do sleep 1; done"
+ka wait --for=condition=Ready pod/before --timeout=300s >/dev/null || fail "the pod before never became Ready"
 PV=$(ka get pvc old -o jsonpath='{.spec.volumeName}')
 HANDLE=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
 [ -n "$HANDLE" ] || fail "the claim old has no volume"
 kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes}' >"$LOGS/main-context.json"
+grep -q '"profile":"ci"' "$LOGS/main-context.json" ||
+  fail "main's PV names no profile: this is not main's context ($(cat "$LOGS/main-context.json"))"
+IDENTITY=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeAttributes.identity}')
+[ -n "$IDENTITY" ] || fail "main's PV carries no identity"
+NODE_KEY=$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key}')
+NODE_VALUE=$(kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')
+[ -n "$NODE_KEY" ] && [ -n "$NODE_VALUE" ] || fail "main's PV is pinned to no node"
+wait_for 120 sh -c "kubectl -n $DNS exec $(hosts_pod) -c agentfs-csi-hosts -- git --git-dir $BASE/$HANDLE/state/history.git rev-parse -q --verify root >/dev/null" ||
+  fail "main's volume $HANDLE has no root"
 pass "main's volume $HANDLE (context $(cat "$LOGS/main-context.json")) holds before.txt"
-if grep -q '"identity"' "$LOGS/main-context.json"; then
-  fail "main's PV carries an identity: this is not main's context"
-fi
 
 step "the upgrade, as the runbook says"
-# The CSIDriver's attachRequired is immutable: deleted before the apply.
-kubectl delete csidriver "$DRIVER"
+# Step 1: stop the claim's pod, so the node is idle and switches by itself.
+ka delete pod before --wait=true --timeout=180s
 kubectl apply -k ci/k8s-csi/driver
-assert_eq true "$(kubectl get csidriver "$DRIVER" -o jsonpath='{.spec.attachRequired}')" \
-  "the new CSIDriver has the attach step"
-kd rollout status deployment/agentfs-csi-controller --timeout=300s >/dev/null ||
-  fail "the controller never became Ready"
-pass "the controller (csi-attacher, agentfs-csi --controller-only) is Ready"
-# The runbook's per-node loop on the one node; the node is not drained, so
-# that `across` runs through the plugin's replacement.
-old=$(kd get pod -l "$PLUGIN_LABEL" --field-selector spec.nodeName="$NODE" -o name)
-assert_eq "pod/$OLD_PLUGIN" "$old" "the old plugin pod is still main's"
-kd delete "$old"
-until new=$(kd get pod -l "$PLUGIN_LABEL" --field-selector spec.nodeName="$NODE" -o name) &&
-  [ -n "$new" ] && [ "$new" != "$old" ]; do sleep 2; done
-kd wait "$new" --for=condition=Ready --timeout=5m >/dev/null || fail "the new plugin pod $new never became Ready"
-assert_eq agentfs:ci "$(kd get "$new" -o jsonpath='{.spec.containers[?(@.name=="agentfs-csi")].image}')" \
-  "the new plugin pod $new runs this tree's image"
+# main's plugin sees the new hosts template, finds nothing holds its node,
+# and deletes the hosts pod and then its own.
+on_new_release() { [ "$(plugin_image)" = agentfs:ci ] && [ "$(hosts_image)" = agentfs:ci ]; }
+wait_for 300 on_new_release ||
+  fail "the node never switched to this tree's release (plugin $(plugin_image), hosts $(hosts_image))"
+ready_pod "$PLUGIN_LABEL" >/dev/null
 ready_pod "$HOSTS_LABEL" >/dev/null
+pass "the idle node switched to this tree's plugin and hosts pod"
 
-step "(1) main's PV is attached"
-va_attached() {
-  local said # captured first: grep closing a pipe would fail it (pipefail)
-  said=$(kubectl get volumeattachment -o jsonpath="{range .items[?(@.spec.source.persistentVolumeName==\"$PV\")]}{.status.attached}{\"\\n\"}{end}")
-  grep -qx true <<<"$said"
+step "(1) a pod on the old claim is refused, naming the profile"
+pod_on_old refused "while :; do sleep 1; done"
+# The attach step reads the context first: its FailedAttachVolume names it.
+named_profile() {
+  ka get events --field-selector "involvedObject.name=refused" \
+    -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' | grep -F 'the volume attribute `profile` is deleted'
 }
-wait_for 180 va_attached || fail "the VolumeAttachment of main's PV $PV is not attached: $(kubectl get volumeattachment -o wide)"
-pass "the VolumeAttachment of main's PV $PV is attached"
+wait_for 180 named_profile || fail "no event on the pod refused names the deleted profile: $(ka describe pod refused | tail -n 20)"
+pass "a pod on main's PV is refused: the volume attribute \`profile\` is deleted"
+ka delete pod refused --wait=true --timeout=180s
 
-step "what the pod across saw"
-# Its reads for 30 s after the new plugin is Ready: the runbook says they
-# fail (ENOTCONN) until the new plugin has opened its view again.
-sleep 30
-failed=$(grep -c '^read failed' "$LOGS/across.log" || true)
-last=$(grep '^read ' "$LOGS/across.log" | tail -n 1)
-first_error=$(grep -m1 '^read failed' "$LOGS/across.log" || true)
-summary "A pod running through the upgrade from main: $failed failed read(s) (first: ${first_error:-none}); its last read: $last"
-
-step "(2) a new pod on the old claim"
-ka delete pod across --wait=true --timeout=180s || fail "the pod across could not be deleted (its NodeUnpublish)"
+step "(2) the rebind, as the runbook says; a new pod on the claim"
+# Keep the volume: the PV retained, then the claim and the PV deleted (no
+# DeleteVolume runs for a retained PV).
+kubectl patch pv "$PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+ka delete pvc old --wait=true --timeout=120s
+kubectl delete pv "$PV" --wait=true --timeout=120s
+# The class's parameters are immutable: main's replaced by this tree's.
+kubectl delete storageclass agentfs-ci
+kubectl apply -f ci/k8s-csi/apps/storageclass.yaml
+# The static PV: the same handle and node, the six keys (the class's
+# mirror, no patch remote, the profile's rule files as the claim's, SQLite
+# groups on).
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $PV-rebound
+spec:
+  capacity: { storage: 1Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: agentfs-ci
+  claimRef: { namespace: $APPS, name: old }
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: $NODE_KEY, operator: In, values: [$NODE_VALUE] }
+  csi:
+    driver: $DRIVER
+    volumeHandle: $HANDLE
+    volumeAttributes:
+      identity: '$IDENTITY'
+      mirrors: origin
+      patchRemote: none
+      exclude: |
+        *.log
+      attributes: |
+        secrets/** -agentfs
+      sqlite: "true"
+EOF
+claim_old "$PV-rebound"
 pod_on_old after "trap 'exit 0' TERM
 printf 'after the upgrade' >/data/after.txt && sync /data/after.txt
 while :; do sleep 1; done"
+ka wait --for=condition=Ready pod/after --timeout=300s >/dev/null || fail "the pod after on the rebound claim never became Ready"
 assert_eq "from main" "$(ka exec after -- cat /data/before.txt)" "the new pod reads main's before.txt"
 assert_eq "after the upgrade" "$(ka exec after -- cat /data/after.txt)" "and its own after.txt"
 
-step "(3) no FailedAttachVolume"
-assert_eq "" "$(ka get events --field-selector reason=FailedAttachVolume -o jsonpath='{range .items[*]}{.involvedObject.name}: {.message}{"\n"}{end}')" \
-  "no pod on the claim had a FailedAttachVolume event"
+step "(3) the claim record is version 2"
+record=$(kd exec "$(hosts_pod)" -c agentfs-csi-hosts -- cat "$BASE/$HANDLE/csi.json")
+echo "$record"
+assert_eq 2 "$(jq -r .v <<<"$record")" "the volume's claim record was written again at version 2"
+assert_eq "origin none" "$(jq -r '"\(.claim.settings.mirrors | join(",")) \(.claim.settings.patch_remote // "none")"' <<<"$record")" \
+  "with the static PV's mirror and no patch remote"
 
 step "(4) the history holds both writes"
 in_history() { # file content
@@ -314,4 +343,4 @@ wait_for 120 in_history after.txt "after the upgrade" || fail "the history lacks
 pass "the volume's history holds before.txt and after.txt"
 
 ka delete pod after --wait=true --timeout=120s
-pass "main's volume is served by the new release after the runbook's upgrade"
+pass "main's volume is served by the new release after the runbook's rebind"

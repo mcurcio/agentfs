@@ -137,58 +137,92 @@ in [Upgrade](#upgrade).
    use), and uncordon it. The new keeper is of the plugin's release, and
    the plugin opens every recorded view again.
 
-## From a release without the hosts pod
+## From a release with named profiles
 
-A release before the hosts pod has one DaemonSet, whose plugin parents its
-hosts itself and has no switch. It also has no attach step: its CSIDriver
-says `attachRequired: false`, which is immutable, so delete the CSIDriver
-before applying the new release ([csi.md](../csi.md#3-requirements)):
+A release with named profiles kept each class's remotes and rules in the
+ConfigMap `agentfs-csi-profiles`, named by the class's `profile`. This
+release has no profiles: the install defines remotes (the ConfigMap
+`agentfs-csi-remotes`, the chart's `remotes`), a class names where history
+goes (`homeRemote`, `mirrors`, `patchRemote`) and a claim's annotations
+say what is recorded ([csi.md](../csi.md#4-install)). A PV whose
+volume context carries `profile` is refused, naming it (`the volume
+attribute `profile` is deleted`), by the attach step and by NodePublish,
+so its pods stay in `ContainerCreating` until the volume is rebound. The
+volume's directory and history on its node are untouched.
 
-```sh
-# Pin an image that exists first (Upgrade, step 1): a pod replaced with an
-# image that cannot be pulled leaves its node with no driver.
-(cd deploy/csi &&
-  kustomize edit set image ghcr.io/mcurcio/agentfs=ghcr.io/mcurcio/agentfs:<version or 40-char sha>)
-kubectl delete csidriver agentfs.mcurcio.github.io
-kubectl apply -k deploy/csi    # or helm upgrade
-```
+First upgrade the driver itself (Upgrade, above), with each profile's
+remote sections moved into remote definitions, one file per remote
+holding only its own `[remote "<name>"]` section, and its credentials kept
+under the same Secret keys or the paths renamed to match. A definition
+with `agentfsRootBranch` is refused. Then rebind each volume:
 
-Applying the new release creates the hosts DaemonSet, whose pods start on
-every node at once and run no host; the old plugin pods keep their hosts.
-The old release's volumes keep their old volume context, which the new
-driver reads as volumes on their nodes: their pods attach and mount on
-those nodes. Roll each node once by hand:
+1. **Stop the claim's pods.**
+2. **Keep the PV and read what the rebind needs.** A dynamically made PV
+   is `Delete`; make it `Retain` so deleting the claim runs no
+   DeleteVolume:
 
-```sh
-sel=app.kubernetes.io/name=agentfs-csi-node
-for node in <nodes>; do
-  kubectl drain "$node" --ignore-daemonsets   # or stop the node's agentfs workloads
-  old=$(kubectl -n agentfs-csi get pod -l "$sel" \
-    --field-selector spec.nodeName="$node" -o name)
-  kubectl -n agentfs-csi delete "$old"
-  # The replacement must exist before waiting on it: a wait that matches
-  # no pod, or the old one, returns at once.
-  until new=$(kubectl -n agentfs-csi get pod -l "$sel" \
-      --field-selector spec.nodeName="$node" -o name) &&
-    [ -n "$new" ] && [ "$new" != "$old" ]; do sleep 2; done
-  kubectl -n agentfs-csi wait "$new" --for=condition=Ready --timeout=5m
-  kubectl uncordon "$node"
-done
-```
+   ```sh
+   kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+   kubectl get pv <pv> -o jsonpath='{.spec.csi.volumeHandle} {.spec.csi.volumeAttributes.identity}'
+   kubectl get pv <pv> -o jsonpath='{.spec.nodeAffinity}'
+   ```
 
-Both releases label the plugin pod `app.kubernetes.io/name=agentfs-csi-node`.
+3. **Delete the claim and the PV.** `kubectl -n <ns> delete pvc <claim>`,
+   then `kubectl delete pv <pv>`. With `Retain`, the volume stays on its
+   node (or on its home).
+4. **Replace the class.** A StorageClass's parameters are immutable:
+   delete it and create it again without `profile`, naming the profile's
+   remotes as `mirrors` (or `homeRemote`) and its patch remote as
+   `patchRemote` (`none` when the profile named none).
+5. **Bind a static PV to the volume.** The same handle, identity and node
+   affinity as the old PV, and all six keys of the context: the class's
+   `mirrors` and `patchRemote`, the profile's `.exclude` and `.attributes`
+   files as `exclude` and `attributes` (without the SQLite lines, which
+   `sqlite: "true"` adds), every key present even when empty
+   ([configuration](../configuration.md#the-csi-driver-agentfs-csi)):
 
-Deleting an old plugin pod stops its hosts, as that release always did, so
-drain the node or stop its agentfs workloads first. A pod still using one
-of its volumes keeps a dead mount: its reads fail with `ENOTCONN` (`Transport
-endpoint is not connected`) until the pod is deleted or restarted. The new
-plugin opens the view again at the kubelet's target, but a container
-without `mountPropagation: HostToContainer` on that volume never sees the
-new mount. Later releases switch by themselves. CI runs this path from
-main's driver on one node (`ci/e2e-csi-upgrade-from-main.sh`): the volume
-attaches, a new pod reads what the old one wrote, and the history holds
-both writes; the pod left running across the upgrade saw `ENOTCONN` on
-every read until it was deleted.
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolume
+   metadata: { name: <pv>-rebound }
+   spec:
+     capacity: { storage: 1Gi }
+     accessModes: [ReadWriteOnce]
+     persistentVolumeReclaimPolicy: Retain
+     storageClassName: <class>
+     claimRef: { namespace: <ns>, name: <claim> }
+     nodeAffinity: <the old PV's>
+     csi:
+       driver: agentfs.mcurcio.github.io
+       volumeHandle: <the old handle>
+       volumeAttributes:
+         identity: '<the old identity>'
+         mirrors: origin
+         patchRemote: none
+         exclude: |
+           *.log
+         attributes: ""
+         sqlite: "true"
+   ```
+
+6. **Claim it again** with `volumeName: <pv>-rebound` and the same name,
+   class and access mode. Put the same rule texts in the claim's
+   `agentfs.mcurcio.github.io/` annotations, so the claim shows what its
+   volume records; the PV's context is what the driver reads.
+7. **Start the pods.** NodePublish rewrites the volume's claim record
+   (`csi.json`) with the static PV's settings, and its host installs the
+   new rule files. Delete the ConfigMap `agentfs-csi-profiles` once every
+   volume is rebound.
+
+A remote-backed volume rebinds the same way, its PV naming the plugin's
+topology key instead of a node and, on the chart's git server, its Secret
+(`nodePublishSecretRef`), as in
+[home-server.md](home-server.md#attaching-a-kept-volume). CI runs this path
+from the last release with named profiles on one node
+(`ci/e2e-csi-upgrade-from-main.sh`): the idle node switches by itself, a
+pod on the old PV is refused naming `profile`, and after the rebind a new
+pod reads what the old one wrote, the claim record is version 2 and the
+history holds both writes.
 
 ## Related
 

@@ -40,7 +40,7 @@ mounted read-only at `/etc/agentfs/config` (see
 [deployment.md](deployment.md)). Their keys count as if they were in
 `<state>/git/config`, at the point of the include, so a key after the
 include in the own file wins, as in git. The CSI driver sets the entries
-from its volume's profile ([csi](csi.md)). agentfs is stricter
+from its remote definitions and its class ([csi](csi.md)). agentfs is stricter
 than git about includes, and every command that opens the volume fails
 when one is wrong:
 
@@ -62,7 +62,7 @@ config --list --show-origin` shows where each key comes from.
 
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
-| `include.path` | absolute path, repeatable | none | An operator config fragment whose keys count as the repository's own, at the point of the include. Must exist, be a readable regular file, not set `agentfs.volume` or `agentfs.branch`, and (for `front`) be outside the backing tree and the mount point. Set by the CSI driver from its profile |
+| `include.path` | absolute path, repeatable | none | An operator config fragment whose keys count as the repository's own, at the point of the include. Must exist, be a readable regular file, not set `agentfs.volume` or `agentfs.branch`, and (for `front`) be outside the backing tree and the mount point. Set by the CSI driver: the class's remote definitions and the volume's `volume.config` |
 | `includeIf.<condition>.path` | | | Refused: any conditional include fails every command that opens the volume |
 
 Set them with `git config`:
@@ -208,11 +208,11 @@ branch `agentfsRootBranch` names ([the layout](remotes.md#the-layout-on-a-remote
 | `agentfs.patchAccept` | `cleanMerge`, `approval` or `command` | `cleanMerge` | The acceptance rule: whether a patch that merges cleanly onto the head may land. `cleanMerge` lands it. `approval` lands it once `refs/agentfs/<volume>/approved/<n>` on the patch remote names its tip; until then it is set aside, awaiting approval, and a replaced patch needs approving again. `command` runs `$GIT_DIR/hooks/patch-accept` without a shell, in an empty environment but `PATH`, with the candidate as JSON on stdin (schema 1: `volume`, `inbox`, `tip`, `base`, `head`, `merged_tree`, `commits`, `paths`, `barrier`): exit 0 lands it, 1 holds it as `refused` (its first line of stderr is the message), 75 sets it aside awaiting the hook; any other status, a signal, the timeout or a hook that cannot start leaves it not judged and raises `PatchRuleFailed`. A set-aside patch is judged again at every run. Any other value fails the volume (`BadChoice`) |
 | `agentfs.patchAcceptTimeout` | duration above zero | `60s` | How long the `patch-accept` hook may run; at the timeout its process group is killed and the patch is not judged. `0` is refused (`TooShort`) |
 | `agentfs.patchIntegrate` | `merge` or `rebase` | `merge` | How a patch is merged onto the branch head, by the `git` program. `merge` merges the patch's whole diff (`git merge-tree` against its base); `rebase` replays its commits one by one and holds it as a `conflict` at the first that conflicts. Either way it lands as one commit. Both use the merge drivers the operator's `$GIT_DIR/info/attributes` names: a built-in one (`merge=union`) or a `merge.<name>.driver` of the repository's config; the tree's `.gitattributes` never steer a merge. A configured driver whose program is not an executable file (looked up in a fixed `PATH`), or one that is killed or exits above 128, leaves the patch not judged (`merge driver <name>`) and raises `PatchRuleFailed` (rule `merge`); one that exits 1 to 128 is a conflict. The image ships `mergiraf` for a `merge.mergiraf.driver` (docs: its `--git` form). Any other value fails the volume (`BadChoice`) |
-| `agentfs.patchNotifyUrl` | an `http://` URL, or `https://` in a build with the `https` feature, with no user or password | unset: no webhook | Where every change of the patch queue's verdicts is POSTed ([patches](patches.md)): after each queue run (at the history service's start) and each judging under a daemon, one notice as `application/json` (schema 1: `schema`, `volume`, `branch`, `head`, `status`, `changes` of `inbox`, `patch`, `from`, `to`, `landed`, and `apply` when it answers an apply call: `{"kind":"landed","landed":[...]}` or `{"kind":"attached","message":...}`), with `Idempotency-Key: <volume>:<status commit>`, no redirects followed. A 2xx is delivered; anything else raises `NotifyFailed`, and the next queue run or apply sends the same changes again (at least once: dedupe on volume, inbox, patch and verdict). The `$GIT_DIR/hooks/patch-notify` hook, when it exists, gets the same notice on stdin, run without a shell in an empty environment but `PATH`; exit 0 is delivered. Under CSI a profile's config sets it. Another scheme, or a URL carrying userinfo (`user:token@`), fails the volume (`NotifyUrl`, the value echoed with its userinfo as `***`): the token goes in `agentfs.patchNotifyCredentialFile` |
+| `agentfs.patchNotifyUrl` | an `http://` URL, or `https://` in a build with the `https` feature, with no user or password | unset: no webhook | Where every change of the patch queue's verdicts is POSTed ([patches](patches.md)): after each queue run (at the history service's start) and each judging under a daemon, one notice as `application/json` (schema 1: `schema`, `volume`, `branch`, `head`, `status`, `changes` of `inbox`, `patch`, `from`, `to`, `landed`, and `apply` when it answers an apply call: `{"kind":"landed","landed":[...]}` or `{"kind":"attached","message":...}`), with `Idempotency-Key: <volume>:<status commit>`, no redirects followed. A 2xx is delivered; anything else raises `NotifyFailed`, and the next queue run or apply sends the same changes again (at least once: dedupe on volume, inbox, patch and verdict). The `$GIT_DIR/hooks/patch-notify` hook, when it exists, gets the same notice on stdin, run without a shell in an empty environment but `PATH`; exit 0 is delivered. Under CSI it cannot be set (no `[agentfs]` key can). Another scheme, or a URL carrying userinfo (`user:token@`), fails the volume (`NotifyUrl`, the value echoed with its userinfo as `***`): the token goes in `agentfs.patchNotifyCredentialFile` |
 | `agentfs.patchNotifyCredentialFile` | absolute path | unset: no `Authorization` header | A file whose contents (trimmed) the notify webhook sends as `Authorization: Bearer <token>`; read at each notice, and one that cannot be read fails that notice (`NotifyFailed`). A relative path fails the volume (`RelativePath`) |
 | `agentfs.patchNotifyTimeout` | duration above zero | `30s` | How long the `patch-notify` hook (its process group is then killed) and the notify webhook may take; past it the notice failed (`NotifyFailed`). `0` is refused (`TooShort`) |
 | `agentfs.lfsThreshold` | positive size | unset: no size rule | Content larger than this (strictly `>`) is stored as Git LFS instead of a git blob. Unset, only `agentfs.store=lfs` and `filter=lfs` in `info/attributes` select LFS. Setting it needs an LFS server for every remote (see [Git LFS](#git-lfs)) |
-| `agentfs.forkRefs` | `branch` or `hidden` | `branch` | The push target new forks of this volume get (see [forks](forks.md)), written into each fork's identity as `agentfs.fork.pushTarget`: `branch` pushes a fork's history to `refs/heads/agentfs/<fork>` on its fork remote, where CI and pull requests can act on it; `hidden` keeps it at `refs/agentfs/<fork>/history`, never under `refs/heads/`. Read only when a fork is created: changing it moves no fork that exists, so forks already pushing branches keep doing so until they finish or are abandoned. Any other value fails the volume (`BadChoice`). Under CSI, set it in the source's profile config |
+| `agentfs.forkRefs` | `branch` or `hidden` | `branch` | The push target new forks of this volume get (see [forks](forks.md)), written into each fork's identity as `agentfs.fork.pushTarget`: `branch` pushes a fork's history to `refs/heads/agentfs/<fork>` on its fork remote, where CI and pull requests can act on it; `hidden` keeps it at `refs/agentfs/<fork>/history`, never under `refs/heads/`. Read only when a fork is created: changing it moves no fork that exists, so forks already pushing branches keep doing so until they finish or are abandoned. Any other value fails the volume (`BadChoice`). Under CSI it cannot be set: the default applies |
 
 Operator path rules are not config keys: they are `<state>/git/info/exclude`
 (git ignore syntax: paths never recorded when new) and
@@ -239,7 +239,7 @@ Two hooks are files in the state area's git directory, not keys:
 command` (missing, every such patch is not judged). Merge drivers are
 `merge=<name>` lines in `info/attributes` and git's own
 `merge.<name>.driver` keys ([the runbook](runbooks/patch-queue.md#6-configuration)).
-Under CSI, the keys go in the profile's config.
+Under CSI, a remote definition holds a remote's keys, and the class names it.
 
 ### Remotes modes
 
@@ -331,7 +331,7 @@ has none.
 | `agentfs.fork.baseChangeLine` | full commit id | unset: the fork's first checkpoint starts its own change line | The source's change-line tip (`refs/agentfs/<source>/change-line`) when the fork was created, written by fork create only when the source had one and base reaches it: the first parent of the fork's first checkpoint. Set without a fork identity, it fails the fork (`PartialForkIdentity`); not a full commit id, `BadForkBase` |
 | `agentfs.fork.sourceState` | absolute path | unset: publishes to a fork remote | A linked fork of a local-only source: the source's state area, written at create; the fork publishes into its history there, unless a section sets `agentfsForkRemote`. A relative path fails the fork (`RelativePath`), and so does any value in an unlinked fork (`UnlinkedSourceState`) |
 | `agentfs.fork.link` | `linked` or `unlinked` | `linked` | Whether the fork delivers back to its source ([forks](forks.md)), from `fork create --link` or a fork class's `link` at create (written only for `unlinked`), never changed after. `linked`: its finish publishes the change to its fork remote, or into a local-only source's history; it waits and alarms while it cannot reach it, and never delivers anywhere else. `unlinked`: an independent fork that pushes its history ref only to its own remotes (`agentfs.fork.remotes`; none: local-only) and delivers nothing: `fork finish` refuses it (`Unlinked`), it has no `fork status`, and DeleteVolume treats it as any worktree. Any other value fails the fork (`BadChoice`) |
-| `agentfs.fork.remotes` | absolute path | unset: an unlinked fork is local-only | An unlinked fork's own remotes (see [forks](forks.md)), from `fork create --remotes FILE` or a fork class's `remotes` profile at create. The file is read alone at every open: its `[remote "<name>"]` sections are the fork's push remotes, with the same keys and modes as any volume's, and its `lfs.url` and `lfs.pushurl` the fork's (the source's are never read); it may hold nothing else (`ForkRemotesKey`, also for `agentfsForkRemote`), must be a readable file (`ForkRemotesUnreadable`) and must not be inside the backing tree or the mount point (`IncludeExposed`). A relative path fails the fork (`RelativePath`), and so does any value in a linked fork (`LinkedForkRemotes`) |
+| `agentfs.fork.remotes` | absolute path | unset: an unlinked fork is local-only | An unlinked fork's own remotes (see [forks](forks.md)), from `fork create --remotes FILE` at create (a fork class's `remotes` is not built). The file is read alone at every open: its `[remote "<name>"]` sections are the fork's push remotes, with the same keys and modes as any volume's, and its `lfs.url` and `lfs.pushurl` the fork's (the source's are never read); it may hold nothing else (`ForkRemotesKey`, also for `agentfsForkRemote`), must be a readable file (`ForkRemotesUnreadable`) and must not be inside the backing tree or the mount point (`IncludeExposed`). A relative path fails the fork (`RelativePath`), and so does any value in a linked fork (`LinkedForkRemotes`) |
 | `agentfs.fork.sourceIsFork` | boolean | unset: the source is not a fork | `true` when the fork's source was itself a fork at create, written by fork create: the fork's finish rolls its change up into the source's patch queue on the fork remote, as the source's next inbox number, instead of publishing change and finish refs; once the source has finished, it publishes as a top-level fork and raises `ForkParentFinished`. Set without a fork identity, or by an include, it fails the fork (`PartialForkIdentity`, `IncludeSetsIdentity`) |
 | `agentfs.fork.pushTarget` | `branch` or `hidden` | `branch` | Where the fork's history is kept and pushed, from the source's `agentfs.forkRefs` at create (written only for `hidden`): `branch` is `refs/heads/agentfs/<fork>`, `hidden` is `refs/agentfs/<fork>/history`. Any other value fails the fork (`BadChoice`) |
 
@@ -351,7 +351,7 @@ or accepted ([start-branch-moved runbook](runbooks/start-branch-moved.md)).
 
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
-| `agentfs.start.remote` | name | unset: not started | The start remote: a push section of the volume's own profile |
+| `agentfs.start.remote` | name | unset: not started | The start remote: a push section of the volume's own settings |
 | `agentfs.start.branch` | branch name | unset: not started | The start branch, without `refs/heads/` (`agentfs/<old volume>`); never a `refs/...` name, never this volume's own branch |
 | `agentfs.start.commit` | full commit id | unset: not started | The pinned commit: the start branch's tip or an ancestor of it when the volume was created; 40 lowercase hex digits |
 
@@ -1310,13 +1310,30 @@ the resource attributes, the metrics and spans.
 
 ## The CSI driver (`agentfs-csi`)
 
-On Kubernetes with the CSI driver ([csi.md](csi.md)), a volume's settings,
-remotes and rules come from a **profile** in the driver's
-`agentfs-csi-profiles` ConfigMap: `<profile>.config` is a fragment with
-the keys of this page, included by the volume's state area like
-`init --include` does; `<profile>.exclude` and `<profile>.attributes`
-become its `info/exclude` and `info/attributes`. Credentials files are
-under `/etc/agentfs-csi/credentials/` in the driver's pods. The chart's
+On Kubernetes with the CSI driver ([csi.md](csi.md)), where a volume's
+history is pushed, and with which login, is set only by its StorageClass
+from the install's **remote definitions**, never by a claim; what a volume
+records is set by its claim's annotations.
+
+**Remote definitions** are the chart's `remotes` value, rendered into the
+ConfigMap `agentfs-csi-remotes` and mounted at `--remotes-dir`: one file per
+remote, named by it, holding only its own `[remote "<name>"]` section with
+the keys of this page (`url`, `pushurl`, `agentfsCredentials`,
+`agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,
+`agentfsSshAgent`, `agentfsKnownHosts`, `proxy`, `agentfsPush`).
+Credentials files are under `/etc/agentfs-csi/credentials/` in the
+driver's pods (the Secret `agentfs-csi-credentials`). A definition is
+refused (`FAILED_PRECONDITION`, at CreateVolume and at each host start,
+so retried once fixed) when it is missing, sets an include or any key
+outside its own section, binds no remote of its name or leaves it out,
+sets `agentfsRootBranch` (a definition is shared by every volume of every
+class naming it), or is named `agentfs-server`. A definition on its own
+makes no volume push anywhere. No `[agentfs]` key (`overlayLimit`,
+`pushInterval`, `patchFetchTimeout`, `patchAccept`, `http.proxy`) can be
+set on a CSI volume: their defaults apply. The plugin writes each volume's
+own `volume.config` (its `agentfs.patchRemote`, always explicit) and
+includes, in order: the chart server's settings (a server home), the
+home's definition, each mirror's, then `volume.config`. The chart's
 git server (the `server.*` values: `enabled`, `install`, `image`,
 `storage`, `tls.existingSecret`, `tls.certManager.issuerRef`,
 `tls.extraNames`, `service.port`, `producerMaxBytes` (the largest push a
@@ -1329,14 +1346,14 @@ default; it holds only on a CNI that enforces NetworkPolicy),
 pods, which must be added there) and the pod's scheduling; and
 `homeServer.url` and `homeServer.caConfigMap`, listed in the [chart's
 README](../charts/agentfs-csi/README.md)) is the home of a class with
-`homeRemote: agentfs-server`, a name no profile may use for a remote
+`homeRemote: agentfs-server`, a name no remote definition may take
 ([helm.md](helm.md#the-git-server)), and of each claim's mirror on a class
 with `serverMirror: "true"`. Every volume's id, its CSI handle,
 is the version 5 UUID of its PV name, so a retried CreateVolume names the
 same volume and a claim made again a new one. A node-homed claim's tree
 volume (`<base>/<id>/state`, its history in `state/history.git`)
 lives on the disk of the node that created it, for good. Each volume's
-host pushes to the remotes its profile mirrors ([tree volumes'
+host pushes to its home and its class's mirrors ([tree volumes'
 settings](#tree-volumes-the-operator-settings-file)); `pushInterval` and
 the other push settings tree volumes do not build are logged as not
 built.
@@ -1345,26 +1362,50 @@ built.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `profile` | required | the profile, a DNS label: CreateVolume runs `agentfs init --include <profile>.config` and installs `<profile>.exclude` and `<profile>.attributes`; a host installs them again each time it starts. A missing `<profile>.config` is `INVALID_ARGUMENT` |
+| `profile` | none | refused, deleted (`INVALID_ARGUMENT`, naming the key): named profiles are gone |
 | `volumeName` | `{pvcNamespace}.{pvcName}.{pvName}`, else the PV name | the agentfs volume name; a template over `{pvcNamespace}`, `{pvcName}`, `{pvName}` that must contain `{pvName}` (`INVALID_ARGUMENT` otherwise): each claim is a volume of its own, and a claim deleted and created again is a new one. There is no `branch` parameter |
 | `onDelete` | `retain` | `retain` only: DeleteVolume drains the volume and keeps its directory (`csi.json` becomes `csi.retained.json`). `delete` is refused, not built: a deleted claim's volume is kept, because no remote is sure to hold all of its history |
 | `startFrom` | none | refused, not built: `startFrom is not built on tree volumes: a volume starts empty; moving a node-homed volume between nodes is not built (docs/runbooks/moving.md); a remote-backed class (homeRemote) makes volumes that move with their pod (docs/csi.md, Remote-backed volumes)` ([runbooks/moving.md](runbooks/moving.md), [csi](csi.md#15-remote-backed-volumes)) |
 | `workloadMounts` | none | refused, not built: tree volumes record nested repositories as written, without the workload's mount points |
-| `homeRemote` | none: a node-homed volume | `agentfs-server`: the chart's git server (`--server-url`), each volume in a repository `<install>/<id>.git` with random logins of its own (a writer and a producer, kept in the Secret `agentfs-home-<pv>`; the server holds only their hashes); the class must carry the four secret parameters of [csi](csi.md#5-parameters). DeleteVolume revokes the volume's logins and keeps its repository. Otherwise a remote of the profile that is the volume's home: a remote-backed volume, whose history lives on that remote and whose pods may land on any node ([csi](csi.md)). CreateVolume makes the volume there (`agentfs init --home`), answers its identity in the volume context and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`), refuses (`FAILED_PRECONDITION`) any access mode but ReadWriteOncePod, an unreachable home and one that does not advertise `atomic`, and refuses (`INVALID_ARGUMENT`) a profile whose home sets `agentfsRootBranch`. A fork class takes its source's (`INVALID_ARGUMENT`). Its NodePublish starts the host with `--home` and sends it the pod's `publish`, answering `UNAVAILABLE` while the cache is laid out; its NodeUnpublish answers `ABORTED` until the home holds every recorded change, then the cache is kept on the node, settled, so a pod that comes back reopens it or fetches only the difference (a cache settled before its lay-out finished is removed). Each node plugin lists and watches this driver's PersistentVolumes and evicts (`agentfs evict`) a settled cache once no PersistentVolume names its volume |
-| `serverMirror` | `"false"` | `"true"`: a plain repository for each claim on the chart's git server, `<install>/<id>.git`, beside its home (a node or a profile's remote; with `homeRemote: agentfs-server` it is `INVALID_ARGUMENT`), with the volume's own logins in the Secret `agentfs-home-<pv>`; CreateVolume makes it with no volume in it, and the class must carry the four secret parameters of [csi](csi.md#5-parameters), which the chart adds. Any other value is `INVALID_ARGUMENT` |
-| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source: `profile`, `volumeName`, `onDelete`, `startFrom`, `branch` and `workloadMounts` are refused in it |
+| `homeRemote` | none: a node-homed volume | `agentfs-server`: the chart's git server (`--server-url`), each volume in a repository `<install>/<id>.git` with random logins of its own (a writer and a producer, kept in the Secret `agentfs-home-<pv>`; the server holds only their hashes); the class must carry the four secret parameters of [csi](csi.md#5-parameters). DeleteVolume revokes the volume's logins and keeps its repository. Otherwise a remote definition that is the volume's home: a remote-backed volume, whose history lives on that remote and whose pods may land on any node ([csi](csi.md)). CreateVolume makes the volume there (`agentfs init --home`), answers its identity in the volume context and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`), refuses (`FAILED_PRECONDITION`) any access mode but ReadWriteOncePod, an unreachable home, one that does not advertise `atomic`, and an undefined or refused definition. A fork class takes its source's (`INVALID_ARGUMENT`). Its NodePublish starts the host with `--home` and sends it the pod's `publish`, answering `UNAVAILABLE` while the cache is laid out; its NodeUnpublish answers `ABORTED` until the home holds every recorded change, then the cache is kept on the node, settled, so a pod that comes back reopens it or fetches only the difference (a cache settled before its lay-out finished is removed). Each node plugin lists and watches this driver's PersistentVolumes and evicts (`agentfs evict`) a settled cache once no PersistentVolume names its volume |
+| `mirrors` | none | remote definitions the volume also pushes to, comma-separated without spaces; each is checked at CreateVolume and at each host start (`FAILED_PRECONDITION` when undefined or refused). A name twice, an empty element, the home and `agentfs-server` (use `serverMirror`) are `INVALID_ARGUMENT` |
+| `patchRemote` | the home (`agentfs-server` included), else `none` | where the volume's patch queue reads ([patches](patches.md)): `none`, the home's remote, or one of `mirrors`; anything else is `INVALID_ARGUMENT`. Written as `agentfs.patchRemote` into the volume's `volume.config` |
+| `serverMirror` | `"false"` | `"true"`: a plain repository for each claim on the chart's git server, `<install>/<id>.git`, beside its home (a node or a remote definition; with `homeRemote: agentfs-server` it is `INVALID_ARGUMENT`), with the volume's own logins in the Secret `agentfs-home-<pv>`; CreateVolume makes it with no volume in it, and the class must carry the four secret parameters of [csi](csi.md#5-parameters), which the chart adds. Any other value is `INVALID_ARGUMENT` |
+| `fork` | `"false"` | `"true"` makes a fork class ([trees](trees.md#forks-keys-end-and-the-drop)): a claim on it with a `dataSource` claim is a keyed fork, under the claim's PV name, of that claim's tree, in the source's volume and on the source's node, made by CreateVolume on the source volume's `agentfs host` (give the fork's pod affinity to its source's pods; elsewhere CreateVolume answers `FAILED_PRECONDITION`). Without a `dataSource`, `INVALID_ARGUMENT`; a fork of a fork claim is refused (`INVALID_ARGUMENT`, forks of forks are not built). The fork claim's pod gets a view of the fork on its source's host and its saves land in the source's root; one pod serves a fork claim for life (the fork's one writer). DeleteVolume ends the fork. A fork class takes everything else from its source, its rules included: `volumeName`, `onDelete`, `startFrom`, `branch`, `workloadMounts`, `homeRemote`, `mirrors`, `patchRemote` and `serverMirror` are refused in it, and so is a fork claim with any `agentfs.mcurcio.github.io/` annotation |
 | `landing` | `automatic` | a fork class only (`INVALID_ARGUMENT` in any other): `automatic` lands the fork's saves in its source as they are made. `approval` is refused, not built (`INVALID_ARGUMENT`: landing approvals are not built), and no fork is made |
 | `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built) |
 | `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
 
-**Volume context.** CreateVolume answers two keys, and every node call
+**Claim annotations.** A claim sets what its volume records, and only
+that, by three annotations, read once at CreateVolume (the provisioner's
+`--extra-create-metadata` names the claim; the plugin reads it with its
+own token) and frozen into the volume context. The chart's admission
+policy `agentfs-claim-settings` (`claimAdmission.enabled`) refuses adding,
+editing or removing them once the claim exists; other annotations stay
+free. A bad one is `INVALID_ARGUMENT`, and the provisioner's
+`ProvisioningFailed` event names the annotation and the line in it. An
+unknown key under the prefix is refused too.
+
+| Annotation | Default | Meaning |
+|---|---|---|
+| `agentfs.mcurcio.github.io/exclude` | empty | gitignore lines: the volume's `info/exclude` |
+| `agentfs.mcurcio.github.io/attributes` | empty | gitattributes lines, checked as the Rules domain checks `info/attributes` ([recording](recording.md)): the volume's `info/attributes`, after the SQLite lines |
+| `agentfs.mcurcio.github.io/sqlite` | `"true"` | `"true"`: the SQLite lines (agentfs-rules `SQLITE_GROUP_ATTRIBUTES`: `*.db`, `*.sqlite`, `*.sqlite3` and their `-*` siblings as `agentfs.commit=fsync agentfs.group=sqlite`) come first, so databases are database groups; `"false"`: those names are left out (`-agentfs` lines in their place). Anything else is `INVALID_ARGUMENT` |
+
+**Volume context.** CreateVolume answers six keys, and every node call
 and the attach step read them back; a static PV's `volumeAttributes`
-carry the same two, its `volumeHandle` the identity's id, and any other
-key is refused (`INVALID_ARGUMENT`):
+carry the same six, every one even when empty (a missing one is
+`INVALID_ARGUMENT`, naming it), its `volumeHandle` the identity's id; any
+other key is refused, and so is `profile`, naming it. All keys and values
+together are at most 4096 bytes (the CSI spec's limit), so rule texts of
+about 4 KiB at most: a larger one is `INVALID_ARGUMENT` at CreateVolume.
 
 | Key | Meaning |
 |---|---|
-| `profile` | the profile, as in the class |
+| `mirrors` | the class's mirrors, sorted, comma-separated; empty for none |
+| `patchRemote` | `none`, or the patch remote's name |
+| `exclude`, `attributes` | the claim's own rule texts, as annotated (never composed) |
+| `sqlite` | `true` or `false` |
 | `identity` | the claim's identity, JSON in one fixed form: `{"version":1,"volume":{"name":<volume name>,"id":<id>},"home":<home>,"serverMirror":null}`, where `<home>` is `{"kind":"node"}`, `{"kind":"remote","remote":<remote>}` or `{"kind":"server","install":<install>,"path":"<install>/<id>.git","role":"home"}`. Its id must be the PV's `volumeHandle`, and a version other than 1 is refused. The admission rules read it by this form |
 
 Every class of the driver must have `reclaimPolicy: Delete`, so that
@@ -1381,7 +1422,7 @@ any other.
 | `--controller-only` | | off | serve only the Identity service and the attach step (ControllerPublish, ControllerUnpublish), holding no volume: the chart's controller Deployment, beside external-attacher ([csi](csi.md#7-what-each-csi-call-does)); every other flag but `--endpoint` is unused |
 | `--base-path DIR` | | `/var/lib/agentfs-csi/volumes` | where this node's volumes live (`<base>/<id>/state`, `csi.json`; a fork claim's `<base>/<pv>`): a directory on the node's own disk, ideally a disk of its own (a full disk makes the kubelet evict every pod on the node). A network filesystem (NFS, SMB, CephFS, GlusterFS, Lustre, GPFS, AFS) is refused before anything is served, naming its type |
 | `--node-state DIR` | | `/var/lib/agentfs-csi/node` | the node's published records (`published/<handle>.json`, the handle a volume's id or a fork claim's PV name), the remote-backed volumes' caches and their locks (`caches/<id>/`, `locks/<id>`), a server-homed or server-mirrored volume's writer login and settings (`logins/<id>`, `homes/<id>.config`), and the node's locks and sockets (`run/`: the node lock `supervisor.lock`, the host keeper's `keeper.lock` and `keeper.sock`, each host's `hosts/<generation>.sock`); must survive the pods' restarts, and be the same directory in the node plugin and the hosts pod |
-| `--profiles-dir DIR` | | `/etc/agentfs-csi/profiles` | the profiles |
+| `--remotes-dir DIR` | | `/etc/agentfs-csi/remotes` | the install's remote definitions, one `[remote "<name>"]` file per remote, named by it (the ConfigMap `agentfs-csi-remotes`); unreadable, the node plugin refuses to start. The hosts pod mounts it at the same path |
 | `--agentfs-bin PATH` | | `/usr/local/bin/agentfs` | the `agentfs` binary: the node plugin runs `agentfs init` per CreateVolume, and the host keeper one `agentfs host` per volume in use on the node |
 | `--backoff-max DURATION` | | `30s` | the longest delay between restarts of a crashed host, and between opens of a replayed view its host refused for a reason that can pass |
 | `--pod NAME`, `--namespace NAME` | `AGENTFS_CSI_POD`, `AGENTFS_CSI_NAMESPACE` | empty | the pod's own name and namespace, passed to its children, `agentfs init` in the node plugin and `agentfs host` in the hosts pod (their own identity in telemetry); the namespace also holds the server-homed volumes' Secrets, and is where the node plugin's switch watches and deletes its node's two agentfs pods |
@@ -1392,7 +1433,7 @@ any other.
 DaemonSet's pod ([csi](csi.md#2-architecture)): it starts and parents every
 volume's `agentfs host` on its node on the node plugin's requests, and
 reports their exits. It takes no flag of its own and reads the flags above:
-`--base-path`, `--node-state`, `--profiles-dir`, `--agentfs-bin`,
+`--base-path`, `--node-state`, `--remotes-dir`, `--agentfs-bin`,
 `--node-id` (`NODE_NAME`), `--pod` and `--namespace`; the others are unused.
 Run it with the same values as the node plugin of its node. It passes its
 `OTEL_*` variables on to every host.

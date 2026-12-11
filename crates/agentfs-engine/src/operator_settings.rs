@@ -216,8 +216,8 @@ impl OperatorSettings {
     }
 
     /// The settings of the git-config file at `path` and its includes, as
-    /// [`OperatorSettings::read`] reads a state area's (a CSI profile's
-    /// `<profile>.config`, for one).
+    /// [`OperatorSettings::read`] reads a state area's (a CSI remote
+    /// definition, for one).
     ///
     /// # Errors
     ///
@@ -422,6 +422,15 @@ impl OperatorSettings {
             }
         }
         remotes
+    }
+
+    /// Every entry, key and value, in file order with includes resolved in
+    /// place. Keys are as libgit2 reports them: section and variable
+    /// lower-cased, a subsection as written. A caller that must know what a
+    /// file sets, beside what it binds (the CSI driver's check that a remote
+    /// definition sets only its own section), reads them here.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     /// The last value of `key` (compared case-insensitively), if set.
@@ -1322,6 +1331,35 @@ mod tests {
         let settings = OperatorSettings::read(state.path()).unwrap();
         assert!(settings.includes().is_empty());
         assert!(settings.not_built().is_empty());
+    }
+
+    #[test]
+    fn entries_are_in_file_order_with_includes_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let included = dir.path().join("included");
+        fs::write(&included, "[b]\n\tKey = two\n").unwrap();
+        let file = dir.path().join("file");
+        fs::write(
+            &file,
+            format!(
+                "[remote \"Origin\"]\n\turl = one\n[include]\n\tpath = {}\n[c]\n\tk = three\n",
+                included.display()
+            ),
+        )
+        .unwrap();
+        let settings = OperatorSettings::read_file(&file).unwrap();
+        let entries: Vec<(&str, &str)> = settings
+            .entries()
+            .filter(|(k, _)| *k != "include.path")
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("remote.Origin.url", "one"),
+                ("b.key", "two"),
+                ("c.k", "three")
+            ]
+        );
     }
 
     #[test]

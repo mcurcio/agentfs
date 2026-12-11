@@ -17,6 +17,9 @@ agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 # inspect, through the StateArea port), and installs the operator's rule
 # files.
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
+# The claim settings' check (RuleSet::build) and the SQLite lines
+# (SQLITE_GROUP_ATTRIBUTES), the one home of each.
+agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 # The allocator, atomic JSON, the network filesystem check and the
 # listening socket.
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }

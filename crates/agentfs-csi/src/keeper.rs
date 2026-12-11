@@ -39,7 +39,7 @@ use crate::layout::Layout;
 /// What the keeper runs with.
 pub struct KeeperConfig {
     /// The node's paths: the same `--base-path`, `--node-state` and
-    /// `--profiles-dir` as the node plugin's.
+    /// `--remotes-dir` as the node plugin's.
     pub layout: Layout,
     /// The hosts pod's own name, namespace and node: every host's
     /// `--namespace`, `--pod` and `--node`.

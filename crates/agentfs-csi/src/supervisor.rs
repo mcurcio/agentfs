@@ -7,8 +7,8 @@
 //! reconnects to them.
 //!
 //! - **Ensure** runs `agentfs init` for a claim's volume (Volume's ensure:
-//!   it creates the tree volume or finds it, and makes the profile's config
-//!   its include), then installs the profile's rule files.
+//!   it creates the tree volume or finds it) with its includes, then
+//!   installs its rules ([`Supervisor::prepare`]).
 //! - **Publish** allows one pod per claim: a claim published at another
 //!   target is refused. It starts the volume's host when none runs, then
 //!   asks it to open a view at the target with the pod's context, and
@@ -16,8 +16,15 @@
 //! - **Unpublish** asks the host to close the view (or detaches the target
 //!   when no host runs), removes the record and the target directory, and
 //!   stops the host once the volume is idle.
-//! - **Starting a host** installs the profile's rule files (rules are read
-//!   when a volume opens), asks the keeper to start the host, connects to
+//! - **Starting a host** first prepares the volume from its claim record:
+//!   it checks every remote definition the record names (one removed or
+//!   broken since is `FAILED_PRECONDITION`), writes the claim's composed
+//!   rule files (the SQLite lines, unless its `sqlite` is off, then the
+//!   claim's own) and `volume.config` (its `agentfs.patchRemote`) into the
+//!   volume directory, and for a node-homed volume makes the state's
+//!   includes exactly the server's settings (a server home), the home's and
+//!   each mirror's definition and `volume.config`, and installs the rules
+//!   (rules are read when a volume opens). Then it asks the keeper to start the host, connects to
 //!   its control socket and reads its hello (another protocol version is
 //!   refused, and never retried), then opens every
 //!   recorded view of the volume whose target is still there (stacked over
@@ -122,7 +129,7 @@ use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::ForkSettings;
 use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::cache::CacheDir;
-use agentfs_engine::operator_settings::{OperatorSettings, RuleFiles, install_rules};
+use agentfs_engine::operator_settings::{RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch};
 
@@ -133,12 +140,15 @@ use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog,
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
 use crate::node_switch::{Holder, NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
-use crate::params::VolumeParams;
-use crate::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
+use crate::params::{NO_PATCH_REMOTE, VolumeParams};
+use crate::records::{
+    self, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord, VolumeSettings,
+};
+use crate::remotes::RemoteDefinitions;
 use crate::server_admin::write_atomic;
-use crate::server_home::{Login, ServerConfig, home_settings, refuse_reserved, repo_url};
-use crate::volume;
+use crate::server_home::{Login, ServerConfig, home_settings, repo_url};
 use agentfs_contracts::identity::{InstallId, SERVER_REMOTE, ServerPath};
+use agentfs_contracts::volume::VolumeHome;
 
 /// Restart delays: `initial`, doubling up to `max`, back to `initial`
 /// once a child has run for `reset_after`.
@@ -430,11 +440,6 @@ fn exists(path: &Path) -> bool {
     }
 }
 
-/// What a remote-backed class whose home sets `agentfsRootBranch` is told.
-pub const PUBLISHED_ON_HOME: &str = "the profile's home remote sets agentfsRootBranch: a \
-    published branch belongs to one volume, and every volume of the class shares its home; \
-    remove it from the home's section";
-
 /// Why `agentfs init --home` failed, from its log, in words that carry no
 /// URL.
 pub fn create_reason(log: &str) -> &'static str {
@@ -518,9 +523,69 @@ fn open_refused(view: &ViewSpec, refusal: Refusal) -> Error {
     }
 }
 
-/// A profile file, when the operator gave one.
-fn optional(path: PathBuf) -> Option<PathBuf> {
-    path.exists().then_some(path)
+/// `agentfs.patchRemote` as a volume's own settings, `volume.config`:
+/// always explicit, so the engine's "the only remote" rule never applies.
+pub fn volume_config(patch_remote: Option<&RemoteName>) -> String {
+    let value = patch_remote.map_or(NO_PATCH_REMOTE, RemoteName::as_str);
+    format!("[agentfs]\n\tpatchRemote = {value}\n")
+}
+
+/// What a host starts with, from its claim record: its includes in order
+/// and the claim's composed rule files ([`Supervisor::prepare`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    pub includes: Vec<PathBuf>,
+    pub exclude: PathBuf,
+    pub attributes: PathBuf,
+}
+
+/// The home a claim names, for [`Supervisor::prepare`]: `remote` `None`
+/// on the node; on the chart's git server its `install` and volume `id`.
+#[derive(Debug, Clone, Copy)]
+pub struct HomeOf<'a> {
+    pub remote: Option<&'a RemoteName>,
+    pub install: Option<&'a str>,
+    pub id: Option<VolumeId>,
+}
+
+impl<'a> HomeOf<'a> {
+    /// The node: no home remote.
+    pub const NODE: HomeOf<'static> = HomeOf {
+        remote: None,
+        install: None,
+        id: None,
+    };
+
+    /// A claim's home from its identity.
+    pub fn of(home: &'a VolumeHome, remote: Option<&'a RemoteName>, id: VolumeId) -> Self {
+        let install = match home {
+            VolumeHome::Server(repo) => Some(repo.install().as_str()),
+            VolumeHome::Node | VolumeHome::Remote(_) => None,
+        };
+        Self {
+            remote,
+            install,
+            id: Some(id),
+        }
+    }
+
+    fn is_server(&self) -> bool {
+        self.remote.is_some_and(|r| r.as_str() == SERVER_REMOTE)
+    }
+}
+
+/// A file the plugin writes before a host starts: written whole (a
+/// temporary file, fsynced, renamed, the directory fsynced), its directory
+/// made (0700).
+fn write_whole(path: &Path, text: &str) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+    }
+    write_atomic(path, text.as_bytes(), 0o600).map_err(|e| Error::Internal(e.to_string()))
 }
 
 /// The lock of `name` in `locks`, made on first use.
@@ -677,6 +742,11 @@ impl Supervisor {
         &self.cfg.layout
     }
 
+    /// Whether a host serves `volume` on this node now.
+    pub fn serves(&self, volume: &str) -> bool {
+        self.hosts().contains_key(volume)
+    }
+
     fn hosts(&self) -> MutexGuard<'_, HashMap<String, Host>> {
         // A panic while holding it leaves a plain map; keep going.
         self.hosts
@@ -806,8 +876,8 @@ impl Supervisor {
 
     // ----- volumes --------------------------------------------------------
 
-    /// `agentfs init` for the claim's volume, then install_rules from the
-    /// profile. Under the volume's start lock.
+    /// `agentfs init` for the claim's volume with its includes, then its
+    /// rules installed ([`Self::prepare`]). Under the volume's start lock.
     /// Runs to the end as a task of its own ([`detached`]).
     pub async fn ensure(
         self: &Arc<Self>,
@@ -825,7 +895,6 @@ impl Supervisor {
     async fn ensure_now(&self, handle: &str, params: &VolumeParams) -> Result<(), Error> {
         let _start = self.lock_start(handle).await;
         let layout = self.layout();
-        volume::profile_config(layout, &params.profile)?;
         if self.hosts().contains_key(handle) {
             return Err(Error::Unavailable(format!(
                 "volume {handle} is served on this node: its settings change only while it is not"
@@ -838,7 +907,14 @@ impl Supervisor {
                 .create(dir)
                 .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
         }
-        let spec = launcher::init_spec(layout, handle, params, &self.cfg.plugin);
+        let home = params.home().remote();
+        let prepared = self.prepare(
+            handle,
+            HomeOf::of(params.home(), home.as_ref(), params.id()),
+            &params.settings(),
+        )?;
+        let spec =
+            launcher::init_spec(layout, handle, params, &prepared.includes, &self.cfg.plugin);
         let (exit, recent_log) = self.run_child(spec).await?;
         match exit {
             Exit::Code(0) => {}
@@ -854,7 +930,7 @@ impl Supervisor {
                 )));
             }
         }
-        self.install_rules(handle, &params.profile)
+        self.install(handle, &prepared)
     }
 
     /// `agentfs init --home` for a remote-backed volume: made, or adopted,
@@ -866,7 +942,9 @@ impl Supervisor {
     ///
     /// On the chart's git server (`server`: its repository and the volume's
     /// writer login), the scratch area holds the login and the volume's own
-    /// settings ([`home_settings`]), included before the profile.
+    /// settings ([`home_settings`]), included first. Every remote
+    /// definition the claim names is checked first: an undefined or broken
+    /// one, or one that publishes a branch, is `FAILED_PRECONDITION`.
     ///
     /// The volume is `start`'s, whose start lock its caller holds
     /// ([`Self::hold_start`]).
@@ -903,19 +981,7 @@ impl Supervisor {
     ) -> Result<VolumeId, Error> {
         let handle = start.volume();
         let layout = self.layout();
-        let config = self.check_profile(&params.profile)?;
-        let published = OperatorSettings::read_file(&config)
-            .map_err(|e| Error::InvalidArgument(format!("reading {}: {e}", config.display())))?
-            .remotes()
-            .mirrored
-            .into_iter()
-            .any(|spec| spec.name == *home && spec.published.is_some());
-        if published {
-            return Err(Error::InvalidArgument(format!(
-                "profile {:?}: {PUBLISHED_ON_HOME}",
-                params.profile
-            )));
-        }
+        let definitions = self.definitions(&params.definitions())?;
         let scratch = Layout {
             base: layout.node_state.join("creating"),
             ..layout.clone()
@@ -951,14 +1017,15 @@ impl Supervisor {
                 Some(settings)
             }
         };
-        let spec = launcher::home_init_spec(
-            &scratch,
-            handle,
-            params,
-            home,
-            &self.cfg.plugin,
-            first.as_deref(),
-        );
+        let settings = dir.join("volume.config");
+        write_whole(&settings, &volume_config(params.patch_remote.as_ref()))?;
+        let includes: Vec<PathBuf> = first
+            .into_iter()
+            .chain(definitions)
+            .chain([settings])
+            .collect();
+        let spec =
+            launcher::home_init_spec(&scratch, handle, params, home, &self.cfg.plugin, &includes);
         let made = match self.run_child(spec).await {
             Ok((exit, recent_log)) => match exit {
                 Exit::Code(0) => home_made(&launcher::recent(&recent_log)).ok_or_else(|| {
@@ -1021,28 +1088,79 @@ impl Supervisor {
         })
     }
 
-    /// A remote-backed volume's profile config, refused when it names the
-    /// chart's git server's reserved remote or makes it its patch remote
-    /// ([`refuse_reserved`]).
-    fn check_profile(&self, profile: &str) -> Result<PathBuf, Error> {
-        let config = volume::profile_config(self.layout(), profile)?;
-        let settings = OperatorSettings::read_file(&config)
-            .map_err(|e| Error::InvalidArgument(format!("reading {}: {e}", config.display())))?;
-        let remotes = settings.remotes();
-        let names = remotes
-            .mirrored
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .chain(remotes.left_out.iter().map(|l| l.remote.as_str()));
-        let patch_remote = match settings.patches() {
-            Ok(patches) => patches.remote.map(|spec| spec.name.as_str().to_owned()),
-            Err(agentfs_engine::operator_settings::SettingsError::BadValue {
-                key, value, ..
-            }) if key == "agentfs.patchRemote" => Some(value),
-            Err(_) => None,
-        };
-        refuse_reserved(profile, names, patch_remote.as_deref()).map_err(Error::InvalidArgument)?;
-        Ok(config)
+    /// The definition files of `names`, each checked
+    /// ([`RemoteDefinitions::definition`]): `FAILED_PRECONDITION` for one
+    /// undefined, broken or publishing a branch, retried once the operator
+    /// fixes it.
+    fn definitions(&self, names: &[RemoteName]) -> Result<Vec<PathBuf>, Error> {
+        RemoteDefinitions::new(&self.layout().remotes)
+            .definitions(names)
+            .map_err(|e| Error::FailedPrecondition(e.to_string()))
+    }
+
+    /// Prepares a volume's start from its claim: every remote definition
+    /// it names checked, its composed rule files (`rules/exclude`,
+    /// `rules/attributes`) and `volume.config` written whole into its
+    /// volume directory, and its includes in order: on the chart's git
+    /// server its own settings ([`Self::server_includes`]), the home's
+    /// definition, each mirror's (sorted), then `volume.config`.
+    pub fn prepare(
+        &self,
+        volume: &str,
+        home: HomeOf<'_>,
+        settings: &VolumeSettings,
+    ) -> Result<Prepared, Error> {
+        let layout = self.layout();
+        let names: Vec<RemoteName> = home
+            .remote
+            .filter(|_| !home.is_server())
+            .cloned()
+            .into_iter()
+            .chain(settings.mirrors.iter().cloned())
+            .collect();
+        let definitions = self.definitions(&names)?;
+        let mut includes = Vec::new();
+        if home.is_server() {
+            let id = home.id.ok_or_else(|| {
+                Error::Internal(format!("volume {volume}: a server home without its id"))
+            })?;
+            includes.push(self.server_includes(volume, id, home.install)?);
+        }
+        includes.extend(definitions);
+        let config = layout.volume_settings(volume);
+        write_whole(&config, &volume_config(settings.patch_remote.as_ref()))?;
+        includes.push(config);
+        let rules = layout.rules_dir(volume);
+        let exclude = rules.join("exclude");
+        let attributes = rules.join("attributes");
+        write_whole(&exclude, &settings.claim.exclude_file())?;
+        write_whole(&attributes, &settings.claim.attributes_file())?;
+        Ok(Prepared {
+            includes,
+            exclude,
+            attributes,
+        })
+    }
+
+    /// A node-homed volume's includes and rules into its state area: only
+    /// while no process serves it, as rules are read at open.
+    fn install(&self, volume: &str, prepared: &Prepared) -> Result<(), Error> {
+        let state = self.layout().state(volume);
+        agentfs_engine::operator_settings::write_includes(&state, &prepared.includes)
+            .map_err(|e| Error::Internal(format!("volume {volume}: writing its includes: {e}")))?;
+        install_rules(
+            &state,
+            RuleFiles {
+                exclude: Some(&prepared.exclude),
+                attributes: Some(&prepared.attributes),
+            },
+        )
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Error::FailedPrecondition(format!(
+                "volume {volume}: installing its claim's rules: {e}"
+            )),
+            _ => Error::io(format!("volume {volume}: installing its claim's rules"), e),
+        })
     }
 
     /// Stores a server-homed volume's login as NodePublish brings it, in
@@ -1114,31 +1232,6 @@ impl Supervisor {
         )
         .map_err(|e| Error::Internal(e.to_string()))?;
         Ok(settings)
-    }
-
-    /// The profile's rule files into the volume's state area; an absent one
-    /// removes the installed copy.
-    fn install_rules(&self, volume: &str, profile: &str) -> Result<(), Error> {
-        let layout = self.layout();
-        let state = layout.state(volume);
-        let exclude = optional(layout.profile_file(profile, "exclude"));
-        let attributes = optional(layout.profile_file(profile, "attributes"));
-        install_rules(
-            &state,
-            RuleFiles {
-                exclude: exclude.as_deref(),
-                attributes: attributes.as_deref(),
-            },
-        )
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::FailedPrecondition(format!(
-                "volume {volume}: installing the rules of profile {profile:?}: {e}"
-            )),
-            _ => Error::io(
-                format!("volume {volume}: installing the rules of profile {profile:?}"),
-                e,
-            ),
-        })
     }
 
     // ----- hosts ----------------------------------------------------------
@@ -1390,10 +1483,11 @@ impl Supervisor {
     }
 
     /// The host to start for `volume`, the volume name its hello must
-    /// carry and, for a remote-backed volume, the id it must carry. A
-    /// volume of its own has the profile's rules installed; a remote-backed
-    /// volume's host is handed the profile's rule files, which the plugin
-    /// never installs in a cache.
+    /// carry and, for a remote-backed volume, the id it must carry, its
+    /// start prepared from its claim record ([`Self::prepare`]): a volume
+    /// of its own has its includes and rules installed; a remote-backed
+    /// volume's host is handed them, as the plugin never installs into a
+    /// cache.
     fn host_spec_of(
         &self,
         volume: &str,
@@ -1402,23 +1496,27 @@ impl Supervisor {
         if let Some(record) = records::load_claim(layout, volume)?
             && let ClaimKind::Remote {
                 name,
-                profile,
+                settings,
                 home,
                 id,
                 install,
             } = record.claim
         {
-            let mut includes = Vec::new();
-            if home.as_str() == SERVER_REMOTE {
-                includes.push(self.server_includes(volume, id, install.as_deref())?);
-            }
-            includes.push(self.check_profile(&profile)?);
+            let prepared = self.prepare(
+                volume,
+                HomeOf {
+                    remote: Some(&home),
+                    install: install.as_deref(),
+                    id: Some(id),
+                },
+                &settings,
+            )?;
             let host = HomeHost {
                 home,
                 id,
-                includes,
-                exclude: optional(layout.profile_file(&profile, "exclude")),
-                attributes: optional(layout.profile_file(&profile, "attributes")),
+                includes: prepared.includes,
+                exclude: Some(prepared.exclude),
+                attributes: Some(prepared.attributes),
             };
             let spec = HostSpec {
                 volume: volume.to_owned(),
@@ -1427,13 +1525,14 @@ impl Supervisor {
             };
             return Ok((spec, name, Some(id)));
         }
-        let Some((name, profile)) = records::load_volume_claim(layout, volume)? else {
+        let Some((name, settings)) = records::load_volume_claim(layout, volume)? else {
             return Err(Error::NotFound(format!(
                 "no claim of volume {volume} under {}",
                 layout.base.display()
             )));
         };
-        self.install_rules(volume, &profile)?;
+        let prepared = self.prepare(volume, HomeOf::NODE, &settings)?;
+        self.install(volume, &prepared)?;
         let spec = HostSpec {
             volume: volume.to_owned(),
             name: name.clone(),
@@ -1970,7 +2069,7 @@ impl Supervisor {
         let label = ClientLabel::parse(&format!("csi-{}", target_key(target)))
             .map_err(|e| Error::Internal(e.to_string()))?;
         let record = PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: view.handle.clone(),
             volume: view.volume.clone(),
             tree: view.tree.clone(),

@@ -76,8 +76,8 @@ makes an independent fork instead. Nothing is ever delivered to the
 source, and it never pushes to the source's remotes, its fork remote
 included. It pushes its own branch only to remotes of its own: `fork create
 --link unlinked --remotes FILE` (a config file of `[remote "<name>"]`
-sections, plus `lfs.url` and `lfs.pushurl` if needed), or a fork class's
-`remotes: <profile>`. Without them it is local-only, and deleting it
+sections, plus `lfs.url` and `lfs.pushurl` if needed); a CSI fork class's
+`remotes` is refused, not built. Without them it is local-only, and deleting it
 deletes its history. That is the user's choice. An unlinked fork is never
 finished (`fork finish` refuses it) and records no path to a local-only
 source. `--remotes` is refused for a linked fork. The link and the remotes

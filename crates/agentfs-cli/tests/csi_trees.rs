@@ -5,7 +5,7 @@
 //! those events, never for a timer.
 //!
 //! Without root: CreateVolume makes a tree volume with the templated name,
-//! the profile included and its rules installed; DeleteVolume drains it
+//! its claim's settings frozen into its context and its rules installed; DeleteVolume drains it
 //! through a host (no view, so no FUSE) and keeps it; a recording-format
 //! volume is refused; a fork claim is a keyed fork in its source's volume,
 //! approvals and forks of forks are refused, and DeleteVolume ends it.
@@ -27,9 +27,11 @@ use std::sync::Arc;
 
 use agentfs_contracts::host::{Envelope, Reply, Request};
 use agentfs_contracts::identity::{self, claim_id};
+use agentfs_contracts::name::Label;
 use agentfs_contracts::ports::{Found, StateArea as _};
 use agentfs_contracts::volume::VolumeHome;
-use agentfs_csi::controller::ControllerService;
+use agentfs_csi::claim::EXCLUDE_ANNOTATION;
+use agentfs_csi::controller::{ClaimObject, ClaimReader, ControllerService};
 use agentfs_csi::csi::v1::controller_client::ControllerClient;
 use agentfs_csi::csi::v1::node_client::NodeClient;
 use agentfs_csi::csi::v1::volume_capability::access_mode::Mode;
@@ -45,6 +47,7 @@ use agentfs_csi::server;
 use agentfs_csi::supervisor::{NodeConfig, Supervisor};
 use agentfs_engine::state_area::TreeStateArea;
 use agentfs_fuse::stale::{MountState, mount_state};
+use agentfs_rules::SQLITE_GROUP_ATTRIBUTES;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -156,30 +159,64 @@ struct Driver {
     channel: Channel,
     log: Arc<watch::Sender<Vec<String>>>,
     hosts: Arc<TapHosts>,
+    claims: Arc<FakeClaims>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 const EXCLUDE: &str = "*.log\ntmp/\n";
 
+/// The claims CreateVolume reads: `apps/data`, PV `pvc-1`, annotated with
+/// [`EXCLUDE`]; a fork claim `apps/fork-<pv>` has uid `<pv>` and no
+/// annotations.
+struct FakeClaims {
+    data_uid: std::sync::Mutex<String>,
+}
+
+impl Default for FakeClaims {
+    fn default() -> Self {
+        Self {
+            data_uid: std::sync::Mutex::new("pvc-1".into()),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl ClaimReader for FakeClaims {
+    async fn claim(
+        &self,
+        namespace: &Label,
+        name: &Label,
+    ) -> Result<Option<ClaimObject>, agentfs_csi::Error> {
+        assert_eq!(namespace.as_str(), "apps");
+        if let Some(pv) = name.as_str().strip_prefix("fork-") {
+            return Ok(Some(ClaimObject {
+                uid: pv.to_owned(),
+                annotations: Default::default(),
+            }));
+        }
+        if name.as_str() != "data" {
+            return Ok(None);
+        }
+        Ok(Some(ClaimObject {
+            uid: self.data_uid.lock().unwrap().clone(),
+            annotations: [(EXCLUDE_ANNOTATION.to_owned(), EXCLUDE.to_owned())]
+                .into_iter()
+                .collect(),
+        }))
+    }
+}
+
 impl Driver {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Absolute: `agentfs init --include` takes an absolute path.
         let root = dir.path().canonicalize().unwrap();
-        let profiles = root.join("profiles");
-        fs::create_dir_all(&profiles).unwrap();
-        fs::write(
-            profiles.join("p.config"),
-            "# the test profile\n[agentfs]\n\tpushInterval = 60s\n",
-        )
-        .unwrap();
-        fs::write(profiles.join("p.exclude"), EXCLUDE).unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("remotes")).unwrap();
         let layout = Layout {
             base: root.join("base"),
             node_state: root.join("node"),
-            profiles: root.join("profiles"),
+            remotes: root.join("remotes"),
         };
         let log = Arc::new(watch::channel(Vec::new()).0);
         let launcher = Arc::new(Tap {
@@ -203,6 +240,7 @@ impl Driver {
         hosts: Arc<TapHosts>,
         log: Arc<watch::Sender<Vec<String>>>,
     ) -> Self {
+        let claims = Arc::new(FakeClaims::default());
         let root = dir.path().canonicalize().unwrap();
         let supervisor = Supervisor::new(
             NodeConfig::new("node-1", layout.clone()),
@@ -216,7 +254,8 @@ impl Driver {
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn({
             let controller =
-                ControllerService::new(layout.clone(), "node-1".into(), supervisor.clone());
+                ControllerService::new(layout.clone(), "node-1".into(), supervisor.clone())
+                    .with_claims(claims.clone());
             let node = NodeService::new(supervisor.clone());
             async move {
                 bound
@@ -242,6 +281,7 @@ impl Driver {
             channel,
             log,
             hosts,
+            claims,
             stop: Some(stop),
             task: Some(task),
         }
@@ -325,7 +365,7 @@ fn mount_cap() -> VolumeCapability {
     }
 }
 
-/// CreateVolume of `pvc-1` in namespace `apps`, claim `data`, profile `p`.
+/// CreateVolume of `pvc-1` in namespace `apps`, claim `data`.
 fn create_req(capacity: i64) -> CreateVolumeRequest {
     CreateVolumeRequest {
         name: "pvc-1".into(),
@@ -335,7 +375,6 @@ fn create_req(capacity: i64) -> CreateVolumeRequest {
         }),
         volume_capabilities: vec![mount_cap()],
         parameters: [
-            ("profile", "p"),
             ("csi.storage.k8s.io/pvc/name", "data"),
             ("csi.storage.k8s.io/pvc/namespace", "apps"),
             ("csi.storage.k8s.io/pv/name", "pvc-1"),
@@ -350,9 +389,10 @@ fn create_req(capacity: i64) -> CreateVolumeRequest {
 /// CreateVolume of the fork claim `name` of the claim `source`, with the
 /// fork class's `extra` parameters.
 fn fork_req(name: &str, source: &str, extra: &[(&str, &str)]) -> CreateVolumeRequest {
+    let claim = format!("fork-{name}");
     let mut parameters: HashMap<String, String> = [
         ("fork", "true"),
-        ("csi.storage.k8s.io/pvc/name", "fork"),
+        ("csi.storage.k8s.io/pvc/name", claim.as_str()),
         ("csi.storage.k8s.io/pvc/namespace", "apps"),
         ("csi.storage.k8s.io/pv/name", name),
     ]
@@ -584,7 +624,8 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
         .unwrap();
     let v1 = handle_of("pvc-1");
     assert_eq!(created.volume_id, v1);
-    assert_eq!(created.volume_context["profile"], "p");
+    assert_eq!(created.volume_context["exclude"], EXCLUDE);
+    assert_eq!(created.volume_context["sqlite"], "true");
     let claim =
         identity::parse(&v1, &created.volume_context.clone().into_iter().collect()).unwrap();
     assert_eq!(claim.volume.name.as_str(), "apps.data.pvc-1");
@@ -595,12 +636,21 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
     };
     assert_eq!(identity.name.as_str(), "apps.data.pvc-1");
     let config = fs::read_to_string(state.join("config")).unwrap();
+    let volume_config = d.layout.volume_settings(&v1);
     assert!(
-        config.contains(&d.layout.profiles.join("p.config").display().to_string()),
+        config.contains(&volume_config.display().to_string()),
         "{config}"
+    );
+    assert_eq!(
+        fs::read_to_string(&volume_config).unwrap(),
+        "[agentfs]\n\tpatchRemote = none\n"
     );
     let installed = state.join("history.git/info/exclude");
     assert_eq!(fs::read_to_string(&installed).unwrap(), EXCLUDE);
+    assert_eq!(
+        fs::read_to_string(state.join("history.git/info/attributes")).unwrap(),
+        SQLITE_GROUP_ATTRIBUTES
+    );
     assert!(d.layout.csi_json(&v1).exists());
     assert_eq!(d.count(&format!("spawn init {v1}")), 1);
 
@@ -616,9 +666,9 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
     let err = c.create_volume(create_req(1 << 20)).await.unwrap_err();
     assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
 
-    // The operator edits the profile: the host DeleteVolume starts
-    // installs the rules again before it opens the volume.
-    fs::write(d.layout.profiles.join("p.exclude"), "*.log\n").unwrap();
+    // The installed rules edited on the node: the host DeleteVolume starts
+    // installs the claim's frozen rules again before it opens the volume.
+    fs::write(&installed, "*.log\n").unwrap();
     c.delete_volume(delete_req()).await.unwrap();
     assert_eq!(d.count(&format!("spawn host {v1}")), 1, "{:?}", d.events());
     d.until(&format!("exit host {v1} exit code 0"), 1).await;
@@ -628,7 +678,7 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
         "the host drained and Volume released the volume: {:?}",
         d.events()
     );
-    assert_eq!(fs::read_to_string(&installed).unwrap(), "*.log\n");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), EXCLUDE);
     assert!(!d.layout.csi_json(&v1).exists());
     assert!(d.layout.retained_json(&v1).exists());
     assert!(matches!(
@@ -800,7 +850,7 @@ async fn views_at_the_kubelet_target() {
         return;
     }
     a_pod_view_at_the_kubelet_target().await;
-    volumes_of_main_are_served().await;
+    volumes_of_a_release_with_profiles_rebind().await;
     a_fork_claims_view_beside_its_source().await;
     a_held_close_stalls_only_its_claim().await;
     the_tracer_through_the_plugin().await;
@@ -832,16 +882,16 @@ async fn a_pod_view_at_the_kubelet_target() {
     let context = pod_info(&created.volume_context);
     let state = d.layout.state(&v1);
     let target = d.target("p0");
-    // The operator edits the profile: the host the publish starts installs
-    // the rules again before it opens the volume.
-    fs::write(d.layout.profiles.join("p.exclude"), "*.log\nscratch/\n").unwrap();
+    // The installed rules edited on the node: the host the publish starts
+    // installs the context's rules again before it opens the volume.
+    fs::write(state.join("history.git/info/exclude"), "scratch/\n").unwrap();
     let mut n = d.node();
     n.node_publish_volume(publish_req(&target, context.clone()))
         .await
         .unwrap();
     assert_eq!(
         fs::read_to_string(state.join("history.git/info/exclude")).unwrap(),
-        "*.log\nscratch/\n"
+        EXCLUDE
     );
     assert_eq!(
         mount_state(&target).unwrap(),
@@ -925,73 +975,60 @@ async fn a_pod_view_at_the_kubelet_target() {
     d.stop().await;
 }
 
-/// `agentfs init` as a release before identity records ran it: the state
-/// of handle `pvc-<n>` named `name`, with no volume id given.
-fn init_as_main(d: &Driver, handle: &str, name: &str) {
-    let out = Command::new(env!("CARGO_BIN_EXE_agentfs"))
-        .arg("--state")
-        .arg(d.layout.state(handle))
-        .args(["init", "--volume", name, "--include"])
-        .arg(d.layout.profiles.join("p.config"))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out.stderr));
-}
-
-/// Volumes a release before identity records made (handle `pvc-<uid>`,
-/// context `{profile, volume}`, node-homed) are served after the upgrade:
-/// one with the `csi.json` that release wrote, and a static PV's with
-/// none, adopted when its state's name is the context's.
-async fn volumes_of_main_are_served() {
+/// A volume a release with named profiles made (its `csi.json` version 1)
+/// after the upgrade: its PV's context with `profile` is refused naming the
+/// key; a static PV with the six keys rebinds it, and its record is
+/// written again at version 2.
+async fn volumes_of_a_release_with_profiles_rebind() {
     let d = Driver::start().await;
+    let v1 = handle_of("pvc-1");
+    let created = d
+        .controller()
+        .create_volume(create_req(1 << 30))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    fs::write(
+        d.layout.csi_json(&v1),
+        r#"{"v":1,"capacity_bytes":1073741824,"claim":{"kind":"volume","name":"apps.data.pvc-1","profile":"p"}}"#,
+    )
+    .unwrap();
     let mut n = d.node();
-    for (handle, name, record) in [
-        ("pvc-main-1", "apps.data.pvc-main-1", true),
-        ("pvc-main-2", "kept", false),
-    ] {
-        init_as_main(&d, handle, name);
-        if record {
-            fs::write(
-                d.layout.csi_json(handle),
-                format!(
-                    r#"{{"v":1,"capacity_bytes":1073741824,"claim":{{"kind":"volume","name":"{name}","profile":"p"}}}}"#
-                ),
-            )
-            .unwrap();
-        }
-        let context: HashMap<String, String> = [("profile", "p"), ("volume", name)]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        let target = d.target(handle);
-        n.node_publish_volume(publish_claim_req(handle, &target, pod_info(&context)))
-            .await
-            .unwrap();
-        fs::write(target.join("after-upgrade.md"), "kept\n").unwrap();
-        n.node_unpublish_volume(unpublish_claim_req(handle, &target))
-            .await
-            .unwrap();
-        d.until(&format!("exit host {handle} exit code 0"), 1).await;
-        assert!(
-            messages(&d.layout.state(handle), "after-upgrade.md").contains("Agentfs-Pod: writer-0")
-        );
-        assert!(d.layout.csi_json(handle).exists(), "{handle}");
-    }
-    // A static PV whose name is not its state's is still refused.
-    init_as_main(&d, "pvc-main-3", "one");
-    let context: HashMap<String, String> = [("profile", "p"), ("volume", "another")]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
+    let target = d.target("p0");
+    let old: HashMap<String, String> = [
+        ("profile".to_owned(), "p".to_owned()),
+        (
+            "identity".to_owned(),
+            created.volume_context["identity"].clone(),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let err = n
-        .node_publish_volume(publish_claim_req(
-            "pvc-main-3",
-            &d.target("pvc-main-3"),
-            pod_info(&context),
-        ))
+        .node_publish_volume(publish_req(&target, pod_info(&old)))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("profile"), "{err:?}");
+    n.node_publish_volume(publish_req(&target, pod_info(&created.volume_context)))
+        .await
+        .unwrap();
+    fs::write(target.join("after-upgrade.md"), "kept\n").unwrap();
+    n.node_unpublish_volume(unpublish_req(&target))
+        .await
+        .unwrap();
+    d.until(&format!("exit host {v1} exit code 0"), 1).await;
+    assert!(messages(&d.layout.state(&v1), "after-upgrade.md").contains("Agentfs-Pod: writer-0"));
+    let record = fs::read_to_string(d.layout.csi_json(&v1)).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["v"], 2, "{record}");
+    assert_eq!(
+        record["claim"]["settings"]["mirrors"],
+        serde_json::json!([]),
+        "{record}"
+    );
     d.stop().await;
 }
 
@@ -1257,9 +1294,12 @@ async fn the_tracer_through_the_plugin() {
         .status()
         .unwrap();
     assert!(made.success());
-    let mut profile = fs::read_to_string(d.layout.profiles.join("p.config")).unwrap();
-    profile.push_str(&format!("[remote \"home\"]\n\turl = {}\n", home.display()));
-    fs::write(d.layout.profiles.join("p.config"), profile).unwrap();
+    fs::write(
+        d.layout.remotes.join("home"),
+        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+    )
+    .unwrap();
+    *d.claims.data_uid.lock().unwrap() = HOME_PV.to_owned();
     let request = CreateVolumeRequest {
         name: HOME_PV.into(),
         volume_capabilities: vec![VolumeCapability {
@@ -1269,7 +1309,6 @@ async fn the_tracer_through_the_plugin() {
             access_type: Some(AccessType::Mount(MountVolume::default())),
         }],
         parameters: [
-            ("profile", "p"),
             ("homeRemote", "home"),
             ("csi.storage.k8s.io/pvc/name", "data"),
             ("csi.storage.k8s.io/pvc/namespace", "apps"),

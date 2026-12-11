@@ -1,9 +1,10 @@
 # Fork classes CreateVolume refuses as not built, each with a fork claim
 # of the source and a pod using it on the source's node
 # (WaitForFirstConsumer: provisioning starts once the pod is scheduled).
-# Both claims stay Pending with ProvisioningFailed events naming the
+# Every claim stays Pending with ProvisioningFailed events naming the
 # refusal (ci/e2e-csi-forks.sh): unlinked forks and landing approvals are
-# not built.
+# not built, and a fork claim records with its source's rules, so one with
+# agentfs.mcurcio.github.io/ annotations is refused.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -121,3 +122,53 @@ spec:
   volumes:
     - name: data
       persistentVolumeClaim: { claimName: approval }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: annotated
+  namespace: agentfs-csi-e2e-forks
+  annotations:
+    agentfs.mcurcio.github.io/exclude: |
+      *.tmp
+spec:
+  storageClassName: agentfs-ci-fork
+  dataSource:
+    kind: PersistentVolumeClaim
+    name: source
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: annotated-user
+  namespace: agentfs-csi-e2e-forks
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels: { app.kubernetes.io/name: writer }
+          topologyKey: kubernetes.io/hostname
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: c
+      image: agentfs:ci
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: annotated }

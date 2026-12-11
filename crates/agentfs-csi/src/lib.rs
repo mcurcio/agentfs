@@ -26,11 +26,13 @@
 /// The CSI driver name (CSIDriver object, StorageClass provisioner).
 pub const DRIVER_NAME: &str = "agentfs.mcurcio.github.io";
 
+pub mod claim;
 pub mod csi;
 pub mod error;
 pub mod layout;
 pub mod params;
 pub mod records;
+pub mod remotes;
 
 pub use error::Error;
 pub mod attach;

@@ -542,8 +542,15 @@ spec:
     driver: agentfs.mcurcio.github.io
     volumeHandle: $ID1
     volumeAttributes:
-      profile: server
+      # The six keys a static PV carries (docs/csi.md "Static PVs"): the
+      # identity, the class's remotes (no mirror; patches from the home)
+      # and the default claim settings.
       identity: '$IDENTITY1'
+      mirrors: ""
+      patchRemote: agentfs-server
+      exclude: ""
+      attributes: ""
+      sqlite: "true"
     nodePublishSecretRef: { name: agentfs-home-$PV1, namespace: $DNS }
 ---
 apiVersion: v1
@@ -596,7 +603,6 @@ provisioner: agentfs.mcurcio.github.io
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 parameters:
-  profile: server
   homeRemote: agentfs-server
 EOF
 grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"

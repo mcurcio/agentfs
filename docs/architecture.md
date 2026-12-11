@@ -75,7 +75,7 @@ and this table against the workspace manifest.
 | `engine` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `forms`, `transport` | no | the library | What implements the ports and owns the state on disk; no engine depends on another |
 | `service` | `leaf`, `shared-kernel`, `domain`, `transport`, `engine` | no | the library | One volume composed: the domains wired onto the engine's store, the one place a volume is composed, which the binary and the crate `agentfs` both use |
 | `filesystem` | `leaf`, `shared-kernel`, `domain`, `transport`, `engine`, `service`, `filesystem` | no | the filesystem | The FUSE layer and `agentfs-cli`, whose binary `agentfs` is the composition root |
-| `kubernetes` | `leaf`, `shared-kernel`, `engine`, `filesystem` | no | the kubernetes adapter | The CSI driver |
+| `kubernetes` | `leaf`, `shared-kernel`, `domain`, `engine`, `filesystem` | no | the kubernetes adapter | The CSI driver |
 | `umbrella` | `shared-kernel`, `domain`, `engine`, `service` | no | the library | The crate `agentfs`, consumers' one name for the library: re-exports only, one module for each library of the ranks it uses but the recording engine `agentfs-core`, which `crates/agentfs-repo` checks. No rank uses it, so no package of the workspace depends on it: a workspace crate names each item by the crate that holds it |
 | `tests` | `line-identity`, `leaf`, `shared-kernel`, `domain`, `landing-rules`, `forms`, `transport`, `engine`, `service`, `filesystem`, `kubernetes`, `tests` | no | none | Packages that exist only for tests: the model, the conformance replay, the metric reader, the repository checks. No other rank uses it |
 
@@ -569,7 +569,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `csi.rs` | The CSI v1 protocol, generated at build time |
 | `server.rs` | Serving the CSI services on a Unix socket |
 | `identity.rs` | The CSI Identity service and the topology key |
-| `controller.rs` | The Controller service on each node: CreateVolume runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused; on the chart's git server, the repository ensured and the volume's login written to its Secret before the init |
+| `controller.rs` | The Controller service on each node: CreateVolume reads its claim once (`ClaimReader`), freezes the claim's settings and the class's remotes into the volume context and runs `agentfs init` on this node (topology); DeleteVolume refuses a volume in use, drains it through its host and keeps it; a recording-format volume is refused; on the chart's git server, the repository ensured and the volume's login written to its Secret before the init |
 | `attach.rs` | The attach step: ControllerPublish's verdict (a remote-backed volume on any node, a node-homed one on its own), ControllerUnpublish, and the controller Deployment's Controller service |
 | `node.rs` | The Node service: validates calls, resolves the claim (a static PV adopted over a kept volume), hands publishes to the supervisor; this node's topology |
 | `supervisor.rs` | One `agentfs host` per volume in use, reached through the `Hosts` port: the running hosts reconnected to at start (the recorded views a host does not serve opened, the served views no record names closed), hosts stopped by `stop` and none at shutdown, every start admitted by the node's switch; views opened at the kubelet's targets, one pod per claim, the host restarted with its views replayed when it crashes, stopped after its last view; release by the host's drain. A remote-backed volume's host is sent the pod's `Publish` (`UNAVAILABLE` while it lays out) and `Unpublish` (`ABORTED` until its cache settles); with no host the cache's phase record answers, a host that exits unsettled is restarted, and at the plugin's start every unsettled cache gets a host that is never sent `Publish` |
@@ -583,7 +583,9 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `rollout.rs` | The node's two agentfs pods as the API shows them: a watch of their pods, DaemonSets and revisions, and each pod's delete with a uid precondition. |
 | `mounter.rs` | The node plugin's mount operations: what is mounted at a target, lazy detaches |
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
-| `volume.rs` | The supported access modes and a profile's config file |
+| `volume.rs` | The supported access modes |
+| `claim.rs` | A claim's settings: its three annotations checked (the Rules domain's checks, the SQLite switch, unknown keys, a fork claim's), the rule files they make, the context's 4096-byte limit ([csi](csi.md#4-install)) |
+| `remotes.rs` | The install's remote definitions, one git-config file per remote in `--remotes-dir`, each read and checked where a class names it ([csi](csi.md#4-install)) |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |
 | `evict.rs` | The node plugin's eviction watch: this driver's PersistentVolumes listed, then watched, and `agentfs evict` run for each settled cache whose volume none names (`gone`, the pure decision) |
 | `layout.rs` | Where the driver keeps things |

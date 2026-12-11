@@ -1,6 +1,9 @@
-# Classes CreateVolume refuses as not built on tree volumes, each with a
-# claim and a pod using it (WaitForFirstConsumer: provisioning starts once
-# a pod is scheduled). Both claims stay Pending with ProvisioningFailed
+# Classes and claims CreateVolume refuses, each claim with a pod using it
+# (WaitForFirstConsumer: provisioning starts once a pod is scheduled):
+# onDelete: delete and startFrom, not built on tree volumes; a class with
+# the deleted parameter `profile`; a class mirroring a remote this install
+# does not define; and a claim whose attributes annotation is not a rule
+# tree volumes build. Every claim stays Pending with ProvisioningFailed
 # events naming the refusal (ci/e2e-csi.sh).
 #
 # onDelete: delete would destroy the volume's history, which no remote is
@@ -11,7 +14,7 @@ metadata:
   name: agentfs-ci-ondelete-delete
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: ci
+  mirrors: origin
   onDelete: delete
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
@@ -60,7 +63,7 @@ metadata:
   name: agentfs-ci-start-from
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: ci
+  mirrors: origin
   startFrom: "origin:agentfs/old@0123456789abcdef0123456789abcdef01234567"
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
@@ -101,3 +104,139 @@ spec:
   volumes:
     - name: data
       persistentVolumeClaim: { claimName: start-from }
+---
+# A class naming a profile: named profiles are deleted.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: agentfs-ci-profile
+provisioner: agentfs.mcurcio.github.io
+parameters:
+  profile: ci
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: profile
+spec:
+  storageClassName: agentfs-ci-profile
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: profile-user
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: c
+      image: ghcr.io/mcurcio/agentfs
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: profile }
+---
+# A class mirroring a remote no definition names.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: agentfs-ci-undefined-mirror
+provisioner: agentfs.mcurcio.github.io
+parameters:
+  mirrors: nowhere
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: undefined-mirror
+spec:
+  storageClassName: agentfs-ci-undefined-mirror
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: undefined-mirror-user
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: c
+      image: ghcr.io/mcurcio/agentfs
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: undefined-mirror }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bad-attributes
+  # agentfs.lfs is not built on tree volumes.
+  annotations:
+    agentfs.mcurcio.github.io/attributes: |
+      *.bin agentfs.lfs=1
+spec:
+  storageClassName: agentfs-ci
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-attributes-user
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: c
+      image: ghcr.io/mcurcio/agentfs
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: bad-attributes }

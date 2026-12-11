@@ -1,22 +1,24 @@
 # The values under which charts/agentfs-csi renders exactly deploy/csi
 # plus the StorageClasses of deploy/csi/example (ci/helm-equivalence.sh).
-# The profiles come from deploy/csi/profiles/ with --set-file.
+remotes:
+  origin:
+    url: https://git.example.com/acme/agent-history.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/origin
 credentials:
   stringData:
-    example-origin: |
+    origin: |
       username=agentfs
       password=REPLACE_ME
 storageClasses:
   - name: agentfs
     parameters:
-      profile: example
       volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
       onDelete: retain
+      mirrors: origin
   - name: agentfs-fork
     parameters:
       fork: "true"
   - name: agentfs-home
     parameters:
-      profile: example
       volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
       homeRemote: origin

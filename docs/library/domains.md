@@ -41,6 +41,12 @@ a component exactly `.git`) or one `info/attributes` marks `-merge` or
 nested repository has no rule of its own: its files are placed as any
 file's ([nested repositories](../trees.md#nested-repositories)).
 
+`SQLITE_GROUP_ATTRIBUTES` is the six `info/attributes` lines that make
+SQLite's files database groups (`*.db`, `*.sqlite`, `*.sqlite3` and each
+one's `-*` siblings as `agentfs.commit=fsync agentfs.group=sqlite`), one
+text for every launcher that turns them on; the CSI driver's `sqlite`
+switch puts them before a claim's own attributes ([CSI](../csi.md#4-install)).
+
 The paths a tree holds are the kernel's `agentfs_contracts::paths::TreeName`:
 `RepoPath`'s rules with any spelling of `.git` allowed. `stored_at` says
 whether history keeps a name's entries under the name or under its key

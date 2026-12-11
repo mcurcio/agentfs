@@ -15,7 +15,7 @@ fn a_node_plugin_refuses_an_empty_node_id() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
         .arg(format!("--endpoint=unix://{}", socket.display()))
         .arg("--node-id=")
-        .arg("--profiles-dir")
+        .arg("--remotes-dir")
         .arg(&profiles)
         .arg("--base-path")
         .arg(dir.path().join("volumes"))

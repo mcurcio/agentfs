@@ -3,7 +3,7 @@
 # "Remote-backed volumes", docs/runbooks/divergence.md "A dead node's
 # tail") on a two-worker kind cluster, its home the runner's git server
 # (ci/git-http-server.sh). The driver comes from charts/agentfs-csi in this
-# tree with a `cihome` profile whose remote `origin` is that server. The
+# tree with the remote `origin` defined as that server, its class's home. The
 # node is "dead" the way Kubernetes' rule forbids: its kubelet is stopped
 # while its containers, the pod and the node plugin, go on running and
 # reaching the home. Each line is one assertion:
@@ -183,19 +183,18 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
-cat >"$W/cihome.config" <<'EOF'
-# CI: the home of every volume of the agentfs-home-ci class, the runner's
-# git server (git's receive-pack advertises atomic), over https: a home
-# never sends a login over http:// (docs/remotes.md).
-[remote "origin"]
-	url = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-	agentfsCredentials = /etc/agentfs-csi/credentials/ci-origin
-	agentfsCAInfo = /etc/agentfs-csi/credentials/ci-origin-ca
-EOF
+# The remote `origin`: the home of every volume of the agentfs-home-ci
+# class, the runner's git server (git's receive-pack advertises atomic),
+# over https: a home never sends a login over http:// (docs/remotes.md).
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
+remotes:
+  origin:
+    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
+    agentfsCAInfo: /etc/agentfs-csi/credentials/ci-origin-ca
 credentials:
   stringData:
     ci-origin: |
@@ -204,13 +203,11 @@ credentials:
 storageClasses:
   - name: agentfs-home-ci
     parameters:
-      profile: cihome
       homeRemote: origin
 EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
   --set-file credentials.stringData.ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
-  --set-file profiles.cihome.config="$W/cihome.config" \
   --wait --timeout 5m
 for node in "$NODE_A" "$NODE_B"; do
   until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"

@@ -13,7 +13,8 @@ kubectl label namespace agentfs-csi pod-security.kubernetes.io/enforce=privilege
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
   --set credentials.existingSecret=agentfs-csi-credentials \
-  --set-file profiles.example.config=example.config
+  --set remotes.origin.url=https://git.example.com/acme/agent-history.git \
+  --set remotes.origin.agentfsCredentials=/etc/agentfs-csi/credentials/origin
 ```
 
 {{ template "chart.requirementsSection" . }}

@@ -28,7 +28,11 @@
 #   (e) the writer's files, created through its fsGroup, are in the
 #       volume's history (`<base>/<id>/state/history.git`, ref root), with
 #       Agentfs-Pod and Agentfs-Namespace trailers naming the pod;
-#   (f) the profile's remote (HTTP with credentials) is mirrored: logged
+#   (e2) the claim's annotations are frozen into its PV's context, its
+#       `*.log` is not recorded, and an edit, addition or removal of its
+#       agentfs.mcurcio.github.io/ annotations is refused by the
+#       agentfs-claim-settings policy;
+#   (f) the class's mirror (HTTPS with credentials) is mirrored: logged
 #       `(alarms)` at the host's boot, and the runner's git server gets the
 #       volume's prefix root (refs/agentfs/<volume>/v0/root) at the
 #       volume's root commit, and no ref outside the prefix;
@@ -44,8 +48,10 @@
 #       plugin exits on the keeper's loss, the new keeper boots a new host,
 #       the writer's mount comes back live, and a new write is recorded;
 #   (j) an inline (ephemeral) volume and a ReadWriteMany claim are refused,
-#       and claims of classes with onDelete: delete and startFrom stay
-#       Pending, each with a ProvisioningFailed event naming the refusal;
+#       and claims of classes with onDelete: delete, startFrom, a profile
+#       or an undefined mirror, and a claim with a rule tree volumes do not
+#       build, stay Pending, each with a ProvisioningFailed event naming the
+#       refusal;
 #   (k) deleting the writer leaves no view of the volume on the node and no
 #       host; deleting the claim deletes the PV and keeps the volume's
 #       directory (csi.retained.json) and its history; the git server's
@@ -245,7 +251,7 @@ wait_host() { # [old-pid] [seconds]
   pass "one host of $PV runs (pid $HOST_PID)"
 }
 
-# How many times the plugin's log has the host's line for the profile's
+# How many times the plugin's log has the host's line for the class's
 # mirrored remote: once per boot of the host under this plugin.
 not_built_lines() {
   plugin_log | grep -cF "[host $HANDLE] not built: remote.origin.url (alarms): " || true
@@ -408,7 +414,7 @@ kind: StorageClass
 metadata:
   name: agentfs-ci-retain
 provisioner: $DRIVER
-parameters: { profile: ci }
+parameters: { mirrors: origin }
 reclaimPolicy: Retain
 EOF
   ); then
@@ -504,7 +510,6 @@ $affinity
     driver: $DRIVER
     volumeHandle: "$1"
     volumeAttributes:
-      profile: ci
       identity: '$2'
 $secret
 EOF
@@ -576,9 +581,9 @@ assert_eq "true $NODE_NAME" \
   "the volume is attached to its node (a VolumeAttachment, the attach step)"
 created=$(plugin_log | grep -F "created volume $HANDLE for claim $PV on node $NODE_NAME (agentfs volume " || true)
 [ -n "$created" ] || fail "the plugin never logged: created volume $HANDLE for claim $PV on node $NODE_NAME"
-VOLUME=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)
-[ -n "$VOLUME" ] || fail "no agentfs volume or profile ci in: $created"
-pass "created volume $PV (agentfs volume $VOLUME, profile ci)"
+VOLUME=$(sed -n 's/.*(agentfs volume \([^)]*\)).*/\1/p' <<<"$created" | sed -n 1p)
+[ -n "$VOLUME" ] || fail "no agentfs volume in: $created"
+pass "created volume $PV (agentfs volume $VOLUME)"
 echo "volume $PV ($VOLUME), writer $WRITER_UID"
 docker exec "$NODE" test -f "$BASE/$HANDLE/csi.json" || fail "no $BASE/$HANDLE/csi.json on the node"
 docker exec "$NODE" test -d "$BASE/$HANDLE/state/history.git" || fail "no $BASE/$HANDLE/state/history.git on the node"
@@ -613,7 +618,32 @@ if plugin_log | grep "process id is 0" >/dev/null; then
 fi
 pass "the host saw its callers' groups"
 
-step "(f) the profile's remote is mirrored"
+step "(e2) the claim's settings are frozen into its PV, and cannot change"
+assert_eq '*.log
+|secrets/** -agentfs
+|true|origin' \
+  "$(kubectl get pv "$PV" -o go-template='{{index .spec.csi.volumeAttributes "exclude"}}|{{index .spec.csi.volumeAttributes "attributes"}}|{{index .spec.csi.volumeAttributes "sqlite"}}|{{index .spec.csi.volumeAttributes "mirrors"}}')" \
+  "the PV's context holds the claim's annotations and the class's mirror"
+in_pod writer 'printf skipped > /data/skipped.log && printf kept > /data/kept-beside-log.txt'
+wait_history kept-beside-log.txt kept
+if hgit cat-file -e "$(file_rev skipped.log)" 2>/dev/null; then
+  fail "skipped.log is in the history: the claim's exclude was not installed"
+fi
+pass "the claim's *.log is not recorded"
+for patch in \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}|an edit' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/sqlite":"false"}}}|an addition' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/attributes":null}}}|a removal'; do
+  IFS='|' read -r body what <<<"$patch"
+  out=$(ka patch pvc shared --type merge -p "$body" 2>&1) &&
+    fail "$what of the claim's annotations was admitted: $out"
+  assert_contains "$out" "agentfs-claim-settings" "$what of the claim's annotations is refused"
+done
+ka annotate pvc shared example.com/note=free >/dev/null ||
+  fail "an annotation outside agentfs.mcurcio.github.io/ was refused"
+pass "an annotation outside agentfs.mcurcio.github.io/ is admitted"
+
+step "(f) the class's mirror is mirrored"
 BOOTS=$(not_built_lines)
 [ "$BOOTS" -ge 1 ] || fail "the host never logged: not built: remote.origin.url (alarms)"
 pass "the host's boot logged: not built: remote.origin.url (alarms)"
@@ -717,13 +747,16 @@ wait_history after-hosts-restart.txt anew
 [ "$(not_built_lines)" -ge 1 ] || fail "the new keeper's host never logged its not-built line"
 pass "the new keeper's host logged its not-built line"
 
-step "(j) refused: inline volumes, ReadWriteMany, onDelete: delete, startFrom"
+step "(j) refused: inline volumes, ReadWriteMany, onDelete: delete, startFrom, profiles, undefined mirrors, bad rules"
 kubectl apply -k ci/k8s-csi/negative
 wait_event inline FailedMount Ephemeral 180
 wait_event rwx ProvisioningFailed multi-node 180
 wait_event ondelete-delete ProvisioningFailed "onDelete: delete is not built on tree volumes" 180
 wait_event start-from ProvisioningFailed "startFrom is not built on tree volumes" 180
-for claim in ondelete-delete start-from; do
+wait_event profile ProvisioningFailed "the StorageClass parameter \`profile\` is deleted" 180
+wait_event undefined-mirror ProvisioningFailed "remote nowhere is not defined in this install" 180
+wait_event bad-attributes ProvisioningFailed "agentfs.mcurcio.github.io/attributes: info/attributes line 1" 180
+for claim in ondelete-delete start-from profile undefined-mirror bad-attributes; do
   assert_eq Pending "$(ka get pvc "$claim" -o jsonpath='{.status.phase}')" "the claim $claim stays Pending"
 done
 kubectl delete -k ci/k8s-csi/negative --wait --timeout=120s

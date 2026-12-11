@@ -40,11 +40,12 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
-  # Watches claims to provision, and marks them (annotations, finalizer).
+  # Watches claims to provision, and marks them (annotations, finalizer);
+  # CreateVolume reads a claim's own annotations once.
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get, list, watch, update]
-  # Reads the StorageClass parameters (the profile) of a claim.
+  # Reads a claim's StorageClass parameters.
   - apiGroups: [storage.k8s.io]
     resources: [storageclasses]
     verbs: [get, list, watch]

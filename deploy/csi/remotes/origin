@@ -1,0 +1,3 @@
+[remote "origin"]
+	agentfsCredentials = "/etc/agentfs-csi/credentials/origin"
+	url = "https://git.example.com/acme/agent-history.git"

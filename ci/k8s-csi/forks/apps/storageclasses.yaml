@@ -1,12 +1,20 @@
 # The source's class, and the fork class (as deploy/csi/example's
-# agentfs-fork, with its landing written out).
+# agentfs-fork, with its landing written out). A fork claim's fork lives in
+# its source's volume, so it needs no remote of its own. The source
+# volume's host pushes its prefix (refs/agentfs/<volume>/v0/) to the
+# remote `origin` (ci/k8s-csi/driver/remotes) and logs it at each boot
+# (`not built: remote.origin.url (alarms): ...`), which the scripts check:
+# a fork's changes reach the remote once they land in the source's root.
+# Its SQLite databases are database groups (docs/trees.md, "Members and
+# points"), the claim settings' default, so ci/e2e-csi-forks.sh lands a
+# fork's database in its source.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: agentfs-ci-source
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: cifork
+  mirrors: origin
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: false

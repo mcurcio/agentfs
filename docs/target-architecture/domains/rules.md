@@ -7,7 +7,7 @@ the rest: view profiles, database groups, size and store hints, rule-set version
 and bare-repository detection. A tree volume refuses at open any attribute these would read, naming its line. The
 git model ([git-model.md](../git-model.md)) wins wherever the two disagree. Rust sketches show surfaces only. The
 commit that lands the last of these deletes this page and moves the behaviour into the library or operator docs.
-"Profile" on this page always means a **view profile**; the CSI settings bundle keeps the bare word.
+"Profile" on this page always means a **view profile**.
 
 ## 0. Guidance this domain rests on
 

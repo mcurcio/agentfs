@@ -60,7 +60,6 @@ Smaller slices, one page each:
 | Wider power-loss coverage | [Power-loss coverage](future/power-loss-coverage.md) |
 | Reloading OTLP TLS files | [OTLP TLS reload](future/otlp-tls-reload.md) |
 | Cloning a claim that is in use | [Clone in use](future/clone-in-use.md) |
-| Settings on each CSI claim in place of named profiles; the SQLite switch | [Settings on the claim](future/claim-settings.md) |
 | Forge CI on hidden fork refs | [Forge CI](future/forge-ci-on-hidden-refs.md) |
 | Handing a fork's change to a receiver; forks that never land | [Fork delivery](future/fork-delivery.md) |
 | The integrator's checkpoint and the patch queue's notices | [Checkpoints and patch notices](future/integrator-hooks.md) |

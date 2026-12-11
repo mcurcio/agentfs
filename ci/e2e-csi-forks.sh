@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of fork claims on the CSI driver (docs/csi.md) on the
 # tree engine in a kind cluster: deploys ci/k8s-csi/forks/driver (the
-# e2e-csi overlay with a `cifork` profile) and ci/k8s-csi/forks/apps (a
+# e2e-csi overlay) and ci/k8s-csi/forks/apps (a
 # source claim kept in use by a writer), and checks, in order:
 #
 #   1. a fork pod's ephemeral claim on a fork class, whose dataSource is the
@@ -12,22 +12,23 @@
 #   2. the fork pod writes f.txt: it lands in the source automatically, so
 #      the writer's own mount shows it, and the source's root history has
 #      it with the fork pod's Agentfs-Pod trailer;
-#   2b. the fork pod writes a SQLite database (the profile's `*.db` are
-#      database groups): its point lands whole in the source, so the
+#   2b. the fork pod writes a SQLite database (`*.db` are database groups,
+#      the claim settings' default): its point lands whole in the source, so the
 #      writer's mount shows the fork's bytes, and the source's root history
 #      holds the database as a member whose pieces restore those bytes,
 #      passing integrity_check;
 #   3. the class admission policy denies a fork class with reclaim policy
 #      Retain, and admits the shipped agentfs-fork class;
 #   4. fork claims on a `link: unlinked` class and on a `landing: approval`
-#      class stay Pending, each with a ProvisioningFailed event naming the
+#      class, and a fork claim with agentfs.mcurcio.github.io/ annotations,
+#      stay Pending, each with a ProvisioningFailed event naming the
 #      refusal (`unlinked forks are not built`, `landing approvals are not
-#      built`);
+#      built`, `a fork claim records with its source's rules`);
 #   5. deleting the fork pod deletes its claim: the fork ends, its PV goes
 #      and its directory on the node is removed, while the writer still
 #      reads f.txt and the source's history keeps it.
 #
-# Throughout, the profile's remote is mirrored, logged `(alarms)` at each
+# Throughout, the source class's mirror is mirrored, logged `(alarms)` at each
 # host's boot; at the end the runner's git server holds the source
 # volume's prefix root (refs/agentfs/<volume>/v0/root) at the source's root
 # commit, which holds what the fork landed, and no ref outside a volume's
@@ -311,11 +312,12 @@ kubectl apply --dry-run=server -f deploy/csi/example/fork-storageclass.yaml >/de
   fail "the shipped agentfs-fork class is not admitted"
 pass "the shipped agentfs-fork class is admitted"
 
-step "(4) refused: unlinked forks, landing approvals"
+step "(4) refused: unlinked forks, landing approvals, annotated fork claims"
 kubectl apply -f "$HERE/k8s-csi/forks/refused.yaml"
 wait_event unlinked ProvisioningFailed "unlinked forks are not built" 180
 wait_event approval ProvisioningFailed "landing approvals are not built" 180
-for claim in unlinked approval; do
+wait_event annotated ProvisioningFailed "a fork claim records with its source's rules" 180
+for claim in unlinked approval annotated; do
   assert_eq Pending "$(ka get pvc "$claim" -o jsonpath='{.status.phase}')" "the claim $claim stays Pending"
 done
 kubectl delete -f "$HERE/k8s-csi/forks/refused.yaml" --wait --timeout=120s

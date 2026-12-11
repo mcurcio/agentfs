@@ -1,6 +1,6 @@
 # The agentfs CSI driver (docs/csi.md).
 #
-#   kubectl apply -k deploy/csi     # after editing profiles/ and credentials.yaml
+#   kubectl apply -k deploy/csi     # after editing remotes/ and credentials.yaml
 #
 # Installs only the driver, in the agentfs-csi namespace; a workload using
 # it is in deploy/csi/example.
@@ -30,20 +30,23 @@ resources:
   - controller.yaml
   # Every class of the driver must have reclaim policy Delete (docs/csi.md).
   - class-admission.yaml
+  # A claim's agentfs.mcurcio.github.io/ annotations are read once, at
+  # CreateVolume: no edit, addition or removal after the claim is made
+  # (docs/csi.md "Who can change what").
+  - claim-admission.yaml
 
-# One profile per `<name>.config` (with optional `.exclude` and
-# `.attributes`); a StorageClass picks one with `profile: <name>`. No hash
-# suffix: the pods see edits through the mounted ConfigMap without being
-# restarted (a volume's host reads its profile when it starts).
+# The remote definitions, one file per remote named for it, each a single
+# `[remote "<name>"]` section (docs/csi.md "Remotes and credentials"); a
+# StorageClass names them with `homeRemote` and `mirrors`. No hash suffix:
+# the pods see edits through the mounted ConfigMap without being restarted
+# (a volume's host reads its remotes when it starts).
 configMapGenerator:
-  - name: agentfs-csi-profiles
+  - name: agentfs-csi-remotes
     namespace: agentfs-csi
     options:
       disableNameSuffixHash: true
     files:
-      - profiles/example.config
-      - profiles/example.exclude
-      - profiles/example.attributes
+      - remotes/origin
 
 images:
   # The repository's version (charts/agentfs-csi/Chart.yaml `version`),

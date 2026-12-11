@@ -1,6 +1,8 @@
 # Hermes on an agentfs CSI volume (ci/e2e-hermes-kind.sh csi, docs/csi.md):
-# Hermes and docker-in-docker in one pod, the claim at /opt/data in both.
-# Their namespace allows privileged pods, for dind; Hermes needs none.
+# Hermes and docker-in-docker in one pod, the claim at /opt/data in both,
+# with Hermes' rules as its annotations (../claim-rules). Their namespace
+# allows privileged pods, for dind; Hermes needs none. Build with
+# --load-restrictor LoadRestrictionsNone.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -13,3 +15,4 @@ resources:
 
 components:
   - ../common
+  - ../claim-rules

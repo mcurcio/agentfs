@@ -3,9 +3,10 @@
 # (docs/csi.md). Moving a volume between nodes is not built on tree
 # volumes: a start class (`startFrom`) is refused, by design, until its
 # slice lands (docs/runbooks/moving.md says how an operator moves one by
-# hand). The driver comes from charts/agentfs-csi in this tree, with the
-# `ci` profile of ci/k8s-csi/driver, whose remote this job serves no git
-# server for: its pushes fail, logged (`tree PushFailed`) and retried.
+# hand). The driver comes from charts/agentfs-csi in this tree, its class
+# mirroring the remote `origin` of ci/k8s-csi/driver, which this job serves
+# no git server for: its pushes fail, logged (`tree PushFailed`) and
+# retried.
 # Each line is one assertion:
 #
 #   a. a pod on worker A writes f: it is recorded in A's
@@ -171,28 +172,31 @@ kubectl get nodes -o wide
 for node in "$NODE_A" "$NODE_B"; do
   kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
 done
-# The chart's values for this job: the image it built, the `ci` profile
-# (set from ci/k8s-csi/driver below) and its credentials, and the
-# ordinary class.
+# The chart's values for this job: the image it built, the remote
+# `origin` (as ci/k8s-csi/driver/remotes/origin) and its credentials, and
+# the ordinary class, mirroring it.
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
+remotes:
+  origin:
+    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
 credentials:
   stringData:
-    # A CI-only password the `ci` profile names; no server runs here.
+    # A CI-only password the remote names; no server runs here.
     ci-origin: |
       username=agentfs
       password=ci-csi-password
 storageClasses:
   - name: agentfs-move
     parameters:
-      profile: ci
+      mirrors: origin
 EOF
 kubectl apply -f deploy/csi/namespace.yaml
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
-  --set-file profiles.ci.config=ci/k8s-csi/driver/profiles/ci.config \
   --wait --timeout 5m
 for node in "$NODE_A" "$NODE_B"; do
   until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"
@@ -217,7 +221,7 @@ ID1=$(kubectl get pv "$PV1" -o jsonpath='{.spec.csi.volumeHandle}')
 [ -n "$ID1" ] || fail "the PV $PV1 has no handle"
 created=$(plugin_log "$NODE_A" | grep -F "created volume $ID1 for claim $PV1 on node $NODE_A (agentfs volume " || true)
 [ -n "$created" ] || fail "A's plugin never logged: created volume $ID1 for claim $PV1 on node $NODE_A"
-V1=$(sed -n 's/.*(agentfs volume \([^,]*\), profile ci).*/\1/p' <<<"$created" | sed -n 1p)
+V1=$(sed -n 's/.*(agentfs volume \([^)]*\)).*/\1/p' <<<"$created" | sed -n 1p)
 [ -n "$V1" ] || fail "no agentfs volume in: $created"
 echo "V1: $V1 ($PV1) on $NODE_A"
 assert_eq "$NODE_A" "$(kubectl get pv "$PV1" -o jsonpath='{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}')" \
@@ -237,7 +241,7 @@ metadata:
   name: agentfs-move-v1
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: ci
+  mirrors: origin
   startFrom: "origin:agentfs/$V1@$F"
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer

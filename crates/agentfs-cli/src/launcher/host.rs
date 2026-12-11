@@ -105,7 +105,7 @@ pub struct HostArgs {
     #[arg(long = "include", value_name = "FILE", requires = "home")]
     pub includes: Vec<PathBuf>,
     /// With `--home`: the operator's `info/exclude` a laid-out cache
-    /// installs (as the CSI driver's profile gives it).
+    /// installs (as the CSI driver gives it from the claim's settings).
     #[arg(long, value_name = "FILE", requires = "home")]
     pub exclude: Option<PathBuf>,
     /// With `--home`: the operator's `info/attributes` a laid-out cache

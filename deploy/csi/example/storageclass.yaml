@@ -1,13 +1,12 @@
-# Every setting of a volume is the operator's: the StorageClass names a
-# profile from the agentfs-csi-profiles ConfigMap (docs/csi.md
-# "Parameters"). Pod authors only choose the class.
+# The operator's class (docs/csi.md "Who can change what"): where each
+# volume's history goes. A claim adds its own recording rules with
+# annotations (deploy/csi/example/pvc.yaml).
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: agentfs
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: example
   # The agentfs volume name, the source of each view's mount
   # (`agentfs:<volumeName>`) and the volume in every commit's trailers.
   # It must contain {pvName}: each claim is a volume of its own.
@@ -15,6 +14,10 @@ parameters:
   # DeleteVolume keeps the volume's directory on its node, its history
   # with it, once no pod uses it. `retain` is the only choice built.
   onDelete: retain
+  # Each volume's host pushes its history to these remotes of the
+  # agentfs-csi-remotes ConfigMap (deploy/csi/remotes), under
+  # refs/agentfs/<volume>/v<major>/.
+  mirrors: origin
 # Always Delete (the admission policy in deploy/csi refuses any other):
 # DeleteVolume runs, and onDelete: retain keeps the volume's directory.
 reclaimPolicy: Delete

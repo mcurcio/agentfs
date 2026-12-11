@@ -3,7 +3,7 @@
 # kind cluster. Forks of forks are not built on tree volumes: this job
 # asserts the refusal, by design, until nested forks are built
 # (docs/target-architecture/future/nested-forks.md). It deploys
-# ci/k8s-csi/forks/driver (the e2e-csi overlay with the `cifork` profile)
+# ci/k8s-csi/forks/driver (the e2e-csi overlay)
 # and ci/k8s-csi/forks/apps (a source claim kept in use by a writer), and
 # checks, in order:
 #

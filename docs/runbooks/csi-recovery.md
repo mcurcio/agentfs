@@ -177,8 +177,8 @@ event:
   directory is gone from the node's disk (a wiped disk). The volume is
   lost; make a new claim.
 - `the host of volume <pv> refused to start` or `exited before it served`,
-  with its last lines: fix what they name (a full disk, a profile setting
-  refused at boot).
+  with its last lines: fix what they name (a full disk, a remote
+  definition refused at boot).
 - `the host of volume <pv> speaks host protocol v<n>, this plugin v<m>`:
   the node plugin's image and its `agentfs` binary are of different
   releases. Deploy one image for both; the plugin never starts that host

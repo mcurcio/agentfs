@@ -365,7 +365,7 @@ mod tests {
         let layout = Layout {
             base: dir.join("base"),
             node_state: dir.join("node"),
-            profiles: dir.join("profiles"),
+            remotes: dir.join("remotes"),
         };
         let launcher = Arc::new(Sh {
             inner: AgentfsLauncher::new("sh"),

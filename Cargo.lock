@@ -194,6 +194,7 @@ dependencies = [
  "agentfs-fuse",
  "agentfs-os",
  "agentfs-repo",
+ "agentfs-rules",
  "base64 0.22.1",
  "chrono",
  "clap",

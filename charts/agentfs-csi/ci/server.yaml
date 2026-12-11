@@ -19,15 +19,9 @@ server:
     size: 1Gi
   # Low, so ci/e2e-chart-server.sh's writer stage of 8 MiB is over it.
   producerMaxBytes: 1048576
-profiles:
-  server:
-    config: |
-      [agentfs]
-          pushInterval = 2s
 storageClasses:
   # The chart's server as a remote-backed volume's home (ci/e2e-chart-server.sh):
   # the chart adds the class's four secret parameters.
   - name: agentfs-server-home
     parameters:
-      profile: server
       homeRemote: agentfs-server

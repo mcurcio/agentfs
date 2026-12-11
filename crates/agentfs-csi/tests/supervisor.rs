@@ -22,6 +22,7 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
+use agentfs_csi::claim::ClaimSettings;
 use agentfs_csi::error::Error;
 use agentfs_csi::hosts::{Generation, HostSpec, Hosts, HostsError, HostsFuture, KeptHost};
 use agentfs_csi::launcher::{
@@ -33,7 +34,10 @@ use agentfs_csi::mounter::Mounter;
 use agentfs_csi::node_switch::{
     Holder, NodePod, PodUid, RolloutState, SwitchEvent, SwitchState, SwitchStep,
 };
-use agentfs_csi::records::{self, ClaimKind, ClaimRecord, PublishedRecord, RECORD_VERSION};
+use agentfs_csi::records::{
+    self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord,
+    VolumeSettings,
+};
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
 use agentfs_os::file_lock::{FileLock, Mode};
@@ -183,6 +187,15 @@ impl Fake {
 fn arg_after(spec: &ProcessSpec, flag: &str) -> Option<String> {
     let i = spec.args.iter().position(|a| a == flag)?;
     Some(spec.args.get(i + 1)?.to_string_lossy().into_owned())
+}
+
+/// Every value of a repeated flag, in order.
+fn arg_values(spec: &ProcessSpec, flag: &str) -> Vec<PathBuf> {
+    spec.args
+        .windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| PathBuf::from(&w[1]))
+        .collect()
 }
 
 fn describe(request: &Request) -> String {
@@ -551,17 +564,32 @@ struct Node {
     sup: Arc<Supervisor>,
 }
 
+/// The claim settings of the tests' volumes: `*.tmp` left out.
+fn settings() -> VolumeSettings {
+    VolumeSettings {
+        mirrors: Vec::new(),
+        patch_remote: None,
+        claim: ClaimSettings {
+            exclude: "*.tmp\n".into(),
+            ..ClaimSettings::default()
+        },
+    }
+}
+
 impl Node {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout {
             base: dir.path().join("base"),
             node_state: dir.path().join("node"),
-            profiles: dir.path().join("profiles"),
+            remotes: dir.path().join("remotes"),
         };
-        fs::create_dir_all(&layout.profiles).unwrap();
-        fs::write(layout.profiles.join("p.config"), "").unwrap();
-        fs::write(layout.profiles.join("p.exclude"), "*.tmp\n").unwrap();
+        fs::create_dir_all(&layout.remotes).unwrap();
+        fs::write(
+            layout.remotes.join("server"),
+            "[remote \"server\"]\n\turl = https://h.example/server.git\n",
+        )
+        .unwrap();
         let fake = Fake::new();
         fake.world.lock().unwrap().layout = Some(layout.clone());
         let table = Arc::new(Table::default());
@@ -587,11 +615,11 @@ impl Node {
             &self.layout,
             v,
             &ClaimRecord {
-                v: RECORD_VERSION,
+                v: CLAIM_RECORD_VERSION,
                 capacity_bytes: 0,
                 claim: ClaimKind::Volume {
                     name: VolumeName::parse(&format!("n-{v}")).unwrap(),
-                    profile: "p".into(),
+                    settings: settings(),
                 },
             },
         )
@@ -610,11 +638,11 @@ impl Node {
             &self.layout,
             v,
             &ClaimRecord {
-                v: RECORD_VERSION,
+                v: CLAIM_RECORD_VERSION,
                 capacity_bytes: 0,
                 claim: ClaimKind::Remote {
                     name: VolumeName::parse(&format!("n-{v}")).unwrap(),
-                    profile: "p".into(),
+                    settings: settings(),
                     home: RemoteName::parse("server").unwrap(),
                     id: id.parse().unwrap(),
                     install: None,
@@ -836,7 +864,7 @@ async fn unpublish_without_a_host_detaches_the_target() {
     records::store_published(
         &n.layout,
         &PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: "v".into(),
             volume: "v".into(),
             tree: TreeRef::Root,
@@ -867,7 +895,7 @@ async fn reconcile_drops_a_record_whose_target_is_gone() {
         records::store_published(
             &n.layout,
             &PublishedRecord {
-                v: RECORD_VERSION,
+                v: PUBLISHED_RECORD_VERSION,
                 handle: handle.into(),
                 volume: "v".into(),
                 tree: TreeRef::Root,
@@ -934,21 +962,61 @@ async fn ensure_runs_init_and_installs_the_rules() {
         fs::read_to_string(n.layout.state("pvc-1").join("history.git/info/exclude")).unwrap(),
         "*.tmp\n"
     );
-    let missing = agentfs_csi::params::VolumeParams {
-        profile: "nope".into(),
+    assert_eq!(
+        fs::read_to_string(n.layout.state("pvc-1").join("history.git/info/attributes")).unwrap(),
+        agentfs_rules::SQLITE_GROUP_ATTRIBUTES,
+        "the SQLite lines, the claim having none of its own"
+    );
+    assert_eq!(
+        arg_values(&spec, "--include"),
+        vec![n.layout.volume_settings("pvc-1")],
+        "no remote: only volume.config"
+    );
+    assert_eq!(
+        fs::read_to_string(n.layout.volume_settings("pvc-1")).unwrap(),
+        "[agentfs]\n\tpatchRemote = none\n"
+    );
+    // A mirror that is not defined is refused before init.
+    let undefined = agentfs_csi::params::VolumeParams {
+        mirrors: vec![RemoteName::parse("nowhere").unwrap()],
+        ..params.clone()
+    };
+    let e = n.sup.ensure("pvc-1", &undefined).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::FailedPrecondition(m) if m.contains("nowhere is not defined")),
+        "{e:?}"
+    );
+    // A defined mirror and the patch remote: home, mirrors, volume.config.
+    let mirrored = agentfs_csi::params::VolumeParams {
+        mirrors: vec![RemoteName::parse("server").unwrap()],
+        patch_remote: Some(RemoteName::parse("server").unwrap()),
         ..params
     };
-    assert!(matches!(
-        n.sup.ensure("pvc-1", &missing).await.unwrap_err(),
-        Error::InvalidArgument(_)
-    ));
+    n.sup.ensure("pvc-1", &mirrored).await.unwrap();
+    let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
+    assert_eq!(
+        arg_values(&spec, "--include"),
+        vec![
+            n.layout.remotes.join("server"),
+            n.layout.volume_settings("pvc-1")
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(n.layout.volume_settings("pvc-1")).unwrap(),
+        "[agentfs]\n\tpatchRemote = server\n"
+    );
 }
 
 /// The settings of a node-homed volume named `name`, its id the claim id
 /// of that name.
 fn node_params(name: &str) -> agentfs_csi::params::VolumeParams {
     agentfs_csi::params::VolumeParams {
-        profile: "p".into(),
+        mirrors: Vec::new(),
+        patch_remote: None,
+        claim: ClaimSettings {
+            exclude: "*.tmp\n".into(),
+            ..ClaimSettings::default()
+        },
         identity: ClaimIdentity {
             version: IDENTITY_VERSION,
             volume: VolumeIdentity {
@@ -1266,7 +1334,7 @@ fn record_at(n: &Node, handle: &str, volume: &str, target: &Path) {
     records::store_published(
         &n.layout,
         &PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: handle.into(),
             volume: volume.into(),
             tree: TreeRef::Root,
@@ -1449,7 +1517,7 @@ async fn a_host_of_another_protocol_is_refused_and_not_retried() {
     records::store_published(
         &n.layout,
         &PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: "a".into(),
             volume: "v".into(),
             tree: TreeRef::Root,
@@ -1510,7 +1578,7 @@ async fn a_busy_restart_waits_for_the_lease() {
     records::store_published(
         &n.layout,
         &PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: "v".into(),
             volume: "v".into(),
             tree: TreeRef::Root,
@@ -1588,7 +1656,7 @@ fn published(n: &Node, handle: &str, target: &Path) {
     records::store_published(
         &n.layout,
         &PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: handle.into(),
             volume: handle.into(),
             tree: TreeRef::Root,
@@ -1636,9 +1704,24 @@ async fn a_remote_backed_publish_opens_once_its_host_serves() {
     );
     assert_eq!(
         arg_after(&spec, "--exclude").map(PathBuf::from),
-        Some(n.layout.profiles.join("p.exclude"))
+        Some(n.layout.rules_dir("v").join("exclude"))
     );
-    assert!(arg_after(&spec, "--attributes").is_none());
+    assert_eq!(
+        fs::read_to_string(n.layout.rules_dir("v").join("exclude")).unwrap(),
+        "*.tmp\n"
+    );
+    assert_eq!(
+        arg_after(&spec, "--attributes").map(PathBuf::from),
+        Some(n.layout.rules_dir("v").join("attributes"))
+    );
+    assert_eq!(
+        arg_values(&spec, "--include"),
+        vec![
+            n.layout.remotes.join("server"),
+            n.layout.volume_settings("v")
+        ],
+        "the home's definition, then volume.config"
+    );
     assert!(arg_after(&spec, "--staged-for").is_none());
     assert!(
         !n.layout.state("v").exists(),

@@ -30,7 +30,9 @@
 #             HERMES_HOME=/agentfs/workspace, on a fresh volume; 1, 2, 5,
 #             3, the not built lines (4), and again after a pod restart.
 #   csi       Hermes and dind in one pod on an agentfs claim of the CSI
-#             driver (ci/hermes/k8s/csi-driver, ci/hermes/k8s/csi), on the
+#             driver (ci/k8s-csi/driver, ci/hermes/k8s/csi: a class mirroring
+#             the remote `origin` and taking patches from it, Hermes' rules
+#             its claim's annotations), on the
 #             tree engine: the volume's `agentfs host` in the node plugin;
 #             1, 2, 5 and 3; the remote (mirrored, `alarms`) logged
 #             as not built and the patch source not (4); then a restart onto a new
@@ -540,9 +542,6 @@ if [ "$MODE" = csi-home ]; then
   done
   kubectl apply -f deploy/csi/namespace.yaml
   helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$K8S/csi-home/values.yaml" \
-    --set-file profiles.hermes.config="$K8S/csi-home/hermes.config" \
-    --set-file profiles.hermes.exclude=deploy/examples/hermes/exclude \
-    --set-file profiles.hermes.attributes=deploy/examples/hermes/attributes \
     --wait --timeout 5m
   kd rollout status "statefulset/$SERVER" --timeout=180s
   for node in "$NODE_A" "$NODE_B"; do
@@ -772,9 +771,9 @@ $(answered_by "$P2" | wc -l) on B, $(answered_by "$P3" | wc -l) on A again)"
 fi
 
 if [ "$MODE" = csi ]; then
-  step "the CSI driver with a hermes profile (deploy/examples/hermes settings and rules)"
+  step "the CSI driver with the remote origin (ci/k8s-csi/driver)"
   kubectl apply -f deploy/csi/namespace.yaml
-  apply_dir "$K8S/csi-driver"
+  kubectl apply -k ci/k8s-csi/driver
   deadline=$((SECONDS + 300))
   until [ -n "$(plugin_pod)" ]; do
     [ $SECONDS -lt $deadline ] || fail "no node plugin pod appeared"

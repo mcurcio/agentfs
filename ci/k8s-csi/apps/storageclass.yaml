@@ -1,12 +1,13 @@
-# The e2e-csi class: the `ci` profile, and the claim's volume kept on its
-# node when the claim is deleted (the only onDelete built).
+# The e2e-csi class: each volume mirrored to the remote `origin`
+# (ci/k8s-csi/driver/remotes), and the claim's volume kept on its node when
+# the claim is deleted (the only onDelete built).
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: agentfs-ci
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: ci
+  mirrors: origin
   onDelete: retain
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer

@@ -7,8 +7,9 @@
 #
 # Before the install, what the CI overlay ci/k8s-csi/driver adds to
 # deploy/csi: the privileged namespace (deploy/csi/namespace.yaml), the
-# runner's git server Service and the credentials of the `ci` profile, with
-# the runner's CA (the profile's remote is on https).
+# runner's git server Service and the credentials of the remote `origin`
+# (charts/agentfs-csi/ci/e2e-values.yaml), with the runner's CA (the
+# remote is on https).
 #
 # Needs kubectl, helm and ct, and a kind cluster with agentfs:ci loaded.
 
@@ -25,9 +26,7 @@ kubectl -n "$NS" create secret generic agentfs-csi-ci-credentials \
   --from-file=ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-profiles=ci/k8s-csi/driver/profiles
 ct install --config ci/ct.yaml --charts charts/agentfs-csi --release-name agentfs-csi \
-  --namespace "$NS" --skip-clean-up \
-  --helm-extra-set-args "--set-file=profiles.ci.config=$profiles/ci.config --set-file=profiles.ci.exclude=$profiles/ci.exclude --set-file=profiles.ci.attributes=$profiles/ci.attributes"
+  --namespace "$NS" --skip-clean-up
 
 helm list -n "$NS"

@@ -5,6 +5,11 @@
 //!                                 disk, never a network filesystem
 //!   <handle>/                     a claim's volume directory (its id; a fork claim's PV name), 0700
 //!     state/                      the tree state area (history in state/history.git)
+//!     rules/exclude, rules/attributes  the claim's rules as composed (the
+//!                                 SQLite lines first), written before
+//!                                 every host start
+//!     volume.config               the volume's own settings (its
+//!                                 agentfs.patchRemote), written likewise
 //!     csi.json                    the claim record (CreateVolume, or a static
 //!                                 PV over a kept volume; a remote-backed
 //!                                 claim's, written by NodePublish, is the
@@ -19,7 +24,7 @@
 //!   run/                          0700: the node lock, the host keeper's lock
 //!                                 and socket, the hosts' control sockets
 //!                                 (docs/csi.md)
-//! <profiles>/<profile>.config|.exclude|.attributes
+//! <remotes>/<name>                --remotes-dir: one remote definition each
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -46,8 +51,8 @@ pub struct Layout {
     pub base: PathBuf,
     /// `--node-state`: the published records.
     pub node_state: PathBuf,
-    /// `--profiles-dir`: the operator's profiles.
-    pub profiles: PathBuf,
+    /// `--remotes-dir`: the install's remote definitions.
+    pub remotes: PathBuf,
 }
 
 impl Layout {
@@ -88,9 +93,16 @@ impl Layout {
         self.published_dir().join(format!("{handle}.json"))
     }
 
-    /// `<profiles>/<profile>.<ext>` (`config`, `exclude`, `attributes`).
-    pub fn profile_file(&self, profile: &str, ext: &str) -> PathBuf {
-        self.profiles.join(format!("{profile}.{ext}"))
+    /// `<base>/<handle>/rules`: the claim's composed rule files,
+    /// `exclude` and `attributes`, removed with the volume directory.
+    pub fn rules_dir(&self, handle: &str) -> PathBuf {
+        self.volume_dir(handle).join("rules")
+    }
+
+    /// `<base>/<handle>/volume.config`: the volume's own settings, its
+    /// `agentfs.patchRemote`, included last.
+    pub fn volume_settings(&self, handle: &str) -> PathBuf {
+        self.volume_dir(handle).join("volume.config")
     }
 
     /// The directory of the logins of volumes on the chart's git server
@@ -212,7 +224,7 @@ mod tests {
         let l = Layout {
             base: "/b".into(),
             node_state: "/n".into(),
-            profiles: "/p".into(),
+            remotes: "/r".into(),
         };
         assert_eq!(l.volume_dir("v"), Path::new("/b/v"));
         assert_eq!(l.state("v"), Path::new("/b/v/state"));
@@ -220,7 +232,8 @@ mod tests {
         assert_eq!(l.retained_json("v"), Path::new("/b/v/csi.retained.json"));
         assert_eq!(l.published("v"), Path::new("/n/published/v.json"));
         assert_eq!(l.cache_root(), Path::new("/n"));
-        assert_eq!(l.profile_file("ci", "config"), Path::new("/p/ci.config"));
+        assert_eq!(l.rules_dir("h"), Path::new("/b/h/rules"));
+        assert_eq!(l.volume_settings("h"), Path::new("/b/h/volume.config"));
         assert_eq!(l.login("v"), Path::new("/n/logins/v"));
         assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));
         assert_eq!(l.run_dir(), Path::new("/n/run"));

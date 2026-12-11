@@ -32,7 +32,7 @@ ranks = [
     { name = "engine", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "forms", "transport"] },
     { name = "service", uses = ["leaf", "shared-kernel", "domain", "transport", "engine"] },
     { name = "filesystem", uses = ["leaf", "shared-kernel", "domain", "transport", "engine", "service", "filesystem"] },
-    { name = "kubernetes", uses = ["leaf", "shared-kernel", "engine", "filesystem"] },
+    { name = "kubernetes", uses = ["leaf", "shared-kernel", "domain", "engine", "filesystem"] },
     { name = "umbrella", uses = ["shared-kernel", "domain", "engine", "service"] },
     { name = "tests", uses = ["line-identity", "leaf", "shared-kernel", "domain", "landing-rules", "forms", "transport", "engine", "service", "filesystem", "kubernetes", "tests"] },
 ]

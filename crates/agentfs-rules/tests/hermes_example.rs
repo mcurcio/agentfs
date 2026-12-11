@@ -194,3 +194,15 @@ fn nothing_is_marked_never_record() {
         assert!(!rules.never_records(path), "{path}");
     }
 }
+
+/// The example's SQLite lines are the CSI driver's, verbatim and in order:
+/// [`agentfs_rules::SQLITE_GROUP_ATTRIBUTES`] is their one home.
+#[test]
+fn the_sqlite_lines_are_the_constant() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/examples/hermes");
+    let text = std::fs::read_to_string(dir.join("attributes")).unwrap();
+    assert!(
+        text.contains(agentfs_rules::SQLITE_GROUP_ATTRIBUTES),
+        "deploy/examples/hermes/attributes must hold SQLITE_GROUP_ATTRIBUTES verbatim"
+    );
+}

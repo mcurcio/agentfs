@@ -3,6 +3,13 @@ kind: PersistentVolumeClaim
 metadata:
   name: shared
   namespace: agentfs-csi-e2e-apps
+  # The claim's rules (docs/csi.md "Claim settings"), read once when its
+  # volume is made: *.log is not recorded when new, secrets/** never.
+  annotations:
+    agentfs.mcurcio.github.io/exclude: |
+      *.log
+    agentfs.mcurcio.github.io/attributes: |
+      secrets/** -agentfs
 spec:
   storageClassName: agentfs-ci
   accessModes: [ReadWriteOnce]

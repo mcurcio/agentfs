@@ -94,7 +94,7 @@ fork remote's `agentfsMaxPushSize`, or one LFS object is larger than its
 `agentfsMaxLfsObjectSize` ([configuration](../configuration.md#push-size)). A single commit is never split, so no retry can send it.
 
 **Fix.** Raise the limit on the fork remote's section in the source's
-settings (under CSI, the profile's config), if the host takes pushes
+settings (under CSI, the remote's definition), if the host takes pushes
 that large. The fork reads its settings again at every attempt.
 
 ## `rejected`
@@ -119,7 +119,7 @@ fork is judged against the remote its finish names, so agentfs never
 publishes it elsewhere.
 
 **Fix.** Restore the remote, under the same name, in the source's
-settings files (under CSI, the profile's config).
+settings files (under CSI, the install's remote definitions).
 
 ## `unsafe`
 
