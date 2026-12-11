@@ -97,6 +97,7 @@
   - [Power-loss coverage](target-architecture/future/power-loss-coverage.md)
   - [OTLP TLS reload](target-architecture/future/otlp-tls-reload.md)
   - [Clone in use](target-architecture/future/clone-in-use.md)
+  - [Settings on the claim](target-architecture/future/claim-settings.md)
   - [Forge CI on hidden refs](target-architecture/future/forge-ci-on-hidden-refs.md)
   - [Fork delivery](target-architecture/future/fork-delivery.md)
   - [Checkpoints and patch notices](target-architecture/future/integrator-hooks.md)
