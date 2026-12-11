@@ -967,8 +967,9 @@ async fn release_starts_the_host_and_stops_it() {
     assert_eq!(n.fake.hosts(), 2);
 }
 
-/// Ensure runs `agentfs init` for the claim and installs the profile's
-/// rules; a missing profile is INVALID_ARGUMENT.
+/// Ensure runs `agentfs init` for the claim and installs its rules: the
+/// claim's exclude, and the SQLite lines when the claim has no attributes
+/// of its own; a mirror that is not defined is FAILED_PRECONDITION.
 #[tokio::test(start_paused = true)]
 async fn ensure_runs_init_and_installs_the_rules() {
     let n = Node::new();

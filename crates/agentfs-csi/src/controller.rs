@@ -935,8 +935,8 @@ impl ControllerService {
                 // such create.
                 eprintln!(
                     "volume {}: the provisioner passed no claim (its --extra-create-metadata is \
-                     off), so the claim's annotations were not read: it records everything but \
-                     the class's defaults leave out (docs/csi.md)",
+                     off), so the claim's annotations were not read: it records everything, \
+                     with SQLite files as database groups (docs/csi.md)",
                     req.name
                 );
                 ClaimSettings::default()

@@ -298,7 +298,11 @@ a view at a target that is, or holds, a mirrored remote's credential file.
 
 **Claim settings.** What a volume records is its claim's, in three
 annotations read once, when CreateVolume makes the volume, checked there
-and frozen into its PV's volume context:
+and frozen into its PV's volume context. The driver reads them only when
+the external-provisioner runs with `--extra-create-metadata`, as the
+shipped manifests and chart set it; without it, CreateVolume ignores the
+annotations, logs a line, and the volume records everything, with SQLite
+files as database groups:
 
 | Annotation | Meaning | Default |
 |---|---|---|

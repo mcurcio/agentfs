@@ -1382,7 +1382,11 @@ that, by three annotations, read once at CreateVolume (the provisioner's
 own token) and frozen into the volume context. The chart's admission
 policy `agentfs-claim-settings` (`claimAdmission.enabled`) refuses adding,
 editing or removing them once the claim exists; other annotations stay
-free. A bad one is `INVALID_ARGUMENT`, and the provisioner's
+free. The driver reads them only when the external-provisioner runs
+with `--extra-create-metadata`, as the shipped manifests and chart set
+it; without it, CreateVolume ignores the annotations, logs a line, and
+the volume records everything, with SQLite files as database groups. A
+bad one is `INVALID_ARGUMENT`, and the provisioner's
 `ProvisioningFailed` event names the annotation and the line in it. An
 unknown key under the prefix is refused too.
 

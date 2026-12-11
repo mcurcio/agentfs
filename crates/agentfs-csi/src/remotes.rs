@@ -1,4 +1,4 @@
-//! The install's remote definitions (docs/csi.md, "Remote definitions"):
+//! The install's remote definitions (docs/csi.md, "Remotes and credentials"):
 //! one git-config file per remote in `--remotes-dir`, named by the remote,
 //! holding only its own `[remote "<name>"]` section (the chart's `remotes`,
 //! the ConfigMap `agentfs-csi-remotes`). Logins are files of the
