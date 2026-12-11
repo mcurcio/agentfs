@@ -173,7 +173,11 @@ with `agentfsRootBranch` is refused. Then rebind each volume:
 4. **Replace the class.** A StorageClass's parameters are immutable:
    delete it and create it again without `profile`, naming the profile's
    remotes as `mirrors` (or `homeRemote`) and its patch remote as
-   `patchRemote` (`none` when the profile named none).
+   `patchRemote`. A profile that set no `agentfs.patchRemote` and mirrored
+   exactly one remote read its patches from that remote; name it as
+   `patchRemote`, since a node-homed class defaults to `none` and its
+   patches would stop being fetched with no error. `none` only when the
+   profile read patches from no remote.
 5. **Bind a static PV to the volume.** The same handle, identity and node
    affinity as the old PV, and all six keys of the context: the class's
    `mirrors` and `patchRemote`, the profile's `.exclude` and `.attributes`
@@ -213,6 +217,20 @@ with `agentfsRootBranch` is refused. Then rebind each volume:
    (`csi.json`) with the static PV's settings, and its host installs the
    new rule files. Delete the ConfigMap `agentfs-csi-profiles` once every
    volume is rebound.
+
+**A fork claim needs no rebind.** Its claim record and its PV's context
+(`source`) are the same in both releases, so its pod publishes once its
+source volume is rebound, and deleting it ends its fork as before. Rebind
+the source first: its host serves the fork.
+
+**Deleting an old claim instead.** DeleteVolume reads an old claim record's
+kind and not its profile. A node-homed volume is kept as always
+(`csi.json` renamed `csi.retained.json`), but without the host start that
+pushes it last: it logs `kept volume <pv> at <dir> without a last push`.
+Its history stays in its state area; to push it, bind a static PV with
+the six keys to it as above (its `csi.json` is gone, so the node adopts
+it), start a pod, then delete that claim. A remote-backed volume stays on
+its home, nothing removed, as before.
 
 A remote-backed volume rebinds the same way, its PV naming the plugin's
 topology key instead of a node and, on the chart's git server, its Secret

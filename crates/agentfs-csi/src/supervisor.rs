@@ -1102,8 +1102,10 @@ impl Supervisor {
     /// it names checked, its composed rule files (`rules/exclude`,
     /// `rules/attributes`) and `volume.config` written whole into its
     /// volume directory, and its includes in order: on the chart's git
-    /// server its own settings ([`Self::server_includes`]), the home's
-    /// definition, each mirror's (sorted), then `volume.config`.
+    /// server, as its home or its server mirror, its own settings
+    /// ([`Self::server_includes`]; a server mirror's only once NodePublish
+    /// has brought its login), the home's definition, each mirror's
+    /// (sorted), then `volume.config`.
     pub fn prepare(
         &self,
         volume: &str,
@@ -1125,6 +1127,25 @@ impl Supervisor {
                 Error::Internal(format!("volume {volume}: a server home without its id"))
             })?;
             includes.push(self.server_includes(volume, id, home.install)?);
+        } else if let Some(repo) = &settings.server_mirror {
+            // A server mirror is fed once NodePublish has brought its
+            // login: before (CreateVolume's init, or the release of a claim
+            // never published here) the volume starts without it.
+            if layout.login(volume).is_file() {
+                let repo = ServerPath::parse(repo).map_err(|e| {
+                    Error::Internal(format!("volume {volume}'s server mirror: {e}"))
+                })?;
+                includes.push(self.server_includes(
+                    volume,
+                    repo.volume(),
+                    Some(repo.install().as_str()),
+                )?);
+            } else {
+                eprintln!(
+                    "volume {volume}: its server mirror {repo} is not fed by this start: \
+                     NodePublish has not brought its login"
+                );
+            }
         }
         includes.extend(definitions);
         let config = layout.volume_settings(volume);
@@ -1188,7 +1209,8 @@ impl Supervisor {
         .map_err(|e| Error::Internal(e.to_string()))
     }
 
-    /// A server-homed volume's own settings, written again at each start
+    /// A server-homed or server-mirrored volume's own settings (the
+    /// remote `agentfs-server`), written again at each start
     /// from this plugin's flags: the includes its host starts with.
     fn server_includes(
         &self,

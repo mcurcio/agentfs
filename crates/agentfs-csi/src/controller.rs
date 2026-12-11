@@ -929,7 +929,18 @@ impl ControllerService {
             Some(claim) => {
                 ClaimSettings::from_annotations(&claim.annotations).map_err(claim_error)?
             }
-            None => ClaimSettings::default(),
+            None => {
+                // Without the provisioner's metadata no claim is read, so
+                // none of its annotations can be honoured: said on every
+                // such create.
+                eprintln!(
+                    "volume {}: the provisioner passed no claim (its --extra-create-metadata is \
+                     off), so the claim's annotations were not read: it records everything but \
+                     the class's defaults leave out (docs/csi.md)",
+                    req.name
+                );
+                ClaimSettings::default()
+            }
         };
         let install = if is_server_class(&req.parameters) {
             Some(
@@ -1225,6 +1236,29 @@ impl ControllerService {
         let found = inspect(layout, handle)?;
         if found == Found::Other {
             return Err(recording_format(layout, handle));
+        }
+        // A claim record of a release with named profiles: its kind is read,
+        // never its settings, so a volume of its own is kept without the
+        // host start that would push it last.
+        match records::load_old_kind(layout, handle)? {
+            Some(records::OldClaim::Remote { home }) => {
+                return self.keep_on_home(handle, &home).await;
+            }
+            Some(records::OldClaim::Volume) => {
+                if let Some(published) = self.supervisor.in_use(handle).await {
+                    return Err(in_use(handle, &published));
+                }
+                keep(layout, handle)?;
+                eprintln!(
+                    "kept volume {handle} at {} without a last push: its claim record is of a \
+                     release with named profiles, whose settings this driver does not read; its \
+                     history is in its state area, and a static PV with the six keys adopts it \
+                     and pushes it (docs/runbooks/upgrading-the-csi-driver.md)",
+                    layout.volume_dir(handle).display()
+                );
+                return Ok(());
+            }
+            None => {}
         }
         // The claim record names the volume's kind where there is one; with
         // none, a remote-backed volume has nothing on this node, unless a

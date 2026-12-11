@@ -13,8 +13,10 @@ spec:
   # NodePublish gets the pod's name, namespace, uid and service account:
   # each pod's view records its commits with that pod's context.
   podInfoOnMount: true
-  # PersistentVolumes only: inline (ephemeral) volumes would let a pod
-  # author choose the parameters, which are the operator's.
+  # PersistentVolumes only: the class alone chooses a volume's remotes and
+  # logins, and a claim sets only what is recorded. Inline (ephemeral)
+  # volumes would let a pod author write the volume context, which carries
+  # the class's remotes.
   volumeLifecycleModes: [Persistent]
   # The kubelet applies a pod's fsGroup through the mount (the view
   # records the chown/chmod as metadata changes).

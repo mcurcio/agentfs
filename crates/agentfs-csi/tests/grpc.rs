@@ -177,6 +177,7 @@ fn settings() -> VolumeSettings {
         mirrors: Vec::new(),
         patch_remote: None,
         claim: ClaimSettings::default(),
+        server_mirror: None,
     }
 }
 
@@ -1751,6 +1752,73 @@ async fn a_static_pv_of_a_release_with_profiles_is_refused() {
     assert!(
         err.message().contains("\"attributes\" is missing"),
         "{err:?}"
+    );
+    d.stop().await;
+}
+
+/// DeleteVolume of a claim whose record a release with named profiles
+/// wrote: a fork claim's reads as current (its source gone, its directory
+/// removed); a volume of its own is kept without a host start (its record
+/// retained); a remote-backed one stays on its home, nothing removed.
+///
+/// Mutation: refuse every version 1 record in DeleteVolume.
+#[tokio::test]
+async fn deleting_a_claim_of_a_release_with_profiles() {
+    let d = Driver::start().await;
+    let mut c = d.controller();
+    let write = |handle: &str, json: &str| {
+        fs::create_dir_all(d.layout.volume_dir(handle)).unwrap();
+        fs::write(d.layout.csi_json(handle), json).unwrap();
+    };
+    write(
+        "f",
+        r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"fork","source":"gone"}}"#,
+    );
+    c.delete_volume(delete_req("f")).await.unwrap();
+    assert!(!d.layout.volume_dir("f").exists(), "the fork claim is gone");
+
+    write(
+        "pv-old",
+        r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"volume","name":"pv-old","profile":"ci"}}"#,
+    );
+    c.delete_volume(delete_req("pv-old")).await.unwrap();
+    assert!(!d.layout.csi_json("pv-old").exists());
+    assert!(d.layout.retained_json("pv-old").exists(), "kept");
+
+    let id = claim_id("pv-remote").0.hyphenated().to_string();
+    write(
+        &id,
+        &format!(
+            r#"{{"v":1,"capacity_bytes":0,"claim":{{"kind":"remote","name":"pv-remote","profile":"ci","home":"server","id":"{id}"}}}}"#
+        ),
+    );
+    c.delete_volume(delete_req(&id)).await.unwrap();
+    assert!(
+        d.layout.csi_json(&id).exists(),
+        "left for the plugin's start"
+    );
+    d.stop().await;
+}
+
+/// A static PV naming another home than the remote-backed cache on this
+/// node was made from is refused, and the cache's claim record is left.
+///
+/// Mutation: drop the home and id check in NodePublish's resolve.
+#[tokio::test]
+async fn a_remote_backed_cache_is_never_rehomed_by_a_pv() {
+    let d = Driver::start().await;
+    let (handle, context) = claim_of("pvc-1", &[("homeRemote", "origin")]);
+    remote_record(&d.layout, &handle);
+    let target = d.dir.path().join("pods/a/mount");
+    let mut req = node_publish_req(&handle, target.to_str().unwrap());
+    req.volume_context = context;
+    let err = d.node().node_publish_volume(req).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(err.message().contains("on server"), "{err:?}");
+    let held = records::load_claim(&d.layout, &handle).unwrap().unwrap();
+    assert!(
+        matches!(&held.claim, ClaimKind::Remote { home, .. } if home.as_str() == "server"),
+        "{held:?}"
     );
     d.stop().await;
 }

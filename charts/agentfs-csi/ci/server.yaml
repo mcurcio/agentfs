@@ -25,3 +25,8 @@ storageClasses:
   - name: agentfs-server-home
     parameters:
       homeRemote: agentfs-server
+  # A node-homed volume mirrored to the chart's server (ci/e2e-chart-server.sh
+  # step c2): the chart adds the same four secret parameters.
+  - name: agentfs-server-mirror
+    parameters:
+      serverMirror: "true"

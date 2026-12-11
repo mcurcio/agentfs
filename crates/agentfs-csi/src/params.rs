@@ -13,7 +13,7 @@
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
 //! | `homeRemote` | a remote-backed volume: the remote definition that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
 //! | `mirrors` | remote definitions the volume also pushes to, comma-separated; never the home, never `agentfs-server` |
-//! | `patchRemote` | where the patch queue reads: `none`, the home or a mirror; default the home, else `none` |
+//! | `patchRemote` | where the patch queue reads: `none`, the home, a mirror, or `agentfs-server` beside `serverMirror`; default the home, else `none` |
 //! | `serverMirror` | `"true"`: a plain repository for the claim on the chart's git server, `<install>/<id>.git`, beside any home but the server, with its own logins; `"false"` or absent: none |
 //!
 //! `profile` is refused, naming the deleted key. `startFrom`,
@@ -268,12 +268,14 @@ fn parse_mirrors(value: &str, home: &VolumeHome) -> Result<Vec<RemoteName>, Para
     Ok(mirrors)
 }
 
-/// A `patchRemote` value: `none`, the home's remote or a mirror. Absent:
-/// the home's remote (`agentfs-server` included), else none.
+/// A `patchRemote` value: `none`, the home's remote, a mirror, or
+/// `agentfs-server` beside a server mirror (`server_mirror`). Absent: the
+/// home's remote (`agentfs-server` included), else none.
 fn parse_patch_remote(
     value: Option<&str>,
     home: &VolumeHome,
     mirrors: &[RemoteName],
+    server_mirror: bool,
 ) -> Result<Option<RemoteName>, ParamError> {
     let Some(value) = value else {
         return Ok(home.remote());
@@ -283,11 +285,15 @@ fn parse_patch_remote(
     }
     let name = RemoteName::parse(value)
         .map_err(|_| ParamError::BadPatchRemote(format!("{value:?} is not a valid remote name")))?;
-    if home.remote().as_ref() == Some(&name) || mirrors.contains(&name) {
+    if home.remote().as_ref() == Some(&name)
+        || mirrors.contains(&name)
+        || (server_mirror && value == SERVER_REMOTE)
+    {
         return Ok(Some(name));
     }
     Err(ParamError::BadPatchRemote(format!(
-        "{value:?} is neither the volume's home nor one of its mirrors (or \"none\")"
+        "{value:?} is neither the volume's home nor one of its mirrors, nor {SERVER_REMOTE} \
+         beside serverMirror: \"true\" (or \"none\")"
     )))
 }
 
@@ -370,7 +376,8 @@ impl VolumeParams {
             }
         };
         let mirrors = parse_mirrors(mirrors.unwrap_or(""), &home)?;
-        let patch_remote = parse_patch_remote(patch_remote, &home, &mirrors)?;
+        let patch_remote =
+            parse_patch_remote(patch_remote, &home, &mirrors, server_mirror.is_some())?;
         Ok(Self {
             identity: ClaimIdentity {
                 version: IDENTITY_VERSION,
@@ -419,7 +426,12 @@ impl VolumeParams {
             BTreeMap::from([(IDENTITY_KEY.to_owned(), get(IDENTITY_KEY)?.to_owned())]);
         let identity = identity::parse(handle, &record)?;
         let mirrors = parse_mirrors(get(MIRRORS)?, &identity.home)?;
-        let patch_remote = parse_patch_remote(Some(get(PATCH_REMOTE)?), &identity.home, &mirrors)?;
+        let patch_remote = parse_patch_remote(
+            Some(get(PATCH_REMOTE)?),
+            &identity.home,
+            &mirrors,
+            identity.server_mirror.is_some(),
+        )?;
         let claim = ClaimSettings {
             exclude: get(EXCLUDE)?.to_owned(),
             attributes: get(ATTRIBUTES)?.to_owned(),
@@ -463,6 +475,11 @@ impl VolumeParams {
             mirrors: self.mirrors.clone(),
             patch_remote: self.patch_remote.clone(),
             claim: self.claim.clone(),
+            server_mirror: self
+                .identity
+                .server_mirror
+                .as_ref()
+                .map(|repo| repo.path().to_string()),
         }
     }
 
@@ -1155,6 +1172,20 @@ mod tests {
             format!("east/{}.git", p.handle())
         );
         assert_eq!(mirror.role(), Role::Plain);
+        // The host start defines it from the claim record's settings.
+        assert_eq!(
+            p.settings().server_mirror,
+            Some(format!("east/{}.git", p.handle()))
+        );
+        assert_eq!(
+            VolumeParams::from_context(&p.handle(), &p.to_context()),
+            Ok(p)
+        );
+        // Its patch remote may be the server mirror.
+        let patched = with_meta(&[(SERVER_MIRROR, "true"), (PATCH_REMOTE_PARAM, SERVER_REMOTE)]);
+        let p = VolumeParams::from_create("pvc-1", &patched, Some(&east), ClaimSettings::default())
+            .unwrap();
+        assert_eq!(p.patch_remote, Some(remote(SERVER_REMOTE)));
         assert_eq!(
             VolumeParams::from_context(&p.handle(), &p.to_context()),
             Ok(p)

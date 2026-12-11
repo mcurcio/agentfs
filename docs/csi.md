@@ -369,7 +369,7 @@ the install's remote definitions (§4). A claim never does.
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
 | `homeRemote` | a remote definition, the volume's home: a remote-backed class (§15); `agentfs-server` is the chart's git server (§15, "The chart's git server") | none: a node-homed volume |
 | `mirrors` | a comma-separated list of remote definitions, each a mirror of every volume of the class; not the home, not `agentfs-server`, none twice | none |
-| `patchRemote` | the remote the volume's patch queue is read from ([patches](patches.md)): the home or one of the mirrors (`agentfs-server` only when it is the home), or `none` | the home; `none` for a node-homed volume |
+| `patchRemote` | the remote the volume's patch queue is read from ([patches](patches.md)): the home or one of the mirrors (`agentfs-server` when it is the home or with `serverMirror: "true"`), or `none` | the home; `none` for a node-homed volume |
 | `serverMirror` | `"true"`: a plain repository for each claim on the chart's git server, beside a home that is not the server (§15, "A mirror on the server") | `"false"` |
 
 A class with `homeRemote: agentfs-server` or `serverMirror: "true"` also
@@ -1239,6 +1239,11 @@ refs that changed and a new `line`, run by the `git` program
 ([remotes](remotes.md#homes)); the class's `mirrors` stay mirrors,
 fed only what the line holds.
 
+**Untracked files stay behind.** The home holds only history. A path the
+claim excludes, marks `-agentfs`, or a database with `sqlite: "false"` (§4)
+is in the untracked area of the node that served the pod: after a drain or
+any move, the new node's cache does not have it.
+
 **The chart's git server.** A class with `homeRemote: agentfs-server` homes
 each volume in a repository of its own, `<install>/<id>.git`, on the
 server `homeServer` names (the chart's own by default), with logins of its
@@ -1311,11 +1316,16 @@ push there may only add `inbox/<n>`, judged as `serve-git` judges one
 **A mirror on the server.** A class with `serverMirror: "true"` (and a home
 that is not the server: a node or a defined remote) gives each claim a
 plain repository on the server, `<install>/<id>.git`, made by CreateVolume
-as above with logins of its own and nothing in it. NodePublish names it as
-the remote `agentfs-server`, a mirror with no published branch, fed like any
-mirror ([remotes](remotes.md#tree-volumes)). Its hook admits the prefix's
-refs created or moved forward. The class carries the same four secret
-parameters (§5).
+as above with logins of its own and nothing in it. NodePublish stores the
+volume's writer login from its Secret, and each start of the volume's host
+then defines the repository as the remote `agentfs-server`, a mirror with
+no published branch, fed like any mirror
+([remotes](remotes.md#tree-volumes)). A start before the login is on the
+node (CreateVolume's `agentfs init`, or DeleteVolume's release of a claim
+never published there) runs without it and logs `its server mirror ... is
+not fed by this start`. `patchRemote: agentfs-server` reads the volume's
+patches from it. Its hook admits the prefix's refs created or moved
+forward. The class carries the same four secret parameters (§5).
 
 Deleting a claim revokes its logins on the server, which uncommits them,
 and keeps the repository and its Secret.

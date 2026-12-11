@@ -56,8 +56,17 @@ design was reviewed on 2026-10-12.
   2. A PV of a release with profiles is refused, naming `profile`, until it
   is rebound to a static PV
   ([runbook](docs/runbooks/upgrading-the-csi-driver.md#from-a-release-with-named-profiles)).
-  The node plugin reads each claim it provisions, with the `get` its
-  account already had.
+  A profile with exactly one mirrored remote and no `agentfs.patchRemote`
+  read its patches from that remote: its class must name it as
+  `patchRemote`, as a node-homed class defaults to `none`. A fork claim's
+  record of the old release still reads, and DeleteVolume of an old
+  volume's claim keeps it without its last push. The node plugin reads
+  each claim it provisions, with the `get` its account already had, and
+  logs a create the provisioner passed no claim for.
+- **`serverMirror: "true"` feeds its repository.** Each host start of a
+  server-mirrored volume defines it as the remote `agentfs-server` once
+  NodePublish has stored its login; before, no host pushed to it.
+  `patchRemote: agentfs-server` is accepted beside it.
 
 - **The chart's git server homes each volume in a repository of its own,
   over HTTPS, with a login of its own** (the owner, 2026-12-08). A class with

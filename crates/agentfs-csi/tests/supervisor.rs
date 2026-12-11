@@ -38,6 +38,7 @@ use agentfs_csi::records::{
     self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord,
     VolumeSettings,
 };
+use agentfs_csi::server_home::ServerConfig;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
 use agentfs_os::file_lock::{FileLock, Mode};
@@ -573,11 +574,18 @@ fn settings() -> VolumeSettings {
             exclude: "*.tmp\n".into(),
             ..ClaimSettings::default()
         },
+        server_mirror: None,
     }
 }
 
 impl Node {
     fn new() -> Self {
+        Self::with_server(false)
+    }
+
+    /// A node whose plugin reaches the chart's git server (`server`), its
+    /// CA present.
+    fn with_server(server: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout {
             base: dir.path().join("base"),
@@ -593,8 +601,17 @@ impl Node {
         let fake = Fake::new();
         fake.world.lock().unwrap().layout = Some(layout.clone());
         let table = Arc::new(Table::default());
+        let mut config = NodeConfig::new("node-1", layout.clone());
+        if server {
+            let ca = dir.path().join("ca.pem");
+            fs::write(&ca, "ca").unwrap();
+            config.server = Some(ServerConfig {
+                url: "https://git.example:8443".into(),
+                ca,
+            });
+        }
         let sup = Supervisor::new(
-            NodeConfig::new("node-1", layout.clone()),
+            config,
             Arc::new(fake.clone()),
             Arc::new(fake.clone()),
             table.clone(),
@@ -634,6 +651,11 @@ impl Node {
 
     /// A remote-backed claim `v` of the volume `id`.
     fn remote_with(&self, v: &str, id: &str) {
+        self.remote_settings(v, id, settings());
+    }
+
+    /// A remote-backed claim `v` of the volume `id`, with `settings`.
+    fn remote_settings(&self, v: &str, id: &str, settings: VolumeSettings) {
         records::store_claim(
             &self.layout,
             v,
@@ -642,7 +664,7 @@ impl Node {
                 capacity_bytes: 0,
                 claim: ClaimKind::Remote {
                     name: VolumeName::parse(&format!("n-{v}")).unwrap(),
-                    settings: settings(),
+                    settings,
                     home: RemoteName::parse("server").unwrap(),
                     id: id.parse().unwrap(),
                     install: None,
@@ -1745,6 +1767,51 @@ async fn a_remote_backed_publish_opens_once_its_host_serves() {
         vec![a.as_path()]
     );
     assert_eq!(records::load_published(&n.layout).0.len(), 1);
+}
+
+/// A server mirror (`serverMirror: "true"`) is defined at each host start
+/// as the remote `agentfs-server`, first, once NodePublish has brought its
+/// login; before, the host starts without it.
+///
+/// Mutation: drop the server mirror's includes from `prepare`.
+#[tokio::test(start_paused = true)]
+async fn a_server_mirror_is_included_once_its_login_is_here() {
+    let repo = format!("east/{HOME_ID}.git");
+    let mirrored = VolumeSettings {
+        server_mirror: Some(repo.clone()),
+        ..settings()
+    };
+    for with_login in [false, true] {
+        let n = Node::with_server(true);
+        n.remote_settings("v", HOME_ID, mirrored.clone());
+        if with_login {
+            fs::create_dir_all(n.layout.logins_dir()).unwrap();
+            fs::write(n.layout.login("v"), "login").unwrap();
+        }
+        n.fake
+            .world
+            .lock()
+            .unwrap()
+            .publish
+            .push_back(Answer::Unavailable(Some(Blocked::HomeUnreachable)));
+        let a = n.target("a");
+        let _ = n.sup.publish(n.view("v", "v", &a)).await;
+        let spec = n.spec(0);
+        let mut want = vec![
+            n.layout.remotes.join("server"),
+            n.layout.volume_settings("v"),
+        ];
+        if with_login {
+            want.insert(0, n.layout.home_settings("v"));
+            let defined = fs::read_to_string(n.layout.home_settings("v")).unwrap();
+            assert!(
+                defined.starts_with("[remote \"agentfs-server\"]")
+                    && defined.contains(&format!("/git/{repo}")),
+                "{defined}"
+            );
+        }
+        assert_eq!(arg_values(&spec, "--include"), want, "login: {with_login}");
+    }
 }
 
 /// What a home host answers an `unpublish` is what NodeUnpublish answers:

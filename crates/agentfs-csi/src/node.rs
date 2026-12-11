@@ -253,6 +253,9 @@ impl NodeService {
                     config.node_id
                 )));
             }
+            // Under the volume's start lock, so no host starts while its
+            // record is rewritten.
+            let _start = self.supervisor.hold_start(handle).await;
             if self.supervisor.serves(handle) {
                 return Err(Error::Unavailable(format!(
                     "volume {handle} is served on this node: its settings change only while it \
@@ -264,6 +267,27 @@ impl NodeService {
                     "volume {handle}: a remote-backed home names no remote"
                 ))
             })?;
+            // A cache made from one home is never served against another,
+            // nor as another volume.
+            let capacity_bytes = match records::load_claim_state(layout, handle)? {
+                ClaimState::Current(ClaimRecord {
+                    capacity_bytes,
+                    claim: ClaimKind::Remote { home: held, id, .. },
+                    ..
+                }) => {
+                    if held != home || id != params.id() {
+                        return Err(Error::FailedPrecondition(format!(
+                            "volume {handle} on node {} is a cache of volume {} on {held}, and \
+                             the PV's context names volume {} on {home}",
+                            config.node_id,
+                            id.0.hyphenated(),
+                            params.handle(),
+                        )));
+                    }
+                    capacity_bytes
+                }
+                _ => 0,
+            };
             let install = match params.home() {
                 VolumeHome::Server(repo) => Some(repo.install().as_str().to_owned()),
                 _ => None,
@@ -275,7 +299,7 @@ impl NodeService {
                 handle,
                 &ClaimRecord {
                     v: CLAIM_RECORD_VERSION,
-                    capacity_bytes: 0,
+                    capacity_bytes,
                     claim: ClaimKind::Remote {
                         name: params.name().clone(),
                         settings: params.settings(),
