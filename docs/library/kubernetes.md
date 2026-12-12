@@ -66,7 +66,7 @@ Every multi-node access mode is refused.
 |---|---|
 | `csi` | The vendored CSI v1.13 protocol, generated at build time |
 | `identity` | `IdentityService` and the topology key |
-| `controller` | `ControllerService`: CreateVolume and DeleteVolume on this node; the recording-format refusal |
+| `controller` | `ControllerService`: CreateVolume and DeleteVolume on this node; the recording-format refusal; `ClaimReader` and `LiveClaims`, the claim's one read (`with_claims`) |
 | `attach` | `publish` and `unpublish`, the attach step that both Controller services answer with; `AttachService`, the controller Deployment's Controller service; `Held`, the volumes a node plugin sees |
 | `node` | `NodeService`: validates a call, resolves the claim (adopting a static PV over a kept volume) and hands it to the supervisor |
 | `supervisor` | `Supervisor`: `agentfs init` per volume made, one `agentfs host` per volume in use through the `Hosts` port, views opened at the kubelet's targets, one pod per claim, restarts with backoff, the reconnect to running hosts and the reconcile at start, release, the node's switch admitting each start |
@@ -82,7 +82,9 @@ Every multi-node access mode is refused.
 | `params` | StorageClass and PV parameters (`VolumeParams`), the refusals' texts, the pod context of a publish |
 | `layout` | `Layout`: where the driver keeps things; `target_key`, the view's label |
 | `records` | `ClaimRecord` (`csi.json`) and `PublishedRecord` (`<nodeState>/published/<pv>.json`), written whole |
-| `volume` | Capability checks and a profile's config |
+| `volume` | Capability checks |
+| `claim` | `ClaimSettings`: a claim's three annotations checked and turned into its rule files; `check_size`, the context's 4096-byte limit |
+| `remotes` | `RemoteDefinitions`: the install's remote definitions under `--remotes-dir`, each read and checked where a class names it |
 | `server` | The CSI endpoint on a Unix socket, with graceful shutdown: `serve` (the node plugin) and `serve_attach` (the controller Deployment, no Node service) |
 | `error` | `Error`, mapped onto gRPC status codes |
 | `evict` | `EvictWatch`: lists this driver's PersistentVolumes, watches them from the list's resource version, and runs `agentfs evict` for each settled cache whose volume no PV names (`gone`) |
@@ -95,8 +97,8 @@ Every multi-node access mode is refused.
 
 | CSI call | What happens |
 |---|---|
-| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area under `<nodeState>/creating/`, reads its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is the volume's id, `identity::claim_id(<pv>)`, as for every volume; its context is the identity naming the home, and its topology the plugin's (`controller::plugin_topology`). A profile whose home sets `agentfsRootBranch` is refused first. ReadWriteOncePod only. On the chart's git server, or with `serverMirror`, `controller::create_on_server` runs first, under the volume's start lock: a dry-run create of the Secret `agentfs-home-<pv>` (one that exists is a finished create), new `VolumeLogins`, `revoke` then `ensure` of each repository with the logins' hashes (`ServerOps`), the `init` with the writer login, then the Secret, the create's last write |
-| CreateVolume | Inspects `<base>/<id>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `Supervisor::ensure` runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <profiles>/<profile>.config` (Volume's ensure) and installs the profile's rule files, and `csi.json` is written. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
+| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area under `<nodeState>/creating/`, reads its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is the volume's id, `identity::claim_id(<pv>)`, as for every volume; its context is the identity naming the home, and its topology the plugin's (`controller::plugin_topology`). A definition that sets `agentfsRootBranch` is refused first. ReadWriteOncePod only. On the chart's git server, or with `serverMirror`, `controller::create_on_server` runs first, under the volume's start lock: a dry-run create of the Secret `agentfs-home-<pv>` (one that exists is a finished create), new `VolumeLogins`, `revoke` then `ensure` of each repository with the logins' hashes (`ServerOps`), the `init` with the writer login, then the Secret, the create's last write |
+| CreateVolume | Inspects `<base>/<id>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `ControllerService` reads the claim (`ClaimReader`: the PV name must end in its uid) and checks its annotations (`ClaimSettings`) and the class's definitions (`RemoteDefinitions`); `Supervisor::ensure` writes `volume.config` and the rule files under `rules/`, runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <remotes>/<name>... --include <base>/<id>/volume.config` (Volume's ensure) and installs the rule files, and `csi.json` is written with the settings. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
 | ControllerPublish | `attach::publish`: no work and no publish context, only a verdict. A remote-backed volume (a context whose identity names a home, read by the identity's one parser, or this node's claim record of one) is attached to any node. A node plugin (`Held`) attaches a node-homed volume or a fork claim it holds (a directory under its base path) to its own node only, and answers `NOT_FOUND` for another node, or for its own node when it does not hold the volume. The controller Deployment holds nothing: it attaches a volume whose context names an agentfs volume to the node asked, which the PV's node affinity chose. A volume no context names is `NOT_FOUND` |
 | ControllerUnpublish | `attach::unpublish`: always OK once a volume id is given |
 | NodePublish | Resolves the claim to a volume and a tree (`TreeRef::Root`, or `TreeRef::Fork(key)` for a fork claim). `Supervisor::publish` refuses a claim published at another target, starts the volume's host if none runs, sends `open` with the target, the label `csi-<target_key>`, the read-only flag and the pod's context, and writes the published record. A claim on the chart's git server (home or mirror) first has its writer login stored from the Secret the kubelet hands it (`Supervisor::store_login`; another volume's is `FAILED_PRECONDITION`). A remote-backed claim's host (`--home --volume-id <id> --cache <nodeState>`) is sent `publish` with the pod first: `ok` opens the view as above, `unavailable` answers `UNAVAILABLE` naming the wait, and the kubelet asks again |
@@ -163,20 +165,23 @@ writes its home's `line` on the plugin's `publish` and `unpublish`.
 
 A StorageClass is parsed by `params::VolumeParams::from_create(pv_name,
 &parameters, install)`; a static PV's volume attributes, and the context
-CreateVolume returns (`to_context`: `profile` and `identity`, nothing else),
+CreateVolume returns (`to_context`: `identity`, `mirrors`, `patchRemote`, `exclude`, `attributes` and `sqlite`, nothing else),
 by `from_context`, which reads the identity through
 `agentfs_contracts::identity::parse`, the one parser, and refuses an
 identity whose id is not the handle:
 
 | Key | Meaning |
 |---|---|
-| `profile` | Required. Names a profile: `<profile>.config`, `.exclude` and `.attributes`, under `--profiles-dir` |
+| `profile` | Refused (`ParamError::ProfileDeleted`), naming it |
 | `volumeName` | A template over the claim's namespace and name and the PV name. The default is `{pvcNamespace}.{pvcName}.{pvName}`. It must contain `{pvName}`, so a re-made claim is a new volume |
 | `onDelete` | `retain` only; `delete` is `ON_DELETE_NOT_BUILT` |
 | `fork` | `"true"`: a fork class (`is_fork_class`) |
-| `homeRemote` | A remote of the profile: a remote-backed class; `agentfs-server`, the chart's git server (`VolumeHome::Server`) |
+| `homeRemote` | A remote definition: a remote-backed class; `agentfs-server`, the chart's git server (`VolumeHome::Server`) |
+| `mirrors` | Remote definitions the volume also pushes to, comma-separated |
+| `patchRemote` | `none`, the home or a mirror; default the home, else `none` |
 | `serverMirror` | `"true"`: a plain repository on the chart's git server beside any other home (`ClaimIdentity::server_mirror`) |
-| `identity` | A static PV's and the context's only key besides `profile`: the claim's identity record, JSON in one fixed form (`ClaimIdentity::to_context`) |
+| `identity` | The claim's identity record, JSON in one fixed form (`ClaimIdentity::to_context`) |
+| `exclude`, `attributes`, `sqlite` | The context's only: the claim's annotations, frozen (`ClaimSettings`); a static PV carries all six keys |
 
 `startFrom` (`START_FROM_NOT_BUILT`) and `workloadMounts`
 (`WORKLOAD_MOUNTS_NOT_BUILT`) are refused as not built; `link` and `remotes`
@@ -211,7 +216,7 @@ locks order its calls, each named for what it orders:
   service are one step under it, so a publish never gets a host being
   stopped.
 
-- **Ensure** runs `agentfs init` and installs the profile's rule files
+- **Ensure** runs `agentfs init` and installs the claim's rule files
   (`agentfs_engine::operator_settings::install_rules`) into
   `state/history.git/info/`. It refuses while the volume is served, since its
   settings change only while it is not.
@@ -284,7 +289,7 @@ a broken protocol: every waiter gets `HostGone` and the stream closes.
 
 `keeper::serve(KeeperConfig, shutdown)` is `agentfs-csi hosts`, the hosts
 pod's one process. It reads the plugin's own flags (`--base-path`,
-`--node-state`, `--profiles-dir`, `--agentfs-bin`, `--node-id`, `--pod`,
+`--node-state`, `--remotes-dir`, `--agentfs-bin`, `--node-id`, `--pod`,
 `--namespace`) and starts hosts through `SpawnedHosts` with them; it holds
 no API token, no node record and no CSI concept. At start it takes
 `run/keeper.lock` (waiting while an older keeper of the node lives), clears
@@ -332,12 +337,14 @@ opens every view again (crash-only). The plugin takes the node lock,
 <base>/                         --base-path: this node's own disk, never a network filesystem
   <pv>/                         a claim's directory (the PV name), 0700
     state/                      the tree state area (history in state/history.git)
-    csi.json                    the claim record (CreateVolume, or a static PV)
+    volume.config               the volume's own settings (agentfs.patchRemote)
+    rules/exclude, rules/attributes   the claim's rule files, installed into state/history.git/info/
+    csi.json                    the claim record (CreateVolume, or a static PV), version 2
     csi.retained.json           the record once DeleteVolume kept the volume
   <fork-pv>/csi.json            a fork claim: its fork lives in its source's volume
 <node-state>/published/<pv>.json   the claim's published view
 <node-state>/run/                  root's, 0700: supervisor.lock, keeper.lock, keeper.sock, hosts/<generation>.sock
-<profiles>/<profile>.config|.exclude|.attributes
+<remotes>/<name>                   --remotes-dir: one remote definition per file
 ```
 
 Records are JSON written whole (a temporary file renamed over it, mode 0600).
@@ -359,7 +366,7 @@ runbook](../runbooks/upgrading-the-csi-driver.md).
 
 - It records nothing itself: the hosts it runs do.
 - It pushes nothing itself, lands no patches and runs no release scan: each
-  volume's host pushes to its profile's remotes ([remotes](../remotes.md#tree-volumes))
+  volume's host pushes to its class's home and mirrors ([remotes](../remotes.md#tree-volumes))
   and runs its patch queue at each start ([patches](../patches.md)), and
   logs the settings it does not build as not built.
 - It does not delete a volume: DeleteVolume keeps the directory.

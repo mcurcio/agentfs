@@ -2,8 +2,8 @@
 # images the job built; the chart's git server on the control plane, since
 # the steps drain and stop the workers and a home that is down holds every
 # drain (docs/csi.md); and the class agentfs-hermes-home, whose volumes live
-# there. The profile's files are set with --set-file: hermes.config and
-# deploy/examples/hermes's rules. Every volume's host exports its metrics to
+# there; Hermes' rules are its claim's annotations (ci/hermes/k8s/claim-rules).
+# Every volume's host exports its metrics to
 # the OTLP sink (otlp-sink.yaml), where the job reads
 # agentfs.home.fenced_saves, the counter of AgentfsHomeFencedSaves.
 image:
@@ -36,5 +36,4 @@ server:
 storageClasses:
   - name: agentfs-hermes-home
     parameters:
-      profile: hermes
       homeRemote: agentfs-server

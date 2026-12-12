@@ -1,13 +1,17 @@
-# The Hermes class: the `hermes` profile (ci/hermes/k8s/csi-driver), and
-# the volume kept on its node when the claim is deleted (the only
-# onDelete built).
+# The Hermes class: each volume mirrored to the remote `origin`
+# (ci/k8s-csi/driver/remotes), which its host logs at every boot (`not
+# built: remote.origin.url (alarms): ...`), and patches queued there by
+# iac applied from it before serving (patchRemote); the volume kept on its
+# node when the claim is deleted (the only onDelete built). No server runs
+# in that job: its CA key is absent and every push fails.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: agentfs-hermes
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: hermes
+  mirrors: origin
+  patchRemote: origin
   onDelete: retain
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer

@@ -116,7 +116,7 @@ user give them. Where the old volume pushed to a remote, its branch
 `refs/heads/agentfs/<volume>` stays there untouched; the new claim's
 volume, under a name of its own, pushes beside it under
 `refs/agentfs/<new volume>/v0/` ([remotes](../remotes.md#the-layout-on-a-remote)),
-and a profile's `agentfsRootBranch` under `agentfs/` is refused, so it never
+and a remote definition naming `agentfsRootBranch` is refused, so it never
 meets the old branch ([upgrading-the-sidecar.md](upgrading-the-sidecar.md#the-old-branch-on-the-remote)).
 
 ## Moving a tree volume to another node
@@ -216,7 +216,11 @@ This procedure is not tested on kind.
        driver: agentfs.mcurcio.github.io
        volumeHandle: <the id from step 2>
        volumeAttributes:
-         profile: <the class's profile>
+         mirrors: <the class's mirrors, sorted, comma-separated; "" for none>
+         patchRemote: <the class's patchRemote: none, the home or a mirror>
+         exclude: <the old claim's exclude annotation; "" for none>
+         attributes: <the old claim's attributes annotation; "" for none>
+         sqlite: "true"
          identity: '{"version":1,"volume":{"name":"<namespace>.<claim>.<pv>","id":"<the id from step 2>"},"home":{"kind":"remote","remote":"<remote>"},"serverMirror":null}'
    ---
    apiVersion: v1
@@ -229,8 +233,10 @@ This procedure is not tested on kind.
      resources: { requests: { storage: 1Gi } }
    ```
 
-   The handle must be the identity's id, and the identity the record's one
-   fixed form, fields in this order
+   All six keys are required, even empty; a rule text of several lines
+   goes as a `|` block. The handle must be the
+   identity's id, and the identity the record's one fixed form, fields in
+   this order
    ([configuration](../configuration.md#the-csi-driver-agentfs-csi)).
    The first pod takes the line and lays the volume out with its whole
    history. Deleting this claim again removes nothing from the home.
@@ -261,14 +267,14 @@ a new claim on the other node:
 The new volume's history starts at the copied files; the old one's does
 not continue. Give the new claim's volume its own name (the default
 `volumeName` holds the PV name, so it does): it pushes under its own prefix
-on the profile's remotes, beside the old volume's refs, which stay there
+on its class's remotes, beside the old volume's refs, which stay there
 ([remotes](../remotes.md#the-layout-on-a-remote)). A volume on a node that
 is lost for good keeps on its remotes what its last push reached: the
 prefix's `root` and rows, read with plain git in any repository:
 `git fetch <url> 'refs/agentfs/<volume>/v0/*:refs/agentfs/<volume>/v0/*'`,
 then `git log refs/agentfs/<volume>/v0/root`.
 Records after that push are lost with the disk, and so is all of a volume
-whose profile names no remote.
+whose class names no remote.
 
 ## Related
 

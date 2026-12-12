@@ -163,12 +163,13 @@ controller:
               matchLabels:
                 app.kubernetes.io/name: agentfs-csi-controller
 
-# -- Profiles: every setting of a volume, by name (docs/csi.md
-# "Profiles and credentials"). Each is `{config, exclude, attributes}`:
-# the git-config fragment and the optional rule files. A StorageClass
-# picks one with the parameter `profile: <name>`. Load files with
-# `--set-file profiles.<name>.config=<path>`.
-profiles: {}
+# -- Remote definitions, by name (docs/csi.md "Remotes and credentials"):
+# each is `{<variable>: <value>}`, rendered as one `[remote "<name>"]`
+# git-config section (`url`, `agentfsCredentials`, `pushurl`, ...; every
+# key is in docs/configuration.md). A StorageClass names them with
+# `homeRemote` and `mirrors`. `agentfsRootBranch` is refused: a volume's
+# history is never published on a remote of the driver.
+remotes: {}
 
 credentials:
   # -- Use this existing Secret for remote credentials instead of the
@@ -178,6 +179,15 @@ credentials:
   # `/etc/agentfs-csi/credentials/<key>`. Prefer `existingSecret`: values
   # end up in the release record.
   stringData: {}
+
+claimAdmission:
+  # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`,
+  # which refuses an edit, addition or removal of a claim's
+  # `agentfs.mcurcio.github.io/` annotations after the claim is made: the
+  # driver reads them once, at CreateVolume (docs/csi.md "Who can change
+  # what"). Off: an edited annotation changes nothing, and the claim says
+  # what its volume does not do.
+  enabled: true
 
 classAdmission:
   # -- Install the ValidatingAdmissionPolicy `agentfs-class`, which refuses
@@ -303,7 +313,7 @@ server:
 # `landing: automatic` (the default): its fork claims are forks of their
 # source's volume whose changes land in it. `link: unlinked`, `landing:
 # approval` and `startFrom` are refused as not built (docs/csi.md). A
-# remote-backed class (`homeRemote: <remote of the profile>`) keeps each
+# remote-backed class (`homeRemote: <a remote of remotes>`) keeps each
 # volume on that remote, its home, and its claims (ReadWriteOncePod) on any
 # node; `homeRemote: agentfs-server` keeps it on the chart's git server
 # (homeServer), and the chart adds the class's four secret parameters.

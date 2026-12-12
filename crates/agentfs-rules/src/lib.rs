@@ -9,4 +9,7 @@ mod operator;
 mod set;
 
 pub use operator::{AttrState, OperatorRules};
-pub use set::{NewKind, PathFacts, Placement, RuleSet, RuleTexts, RulesError, Untracked};
+pub use set::{
+    NewKind, PathFacts, Placement, RuleSet, RuleTexts, RulesError, SQLITE_GROUP_ATTRIBUTES,
+    Untracked,
+};

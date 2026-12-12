@@ -1,7 +1,8 @@
 # Hermes on a server-homed claim (ci/e2e-hermes-kind.sh csi-home,
 # docs/csi.md "Remote-backed volumes"): the pod and claim of
 # ci/hermes/k8s/csi on the class agentfs-hermes-home, whose home is the
-# chart's git server (values.yaml). The model server and the OTLP sink that
+# chart's git server (values.yaml), Hermes' rules its annotations
+# (../claim-rules). The model server and the OTLP sink that
 # reads the hosts' metrics (otlp-sink.yaml) run on the control plane, which
 # no step drains or stops. Their namespace allows privileged pods, for
 # dind; Hermes needs none. Build with --load-restrictor LoadRestrictionsNone.
@@ -17,6 +18,7 @@ resources:
 
 components:
   - ../common
+  - ../claim-rules
 
 configMapGenerator:
   - name: otlp-sink

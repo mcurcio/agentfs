@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: render the manifests
         run: |
-          for d in sidecar fence before csi csi-driver csi-home; do
+          for d in sidecar fence before csi csi-home; do
             kubectl kustomize --load-restrictor LoadRestrictionsNone "ci/hermes/k8s/$d" >/dev/null
           done
       - uses: ./.github/actions/docker-hub-mirror

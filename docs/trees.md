@@ -272,8 +272,9 @@ messages and refusals are in
 ### CSI volumes
 
 The CSI driver ([csi](csi.md)) makes each claim's volume with `agentfs init
---include <profile>.config` under `<base>/<pv>/state`, installs the profile's
-rule files into `state/history.git/info/`, and runs one `agentfs host
+--include <remote definition>... --include volume.config` under
+`<base>/<pv>/state`, installs the rule files its claim's annotations make
+into `state/history.git/info/`, and runs one `agentfs host
 --launcher csi` per volume in use on its node. Each pod's view is opened at the
 kubelet's target with that pod's context; a fork claim is a keyed fork of its
 source's root on the same host, under the claim's PV name. Deleting a root
@@ -1720,7 +1721,7 @@ line, a database's files are untracked names, said as `tree Unadopted`, and
 its `-shm` a name the rules record. Write each file and sync it and its
 directory before the first mount (`sync <state>/history.git/info/attributes
 <state>/history.git/info`); whatever writes them, an init container or a
-script, must do the same. The CSI driver installs a profile's rule files this
+script, must do the same. The CSI driver installs a claim's rule files this
 way ([csi](csi.md)).
 
 ```text

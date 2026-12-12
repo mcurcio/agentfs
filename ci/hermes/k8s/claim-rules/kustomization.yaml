@@ -1,0 +1,29 @@
+# Hermes' rules as its claim's annotations (docs/csi.md "Claim settings"):
+# deploy/examples/hermes/exclude and attributes copied into the claim
+# `hermes`'s agentfs.mcurcio.github.io/exclude and /attributes, read once
+# when its volume is made. Its SQLite lines are also the driver's own
+# (`sqlite`, on by default): written twice, they say the same. Build with
+# --load-restrictor LoadRestrictionsNone: the files live in
+# deploy/examples/hermes.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+configMapGenerator:
+  - name: hermes-claim-rules
+    options:
+      disableNameSuffixHash: true
+    files:
+      - exclude=../../../../deploy/examples/hermes/exclude
+      - attributes=../../../../deploy/examples/hermes/attributes
+
+replacements:
+  - source: { kind: ConfigMap, name: hermes-claim-rules, fieldPath: data.exclude }
+    targets:
+      - select: { kind: PersistentVolumeClaim, name: hermes }
+        fieldPaths: ["metadata.annotations.[agentfs.mcurcio.github.io/exclude]"]
+        options: { create: true }
+  - source: { kind: ConfigMap, name: hermes-claim-rules, fieldPath: data.attributes }
+    targets:
+      - select: { kind: PersistentVolumeClaim, name: hermes }
+        fieldPaths: ["metadata.annotations.[agentfs.mcurcio.github.io/attributes]"]
+        options: { create: true }

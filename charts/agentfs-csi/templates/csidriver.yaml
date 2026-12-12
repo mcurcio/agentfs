@@ -13,8 +13,10 @@ spec:
   attachRequired: true
   # NodePublish gets the pod's identity: its view records the pod's context.
   podInfoOnMount: true
-  # PersistentVolumes only: inline volumes would let a pod author choose
-  # the parameters, which are the operator's.
+  # PersistentVolumes only: the class alone chooses a volume's remotes and
+  # logins, and a claim sets only what is recorded. Inline volumes would let
+  # a pod author write the volume context, which carries the class's
+  # remotes.
   volumeLifecycleModes: [Persistent]
   # The kubelet applies a pod's fsGroup through the mount.
   fsGroupPolicy: File

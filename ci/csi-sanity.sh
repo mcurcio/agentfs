@@ -33,8 +33,8 @@ done
 W=$(mktemp -d)
 chmod 755 "$W"
 LOGS=${RUNNER_TEMP:-$W}/agentfs-csi-logs
-mkdir -p "$W/profiles" "$LOGS"
-cp "$HERE/csi-sanity/profiles/sanity.config" "$W/profiles/"
+mkdir -p "$W/remotes" "$LOGS"
+cp "$HERE/csi-sanity/remotes/sanity" "$W/remotes/"
 LOG=$LOGS/agentfs-csi.log
 : >"$LOG"
 KEEPER_LOG=$LOGS/agentfs-csi-hosts.log
@@ -67,7 +67,7 @@ sudo "$AGENTFS_CSI_BIN" \
   --node-id sanity \
   --base-path "$W/base" \
   --node-state "$W/node" \
-  --profiles-dir "$W/profiles" \
+  --remotes-dir "$W/remotes" \
   --agentfs-bin "$AGENTFS_BIN" \
   hosts >"$KEEPER_LOG" 2>&1 &
 KEEPER_PID=$(sudo sh -c 'for _ in $(seq 100); do p=$(pgrep -n -x agentfs-csi) && { echo "$p"; exit 0; }; sleep 0.1; done; exit 1') \
@@ -81,7 +81,7 @@ sudo "$AGENTFS_CSI_BIN" \
   --node-id sanity \
   --base-path "$W/base" \
   --node-state "$W/node" \
-  --profiles-dir "$W/profiles" \
+  --remotes-dir "$W/remotes" \
   --agentfs-bin "$AGENTFS_BIN" \
   >"$LOG" 2>&1 &
 DRIVER_PID=$(sudo sh -c 'for _ in $(seq 100); do p=$(pgrep -n -x agentfs-csi) && [ "$p" != "$1" ] && { echo "$p"; exit 0; }; sleep 0.1; done; exit 1' sh "$KEEPER_PID") \
@@ -113,7 +113,7 @@ sudo "$CSI_SANITY" \
   --ginkgo.v \
   --ginkgo.no-color
 pass "csi-sanity"
-assert_contains "$(cat "$KEEPER_LOG")" "] not built: agentfs.pushinterval" "the driver served volumes with real agentfs hosts, which said what is not built"
+assert_contains "$(cat "$KEEPER_LOG")" "] not built: remote.sanity.url (alarms)" "the driver served volumes with real agentfs hosts, which said what is not built"
 assert_contains "$(cat "$KEEPER_LOG")" "[host " "the hosts' output is forwarded by their keeper"
 
 step "nothing left behind"

@@ -136,7 +136,7 @@ jobs:
   # Forks of forks on the CSI driver (ci/e2e-csi-fork-of-fork.sh): a child
   # fork claim binds and lands in its source; a fork claim of the child is
   # refused (`forks of forks are not built`). The git server
-  # (ci/git-http-server.sh) is the profile's remote: the job checks it
+  # (ci/git-http-server.sh) is the source class's mirror: the job checks it
   # gets the source volume's prefix.
   e2e-csi-fork-of-fork:
     name: e2e (CSI forks of forks)

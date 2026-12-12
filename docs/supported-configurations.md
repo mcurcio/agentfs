@@ -63,7 +63,7 @@ the lower ones ([architecture.md](architecture.md#crates)).
 | Filesystem | `agentfs-fuse` and the `agentfs` binary | Tree views: `init`, `mount` (with `-- COMMAND`), `host` (views on a parent's requests over its standard input, [library/filesystem](library/filesystem.md#the-view-host-command)), `fork end`, `restore`, `revert`, `patch submit`, `patch apply`, `patch status`, `serve-git` and `probe` ([trees](trees.md#run-it)). Recording engine: `serve-history` with `front` fronts; `run` (the commit and push loops without a mount); one-shot commands: `record`, `flush`, `push`, `checkpoint`, `status`, `probe`, `fork create`, `fork finish`, `fork status`, `fork abandon`, `fork list`, `fork deliver`, `start accept`, `lfs fetch`, `lfs prune` | **built** ([flags](configuration.md#flags-and-environment)) |
 | Filesystem | the control socket, `meta/control/agentfs.sock` | `push` (push now), `receive_fork` and `checkpoint` against a running daemon; JSON lines, version 1, root or the daemon's user only | **built** |
 | Filesystem, packaged for Kubernetes | the sidecar manifests and the sidecar library chart | the binary as a privileged native sidecar on tree views, one pod per volume | **built** ([deployment.md](deployment.md), [helm.md](helm.md)) |
-| Kubernetes adapter | `agentfs-csi` | Tree volumes: StorageClass parameters (`profile`, `volumeName`, `onDelete: retain`, `fork`, `landing: automatic`), profiles in a ConfigMap, claims and fork claims, one `agentfs host` per volume in use; section 1.5 lists what it refuses | **built** ([csi.md](csi.md), [parameters](configuration.md#the-csi-driver-agentfs-csi)) |
+| Kubernetes adapter | `agentfs-csi` | Tree volumes: StorageClass parameters (`volumeName`, `onDelete: retain`, `homeRemote`, `mirrors`, `patchRemote`, `fork`, `landing: automatic`), remote definitions in a ConfigMap, a claim's settings in its annotations, claims and fork claims, one `agentfs host` per volume in use; section 1.5 lists what it refuses | **built** ([csi.md](csi.md), [parameters](configuration.md#the-csi-driver-agentfs-csi)) |
 | Every layer | what agentfs writes for others to read | the history branch and `refs/agentfs/<volume>/*` on remotes; the patch status ref; OpenTelemetry metrics, traces and alarms; `status`, `patch status --json` and `fork status --json` | **built** |
 | Filesystem | checkpoint: an integrator says a batch of work is done, which cuts one commit for it | `agentfs checkpoint [-m TEXT]`, or the control socket's `checkpoint`: one commit on `refs/agentfs/<volume>/change-line` | **built** |
 | Filesystem | notify: agentfs tells an integrator the queue's verdicts changed | the hook `$GIT_DIR/hooks/patch-notify`; the webhook `agentfs.patchNotifyUrl` | **built** ([patches](patches.md), [keys](configuration.md)) |
@@ -180,7 +180,7 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 
 | Value | Status | What says so |
 |---|---|---|
-| A claim's own tree volume on one node (`profile`, `volumeName`), made by `agentfs init` at CreateVolume | **built** ([csi.md](csi.md#7-what-each-csi-call-does)) | |
+| A claim's own tree volume on one node (`volumeName`), recording by its annotations (`exclude`, `attributes`, `sqlite`, frozen into its PV), made by `agentfs init` at CreateVolume | **built** ([csi.md](csi.md#7-what-each-csi-call-does)) | |
 | One `agentfs host` per volume in use; each pod's view at the kubelet's target with its pod's trailers; restart with views replayed | **built** ([csi.md](csi.md#2-architecture)) | |
 | DeleteVolume keeping the directory (`onDelete: retain`) | **built** | `kept volume <pv> at <dir>: ...` in the plugin's log |
 | A static PV over a kept volume | **built** ([csi.md](csi.md#5-parameters)) | |
@@ -194,7 +194,7 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 | Unlinked forks (`link: unlinked`, `remotes`) | **not built** | CreateVolume: `unlinked forks are not built` |
 | Landing approvals (`landing: approval`) | **not built** | CreateVolume, from Trees: `landing approvals are not built` |
 | Forks of forks | **not built** | CreateVolume, from Trees: `forks of forks are not built` |
-| Pushing to the profile's remotes | **built**, failures logged on stderr | each host's `not built: remote.<name>.url (alarms)` line |
+| Pushing to the class's home and mirrors | **built**, failures logged on stderr | each host's `not built: remote.<name>.url (alarms)` line |
 | Alarms for pushes, the patch queue at publish, LFS | **not built** | each host's `not built:` lines and `agentfs.not_built` |
 | `restore` and `revert` of a CSI volume | **built**, with its workload scaled to zero so no host holds it, in the node plugin pod ([recovery](runbooks/recovery-and-undo.md)) | exit 75 while a host holds the volume |
 | Recording-format volumes made by an older driver | **not supported**: never served | NodePublish and DeleteVolume: `FAILED_PRECONDITION` naming the directory and [moving.md](runbooks/moving.md); the plugin logs each at start |
@@ -324,10 +324,10 @@ not built`, a `FailedMount` event on the pod
 |---|---|
 | Integration point | Kubernetes adapter |
 | Sharing | one pod per claim; **not built** for several |
-| Remotes | the profile's, pushed to by the volume's host |
+| Remotes | the class's mirrors, pushed to by the volume's host |
 
 The example is [`deploy/csi/example`](../deploy/csi/example): the
-`agentfs` StorageClass (`profile: example`, `onDelete: retain`,
+`agentfs` StorageClass (`mirrors: origin`, `onDelete: retain`,
 `volumeBindingMode: WaitForFirstConsumer`), a `ReadWriteOncePod` claim,
 and a Deployment of one replica with `strategy: Recreate`.
 
@@ -509,7 +509,7 @@ agentfs --state <state> revert <commit>
 
 **Built for remote-backed volumes; not built for node-homed ones.** A class
 with `homeRemote: <remote>` makes volumes whose history lives on that
-remote of the profile, their home; a claim on it must be
+remote, their home; a claim on it must be
 `ReadWriteOncePod`, and its PV names no node
 ([csi.md](csi.md#15-remote-backed-volumes)). A plain `kubectl drain` of the
 pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
@@ -518,7 +518,7 @@ pod's node, or a deleted pod, moves it: nothing is cordoned or pinned.
 |---|---|
 | Integration point | Kubernetes adapter |
 | Sharing | one pod per claim, on whichever node it lands |
-| Remotes | the home holds the volume's history under `refs/agentfs/<volume>/v0/`; the profile's other remotes stay mirrors, sent only what the home's line holds |
+| Remotes | the home holds the volume's history under `refs/agentfs/<volume>/v0/`; the class's `mirrors` stay mirrors, sent only what the home's line holds |
 
 - **The workload sees** its files on the new node at the old pod's last
   change.
@@ -615,8 +615,8 @@ close are in [Overlay gaps](target-architecture/future/sandbox-overlay-gaps.md).
 - **Hermes combines several examples.** As deployed by the example it is
   example 3 (several processes; iac patches, not built on its sidecar)
   and can be example 8 (its branch reviewed on GitHub, which needs a
-  push). Its first deploy on a CSI claim is example 4 with a `hermes`
-  profile, and a tool call's fork claim is example 5.
+  push). Its first deploy on a CSI claim is example 4 with Hermes' rules in
+  its claim's annotations, and a tool call's fork claim is example 5.
 - **Never count an unbuilt value as available.** If a design needs a
   value marked **not built**, such as landing into a running volume, say
   so.

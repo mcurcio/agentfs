@@ -4,7 +4,9 @@
 # database with its -wal, -journal and -mj* files, at its commits, whole
 # (docs/trees.md, "Members and points"). A group's -shm is never recorded:
 # SQLite rebuilds it. The <name>-* lines put each database's -shm in its
-# group, so the product's own rule keeps it out.
+# group, so the product's own rule keeps it out. These six lines are the
+# CSI driver's SQLite lines (agentfs-rules SQLITE_GROUP_ATTRIBUTES), which
+# it writes for every claim whose sqlite switch is on.
 *.db agentfs.commit=fsync agentfs.group=sqlite
 *.db-* agentfs.commit=fsync agentfs.group=sqlite
 *.sqlite agentfs.commit=fsync agentfs.group=sqlite

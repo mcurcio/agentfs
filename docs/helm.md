@@ -17,7 +17,7 @@ checks that they do (§5).
 
 | Chart | Type | What |
 |---|---|---|
-| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, profiles, credentials, the class admission policy and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, remote definitions, credentials, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
@@ -37,24 +37,27 @@ and the credentials Secret out of band:
 ```sh
 kubectl apply -f deploy/csi/namespace.yaml        # or create and label agentfs-csi
 kubectl -n agentfs-csi create secret generic agentfs-csi-credentials \
-  --from-literal=example-origin=$'username=agentfs\npassword=<token>'
+  --from-literal=origin=$'username=agentfs\npassword=<token>'
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
   --set credentials.existingSecret=agentfs-csi-credentials \
-  --set-file profiles.example.config=deploy/csi/profiles/example.config \
-  --set-file profiles.example.exclude=deploy/csi/profiles/example.exclude \
-  -f storageclasses.yaml
+  -f values.yaml
 ```
 
-where `storageclasses.yaml` names the classes and their parameters:
+where `values.yaml` defines the remotes and names the classes and their
+parameters:
 
 ```yaml
+remotes:
+  origin:
+    url: https://git.example.com/acme/agent-history.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/origin
 storageClasses:
   - name: agentfs
     parameters:
-      profile: example
       volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
       onDelete: retain
+      mirrors: origin
   # A fork class (csi.md §14): a claim cloning an `agentfs` claim is a
   # fork claim, a fork in its source's volume whose saves land in the
   # source automatically. `landing: approval` and `link: unlinked` are
@@ -64,13 +67,16 @@ storageClasses:
       fork: "true"
 ```
 
-Each volume's host pushes to its profile's remotes, with the credentials
-they name ([remotes](remotes.md#tree-volumes)), and logs each mirrored
+Each remote is a git-config `[remote "<name>"]` section, its keys as
+written (csi.md §4). What a volume records is its claim's, from the
+claim's `agentfs.mcurcio.github.io/` annotations (csi.md §4, "Claim
+settings"). Each volume's host pushes to its class's home and mirrors,
+with the credentials they name ([remotes](remotes.md#tree-volumes)), and logs each mirrored
 remote's `url` as not built `(alarms)` at every start, because push
 failures are stderr lines, not alarms yet (csi.md §1).
 
 The release notes (`helm status`) warn when the namespace enforces a Pod
-Security level other than `privileged`, and when no profile or
+Security level other than `privileged`, and when no remote or
 StorageClass is set.
 
 Two DaemonSets run on every node: the node plugin (`agentfs-csi-node`) and
@@ -97,16 +103,13 @@ evict every pod on the node.
 **Upgrades.** A release before the attach step had `attachRequired: false`
 on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
-to such a release's successor. Deleting the CSIDriver unmounts nothing;
-rolling a node of a release before the hosts pod stops its hosts, and a pod
-left running on one of its volumes reads `ENOTCONN` until it is deleted, so
-drain each node first
-([runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-without-the-hosts-pod)).
-A volume such a
-release made has no identity record in its context: the driver reads it as
-a volume on its node and attaches it there, and NodePublish serves it
-(csi.md §3; CI upgrades a volume in use from main's driver,
-`ci/e2e-csi-upgrade-from-main.sh`). The node plugin and the hosts pod must
+to such a release's successor. Deleting the CSIDriver unmounts nothing. A
+release with named profiles (`profiles` in its values) made PVs that this
+release refuses, naming `profile`: move each profile's remotes into
+`remotes`, then rebind each volume to a static PV as the
+[runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-with-named-profiles)
+says (CI runs it from that release, `ci/e2e-csi-upgrade-from-main.sh`).
+The node plugin and the hosts pod must
 run one build: name the image by version (the chart's default, its
 appVersion) or digest, never a moving tag, which a container restart pulls
 again (csi.md §8, "different builds"). Both
@@ -116,7 +119,7 @@ of its volumes is in use; a change to the plugin's pod alone rolls it at
 once, cutting nothing (csi.md §9). Never delete a node's plugin pod by hand
 during an upgrade
 ([runbooks/upgrading-the-csi-driver.md](runbooks/upgrading-the-csi-driver.md)).
-Profiles reach the running pods without a restart (csi.md §4).
+Remote definitions reach the running pods without a restart: each host start and CreateVolume reads them again (csi.md §4).
 
 ### The git server
 
@@ -222,7 +225,7 @@ What it does not do: there is one replica. If its node is lost and its claim
 is on that node's disk, every volume homed on it stops until the node
 returns. It bounds no writer's push, so a workload can fill its disk. Pull
 requests and the like come from adding another remote, such as GitHub, to
-the profile.
+the class's `mirrors`.
 
 ## 3. Values
 
@@ -237,7 +240,7 @@ The defaults are those of `deploy/`, with these differences:
 |---|---|---|
 | `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is the version, `0.1.0`, never a moving tag (a repository test checks it) |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
-| `profiles` | none | `deploy/csi`'s `example` profile names a placeholder remote, which each host pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
+| `remotes` | none | `deploy/csi`'s `origin` is a placeholder remote, which each host of its example class pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |
 | `storageClasses` | none | they belong to the workloads' operator; `deploy/csi/example` has two |
 
@@ -334,7 +337,7 @@ the alias's key.
 charts render the same objects:
 
 - `charts/agentfs-csi` with [`ci/helm/deploy-csi-values.yaml`](../ci/helm/deploy-csi-values.yaml)
-  and the `deploy/csi/profiles` files equals `kubectl kustomize deploy/csi`
+  equals `kubectl kustomize deploy/csi`
   plus the two StorageClasses of `deploy/csi/example`;
 - `deploy/examples/helm-sidecar` equals `kubectl kustomize deploy/sidecar`;
 - `charts/agentfs-csi` with `alerts.enabled=true` renders
@@ -375,7 +378,7 @@ on every push and pull request:
 - **e2e (CSI chart on kind):** the image built as image.yml builds it,
   a kind cluster, then `ct install` of `charts/agentfs-csi`
   ([`ci/helm-csi-install.sh`](../ci/helm-csi-install.sh)) with the image
-  and the `ci` profile e2e-csi uses, and the release kept; then
+  and the remote `origin` e2e-csi's class mirrors to, and the release kept; then
   [`ci/e2e-csi.sh`](../ci/e2e-csi.sh) with `CSI_INSTALL=chart` runs every
   e2e-csi check against the chart-installed driver (csi.md §13: RBAC,
   a restricted writer on a view of its volume's host, a second pod

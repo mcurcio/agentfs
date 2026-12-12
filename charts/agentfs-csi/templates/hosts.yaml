@@ -66,7 +66,7 @@ spec:
           args:
             - --base-path={{ .Values.basePath.path }}
             - --node-state={{ .Values.node.stateDir }}
-            - --profiles-dir=/etc/agentfs-csi/profiles
+            - --remotes-dir=/etc/agentfs-csi/remotes
             - hosts
           env:
             - name: NODE_NAME
@@ -95,7 +95,7 @@ spec:
             - { name: kubelet-dir, mountPath: {{ $kubelet }}, mountPropagation: Bidirectional }
             - { name: base, mountPath: {{ .Values.basePath.path }}, mountPropagation: HostToContainer }
             - { name: node-state, mountPath: {{ .Values.node.stateDir }} }
-            - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
+            - { name: remotes, mountPath: /etc/agentfs-csi/remotes, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
             {{- if $homeServer }}
@@ -111,8 +111,8 @@ spec:
           hostPath: { path: {{ .Values.node.stateDir }}, type: DirectoryOrCreate }
         - name: dev-fuse
           hostPath: { path: /dev/fuse, type: CharDevice }
-        - name: profiles
-          configMap: { name: agentfs-csi-profiles }
+        - name: remotes
+          configMap: { name: agentfs-csi-remotes }
         - name: credentials
           secret: { secretName: {{ include "agentfs-csi.credentialsSecret" . }}, defaultMode: 0400 }
         {{- if $homeServer }}

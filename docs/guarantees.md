@@ -252,7 +252,7 @@ that users' own CI may do with what a fork publishes.
 
 Accepted, with no hardening: a CSI fork claim's file calls are served by its
 source volume's host in the privileged node plugin, which holds every
-profile's credentials, so a bug in that host would expose node root and those
+remote's credentials, so a bug in that host would expose node root and those
 credentials. Volume size is not enforced on the node's base path, so a fork's
 pod can fill it for every volume on that node.
 

@@ -248,11 +248,11 @@ jobs:
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
 
   # The upgrade from main's driver (ci/e2e-csi-upgrade-from-main.sh): main's
-  # deploy/csi and image of its last commit without the hosts pod, a claim
-  # written to, then the
-  # runbook's upgrade (docs/runbooks/upgrading-the-csi-driver.md, "From a
-  # release without the hosts pod"): main's PV attaches, a new pod reads
-  # the old write, and the history holds it.
+  # deploy/csi and image of its last commit with named profiles, a claim
+  # written to, then the runbook's upgrade and rebind
+  # (docs/runbooks/upgrading-the-csi-driver.md, "From a release with named
+  # profiles"): a pod on main's PV is refused naming `profile`, the rebound
+  # static PV serves the old write to a new pod, and the history holds it.
   e2e-csi-upgrade-from-main:
     name: e2e (CSI upgrade from main's driver)
     needs: build

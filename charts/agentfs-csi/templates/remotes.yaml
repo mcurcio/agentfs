@@ -1,0 +1,30 @@
+# The remote definitions, one file per remote named for it, each a single
+# `[remote "<name>"]` section (docs/csi.md "Remotes and credentials"); a
+# StorageClass names them with `homeRemote` and `mirrors`. The pods see
+# edits through the mounted ConfigMap without being restarted.
+{{- $data := dict }}
+{{- range $name, $remote := .Values.remotes }}
+{{- if eq $name "agentfs-server" }}
+{{- fail "remotes: agentfs-server is the chart's git server's name: give the remote another" }}
+{{- end }}
+{{- if hasKey $remote "agentfsRootBranch" }}
+{{- fail (printf "remotes.%s.agentfsRootBranch: a volume's history is never published on a remote of the CSI driver (docs/csi.md)" $name) }}
+{{- end }}
+{{- $text := printf "[remote %q]\n" $name }}
+{{- range $key := keys $remote | sortAlpha }}
+{{- $value := index $remote $key | toString | replace "\\" "\\\\" | replace "\"" "\\\"" }}
+{{- $text = printf "%s\t%s = \"%s\"\n" $text $key $value }}
+{{- end }}
+{{- $_ := set $data $name $text }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentfs-csi-remotes
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" . | nindent 4 }}
+{{- with $data }}
+data:
+  {{- toYaml . | nindent 2 }}
+{{- end }}

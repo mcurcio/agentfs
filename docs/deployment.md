@@ -838,9 +838,11 @@ manifests in [`ci/hermes/k8s`](../ci/hermes/k8s):
 - **fence**: the read-only fence alternative, on a fresh volume, and a
   pod restart that logs the not built lines again.
 - **csi**: Hermes and docker-in-docker in one pod on a claim of the CSI
-  driver ([csi.md](csi.md)), with a `hermes` profile holding these
-  rules: the volume's `agentfs host` in the node's hosts pod, the import
-  recorded, the remote logged as not built and the patch source not, then a
+  driver ([csi.md](csi.md)), the claim's annotations holding these
+  rules (copied from `deploy/examples/hermes` by a kustomize component) and
+  its class mirroring and taking patches from `origin`: the volume's
+  `agentfs host` in the node's hosts pod, the import recorded, the remote
+  logged as not built and the patch source not, then a
   restart onto a new host: with Hermes scaled to zero, `state.db` and its
   journals in the volume are its group's last point in history, which
   passes `integrity_check`; scaled back up, a new host serves the volume,

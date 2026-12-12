@@ -40,6 +40,34 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A CSI claim sets what its volume records; named profiles are gone**
+  (the owner, 2026-12-11). Three claim annotations,
+  `agentfs.mcurcio.github.io/exclude`, `attributes` and `sqlite` (on by
+  default: the SQLite lines, `agentfs_rules::SQLITE_GROUP_ATTRIBUTES`, come
+  first), are read once at CreateVolume and frozen into the PV's volume
+  context, which now has six keys (`identity`, `mirrors`, `patchRemote`,
+  `exclude`, `attributes`, `sqlite`, at most 4096 bytes). The chart's
+  admission policy `agentfs-claim-settings` refuses changing them after.
+  The install defines remotes, one file per remote in the ConfigMap
+  `agentfs-csi-remotes` (the chart's `remotes`, the flag `--remotes-dir`),
+  and a class names where history goes: `homeRemote`, `mirrors` and
+  `patchRemote`. A definition setting anything but its own section, or
+  `agentfsRootBranch`, is refused. The claim record (`csi.json`) is version
+  2. A PV of a release with profiles is refused, naming `profile`, until it
+  is rebound to a static PV
+  ([runbook](docs/runbooks/upgrading-the-csi-driver.md#from-a-release-with-named-profiles)).
+  A profile with exactly one mirrored remote and no `agentfs.patchRemote`
+  read its patches from that remote: its class must name it as
+  `patchRemote`, as a node-homed class defaults to `none`. A fork claim's
+  record of the old release still reads, and DeleteVolume of an old
+  volume's claim keeps it without its last push. The node plugin reads
+  each claim it provisions, with the `get` its account already had, and
+  logs a create the provisioner passed no claim for.
+- **`serverMirror: "true"` feeds its repository.** Each host start of a
+  server-mirrored volume defines it as the remote `agentfs-server` once
+  NodePublish has stored its login; before, no host pushed to it.
+  `patchRemote: agentfs-server` is accepted beside it.
+
 - **The chart's git server homes each volume in a repository of its own,
   over HTTPS, with a login of its own** (the owner, 2026-12-08). A class with
   `homeRemote: agentfs-server` keeps each volume in `<install>/<volume>.git`
@@ -184,6 +212,9 @@ design was reviewed on 2026-10-12.
 
 ### Removed
 
+- `agentfs-csi`'s named profiles: the StorageClass parameter `profile`,
+  the flag `--profiles-dir`, the ConfigMap `agentfs-csi-profiles`
+  (`deploy/csi/profiles/`) and the chart's `profiles`.
 - The recording engine's standalone mount (`agentfs mount BACKING MOUNTPOINT`,
   with `--passthrough`, `--threads`, `--unmount-grace`, `--push-grace`,
   `--workload-mount` and the sandbox overlay's `--sandbox-overlay` and

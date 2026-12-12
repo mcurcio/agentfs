@@ -1,4 +1,6 @@
-# CreateVolume parameters for csi-sanity (ci/csi-sanity.sh): the profile in
-# ci/csi-sanity/profiles. onDelete is retain, the only disposition built.
-profile: sanity
+# CreateVolume parameters for csi-sanity (ci/csi-sanity.sh): a mirror,
+# the remote in ci/csi-sanity/remotes. onDelete is retain, the only
+# disposition built. csi-sanity passes no claim, so every volume has the
+# default claim settings.
+mirrors: sanity
 onDelete: retain

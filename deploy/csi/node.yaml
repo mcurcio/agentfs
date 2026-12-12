@@ -52,7 +52,7 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --base-path=/var/lib/agentfs-csi/volumes
             - --node-state=/var/lib/agentfs-csi/node
-            - --profiles-dir=/etc/agentfs-csi/profiles
+            - --remotes-dir=/etc/agentfs-csi/remotes
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
@@ -88,7 +88,7 @@ spec:
             # and run/, where it takes the node lock and reaches the hosts
             # pod's keeper and the hosts' control sockets.
             - { name: node-state, mountPath: /var/lib/agentfs-csi/node }
-            - { name: profiles, mountPath: /etc/agentfs-csi/profiles, readOnly: true }
+            - { name: remotes, mountPath: /etc/agentfs-csi/remotes, readOnly: true }
             - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
             # Its eviction watch lists and watches PVs: a node's settled
@@ -157,8 +157,8 @@ spec:
           hostPath: { path: /var/lib/agentfs-csi/node, type: DirectoryOrCreate }
         - name: dev-fuse
           hostPath: { path: /dev/fuse, type: CharDevice }
-        - name: profiles
-          configMap: { name: agentfs-csi-profiles }
+        - name: remotes
+          configMap: { name: agentfs-csi-remotes }
         - name: credentials
           secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }
         # The token of csi-provisioner and agentfs-csi.

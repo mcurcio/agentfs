@@ -4,7 +4,11 @@
 //! whole (a temporary file renamed over it, mode 0600) with
 //! [`agentfs_os::fsutil::write_json_atomic`]. A field this driver does not
 //! know fails the load, so a record of another build (the recording
-//! driver's `csi.json` included) is refused, never half-read.
+//! driver's `csi.json` included) is refused, never half-read. A claim
+//! record of another version (a release with named profiles wrote 1) is
+//! refused naming the rebind (docs/runbooks/upgrading-the-csi-driver.md),
+//! but for a fork claim's, whose format version 2 kept, and DeleteVolume
+//! reads an old record's kind ([`load_old_kind`]).
 
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -19,18 +23,45 @@ use agentfs_contracts::name::{ClientLabel, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::volume::VolumeId;
 
+use crate::claim::ClaimSettings;
 use crate::error::Error;
 use crate::layout::Layout;
 
-/// The records' version, in each record's `v`.
-pub const RECORD_VERSION: u32 = 1;
+/// The claim records' version, in each `csi.json`'s `v`: 2 since claim
+/// settings replaced named profiles.
+pub const CLAIM_RECORD_VERSION: u32 = 2;
+/// The published records' version, in each one's `v`.
+pub const PUBLISHED_RECORD_VERSION: u32 = 1;
+
+/// What a claim record keeps of a volume's settings beside its identity:
+/// the remotes its class named and what its claim records, as its volume
+/// context holds them (`crate::params::VolumeParams::settings`). Every host
+/// start installs from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeSettings {
+    /// The remote definitions it mirrors, sorted.
+    pub mirrors: Vec<RemoteName>,
+    /// Its patch remote; `None`: none.
+    pub patch_remote: Option<RemoteName>,
+    /// What it records.
+    pub claim: ClaimSettings,
+    /// Its server mirror (`serverMirror: "true"`): its plain repository on
+    /// the chart's git server, `<install>/<id>.git`, defined at each host
+    /// start as the remote `agentfs-server`; `None`: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_mirror: Option<String>,
+}
 
 /// What a claim is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClaimKind {
     /// A tree volume of its own in `<base>/<id>/state`.
-    Volume { name: VolumeName, profile: String },
+    Volume {
+        name: VolumeName,
+        settings: VolumeSettings,
+    },
     /// A fork in `source`'s volume under the key `<handle>` (the fork-claim
     /// slice builds it).
     Fork { source: String },
@@ -40,7 +71,7 @@ pub enum ClaimKind {
     /// and its cache is under the node state (`Layout::cache_root`).
     Remote {
         name: VolumeName,
-        profile: String,
+        settings: VolumeSettings,
         home: RemoteName,
         id: VolumeId,
         /// On the chart's git server, the install whose repository,
@@ -98,25 +129,147 @@ fn store<T: Serialize>(path: &Path, value: &T) -> Result<(), Error> {
     write().map_err(|e| Error::io(format!("writing {}", path.display()), e))
 }
 
-/// The claim record of `handle`, if the claim exists on this node.
-pub fn load_claim(layout: &Layout, handle: &str) -> Result<Option<ClaimRecord>, Error> {
-    load(&layout.csi_json(handle))
+/// What `csi.json` holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "read once per call and matched at once, never kept or moved in a loop"
+)]
+pub enum ClaimState {
+    /// A claim record of this version.
+    Current(ClaimRecord),
+    /// A claim record of another version (a release with named profiles
+    /// wrote 1).
+    Old(u64),
+    /// None.
+    None,
 }
 
-/// The name and profile of the tree volume in the directory `volume`: from
-/// its `csi.json`, else from its `csi.retained.json` (a kept volume).
+/// What a claim record of another version is told.
+fn old_record(path: &Path, v: u64) -> Error {
+    Error::FailedPrecondition(format!(
+        "{} is a claim record of version {v}, written by a release with named profiles: rebind \
+         its volume to a static PV with the six keys (docs/runbooks/upgrading-the-csi-driver.md)",
+        path.display()
+    ))
+}
+
+/// Reads a claim record at `path`, telling an older version apart.
+fn load_claim_at(path: &Path) -> Result<ClaimState, Error> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ClaimState::None),
+        Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Internal(format!("reading {}: {e}", path.display())))?;
+    match value.get("v").and_then(serde_json::Value::as_u64) {
+        Some(v) if v == u64::from(CLAIM_RECORD_VERSION) => serde_json::from_value(value)
+            .map(ClaimState::Current)
+            .map_err(|e| Error::Internal(format!("reading {}: {e}", path.display()))),
+        // A fork claim's record is the same in both versions: read as this
+        // version's, and written at it by the next store.
+        Some(1) if old_kind(&value) == Some("fork") => serde_json::from_value::<ClaimRecord>(value)
+            .map(|record| {
+                ClaimState::Current(ClaimRecord {
+                    v: CLAIM_RECORD_VERSION,
+                    ..record
+                })
+            })
+            .map_err(|e| Error::Internal(format!("reading {}: {e}", path.display()))),
+        Some(v) => Ok(ClaimState::Old(v)),
+        None => Err(Error::Internal(format!(
+            "reading {}: no claim record (no version)",
+            path.display()
+        ))),
+    }
+}
+
+/// The `claim.kind` of a record read as JSON.
+fn old_kind(value: &serde_json::Value) -> Option<&str> {
+    value.get("claim")?.get("kind")?.as_str()
+}
+
+/// What DeleteVolume reads of a claim record of an older version: its kind,
+/// and a remote-backed claim's home. Its settings (a named profile) are
+/// not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OldClaim {
+    /// A tree volume of its own.
+    Volume,
+    /// A remote-backed volume on `home`.
+    Remote { home: RemoteName },
+}
+
+/// The kind of `<base>/<handle>/csi.json` when it is a claim record of an
+/// older version; `None` when it is not one.
+pub fn load_old_kind(layout: &Layout, handle: &str) -> Result<Option<OldClaim>, Error> {
+    let path = layout.csi_json(handle);
+    if !matches!(load_claim_at(&path)?, ClaimState::Old(_)) {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(|e| Error::io(format!("reading {}", path.display()), e))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Internal(format!("reading {}: {e}", path.display())))?;
+    let unreadable = || {
+        Error::Internal(format!(
+            "reading {}: an old claim record of no kind this driver knows",
+            path.display()
+        ))
+    };
+    match old_kind(&value) {
+        Some("volume") => Ok(Some(OldClaim::Volume)),
+        Some("remote") => {
+            let home = value["claim"]
+                .get("home")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|h| RemoteName::parse(h).ok())
+                .ok_or_else(unreadable)?;
+            Ok(Some(OldClaim::Remote { home }))
+        }
+        _ => Err(unreadable()),
+    }
+}
+
+/// What `<base>/<handle>/csi.json` holds.
+pub fn load_claim_state(layout: &Layout, handle: &str) -> Result<ClaimState, Error> {
+    load_claim_at(&layout.csi_json(handle))
+}
+
+/// The claim record of `handle`, if the claim exists on this node. A
+/// record of an older version is `FAILED_PRECONDITION`, naming the rebind.
+pub fn load_claim(layout: &Layout, handle: &str) -> Result<Option<ClaimRecord>, Error> {
+    current(
+        &layout.csi_json(handle),
+        load_claim_at(&layout.csi_json(handle))?,
+    )
+}
+
+fn current(path: &Path, state: ClaimState) -> Result<Option<ClaimRecord>, Error> {
+    match state {
+        ClaimState::Current(record) => Ok(Some(record)),
+        ClaimState::None => Ok(None),
+        ClaimState::Old(v) => Err(old_record(path, v)),
+    }
+}
+
+/// The name and settings of the tree volume in the directory `volume`:
+/// from its `csi.json`, else from its `csi.retained.json` (a kept volume).
 /// `None` when neither names a volume of its own.
 pub fn load_volume_claim(
     layout: &Layout,
     volume: &str,
-) -> Result<Option<(VolumeName, String)>, Error> {
+) -> Result<Option<(VolumeName, VolumeSettings)>, Error> {
     let record = match load_claim(layout, volume)? {
         Some(record) => Some(record),
-        None => load::<ClaimRecord>(&layout.retained_json(volume))?,
+        None => {
+            let path = layout.retained_json(volume);
+            current(&path, load_claim_at(&path)?)?
+        }
     };
     Ok(match record.map(|r| r.claim) {
-        Some(ClaimKind::Volume { name, profile } | ClaimKind::Remote { name, profile, .. }) => {
-            Some((name, profile))
+        Some(ClaimKind::Volume { name, settings } | ClaimKind::Remote { name, settings, .. }) => {
+            Some((name, settings))
         }
         Some(ClaimKind::Fork { .. }) | None => None,
     })
@@ -186,17 +339,26 @@ mod tests {
         Layout {
             base: dir.join("base"),
             node_state: dir.join("node"),
-            profiles: dir.join("profiles"),
+            remotes: dir.join("remotes"),
+        }
+    }
+
+    fn settings() -> VolumeSettings {
+        VolumeSettings {
+            mirrors: vec![RemoteName::parse("origin").unwrap()],
+            patch_remote: None,
+            claim: ClaimSettings::default(),
+            server_mirror: None,
         }
     }
 
     fn volume_claim() -> ClaimRecord {
         ClaimRecord {
-            v: RECORD_VERSION,
+            v: CLAIM_RECORD_VERSION,
             capacity_bytes: 1 << 30,
             claim: ClaimKind::Volume {
                 name: VolumeName::parse("apps.data.pvc-1").unwrap(),
-                profile: "p".into(),
+                settings: settings(),
             },
         }
     }
@@ -216,14 +378,14 @@ mod tests {
         assert_eq!(mode(&l.volume_dir("pvc-1")), 0o700);
         let found = load_volume_claim(&l, "pvc-1").unwrap().unwrap();
         assert_eq!(found.0.as_str(), "apps.data.pvc-1");
-        assert_eq!(found.1, "p");
+        assert_eq!(found.1, settings());
         // A kept volume is found by its retained record.
         fs::rename(l.csi_json("pvc-1"), l.retained_json("pvc-1")).unwrap();
         assert_eq!(load_claim(&l, "pvc-1").unwrap(), None);
         assert_eq!(load_volume_claim(&l, "pvc-1").unwrap(), Some(found));
 
         let fork = ClaimRecord {
-            v: RECORD_VERSION,
+            v: CLAIM_RECORD_VERSION,
             capacity_bytes: 0,
             claim: ClaimKind::Fork {
                 source: "pvc-1".into(),
@@ -232,6 +394,74 @@ mod tests {
         store_claim(&l, "pvc-2", &fork).unwrap();
         assert_eq!(load_claim(&l, "pvc-2").unwrap(), Some(fork));
         assert_eq!(load_volume_claim(&l, "pvc-2").unwrap(), None);
+    }
+
+    /// A release with named profiles wrote version 1: refused, naming the
+    /// rebind, and told apart as old.
+    #[test]
+    fn a_claim_record_of_a_release_with_profiles_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        fs::create_dir_all(l.volume_dir("pvc-1")).unwrap();
+        fs::write(
+            l.csi_json("pvc-1"),
+            r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"volume","name":"v","profile":"ci"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_claim_state(&l, "pvc-1").unwrap(), ClaimState::Old(1));
+        assert_eq!(load_old_kind(&l, "pvc-1").unwrap(), Some(OldClaim::Volume));
+        let err = load_claim(&l, "pvc-1").unwrap_err();
+        assert!(matches!(err, Error::FailedPrecondition(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("upgrading-the-csi-driver.md"),
+            "{err}"
+        );
+        assert_eq!(load_claim_state(&l, "none").unwrap(), ClaimState::None);
+        assert_eq!(load_old_kind(&l, "none").unwrap(), None);
+
+        // A remote-backed claim's: its home is read for DeleteVolume.
+        fs::create_dir_all(l.volume_dir("pvc-3")).unwrap();
+        fs::write(
+            l.csi_json("pvc-3"),
+            r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"remote","name":"v","profile":"ci","home":"origin","id":"0123abcd-0000-4000-8000-000000000001"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_old_kind(&l, "pvc-3").unwrap(),
+            Some(OldClaim::Remote {
+                home: RemoteName::parse("origin").unwrap()
+            })
+        );
+    }
+
+    /// A fork claim's record of a release with named profiles is the same
+    /// as this version's: read as current, so its pod publishes and its
+    /// claim deletes after the upgrade.
+    ///
+    /// Mutation: treat every version 1 record as old.
+    #[test]
+    fn a_fork_claims_record_of_a_release_with_profiles_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        fs::create_dir_all(l.volume_dir("f")).unwrap();
+        fs::write(
+            l.csi_json("f"),
+            r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"fork","source":"pvc-1"}}"#,
+        )
+        .unwrap();
+        let want = ClaimRecord {
+            v: CLAIM_RECORD_VERSION,
+            capacity_bytes: 0,
+            claim: ClaimKind::Fork {
+                source: "pvc-1".into(),
+            },
+        };
+        assert_eq!(
+            load_claim_state(&l, "f").unwrap(),
+            ClaimState::Current(want.clone())
+        );
+        assert_eq!(load_claim(&l, "f").unwrap(), Some(want));
+        assert_eq!(load_old_kind(&l, "f").unwrap(), None);
     }
 
     /// The recording driver's `csi.json` is no claim record.
@@ -261,7 +491,7 @@ mod tests {
         let l = layout(dir.path());
         assert_eq!(load_published(&l), (Vec::new(), Vec::new()));
         let record = |handle: &str, tree: TreeRef| PublishedRecord {
-            v: RECORD_VERSION,
+            v: PUBLISHED_RECORD_VERSION,
             handle: handle.into(),
             volume: "pvc-1".into(),
             tree,

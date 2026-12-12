@@ -30,11 +30,11 @@ use agentfs_contracts::name::ForkKey;
 use crate::controller::{inspect, recording_format};
 use crate::error::Error;
 use crate::layout::validate_handle;
-use agentfs_contracts::identity::{IDENTITY_KEY, LoginKind};
+use agentfs_contracts::identity::{IDENTITY_KEY, IdentityError, LoginKind};
 use agentfs_contracts::volume::VolumeHome;
 
-use crate::params::{LegacyVolume, VolumeContext, VolumeParams, is_ephemeral, pod_context};
-use crate::records::{self, ClaimKind, ClaimRecord, RECORD_VERSION};
+use crate::params::{ParamError, VolumeContext, VolumeParams, is_ephemeral, pod_context};
+use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, ClaimState};
 use crate::server_home::Login;
 use crate::supervisor::{Supervisor, ViewSpec};
 use crate::volume::check_capability;
@@ -94,17 +94,12 @@ fn node_capability(t: rpc::Type) -> NodeServiceCapability {
     }
 }
 
-/// What a volume context tells NodePublish, read by
-/// [`VolumeContext::parse`].
-#[derive(Debug, Clone)]
+/// What a NodePublish's volume context names.
 enum NodeClaim {
-    /// An identity record: today's claim.
-    Claim(VolumeParams),
-    /// A context of a release before identity records: node-homed, its
-    /// claim record (or, with none, its state's name) decides.
-    Legacy(LegacyVolume),
-    /// A fork claim's, or a context with no identity record that names no
-    /// volume: the claim record decides.
+    /// The six keys: a claim's volume.
+    Claim(Box<VolumeParams>),
+    /// A fork claim's context, or one naming no volume at all: the claim
+    /// record decides.
     None,
 }
 
@@ -112,20 +107,21 @@ impl NodeClaim {
     fn params(&self) -> Option<&VolumeParams> {
         match self {
             Self::Claim(params) => Some(params),
-            Self::Legacy(_) | Self::None => None,
+            Self::None => None,
         }
     }
 }
 
-/// The claim a volume context names. An identity record that does not
-/// parse, or whose volume id is not the handle, is `INVALID_ARGUMENT`.
+/// The claim a volume context names. A context with `profile`, or whose
+/// keys do not read ([`VolumeContext::parse`]: a missing one, a bad rule,
+/// an identity whose volume id is not the handle), is `INVALID_ARGUMENT`.
 fn claim(handle: &str, context: &HashMap<String, String>) -> Result<NodeClaim, Error> {
     match VolumeContext::parse(handle, context) {
         Ok(VolumeContext::Claim(params)) => Ok(NodeClaim::Claim(params)),
-        Ok(VolumeContext::Legacy(legacy)) => Ok(NodeClaim::Legacy(legacy)),
-        Ok(VolumeContext::Fork { .. }) => Ok(NodeClaim::None),
-        Err(e) if context.contains_key(IDENTITY_KEY) => Err(Error::InvalidArgument(e.to_string())),
-        Err(_) => Ok(NodeClaim::None),
+        Ok(VolumeContext::Fork { .. }) | Err(ParamError::Identity(IdentityError::Missing)) => {
+            Ok(NodeClaim::None)
+        }
+        Err(e) => Err(Error::InvalidArgument(e.to_string())),
     }
 }
 
@@ -174,6 +170,12 @@ impl NodeService {
     /// its host lays the cache out; or a static PV over a kept volume,
     /// adopted (its `csi.json` written) only over a tree volume of the
     /// identity's name and id.
+    ///
+    /// The claim record agrees with the PV's context: one missing, of an
+    /// older release (named profiles), or with other settings is written
+    /// again from the context while no host serves the volume (a node-homed
+    /// volume ensured first), and `UNAVAILABLE` while one does. That is how
+    /// a rebind to a static PV changes a volume's settings.
     async fn resolve(&self, handle: &str, claim: &NodeClaim) -> Result<(String, TreeRef), Error> {
         let params = claim.params();
         let config = self.supervisor.config();
@@ -183,36 +185,81 @@ impl NodeService {
             return Err(recording_format(layout, handle));
         }
         let remote_context = params.is_some_and(VolumeParams::is_remote);
-        if let Some(record) = records::load_claim(layout, handle)? {
+        let state = records::load_claim_state(layout, handle)?;
+        if let ClaimState::Current(record) = &state {
             // The claim record is this node's knowledge of the volume: a
-            // context that says remote-backed never turns a node-homed
-            // volume or a fork claim into one.
-            if remote_context && !matches!(record.claim, ClaimKind::Remote { .. }) {
+            // context never turns a node-homed volume or a fork claim into
+            // a remote-backed one, nor the reverse.
+            let remote_record = matches!(record.claim, ClaimKind::Remote { .. });
+            if params.is_some() && remote_context != remote_record {
                 return Err(Error::FailedPrecondition(format!(
-                    "volume {handle} is not remote-backed on node {}: its claim record names \
-                     a node-homed volume or a fork claim, and the PV's context names a home",
-                    config.node_id
+                    "volume {handle} is {} on node {}: its claim record names {}, and the PV's \
+                     context {}",
+                    if remote_record {
+                        "remote-backed"
+                    } else {
+                        "not remote-backed"
+                    },
+                    config.node_id,
+                    if remote_record {
+                        "a home"
+                    } else {
+                        "a node-homed volume or a fork claim"
+                    },
+                    if remote_context {
+                        "names a home"
+                    } else {
+                        "names none"
+                    },
                 )));
             }
-            return match record.claim {
-                ClaimKind::Volume { .. } => Ok((handle.to_owned(), TreeRef::Root)),
-                // A remote-backed volume's cache, served or laid out by its host.
-                ClaimKind::Remote { .. } => Ok((handle.to_owned(), TreeRef::Root)),
-                // A fork claim's view: its fork, on its source volume's host.
-                ClaimKind::Fork { source } => {
+            match (&record.claim, params) {
+                (ClaimKind::Fork { source }, _) => {
                     let key = ForkKey::parse(handle).map_err(|e| Error::Internal(e.to_string()))?;
-                    Ok((source, TreeRef::Fork(key)))
+                    return Ok((source.clone(), TreeRef::Fork(key)));
                 }
-            };
+                (
+                    ClaimKind::Volume { settings, .. } | ClaimKind::Remote { settings, .. },
+                    Some(p),
+                ) if *settings != p.settings() => {}
+                (ClaimKind::Volume { .. } | ClaimKind::Remote { .. }, _) => {
+                    return Ok((handle.to_owned(), TreeRef::Root));
+                }
+            }
         }
-        if let Some(params) = params.filter(|p| p.is_remote()) {
+        let Some(params) = params else {
+            return match (state, &found) {
+                (ClaimState::Old(_), _) => Err(records::load_claim(layout, handle)
+                    .err()
+                    .unwrap_or_else(|| Error::Internal("an old claim record".into()))),
+                (_, Found::Volume(_)) => Err(Error::InvalidArgument(format!(
+                    "volume {handle}: its volume context has no {IDENTITY_KEY} record, so names \
+                     no claim"
+                ))),
+                _ => Err(Error::NotFound(format!(
+                    "no volume {handle} on node {} under {}; the pod waits",
+                    config.node_id,
+                    layout.base.display()
+                ))),
+            };
+        };
+        if params.is_remote() {
             if matches!(found, Found::Volume(_)) {
-                // A node-homed volume's state with no claim record (a kept
-                // volume): never served as a remote-backed cache.
+                // A node-homed volume's state (a kept volume): never served
+                // as a remote-backed cache.
                 return Err(Error::FailedPrecondition(format!(
                     "volume {handle} is not remote-backed on node {}: a node-homed volume's \
                      state is here, and the PV's context names a home",
                     config.node_id
+                )));
+            }
+            // Under the volume's start lock, so no host starts while its
+            // record is rewritten.
+            let _start = self.supervisor.hold_start(handle).await;
+            if self.supervisor.serves(handle) {
+                return Err(Error::Unavailable(format!(
+                    "volume {handle} is served on this node: its settings change only while it \
+                     is not"
                 )));
             }
             let home = params.home().remote().ok_or_else(|| {
@@ -220,22 +267,42 @@ impl NodeService {
                     "volume {handle}: a remote-backed home names no remote"
                 ))
             })?;
+            // A cache made from one home is never served against another,
+            // nor as another volume.
+            let capacity_bytes = match records::load_claim_state(layout, handle)? {
+                ClaimState::Current(ClaimRecord {
+                    capacity_bytes,
+                    claim: ClaimKind::Remote { home: held, id, .. },
+                    ..
+                }) => {
+                    if held != home || id != params.id() {
+                        return Err(Error::FailedPrecondition(format!(
+                            "volume {handle} on node {} is a cache of volume {} on {held}, and \
+                             the PV's context names volume {} on {home}",
+                            config.node_id,
+                            id.0.hyphenated(),
+                            params.handle(),
+                        )));
+                    }
+                    capacity_bytes
+                }
+                _ => 0,
+            };
             let install = match params.home() {
                 VolumeHome::Server(repo) => Some(repo.install().as_str().to_owned()),
                 _ => None,
             };
             // A remote-backed volume: its claim record names its home, and
             // its host lays the cache out (or serves the one left here).
-            crate::volume::profile_config(layout, &params.profile)?;
             records::store_claim(
                 layout,
                 handle,
                 &ClaimRecord {
-                    v: RECORD_VERSION,
-                    capacity_bytes: 0,
+                    v: CLAIM_RECORD_VERSION,
+                    capacity_bytes,
                     claim: ClaimKind::Remote {
                         name: params.name().clone(),
-                        profile: params.profile.clone(),
+                        settings: params.settings(),
                         home,
                         id: params.id(),
                         install,
@@ -251,28 +318,6 @@ impl NodeService {
                 layout.base.display()
             )));
         };
-        let adopted;
-        let (params, from) = match claim {
-            NodeClaim::Claim(params) => (params, "through a static PV"),
-            // A release before identity records: its state's name is the
-            // context's (its id is the state's own, which it chose).
-            NodeClaim::Legacy(legacy) => {
-                if identity.name != legacy.name {
-                    return Err(Error::AlreadyExists(format!(
-                        "volume {handle} holds agentfs volume {}, not {}",
-                        identity.name, legacy.name
-                    )));
-                }
-                adopted = VolumeParams::node_homed(legacy.profile.clone(), identity.clone());
-                (&adopted, "from a release before identity records")
-            }
-            NodeClaim::None => {
-                return Err(Error::InvalidArgument(format!(
-                    "volume {handle}: its volume context has no {IDENTITY_KEY} record, so names \
-                     no claim"
-                )));
-            }
-        };
         if identity.name != *params.name() || identity.id != params.id() {
             return Err(Error::AlreadyExists(format!(
                 "volume {handle} holds agentfs volume {} ({}), not {} ({})",
@@ -282,23 +327,26 @@ impl NodeService {
                 params.handle()
             )));
         }
+        let capacity_bytes = match &state {
+            ClaimState::Current(record) => record.capacity_bytes,
+            _ => 0,
+        };
         self.supervisor.ensure(handle, params).await?;
         records::store_claim(
             layout,
             handle,
             &ClaimRecord {
-                v: RECORD_VERSION,
-                capacity_bytes: 0,
+                v: CLAIM_RECORD_VERSION,
+                capacity_bytes,
                 claim: ClaimKind::Volume {
                     name: params.name().clone(),
-                    profile: params.profile.clone(),
+                    settings: params.settings(),
                 },
             },
         )?;
         eprintln!(
-            "adopted volume {handle} (agentfs volume {}, profile {}) {from}",
+            "adopted volume {handle} (agentfs volume {}) through its PV's context",
             params.name(),
-            params.profile
         );
         Ok((handle.to_owned(), TreeRef::Root))
     }

@@ -1,5 +1,5 @@
 # A remote-backed class (docs/csi.md "Remote-backed volumes"): each claim's
-# volume lives on its home, the profile's remote `origin`, which must
+# volume lives on its home, the remote `origin` (deploy/csi/remotes/origin), which must
 # advertise `atomic` (a git server running git's receive-pack does).
 # CreateVolume makes the volume there and answers only the plugin's
 # topology, so the PV pins no node: the pod may land on any node running
@@ -11,7 +11,6 @@ metadata:
   name: agentfs-home
 provisioner: agentfs.mcurcio.github.io
 parameters:
-  profile: example
   volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
   homeRemote: origin
 # Only Delete (the admission policy in deploy/csi refuses anything else).

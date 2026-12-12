@@ -50,7 +50,7 @@ use crate::csi::v1::{
 use crate::error::Error;
 use crate::layout::{Layout, validate_handle};
 use crate::params::{ParamError, VolumeContext};
-use crate::records::{self, ClaimKind};
+use crate::records::{self, ClaimKind, ClaimState};
 use crate::volume;
 
 /// The volumes a node plugin holds: those under its base path.
@@ -71,9 +71,9 @@ enum Context {
     Unknown,
 }
 
-/// Read by [`VolumeContext::parse`], the one reader of every context a
-/// release wrote: a fork claim's, and a context of a release before
-/// identity records (always node-homed), are on one node.
+/// Read by [`VolumeContext::parse`], the one reader of every context: a
+/// fork claim's is on one node; one with `profile` (a release with named
+/// profiles) names no volume, and the refusal names the key.
 fn context(handle: &str, attributes: &HashMap<String, String>) -> (Context, Option<ParamError>) {
     match VolumeContext::parse(handle, attributes) {
         Ok(context) if context.is_remote() => (Context::Remote, None),
@@ -122,8 +122,12 @@ pub fn publish(
     // holds no volume: there the context decides, and a context that names
     // no volume is no volume (it fails closed).
     let recorded = match &held {
-        Some(held) => records::load_claim(held.layout, handle)?
-            .map(|record| matches!(record.claim, ClaimKind::Remote { .. })),
+        // A claim record of an older release names nothing: the rebind's
+        // NodePublish writes it again.
+        Some(held) => match records::load_claim_state(held.layout, handle)? {
+            ClaimState::Current(record) => Some(matches!(record.claim, ClaimKind::Remote { .. })),
+            ClaimState::Old(_) | ClaimState::None => None,
+        },
         None => None,
     };
     let remote = match (context, recorded) {
@@ -262,7 +266,7 @@ mod tests {
     fn layout(base: PathBuf) -> Layout {
         Layout {
             node_state: base.join("node"),
-            profiles: base.join("profiles"),
+            remotes: base.join("remotes"),
             base,
         }
     }
@@ -296,11 +300,11 @@ mod tests {
 
     /// A claim of `pv`'s identity: node-homed, or homed on `origin`.
     fn claim(pv: &str, remote: bool) -> (String, Vec<(String, String)>) {
-        let mut parameters = HashMap::from([("profile".to_owned(), "p".to_owned())]);
+        let mut parameters = HashMap::new();
         if remote {
             parameters.insert("homeRemote".into(), "origin".into());
         }
-        let params = VolumeParams::from_create(pv, &parameters, None).unwrap();
+        let params = VolumeParams::from_create(pv, &parameters, None, Default::default()).unwrap();
         (params.handle(), params.to_context().into_iter().collect())
     }
 
@@ -411,7 +415,7 @@ mod tests {
                 "not found"
             );
             assert_eq!(
-                code(publish(h, &request("../x", "x", &[("profile", "p")]))),
+                code(publish(h, &request("../x", "x", &[("source", "p")]))),
                 "not found"
             );
         }
@@ -442,47 +446,44 @@ mod tests {
     }
 
     #[test]
-    fn controller_attaches_a_volume_from_main() {
-        // CreateVolume of a release before identity records wrote this.
+    fn a_context_with_a_profile_is_refused_naming_it() {
+        // CreateVolume of a release with named profiles wrote this.
         let ctx = [("profile", "p"), ("volume", "x-data-pvc-1")];
-        assert_eq!(code(publish(None, &request("pvc-1", "a", &ctx))), "ok");
-        // So does the node plugin that holds it, on its node.
+        match publish(None, &request("pvc-1", "a", &ctx)) {
+            Err(Error::NotFound(m)) => {
+                assert!(m.contains("`profile` is deleted"), "{m}");
+                assert!(m.contains("upgrading-the-csi-driver.md"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_static_pv_with_every_key_attaches_over_an_old_record() {
+        let (pv, ctx) = claim("pv-kept", false);
+        let ctx: Vec<(&str, &str)> = ctx.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(code(publish(None, &request(&pv, "a", &ctx))), "ok");
         let dir = tempfile::tempdir().unwrap();
         let layout = layout(dir.path().into());
-        std::fs::create_dir_all(layout.volume_dir("pvc-1")).unwrap();
+        std::fs::create_dir_all(layout.volume_dir(&pv)).unwrap();
+        std::fs::write(
+            layout.csi_json(&pv),
+            r#"{"v":1,"capacity_bytes":0,"claim":{"kind":"volume","name":"v","profile":"ci"}}"#,
+        )
+        .unwrap();
         let on_a = Held {
             layout: &layout,
             node_id: "a",
         };
-        assert_eq!(
-            code(publish(Some(on_a), &request("pvc-1", "a", &ctx))),
-            "ok"
-        );
-        assert_eq!(
-            code(publish(Some(on_a), &request("pvc-1", "b", &ctx))),
-            "not found"
-        );
-    }
-
-    #[test]
-    fn controller_attaches_a_static_pv_from_main() {
-        let ctx = [
-            ("profile", "p"),
-            ("volumeName", "kept"),
-            ("onDelete", "retain"),
-        ];
-        assert_eq!(code(publish(None, &request("pv-kept", "a", &ctx))), "ok");
-        assert_eq!(
-            code(publish(None, &request("pv-kept", "a", &[("profile", "p")]))),
-            "ok"
-        );
-    }
-
-    #[test]
-    fn a_legacy_context_with_an_unknown_key_is_not_found() {
-        let ctx = [("profile", "p"), ("volumee", "x")];
-        match publish(None, &request("pvc-1", "a", &ctx)) {
-            Err(Error::NotFound(m)) => assert!(m.contains("\"volumee\""), "{m}"),
+        assert_eq!(code(publish(Some(on_a), &request(&pv, "a", &ctx))), "ok");
+        // A static PV missing a key names it.
+        let missing: Vec<(&str, &str)> = ctx
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "attributes")
+            .collect();
+        match publish(None, &request(&pv, "a", &missing)) {
+            Err(Error::NotFound(m)) => assert!(m.contains("\"attributes\" is missing"), "{m}"),
             other => panic!("{other:?}"),
         }
     }

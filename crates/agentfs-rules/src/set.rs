@@ -95,6 +95,22 @@ pub enum RulesError {
     Group { line: u32, reason: String },
 }
 
+/// `*.db`, `*.sqlite`, `*.sqlite3` and each one's `-*` siblings as
+/// database groups: each database with its `-wal`, `-journal` and `-mj*`
+/// files, recorded at its commits, whole (docs/trees.md, "Members and
+/// points"); a `-shm` is in its group, so the group's own rule keeps it
+/// out. Composers put it ahead of the operator's own attributes, so a later
+/// line wins attribute by attribute (`x.db -agentfs` keeps a database out).
+/// The CSI driver writes it for every claim whose `sqlite` switch is on.
+pub const SQLITE_GROUP_ATTRIBUTES: &str = "\
+*.db agentfs.commit=fsync agentfs.group=sqlite
+*.db-* agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite-* agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite3 agentfs.commit=fsync agentfs.group=sqlite
+*.sqlite3-* agentfs.commit=fsync agentfs.group=sqlite
+";
+
 /// The record attribute: `-agentfs` keeps a path out of history.
 const RECORD: &str = "agentfs";
 /// Git's merge attribute: `-merge` (or `binary`, git's macro for
@@ -336,6 +352,49 @@ mod tests {
 
     fn untracked(why: Untracked) -> Placement {
         Placement::Untracked(why)
+    }
+
+    #[test]
+    fn the_sqlite_lines_make_database_groups() {
+        use agentfs_contracts::forms::{Form, Group, GroupKind, Keep, When};
+        assert_eq!(SQLITE_GROUP_ATTRIBUTES.lines().count(), 6);
+        let rules = set("", SQLITE_GROUP_ATTRIBUTES);
+        let member = Placement::Tracked(Form {
+            when: When::Points(Group {
+                kind: GroupKind::Sqlite,
+            }),
+            keep: Keep::Pieces,
+        });
+        for path in [
+            "x.db",
+            "x.db-wal",
+            "x.db-journal",
+            "x.db-mj7",
+            "x.sqlite",
+            "x.sqlite-wal",
+            "x.sqlite3",
+            "x.sqlite3-journal",
+        ] {
+            assert_eq!(
+                rules.place(path, NewKind::File, PathFacts::default()),
+                member,
+                "{path}"
+            );
+        }
+        for path in ["x.db-shm", "x.sqlite3-shm"] {
+            assert_eq!(
+                rules.place(path, NewKind::File, PathFacts::default()),
+                untracked(Untracked::Rebuilt),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            rules.place("notes.txt", NewKind::File, PathFacts::default()),
+            Placement::Tracked(Form {
+                when: When::Close,
+                ..
+            })
+        ));
     }
 
     const NONE: PathFacts = PathFacts {

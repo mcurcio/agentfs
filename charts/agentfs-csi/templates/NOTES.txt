@@ -13,10 +13,11 @@ standard; the node plugin needs "privileged" (docs/helm.md):
   kubectl label --overwrite namespace {{ $.Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
 {{- end }}
 {{- end }}
-{{- if not .Values.profiles }}
+{{- if not .Values.remotes }}
 
-No profiles are set: a StorageClass names one with `profile: <name>`. Add
-one with --set-file profiles.<name>.config=<file> (docs/csi.md).
+No remotes are defined: a class's volumes keep their history on their node
+only. Define one with --set remotes.<name>.url=<url>, then name it in a
+class with mirrors or homeRemote (docs/csi.md).
 {{- end }}
 {{- if .Values.credentials.existingSecret }}
 
@@ -48,6 +49,6 @@ pod is deleted (updateStrategy OnDelete, docs/helm.md).
 StorageClasses: {{ range $i, $c := .Values.storageClasses }}{{ if $i }}, {{ end }}{{ $c.name }}{{ end }}
 {{- else }}
 
-No StorageClasses are set (storageClasses): create one that names a profile,
-then claims on it (docs/csi.md).
+No StorageClasses are set (storageClasses): create one, then claims on it
+(docs/csi.md).
 {{- end }}

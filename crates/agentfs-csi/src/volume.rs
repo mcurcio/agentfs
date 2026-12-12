@@ -1,15 +1,9 @@
-//! The access modes the driver supports, and a profile's config file
-//! (docs/csi.md).
-
-use std::fs;
-use std::io;
-use std::path::PathBuf;
+//! The access modes the driver supports (docs/csi.md).
 
 use crate::csi::v1::VolumeCapability;
 use crate::csi::v1::volume_capability::AccessType;
 use crate::csi::v1::volume_capability::access_mode::Mode;
 use crate::error::Error;
-use crate::layout::Layout;
 
 /// What a refused multi-node access mode says: the decision, with where
 /// it is recorded. `ci/e2e-csi.sh` waits for "multi-node" in it.
@@ -73,20 +67,6 @@ pub fn check_capabilities(caps: &[VolumeCapability]) -> Result<(), Error> {
     }
     caps.iter()
         .try_for_each(|c| check_capability(c).map(|_| ()))
-}
-
-/// The profile's config fragment, which must exist.
-pub fn profile_config(layout: &Layout, profile: &str) -> Result<PathBuf, Error> {
-    let path = layout.profile_file(profile, "config");
-    match fs::metadata(&path) {
-        Ok(_) => Ok(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Error::InvalidArgument(format!(
-            "profile {profile:?} does not exist: no {} (add `{profile}.config` to the \
-             agentfs-csi-profiles ConfigMap)",
-            path.display()
-        ))),
-        Err(e) => Err(Error::io(format!("reading {}", path.display()), e)),
-    }
 }
 
 /// An error with its sources, `a: b: c`.

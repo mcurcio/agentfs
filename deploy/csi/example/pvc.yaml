@@ -7,6 +7,17 @@ kind: PersistentVolumeClaim
 metadata:
   name: workspace
   namespace: agentfs-example
+  # The claim's own recording rules, read once when its volume is made
+  # (docs/csi.md "Claim settings"); they cannot be changed after.
+  # `exclude` is info/exclude: paths never recorded when new. `attributes`
+  # is info/attributes: `-agentfs` is never recorded, even when tracked.
+  # SQLite files are kept as database groups unless `sqlite: "false"`.
+  annotations:
+    agentfs.mcurcio.github.io/exclude: |
+      *.log
+      tmp/
+    agentfs.mcurcio.github.io/attributes: |
+      secrets/** -agentfs
 spec:
   storageClassName: agentfs
   accessModes: [ReadWriteOncePod]

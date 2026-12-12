@@ -21,6 +21,9 @@
 #      the PV's handle) and a Secret agentfs-home-<pv> whose writer login
 #      <id>-writer.1 reaches it; the login file on the node is 0600; the
 #      pod's write reaches the server after its leaving;
+#   c2. a server mirror (serverMirror: "true", class agentfs-server-mirror):
+#      a node-homed claim's pod's write reaches its plain repository
+#      <install>/<id>.git with the writer login of its Secret;
 #   d. two claims: volume 1's login is refused on volume 2's repository;
 #   e. the install login: refused by git on a repository; the admin's
 #      ensure answers an existing repository 200 with no login, refuses a
@@ -446,6 +449,22 @@ assert_eq homed "$(server_file "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root" h
   "the server holds the pod's write after its leaving"
 assert_eq settled "$(server_cache_phase "$ID1")" "the volume left the node, its cache kept there, settled"
 
+step "(c2) a server mirror: a node-homed volume reaches its repository"
+claim_and_pod mirrored agentfs-server-mirror
+PVM=$(pv_of mirrored)
+VOLM=$(pv_identity "$PVM" .volume.name)
+REPOM=$INSTALL/$(pv_identity "$PVM" .volume.id)
+assert_eq node "$(pv_identity "$PVM" .home.kind)" "the mirrored volume is homed on its node"
+LOGINM=$(secret_login "agentfs-home-$PVM")
+kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPOM.git" || fail "the server has no repository $REPOM.git"
+pass "the server has the mirror's repository $REPOM.git"
+ka exec mirrored-writer -- sh -c 'printf mirrored > /data/mirrored.txt'
+mirrored_on_server() {
+  [ "$(server_file "$LOGINM" "$REPOM" "refs/agentfs/$VOLM/v0/root" mirrored.txt 2>/dev/null)" = mirrored ]
+}
+until_ok 180 "the server mirror holds the pod's write" mirrored_on_server
+ka delete pod mirrored-writer --wait=true
+
 step "(d) two claims: one volume's login reaches only its repository"
 claim_and_pod two agentfs-server-home
 PV2=$(pv_of two)
@@ -542,8 +561,15 @@ spec:
     driver: agentfs.mcurcio.github.io
     volumeHandle: $ID1
     volumeAttributes:
-      profile: server
+      # The six keys a static PV carries (docs/csi.md "Static PVs"): the
+      # identity, the class's remotes (no mirror; patches from the home)
+      # and the default claim settings.
       identity: '$IDENTITY1'
+      mirrors: ""
+      patchRemote: agentfs-server
+      exclude: ""
+      attributes: ""
+      sqlite: "true"
     nodePublishSecretRef: { name: agentfs-home-$PV1, namespace: $DNS }
 ---
 apiVersion: v1
@@ -596,7 +622,6 @@ provisioner: agentfs.mcurcio.github.io
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 parameters:
-  profile: server
   homeRemote: agentfs-server
 EOF
 grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"

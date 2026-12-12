@@ -3,15 +3,19 @@
 # volumes") on a two-worker kind cluster: its home is the runner's git
 # server (ci/git-http-server.sh), and its one pod moves from worker A to
 # worker B through a drain. The driver comes from charts/agentfs-csi in
-# this tree with a `cihome` profile whose remote `origin` is that server and
-# whose SQLite databases are database groups. Each line is one assertion:
+# this tree with two remotes on that server: `origin`, the class's home,
+# and `mirror`, the class's one mirror. The claim sets its own rules by
+# annotation: `*.log` is not recorded; its SQLite databases are database
+# groups (the default). Each line is one assertion:
 #
 #   a. CreateVolume makes the volume on its home: the PV names the driver,
 #      carries the volume's id and pins no node (it selects the plugin's
 #      topology key), and its handle is the id of its identity, whose
 #      home is origin; the server holds the volume's prefix; the pod on A
-#      sees an agentfs mount;
-#   b. the pod on A writes files and a SQLite database; a plain drain of A
+#      sees an agentfs mount; the PV's context holds the claim's
+#      annotation and the class's mirror; an edit of the annotation is
+#      refused (agentfs-claim-settings);
+#   b. the pod on A writes files, a log and a SQLite database; a plain drain of A
 #      (every pod on it evicted, a controller pod there included, which the
 #      controller's disruption budget allows one at a time) waits until the
 #      home holds every recorded change. The home is cut
@@ -23,11 +27,12 @@
 #      line nor its volume row holds a release. Once the home is back, the
 #      kubelet's next unpublish moves A's cache to leaving, its release
 #      lands and the drain ends; the
-#      server's root has every file, A holds no directory of the volume,
+#      server's root has every file but the log, the database as a group
+#      point, and so does the mirror's root; A holds no directory of the volume,
 #      and A keeps its cache, settled (docs/csi.md "Remote-backed
 #      volumes", a planned move);
-#   c. the pod's replacement on B reads the files, and the database passes
-#      integrity_check; the volume is attached to B alone (a
+#   c. the pod's replacement on B reads the files, not the log (untracked,
+#      it was never on the home), and the database passes integrity_check; the volume is attached to B alone (a
 #      VolumeAttachment: none exists without the attach step); B's start
 #      came after A's last push: its VolumeStaged descends from A's
 #      VolumeReleased on the home's volume row, the home's line is a stage
@@ -116,6 +121,7 @@ esac
 
 : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 REMOTE=$GIT_SERVER_REPOS/history.git
+MIRROR=$GIT_SERVER_REPOS/mirror.git
 W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-home.XXXXXX")
 
 plugin_on() { # node
@@ -129,9 +135,12 @@ plugin_ready() { kd wait --for=condition=Ready "pod/$(plugin_on "$1")" --timeout
 in_pod() { ka exec "$1" -- sh -c "$2"; }
 # git on the home, the runner's server.
 rgit() { git --git-dir "$REMOTE" "$@"; }
+# git on the class's mirror, on the same server.
+mgit() { git --git-dir "$MIRROR" "$@"; }
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "$ROOT:files/$(tree_git_fanned "$1")"; }
 home_file_is() { [ "$(rgit show "$(file_rev "$1")" 2>/dev/null)" = "$2" ]; } # path content
+mirror_file_is() { [ "$(mgit show "$(file_rev "$1")" 2>/dev/null)" = "$2" ]; } # path content
 app_pod() { # the app's pod not being deleted, and its node
   ka get pods -l app=home-app -o go-template \
     --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}} {{.spec.nodeName}}{{"\n"}}{{end}}{{end}}' |
@@ -180,8 +189,9 @@ EOF
 }
 
 step "git server, cluster and driver"
-rm -rf "$REMOTE"
+rm -rf "$REMOTE" "$MIRROR"
 git init -q --bare "$REMOTE"
+git init -q --bare "$MIRROR"
 { echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"; } >"$GIT_SERVER_HTPASSWD"
 GW=$(gateway)
 [ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
@@ -191,19 +201,23 @@ done
 kubectl apply -f deploy/csi/namespace.yaml
 kubectl apply -f ci/k8s-csi/driver/git-server.yaml
 home_endpoints
-cat >"$W/cihome.config" <<'EOF'
-# CI: the home of every volume of the agentfs-home-ci class, the runner's
-# git server (git's receive-pack advertises atomic), over https: a home
-# never sends a login over http:// (docs/remotes.md).
-[remote "origin"]
-	url = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-	agentfsCredentials = /etc/agentfs-csi/credentials/ci-origin
-	agentfsCAInfo = /etc/agentfs-csi/credentials/ci-origin-ca
-EOF
+# The remote `origin`: the home of every volume of the agentfs-home-ci
+# class, the runner's git server (git's receive-pack advertises atomic),
+# over https: a home never sends a login over http:// (docs/remotes.md).
+# The remote `mirror`: the class's mirror, another repository there.
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
+remotes:
+  origin:
+    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
+    agentfsCAInfo: /etc/agentfs-csi/credentials/ci-origin-ca
+  mirror:
+    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/mirror.git
+    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
+    agentfsCAInfo: /etc/agentfs-csi/credentials/ci-origin-ca
 credentials:
   stringData:
     ci-origin: |
@@ -212,8 +226,8 @@ credentials:
 storageClasses:
   - name: agentfs-home-ci
     parameters:
-      profile: cihome
       homeRemote: origin
+      mirrors: mirror
   - name: agentfs-home-fork-ci
     parameters:
       fork: "true"
@@ -221,8 +235,6 @@ EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
   --set-file credentials.stringData.ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
-  --set-file profiles.cihome.config="$W/cihome.config" \
-  --set-file profiles.cihome.attributes=ci/k8s-csi/forks/driver/profiles/cifork.attributes \
   --wait --timeout 5m
 for node in "$NODE_A" "$NODE_B"; do
   until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"
@@ -244,6 +256,9 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: data
+  annotations:
+    agentfs.mcurcio.github.io/exclude: |
+      *.log
 spec:
   storageClassName: agentfs-home-ci
   accessModes: [ReadWriteOncePod]
@@ -311,6 +326,13 @@ mount_line=$(in_pod "$P1" 'awk '\''$2 == "/data" { print $1, $3 }'\'' /proc/moun
 assert_contains "$mount_line" agentfs "the pod sees an agentfs mount at /data ($mount_line)"
 docker exec "$NODE_A" test -f "$BASE/$HANDLE/csi.json" || fail "no claim record of the volume on A"
 assert_eq serving "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" "A holds the volume's cache, serving"
+assert_eq '*.log
+|mirror|origin' \
+  "$(kubectl get pv "$PV" -o go-template='{{index .spec.csi.volumeAttributes "exclude"}}|{{index .spec.csi.volumeAttributes "mirrors"}}|{{index .spec.csi.volumeAttributes "patchRemote"}}')" \
+  "the PV's context holds the claim's exclude, the class's mirror and its patch remote (the home)"
+out=$(ka patch pvc data --type merge -p '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}' 2>&1) &&
+  fail "an edit of the claim's exclude was admitted: $out"
+assert_contains "$out" "agentfs-claim-settings" "an edit of the claim's exclude is refused"
 
 step "(b) a drain of A waits until the home holds every recorded change"
 python3 - "$W/g.db" <<'PY'
@@ -323,7 +345,7 @@ db.close()
 PY
 GDB_SUM=$(sha256sum <"$W/g.db" | cut -d' ' -f1)
 ka exec -i "$P1" -- sh -c 'cat > /data/g.db' <"$W/g.db"
-in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf two > /data/b.txt'
+in_pod "$P1" 'mkdir -p /data/notes && printf one > /data/notes/a.txt && printf skipped > /data/app.log && printf two > /data/b.txt'
 # The home cut off: A cannot land its stage or release its line until it is back.
 kd delete endpointslice git-server-runner
 # A plain drain of the whole node, nothing cordoned but A: no wait for a
@@ -383,6 +405,19 @@ assert_eq 0 "$(controllers_on "$NODE_A")" "the drain left no controller pod on A
 home_file_is notes/a.txt one || fail "the first pod is gone, and the home's root has no notes/a.txt"
 home_file_is b.txt two || fail "the first pod is gone, and the home's root has no b.txt"
 pass "once the first pod is gone, the home's root has every file it wrote"
+if rgit cat-file -e "$(file_rev app.log)" 2>/dev/null; then
+  fail "the home's root has app.log: the claim's exclude was not installed"
+fi
+pass "the home's root has no app.log (the claim's *.log is not recorded)"
+tree_git_restore_group rgit "$ROOT" g.db "$W/home-g" || fail "g.db is no group point on the home's root"
+assert_eq ok "$(sqlite_integrity "$W/home-g/g.db")" "g.db is a group point on the home's root, sound"
+until_ok 180 "the mirror's root has b.txt" mirror_file_is b.txt two
+tree_git_restore_group mgit "$ROOT" g.db "$W/mirror-g" || fail "g.db is no group point on the mirror's root"
+assert_eq ok "$(sqlite_integrity "$W/mirror-g/g.db")" "g.db is a group point on the mirror's root, sound"
+if mgit cat-file -e "$(file_rev app.log)" 2>/dev/null; then
+  fail "the mirror's root has app.log"
+fi
+pass "the mirror's root has no app.log"
 docker exec "$NODE_A" test ! -e "$BASE/$HANDLE" || fail "A still holds $BASE/$HANDLE"
 pass "A holds no directory of the volume"
 assert_eq settled "$(cache_phase "$NODE_A" "$NODE_STATE" "$ID")" \
@@ -423,6 +458,9 @@ docker exec "$NODE_B" test ! -e "$NODE_STATE/caches/$ID/state/history.git/shallo
 pass "B's cache holds the volume's whole history"
 assert_eq one "$(in_pod "$P2" 'cat /data/notes/a.txt')" "the pod on B reads notes/a.txt"
 assert_eq two "$(in_pod "$P2" 'cat /data/b.txt')" "the pod on B reads b.txt"
+in_pod "$P2" 'test ! -e /data/app.log' ||
+  fail "the pod on B sees app.log: an untracked file is never on the home"
+pass "app.log is absent on B: untracked, it was never on the home (docs/csi.md)"
 ka exec "$P2" -- cat /data/g.db >"$W/g-b.db"
 assert_eq "$GDB_SUM" "$(sha256sum <"$W/g-b.db" | cut -d' ' -f1)" "the pod on B reads g.db as A's pod wrote it"
 assert_eq ok "$(sqlite_integrity "$W/g-b.db")" "g.db on B passes integrity_check"

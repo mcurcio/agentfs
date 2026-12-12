@@ -6,7 +6,9 @@
 //! login and publishing its CA, and the node plugin's eviction watch
 //! listing and watching PersistentVolumes (`crate::evict`), and the node's
 //! switch to a new release watching its two agentfs pods and their
-//! DaemonSets' revisions, and deleting those pods (`crate::rollout`). REST over
+//! DaemonSets' revisions, and deleting those pods (`crate::rollout`), and
+//! CreateVolume reading the claim it provisions once, for its uid and
+//! annotations (`crate::controller::LiveClaims`). REST over
 //! HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's. A watch is one request the API

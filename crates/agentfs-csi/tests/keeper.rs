@@ -41,7 +41,7 @@ impl Node {
         let layout = Layout {
             base: dir.path().join("base"),
             node_state: dir.path().join("node"),
-            profiles: dir.path().join("profiles"),
+            remotes: dir.path().join("remotes"),
         };
         let host = dir.path().join("agentfs");
         std::fs::write(&host, HOST).unwrap();
@@ -285,13 +285,13 @@ async fn a_second_plugin_waits_for_the_node_lock() {
     )
     .await
     .unwrap();
-    std::fs::create_dir_all(&node.layout.profiles).unwrap();
+    std::fs::create_dir_all(&node.layout.remotes).unwrap();
     let socket = node.dir.path().join("csi.sock");
     let mut plugin = Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
         .arg(format!("--endpoint=unix://{}", socket.display()))
         .arg("--node-id=node-1")
-        .arg("--profiles-dir")
-        .arg(&node.layout.profiles)
+        .arg("--remotes-dir")
+        .arg(&node.layout.remotes)
         .arg("--base-path")
         .arg(&node.layout.base)
         .arg("--node-state")

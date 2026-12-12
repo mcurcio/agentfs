@@ -6,9 +6,9 @@
 //! layout is placed through it, each directory before what it holds, so a
 //! path under an untracked directory is untracked too; their settings are
 //! read as the operator settings file's include, and every key tree volumes
-//! do not build is classified. The CSI example profile is set up as the
-//! driver sets a volume up: `agentfs init --include`, then its rule files
-//! installed into the state area. The sidecar's manifest and the sidecar chart are checked
+//! do not build is classified. The CSI example's remote and claim are set
+//! up as the driver sets a volume up: `agentfs init --include`, then the
+//! claim's rules installed into the state area. The sidecar's manifest and the sidecar chart are checked
 //! for crash recovery, the sealed mount point and the read-only emptyDir
 //! fence, and no manifest names a backing tree.
 
@@ -28,16 +28,63 @@ fn set(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| (*p).to_owned()).collect()
 }
 
-/// The CSI example profile as the driver sets a volume up: `agentfs init
-/// --include <profile>.config`, then the profile's `.exclude` and
-/// `.attributes` installed into the tree state area. Its remote is
-/// mirrored, the settings tree volumes do not build are logged as not
-/// built, and its rules place paths.
+/// The claim annotations of `deploy/csi/example/pvc.yaml`, each a block
+/// literal (`key: |`) under `annotations:`, by key.
+fn example_annotations() -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(repo_root().join("deploy/csi/example/pvc.yaml")).unwrap();
+    let mut found = BTreeMap::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        let Some(key) = trimmed
+            .strip_suffix(": |")
+            .filter(|k| k.starts_with(agentfs_csi::claim::ANNOTATION_PREFIX))
+        else {
+            continue;
+        };
+        let indent = line.len() - trimmed.len();
+        let mut value = String::new();
+        while let Some(next) = lines.peek() {
+            let body = next.trim_start();
+            if next.len() - body.len() <= indent {
+                break;
+            }
+            value.push_str(body);
+            value.push('\n');
+            lines.next();
+        }
+        found.insert(key.to_owned(), value);
+    }
+    found
+}
+
+/// The CSI example as the driver sets a volume of the example class up:
+/// the remote definition `deploy/csi/remotes/origin` passes the driver's
+/// checks, `agentfs init --include` takes it and the volume's own settings,
+/// and the claim's annotations (deploy/csi/example/pvc.yaml) pass the
+/// driver's checks and are installed as the volume's rules. Its remote is
+/// mirrored, with its url logged as not built (`alarms`) and its
+/// credentials built, and its rules place paths, its SQLite files as
+/// database groups.
 #[test]
-fn the_csi_example_profile_loads() {
-    let profiles = repo_root().join("deploy/csi/profiles");
+fn the_csi_example_remote_and_claim_load() {
+    let remotes =
+        agentfs_csi::remotes::RemoteDefinitions::new(repo_root().join("deploy/csi/remotes"));
+    let origin = agentfs_contracts::name::RemoteName::parse("origin").unwrap();
+    let definition = remotes.definition(&origin).unwrap();
+    let annotations = example_annotations();
+    assert_eq!(annotations.len(), 2, "{annotations:?}");
+    let claim = agentfs_csi::claim::ClaimSettings::from_annotations(&annotations).unwrap();
+    claim
+        .check(agentfs_csi::claim::Source::Annotations)
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
+    let volume_config = dir.path().join("volume.config");
+    std::fs::write(&volume_config, agentfs_csi::supervisor::volume_config(None)).unwrap();
+    let (exclude, attributes) = (dir.path().join("exclude"), dir.path().join("attributes"));
+    std::fs::write(&exclude, claim.exclude_file()).unwrap();
+    std::fs::write(&attributes, claim.attributes_file()).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentfs"));
     for (name, _) in std::env::vars_os() {
         let n = name.to_string_lossy();
@@ -49,15 +96,17 @@ fn the_csi_example_profile_loads() {
         .arg("--state")
         .arg(&state)
         .args(["init", "--volume", "example", "--include"])
-        .arg(profiles.join("example.config"))
+        .arg(&definition)
+        .arg("--include")
+        .arg(&volume_config)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     agentfs_engine::operator_settings::install_rules(
         &state,
         agentfs_engine::operator_settings::RuleFiles {
-            exclude: Some(&profiles.join("example.exclude")),
-            attributes: Some(&profiles.join("example.attributes")),
+            exclude: Some(&exclude),
+            attributes: Some(&attributes),
         },
     )
     .unwrap();
@@ -69,10 +118,19 @@ fn the_csi_example_profile_loads() {
         .into_iter()
         .map(|gap| (gap.key, gap.capability.as_str().to_owned()))
         .collect();
-    assert_mirrored(&gaps);
+    assert!(
+        gaps.contains(&("remote.origin.url".to_owned(), "alarms".to_owned())),
+        "{gaps:?}"
+    );
+    assert!(
+        !gaps
+            .iter()
+            .any(|(key, _)| key == "remote.origin.agentfscredentials"),
+        "{gaps:?}"
+    );
 
     let rules = rule_set(&agentfs_engine::tree_actor::rules_dir(&state));
-    let kept = ["notes.md", "src/main.rs"];
+    let kept = ["notes.md", "src/main.rs", "state.db"];
     let dropped = ["app.log", "tmp/scratch", "secrets/token"];
     let placed = placed(&rules, &[&kept[..], &dropped[..]].concat());
     assert_eq!(recorded(&placed, true), set(&kept));
@@ -239,7 +297,7 @@ fn the_sidecar_rules_place_paths_on_the_tree_engine() {
     assert_eq!(recorded(&placed, false), set(&dropped));
 }
 
-/// A profile or config whose remote `origin` is mirrored: its url logged
+/// A config whose remote `origin` is mirrored: its url logged
 /// `alarms` (pushes run, failures only logged), its credentials built and
 /// not listed, and `agentfs.pushInterval` not built (`push`). The examples'
 /// remotes are `https://`, which tree volumes reach through the `git`

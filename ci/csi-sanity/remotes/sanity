@@ -1,0 +1,5 @@
+# The csi-sanity remote (ci/csi-sanity.sh), which its class mirrors to. No
+# server answers it: each host's pushes fail, logged, and every host logs
+# its url as not built (`alarms`), which the script checks.
+[remote "sanity"]
+	url = "https://git.invalid/sanity.git"

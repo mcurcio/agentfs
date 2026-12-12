@@ -24,4 +24,4 @@ spec:
     - name: inline
       csi:
         driver: agentfs.mcurcio.github.io
-        volumeAttributes: { profile: ci }
+        volumeAttributes: { mirrors: origin }

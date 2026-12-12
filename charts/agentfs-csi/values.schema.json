@@ -337,28 +337,23 @@
         }
       }
     },
-    "profiles": {
+    "remotes": {
       "type": "object",
       "propertyNames": {
-        "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-        "maxLength": 63
+        "pattern": "^[A-Za-z0-9][-._A-Za-z0-9]*$",
+        "maxLength": 253
       },
       "additionalProperties": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "config"
-        ],
-        "properties": {
-          "config": {
-            "type": "string"
-          },
-          "exclude": {
-            "type": "string"
-          },
-          "attributes": {
-            "type": "string"
-          }
+        "propertyNames": {
+          "pattern": "^[A-Za-z][-A-Za-z0-9]*$"
+        },
+        "additionalProperties": {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
         }
       }
     },
@@ -374,6 +369,15 @@
           "additionalProperties": {
             "type": "string"
           }
+        }
+      }
+    },
+    "claimAdmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
         }
       }
     },

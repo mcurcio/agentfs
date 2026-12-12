@@ -27,11 +27,7 @@ echo "== charts/agentfs-csi = deploy/csi + deploy/csi/example StorageClasses"
   cat deploy/csi/example/home-storageclass.yaml
 } >"$out/csi-kustomize.yaml"
 helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi \
-  -f ci/helm/deploy-csi-values.yaml \
-  --set-file profiles.example.config=deploy/csi/profiles/example.config \
-  --set-file profiles.example.exclude=deploy/csi/profiles/example.exclude \
-  --set-file profiles.example.attributes=deploy/csi/profiles/example.attributes \
-  >"$out/csi-helm.yaml"
+  -f ci/helm/deploy-csi-values.yaml >"$out/csi-helm.yaml"
 csi=0
 python3 ci/helm-equivalence.py "$out/csi-kustomize.yaml" "$out/csi-helm.yaml" \
   --namespace agentfs-csi || csi=$?

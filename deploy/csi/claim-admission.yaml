@@ -1,0 +1,39 @@
+# A claim's agentfs.mcurcio.github.io/ annotations are read once, at
+# CreateVolume, and frozen into its PV (docs/csi.md "Who can change what"):
+# no edit, addition or removal after the claim is made, so the claim never
+# says what its volume does not do.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agentfs-claim-settings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["persistentvolumeclaims"]
+  validations:
+    - expression: >-
+        (!has(oldObject.metadata.annotations) ||
+        oldObject.metadata.annotations.all(k,
+        !k.startsWith('agentfs.mcurcio.github.io/') ||
+        (has(object.metadata.annotations) && k in object.metadata.annotations &&
+        object.metadata.annotations[k] == oldObject.metadata.annotations[k])))
+        && (!has(object.metadata.annotations) ||
+        object.metadata.annotations.all(k,
+        !k.startsWith('agentfs.mcurcio.github.io/') ||
+        (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)))
+      message: >-
+        a claim's agentfs.mcurcio.github.io/ annotations are read once, when
+        its volume is made: they cannot be added, changed or removed after
+        (docs/csi.md "Who can change what")
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agentfs-claim-settings
+spec:
+  policyName: agentfs-claim-settings
+  validationActions: [Deny]

@@ -42,9 +42,15 @@ for the kept volume and the claim to make:
 
 ```sh
 PV=pvc-...                 # the old PV's name: its Secret is agentfs-home-$PV
-PROFILE=...                # the class's profile
+MIRRORS=                   # the class's mirrors, sorted, comma-separated (empty for none)
+PATCH_REMOTE=agentfs-server  # the class's patchRemote (its default here: the home)
+EXCLUDE= ATTRIBUTES=       # the old claim's exclude and attributes annotations (empty for none)
 NS=... CLAIM=...           # the claim to make
 ```
+
+A rule text of several lines does not survive a double-quoted YAML value:
+write `exclude: |` (or `attributes: |`) with its lines indented under it in
+the PV below instead.
 
 Make sure no claim uses the volume: a volume has one PV
 ([csi](../csi.md#15-remote-backed-volumes), "One PV per volume"). Read the
@@ -127,7 +133,11 @@ spec:
     driver: agentfs.mcurcio.github.io
     volumeHandle: $ID
     volumeAttributes:
-      profile: $PROFILE
+      mirrors: "$MIRRORS"
+      patchRemote: $PATCH_REMOTE
+      exclude: "$EXCLUDE"
+      attributes: "$ATTRIBUTES"
+      sqlite: "true"
       identity: '$IDENTITY'
     nodePublishSecretRef: { name: agentfs-home-$PV, namespace: agentfs-csi }
 ---
