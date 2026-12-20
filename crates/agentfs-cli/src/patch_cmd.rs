@@ -44,6 +44,7 @@ use agentfs_service::{Domains, Fetch, QueueRun};
 use agentfs_transport::remote_url::without_userinfo;
 
 use crate::launcher;
+use crate::patch_dir;
 use crate::pod_args::PodArgs;
 
 /// The trailer that makes a patch a barrier.
@@ -109,6 +110,20 @@ pub struct SubmitArgs {
     /// Remove the file or link PATH from the tree; repeatable.
     #[arg(long = "delete", value_name = "PATH")]
     deletes: Vec<String>,
+    /// Make the tree's files match DIR, by the volume's rules: write every
+    /// file and link under DIR the rules record, remove every file and link
+    /// the head holds that DIR lacks, and name each path left out. One
+    /// commit, its bytes read one file at a time.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["tip", "puts", "deletes"])]
+    dir: Option<PathBuf>,
+    /// The volume's `info/exclude` (gitignore syntax), for --dir: the new
+    /// paths it names are left out, as the volume keeps them untracked.
+    #[arg(long, value_name = "FILE", requires = "dir")]
+    exclude: Option<PathBuf>,
+    /// The volume's `info/attributes`, for --dir: `-agentfs` paths and
+    /// database groups' members are left out.
+    #[arg(long, value_name = "FILE", requires = "dir")]
+    attributes: Option<PathBuf>,
     /// The commit message of a built patch.
     #[arg(short = 'm', long = "message", default_value = "agentfs patch")]
     message: String,
@@ -122,7 +137,7 @@ pub struct SubmitArgs {
     replace: Option<u64>,
     /// Replace queued patch N, or fill gap N, with an empty patch, so the
     /// queue moves on.
-    #[arg(long, value_name = "N", conflicts_with_all = ["tip", "puts", "deletes", "replace"])]
+    #[arg(long, value_name = "N", conflicts_with_all = ["tip", "puts", "deletes", "dir", "replace"])]
     skip: Option<u64>,
 }
 
@@ -481,8 +496,8 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
     } else if let Some(tip) = &args.tip {
         squash(&producer, tip, &base, args.barrier)?
     } else {
-        if args.puts.is_empty() && args.deletes.is_empty() {
-            bail!("nothing to submit: give TIP, --put/--delete, or --skip N");
+        if args.puts.is_empty() && args.deletes.is_empty() && args.dir.is_none() {
+            bail!("nothing to submit: give TIP, --put/--delete, --dir or --skip N");
         }
         build(&producer, &args, &base)?
     };
@@ -659,6 +674,23 @@ fn build(producer: &Producer, args: &SubmitArgs, base: &str) -> Result<String> {
 }
 
 fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) -> Result<String> {
+    if let Some(dir) = &args.dir {
+        producer.git(&["read-tree", base], Some(index), b"")?;
+        let rules = patch_dir::rules(args.exclude.as_deref(), args.attributes.as_deref())?;
+        let built = patch_dir::write_index(&producer.repo, index, dir, &rules)?;
+        for (path, why) in &built.left_out {
+            eprintln!("left out {path}: {why}");
+        }
+        eprintln!(
+            "from {}: {} file(s) and link(s) written, {} removed, {} path(s) left out",
+            dir.display(),
+            built.written,
+            built.removed,
+            built.left_out.len()
+        );
+        return commit(producer, args, base, index);
+    }
+    let index_file = index;
     let index = Some(index);
     producer.git(&["read-tree", base], index, b"")?;
     let mut info = String::new();
@@ -696,7 +728,12 @@ fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) ->
         info.push_str(&format!("0 {}\t{entry}\n", "0".repeat(40)));
     }
     producer.git(&["update-index", "--index-info"], index, info.as_bytes())?;
-    let tree = producer.git(&["write-tree"], index, b"")?;
+    commit(producer, args, base, index_file)
+}
+
+/// The index `index` written as one commit on `base`, with `args`' message.
+fn commit(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) -> Result<String> {
+    let tree = producer.git(&["write-tree"], Some(index), b"")?;
     let message = with_barrier(&args.message, args.barrier);
     producer.git(
         &["commit-tree", &tree, "-p", base, "-F", "-"],

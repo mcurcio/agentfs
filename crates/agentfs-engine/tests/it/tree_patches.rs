@@ -181,20 +181,23 @@ fn commit(inbox: &Path, parents: &[&str], edits: &[Edit<'_>], message: &str) -> 
         None => git_in(inbox, &env, &["read-tree", "--empty"], b""),
     };
     let mut blobs = std::collections::BTreeMap::new();
-    let mut info = String::new();
+    // By path, as the index holds them: each entry is appended, so a commit
+    // of many paths costs no more than their count.
+    let mut lines = std::collections::BTreeMap::new();
     for edit in edits {
         match edit {
             Edit::Put(path, mode, bytes) => {
                 let blob = blobs.entry(*bytes).or_insert_with(|| {
                     git_in(inbox, &env, &["hash-object", "-w", "--stdin"], bytes)
                 });
-                info.push_str(&format!("{mode:o} {blob}\t{path}\n"));
+                lines.insert(path.as_str(), format!("{mode:o} {blob}\t{path}\n"));
             }
             Edit::Delete(path) => {
-                info.push_str(&format!("0 {}\t{path}\n", "0".repeat(40)));
+                lines.insert(path.as_str(), format!("0 {}\t{path}\n", "0".repeat(40)));
             }
         }
     }
+    let info: String = lines.into_values().collect();
     git_in(
         inbox,
         &env,
@@ -523,6 +526,7 @@ fn unfit_patches_are_read_from_the_commit_alone() {
     let many: Vec<Edit<'_>> = names.iter().map(|path| file(path, b"x")).collect();
     let large = commit(at, &[&base], &many, "large");
     let read = inbox.read_patch(number(6), commit_id(&large)).unwrap();
+
     assert_eq!(
         read.unfit,
         Some(Unfit::TooLarge {

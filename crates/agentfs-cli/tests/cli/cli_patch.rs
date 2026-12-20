@@ -754,3 +754,64 @@ fn submit_errors_drop_a_urls_credentials() {
     assert!(err.contains("http://127.0.0.1:9/r.git"), "{err}");
     assert!(!err.contains("s3cr3t"), "{err}");
 }
+
+/// `patch submit --dir` makes one patch that matches the tree to a
+/// directory, by the volume's rules: it writes the directory's files and
+/// links, removes the head's file the directory lacks, and leaves out what
+/// `--exclude` names. It lands as one change. Submitted again after one
+/// edit, the patch changes that one path alone.
+#[test]
+fn a_directory_patch_seeds_the_tree_and_a_second_sends_only_the_change() {
+    let (s, _) = Setup::new(&[("a", A0)]);
+    let dir = s.dir.path().join("seed");
+    std::fs::create_dir_all(dir.join("notes")).unwrap();
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    std::fs::write(dir.join("notes/x.md"), "x\n").unwrap();
+    std::fs::write(dir.join("y.txt"), "y\n").unwrap();
+    std::fs::write(dir.join("cache/z.bin"), "z").unwrap();
+    std::os::unix::fs::symlink("notes/x.md", dir.join("w")).unwrap();
+    let exclude = s.dir.path().join("exclude");
+    std::fs::write(&exclude, "cache/\n").unwrap();
+    let dir_arg = dir.to_str().unwrap();
+    let exclude_arg = exclude.to_str().unwrap();
+    let out = s.submit(&["--dir", dir_arg, "--exclude", exclude_arg], &[]);
+    assert_eq!(ok(&out).trim(), "queued 0000000001");
+    let err = stderr(&out);
+    assert!(err.contains("left out cache/: untracked"), "{err}");
+    assert!(
+        err.contains("3 file(s) and link(s) written, 1 removed, 1 path(s) left out"),
+        "{err}"
+    );
+    let text = ok(&s.run(&["patch", "apply"]));
+    assert!(text.contains("patch 0000000001 landed at"), "{text}");
+    assert_eq!(s.v.at_head("x.md").as_deref(), Some("x\n"));
+    assert_eq!(s.v.at_head("y.txt").as_deref(), Some("y\n"));
+    assert_eq!(s.v.at_head("w").as_deref(), Some("notes/x.md"));
+    assert_eq!(s.v.at_head("a"), None);
+    assert_eq!(s.v.at_head("z.bin"), None);
+    assert_eq!(s.changes_of(1), 1);
+
+    // The volume's new head published, as its mirror's push leaves it.
+    s.git(&[
+        "push",
+        "--quiet",
+        s.remote().to_str().unwrap(),
+        "refs/heads/root:refs/agentfs/notes/v0/root",
+    ]);
+    std::fs::write(dir.join("y.txt"), "y2\n").unwrap();
+    let out = s.submit(&["--dir", dir_arg, "--exclude", exclude_arg], &[]);
+    assert_eq!(ok(&out).trim(), "queued 0000000002");
+    let tip = git_at(
+        &s.remote(),
+        &["rev-parse", "refs/agentfs/notes/v0/inbox/0000000002"],
+    );
+    let changed = git_at(
+        &s.remote(),
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", &tip],
+    );
+    assert_eq!(changed.lines().count(), 1, "{changed}");
+    assert!(changed.ends_with("/y.txt"), "{changed}");
+    let text = ok(&s.run(&["patch", "apply"]));
+    assert!(text.contains("patch 0000000002 landed at"), "{text}");
+    assert_eq!(s.v.at_head("y.txt").as_deref(), Some("y2\n"));
+}

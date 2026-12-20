@@ -1052,17 +1052,21 @@ impl TreeActor {
             return Err(Error::Stopped);
         }
         // A patch's blobs are its inbox's, which borrows this store's objects.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the inbox, not history: a patch's blobs are read from it, and it never writes history.git"
+        )]
         let inbox = plan
             .inbox
             .as_deref()
-            .map(|inbox| {
-                agentfs_git::init();
-                git2::Repository::open_bare(inbox)
-            })
+            .map(|inbox| TreeGit::open_with_lease(inbox, std::sync::Arc::clone(&self.lease)))
             .transpose()?;
+        let store = inbox.as_ref().unwrap_or(repo);
         let t = self.tree(tree)?;
         let mut records = Vec::new();
-        let mut bytes: Vec<Vec<u8>> = Vec::new();
+        // Each file's bytes, named, never read here: the step streams them
+        // into its chunk records one blob at a time ([`StreamedBytes`]).
+        let mut sources: Vec<ByteSource> = Vec::new();
         let mut removed = BTreeSet::new();
         for entry in plan.entries() {
             let path = entry.path().as_str();
@@ -1091,10 +1095,7 @@ impl TreeActor {
                 }
                 ApplyEntry::File { blob, meta, .. } => {
                     let blob = Oid::from_bytes(blob.as_bytes())?;
-                    let content = match &inbox {
-                        Some(inbox) => inbox.find_blob(blob)?.content().to_vec(),
-                        None => repo.read_blob(blob)?,
-                    };
+                    let len = store.blob_size(blob)?;
                     let existing = t
                         .names
                         .get(path)
@@ -1103,12 +1104,12 @@ impl TreeActor {
                         .filter(|object| t.meta_of(*object).is_some_and(|m| m.kind == meta.kind));
                     let form = match existing {
                         Some(object) => {
-                            let same_bytes = t
-                                .bytes
-                                .get(&object)
-                                .map(|saved| saved.to_vec())
-                                .transpose()?
-                                .is_some_and(|saved| saved == content);
+                            let same_bytes = match t.bytes.get(&object) {
+                                Some(saved) if saved.len() == len => {
+                                    same_image(saved, &*plan::blob_image(store, blob)?)?
+                                }
+                                _ => false,
+                            };
                             if same_bytes && t.meta_of(object) == Some(meta) {
                                 continue;
                             }
@@ -1122,7 +1123,7 @@ impl TreeActor {
                         meta: *meta,
                         form,
                     });
-                    bytes.push(content);
+                    sources.push(ByteSource::Blob { oid: blob, len });
                 }
             }
         }
@@ -1149,12 +1150,16 @@ impl TreeActor {
         records.splice(0..0, gone_members);
         for write in &written {
             if let GroupWrite::At { members, .. } = write {
-                bytes.extend(members.iter().map(|(_, _, b)| b.clone()));
+                sources.extend(
+                    members
+                        .iter()
+                        .map(|(_, _, b)| ByteSource::Held(std::sync::Arc::clone(b))),
+                );
             }
         }
-        let lens: Vec<u64> = bytes.iter().map(|b| b.len() as u64).collect();
-        let chunks = chunked(&bytes);
-        let seq = self.next + chunks.len() as u64;
+        let lens: Vec<u64> = sources.iter().map(ByteSource::len).collect();
+        let chunk_count = TakeRecord::chunks_for(lens.iter().sum());
+        let seq = self.next + chunk_count;
         for g in &mut groups {
             g.point = seq;
         }
@@ -1162,7 +1167,7 @@ impl TreeActor {
             tree: tree.to_string(),
             entries: records,
             lens: lens.clone(),
-            chunks: chunks.len() as u64,
+            chunks: chunk_count,
             action: match source {
                 Source::Restore { .. } => "Restore",
                 Source::Revert { .. } | Source::Patch { .. } => "Apply",
@@ -1195,7 +1200,7 @@ impl TreeActor {
                 .note_placing(tree, written.iter().map(|w| w.key().0.clone()).collect())?;
         }
         let pointers = self.publish(tree, seq);
-        let mut iter = chunks.into_iter().map(Ok);
+        let mut iter = StreamedBytes::new(store, &sources);
         let (recorded, tails, _) = self.record(
             by.clone(),
             change.clone(),
@@ -1334,7 +1339,10 @@ impl TreeActor {
                 },
                 key,
                 form,
-                members: at,
+                members: at
+                    .into_iter()
+                    .map(|(path, meta, bytes)| (path, meta, std::sync::Arc::new(bytes)))
+                    .collect(),
             });
         }
         Ok(writes)
@@ -1417,7 +1425,7 @@ enum GroupWrite {
         key: GroupKey,
         form: agentfs_contracts::forms::Form,
         group: PointGroup,
-        members: Vec<(String, Meta, Vec<u8>)>,
+        members: Vec<(String, Meta, std::sync::Arc<Vec<u8>>)>,
     },
 }
 
@@ -1429,26 +1437,154 @@ impl GroupWrite {
     }
 }
 
-/// Files laid end to end, in records of at most [`TAKE_CHUNK`] bytes.
-fn chunked(files: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut chunks = Vec::new();
-    let mut current = Vec::new();
-    for file in files {
-        let mut rest = file.as_slice();
-        while !rest.is_empty() {
-            let room = usize::try_from(TAKE_CHUNK).unwrap_or(usize::MAX) - current.len();
-            let (head, tail) = rest.split_at(room.min(rest.len()));
-            current.extend_from_slice(head);
-            rest = tail;
-            if current.len() as u64 == TAKE_CHUNK {
-                chunks.push(std::mem::take(&mut current));
-            }
+/// Where one file of an Apply step takes its bytes from.
+enum ByteSource {
+    /// A blob of the plan's store, `len` bytes.
+    Blob { oid: Oid, len: u64 },
+    /// Bytes already read: a database group member's, assembled from its
+    /// pieces.
+    Held(std::sync::Arc<Vec<u8>>),
+}
+
+impl ByteSource {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Blob { len, .. } => *len,
+            Self::Held(bytes) => bytes.len() as u64,
         }
     }
-    if !current.is_empty() {
-        chunks.push(current);
+}
+
+/// An Apply step's files laid end to end, in chunks of at most
+/// [`TAKE_CHUNK`] bytes, as its chunk records hold them: each blob opened
+/// when the stream reaches it and let go when it is passed
+/// ([`plan::blob_image`]: in memory up to its streaming threshold, else
+/// streamed by `git cat-file` into an unlinked file). One chunk and one
+/// blob in memory at a time, however large the step.
+struct StreamedBytes<'a> {
+    store: &'a TreeGit,
+    sources: &'a [ByteSource],
+    /// The next source to open.
+    next: usize,
+    /// The source being read, and how much of it is read.
+    current: Option<(Box<dyn agentfs_lines::Image + Send + Sync>, u64)>,
+}
+
+impl<'a> StreamedBytes<'a> {
+    fn new(store: &'a TreeGit, sources: &'a [ByteSource]) -> Self {
+        Self {
+            store,
+            sources,
+            next: 0,
+            current: None,
+        }
     }
-    chunks
+
+    /// The next chunk, `None` once every source is read.
+    fn fill(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let room = usize::try_from(TAKE_CHUNK).unwrap_or(usize::MAX);
+        let mut buf = Vec::new();
+        while buf.len() < room {
+            let (image, done) = match &mut self.current {
+                Some((image, done)) if *done < image.len() => (image, done),
+                _ => {
+                    let Some(source) = self.sources.get(self.next) else {
+                        break;
+                    };
+                    self.next += 1;
+                    let image: Box<dyn agentfs_lines::Image + Send + Sync> = match source {
+                        ByteSource::Blob { oid, len } => {
+                            let image = plan::blob_image(self.store, *oid)
+                                .map_err(std::io::Error::other)?;
+                            // The step's lengths were read before its record:
+                            // a blob of another length is no blob of the plan.
+                            if image.len() != *len {
+                                return Err(std::io::ErrorKind::InvalidData.into());
+                            }
+                            image
+                        }
+                        ByteSource::Held(bytes) => {
+                            Box::new(HeldImage(std::sync::Arc::clone(bytes)))
+                        }
+                    };
+                    self.current = Some((image, 0));
+                    continue;
+                }
+            };
+            let start = buf.len();
+            let want = usize::try_from(image.len() - *done)
+                .unwrap_or(usize::MAX)
+                .min(room - start);
+            buf.resize(start + want, 0);
+            let mut got = 0;
+            while got < want {
+                match image.read_at(&mut buf[start + got..], *done + got as u64)? {
+                    0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                    n => got += n,
+                }
+            }
+            *done += want as u64;
+        }
+        if buf.is_empty() {
+            self.current = None;
+            return Ok(None);
+        }
+        Ok(Some(buf))
+    }
+}
+
+impl Iterator for StreamedBytes<'_> {
+    type Item = std::io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.fill().transpose()
+    }
+}
+
+/// A group member's bytes, shared with its write.
+struct HeldImage(std::sync::Arc<Vec<u8>>);
+
+impl agentfs_lines::Image for HeldImage {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        agentfs_lines::Image::read_at(&self.0.as_slice(), buf, offset)
+    }
+}
+
+/// Whether two images of the same length hold the same bytes, read a
+/// block at a time.
+fn same_image(a: &dyn agentfs_lines::Image, b: &dyn agentfs_lines::Image) -> Result<bool> {
+    const BLOCK: usize = 1 << 20;
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (vec![0; BLOCK], vec![0; BLOCK]);
+    let mut at = 0;
+    while at < a.len() {
+        let n = usize::try_from(a.len() - at).unwrap_or(BLOCK).min(BLOCK);
+        read_full(a, &mut left[..n], at)?;
+        read_full(b, &mut right[..n], at)?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
+}
+
+/// Fills `buf` from `image` at `at`.
+fn read_full(image: &dyn agentfs_lines::Image, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        match image.read_at(&mut buf[got..], at + got as u64)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    Ok(())
 }
 
 /// The `Agentfs-Source` trailer's value: `restore <commit> <path|.>`,

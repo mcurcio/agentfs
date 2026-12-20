@@ -26,7 +26,7 @@ history keeps a file; [trees](trees.md)) whose one parent is a commit of
 the root's line: the head it was written against. The producer pushes it
 to `refs/agentfs/<volume>/v0/inbox/<n>` on the volume's patch remote. `<n>`
 is ten zero-padded digits from `0000000001`. Any other name under `inbox/`
-is left out. A patch may change at most 4096 paths, only files and
+is left out. A patch may change at most 131,072 paths, only files and
 symbolic links under `files/` and directories under `dirs/`; modes and
 owners come from the parent. A file in a directory the tree lacks needs no
 `dirs/` entry (a git tree holds none, and `patch submit` writes none): the
@@ -71,6 +71,42 @@ Both are leased on the commit the remote listed, and both also fill a
 leased on its absence. A number at or above the next free one is refused
 (`patch <n> is not queued on <remote> and is no gap`).
 
+## A patch from a directory
+
+`patch submit --dir DIR` builds one patch that makes the tree's files
+match a directory: how a volume is seeded from data that already exists,
+and how a later copy of that data sends only what changed.
+
+```sh
+agentfs patch submit --volume demo --dir /data/home \
+  --exclude ./exclude --attributes ./attributes -m "Seed from /data/home"
+```
+
+- Every file and link under DIR the volume's rules record is written,
+  executable or not as the owner's execute bit says. Every file and link
+  of the base that DIR lacks is removed. A file the base already holds is
+  written even where the rules would leave a new one out, as git keeps a
+  tracked file it now ignores.
+- The rules are the volume's own: give `--exclude` and `--attributes` the
+  same text as its `info/exclude` and `info/attributes` (on a CSI volume,
+  the claim's `exclude` and `attributes`, with the `sqlite` default). They
+  are read as the volume reads them, and no `.gitignore` in DIR is.
+- Left out, each named on stderr as `left out <path>: <why>` (a
+  directory once, with a trailing `/`): a path the rules keep untracked,
+  a database group's member, a git directory and everything in it, a
+  special file, a name that is not UTF-8 or holds a newline. A patch
+  writes none of these. Copy them through a view once the patch has
+  landed, if the workload needs them.
+- An empty directory is not written: a patch makes the directories its
+  files need.
+- Bytes go into the producer's repository through `git hash-object`, one
+  file at a time; the patch is one commit on the head, so a second run
+  against the new head changes only what differs.
+
+A seed is one patch, so it is bound by the path limit above. Its landing
+reads one blob at a time ([landing a patch](#landing-a-patch)), so its
+size in bytes does not bound it.
+
 ## When it runs
 
 Patches land only at a start with nothing attached. They never land while
@@ -103,7 +139,11 @@ at its parent ([forks made at a commit](trees.md#forks-made-at-a-commit)).
 Its change is written there as one Apply step (`Apply by <writer>`,
 trailer `Agentfs-Source: patch <n> <tip>`;
 [the Apply step](trees.md#the-apply-step)), the writer being the
-integrator's client `patches`. History does not copy the patch's author:
+integrator's client `patches`. The step reads the patch's files one blob
+at a time into its journal records, so the memory a landing takes does
+not grow with the patch's bytes. A fork made at the root's head with
+nothing in it the crossing rules take out lands as a fast-forward, its
+commit the root's next, with no line judged. History does not copy the patch's author:
 it is the tip commit's, in `<state>/inbox.git` and on the patch remote. The fork then lands in the root by the fork rules: lines the
 workload changed since the parent are kept beside the patch's, and the
 same lines changed on both sides are a collision.
@@ -123,7 +163,7 @@ tip: the producer fixes it with `--replace N` or `--skip N`.
 | held `conflict` | the fork's change collided; the paths are listed, and its change is kept under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line). Also a fork a crash left before its change was written that then took the root's later lines: nothing is written over them, no paths | held, the queue goes on |
 | held `parent_not_in_history` | the parent is not on the root's line | held |
 | held `merge_commit` | more than one parent | held |
-| held `too_large` | more than 4096 paths | held |
+| held `too_large` | more than 131,072 paths | held |
 | held `unsupported` | no parent, a path outside the layout or keyed, a mode no file has, an untracked path or a database group's member | held |
 | held `not_judged` | `agentfs.patchAccept` is `approval` or `command`, which are not built | judged again at every run |
 | waiting | an earlier barrier patch is held | judged again at every run |
@@ -194,7 +234,7 @@ lock and never writes `history.git`.
   of `refs/agentfs/<volume>/v0/inbox/<n>`, or a move of one whose patch has
   not landed, by a pusher with the `offer` right (and `barrier` to offer a
   barrier or replace one), whose tip reads as a patch: one parent, at most
-  4096 paths, only `files/` and `dirs/` entries. Otherwise nothing is kept
+  131,072 paths, only `files/` and `dirs/` entries. Otherwise nothing is kept
   and git shows the pusher why (`agentfs: push refused: patch 0000000001:
   merge_commit: a patch has one parent`). A delete or any other ref is
   refused.

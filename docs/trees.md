@@ -487,7 +487,12 @@ otherwise the branch is the start commit (or the upstream's head).
 A restore, a revert and a patch write their files in one step: an Apply step,
 `Change::Apply`, one journal record holding every entry (files, directories,
 removes, database groups; its bytes in pieces of at most 16 MiB, as a take's)
-and one history commit. The commit's subject is `Restore by <writer>` for a restore and
+and one history commit. The step streams its files' bytes into those pieces
+one blob at a time, a blob of up to 8 MiB read whole through a cache of at
+most 64 MiB and a larger one streamed by `git cat-file`, so a step of any
+size holds at most one piece and the cache in memory. libgit2's own object
+cache is held to 8 MiB per repository, not its default 256 MiB, so the trees a
+large step walks once do not stay behind. The commit's subject is `Restore by <writer>` for a restore and
 `Apply by <writer>` for a revert or a patch, its cause `Direct`, and an
 `Agentfs-Source` trailer names what it applies (`restore <commit> <path>`,
 `revert <commit>`, `patch <n> <tip>`). An entry already as planned is skipped; a
@@ -1584,7 +1589,12 @@ or by `take_next`. Each take runs in three parts:
 A take judges directories, metadata and links by the model's rules 13 to 15, as
 the library describes ([landing directories, metadata and
 links](library/engine.md#landing-directories-metadata-and-links)); a landing that
-fast-forwards takes the fork's commit, directories and all. A take never leaves
+fast-forwards takes the fork's commit, directories and all. A landing made on
+the tree's head with nothing the crossing rules take out is that fast-forward
+with no line judged: every version in it replaces the tree's, so the judgement,
+whose memory and time grow with every line, is skipped (debug builds run it
+too and check the two agree). A take reads its files' bytes one blob at a time,
+as the Apply step does ([the Apply step](#the-apply-step)). A take never leaves
 an entry without its directory.
 
 A take reads other trees' commits with no tree's object numbers: the files it

@@ -209,6 +209,25 @@ pub(crate) fn landing(base: &Snapshot, incoming: &Snapshot) -> Result<(Snapshot,
     Ok((base, incoming))
 }
 
+/// Whether the crossing rules leave a landing of `incoming`, made on
+/// `base`, as it is: nothing of either taken out as never crossing, and no
+/// delete kept back ([`landing`]). Such a change made on the upstream's
+/// current version lands whole as its own snapshot (R5.5, a fast-forward),
+/// with no line judged.
+///
+/// # Errors
+///
+/// A snapshot whose names do not read.
+pub fn crosses_whole(base: &Snapshot, incoming: &Snapshot) -> Result<bool> {
+    let (crossed_base, crossed) = landing(base, incoming)?;
+    Ok(same(&crossed_base, base) && same(&crossed, incoming))
+}
+
+/// Whether two snapshots hold the same files, names and directories.
+fn same(a: &Snapshot, b: &Snapshot) -> bool {
+    a.files == b.files && a.names == b.names && a.dirs == b.dirs
+}
+
 /// What a sync shows of `upstream` to `fork`: the upstream's files live at
 /// a `Never` path hidden, and each file live in the fork at a `Never` path
 /// shown as the fork holds it (the fork keeps its own); each file live in

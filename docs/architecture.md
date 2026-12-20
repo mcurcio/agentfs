@@ -481,6 +481,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `evict_cmd.rs` | `agentfs evict`: a settled cache of a remote-backed volume removed from this node under its lock, its phase record last (`agentfs_service::evict`); the node plugin runs it once the volume's PersistentVolume is gone |
 | `recovery.rs` | `agentfs restore` and `agentfs revert` on a stopped tree volume: the composition root that mints the `cli` launcher and the integrator's capability, opens the volume (`Domains::open`), makes one service call and reports |
 | `patch_cmd.rs` | `agentfs patch` on a tree volume: `submit` (one commit in the volume's layout pushed to the next inbox number, leased, through the producer's `git`), `apply` (the queue run on a stopped volume), `status` (the row and counts with no lock), and the queue's run at a `mount`'s or `host`'s boot, which never fails it |
+| `patch_dir.rs` | `patch submit --dir`: the directory walked once by the volume's rules (`agentfs-rules`), each file it records written into the producer's repository through `git hash-object --stdin-paths`, each file of the base it lacks removed, each path left out named |
 | `recording_patches.rs` | The recording engine's patch queue as `serve-history` still runs it at its start |
 | `checkpoint_cmd.rs` | `agentfs checkpoint`: through a running daemon's control socket (its commit loop cuts it), else under the state-area lock |
 | `fork_cmd.rs` | `agentfs fork create`, `finish` (`--retry`), `status`, `abandon`, `list` and `deliver` (`fork end` is the launcher's) |

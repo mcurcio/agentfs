@@ -66,6 +66,7 @@ mod lfs_cmd;
 mod mountpoint;
 mod otel;
 mod patch_cmd;
+mod patch_dir;
 mod pod_args;
 mod push_now;
 mod recording_patches;
