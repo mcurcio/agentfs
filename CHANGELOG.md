@@ -43,8 +43,8 @@ design was reviewed on 2026-10-12.
 - **Landing a large patch holds one piece of it in memory, not all of it.**
   The Apply step streams its files' bytes one blob at a time; a landing on
   the tree's unmoved head that the crossing rules leave whole fast-forwards
-  with no line judged; libgit2's object cache is held to 8 MiB per
-  repository. A patch may carry 131,072 paths (was 4,096).
+  with no line judged; libgit2 caches no parsed trees and maps at most 256 MiB of
+  pack files. A patch may carry 131,072 paths (was 4,096).
 
 - **`agentfs.patchFetchTimeout` bounds the patch remote's answer, not the
   transfer** (tree volumes). A boot waits at most that long for the remote

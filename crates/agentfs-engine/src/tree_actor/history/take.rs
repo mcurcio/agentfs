@@ -267,7 +267,7 @@ pub(in crate::tree_actor) fn blob_image(
 
 /// The most bytes of small blobs held read at once, process-wide: what a
 /// take's or an Apply step's reads cost, whatever their number of files.
-const READ_BLOBS_BUDGET: u64 = 64 << 20;
+const READ_BLOBS_BUDGET: u64 = 16 << 20;
 
 /// The small blobs read last, oldest first, and their total length. A blob's
 /// id names its bytes in any repository, so one cache serves every volume.

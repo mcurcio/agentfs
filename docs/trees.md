@@ -489,10 +489,10 @@ A restore, a revert and a patch write their files in one step: an Apply step,
 removes, database groups; its bytes in pieces of at most 16 MiB, as a take's)
 and one history commit. The step streams its files' bytes into those pieces
 one blob at a time, a blob of up to 8 MiB read whole through a cache of at
-most 64 MiB and a larger one streamed by `git cat-file`, so a step of any
-size holds at most one piece and the cache in memory. libgit2's own object
-cache is held to 8 MiB per repository, not its default 256 MiB, so the trees a
-large step walks once do not stay behind. The commit's subject is `Restore by <writer>` for a restore and
+most 16 MiB and a larger one streamed by `git cat-file`, so a step of any
+size holds at most one piece and the cache in memory. libgit2 caches no
+parsed trees, so the trees a large step walks once do not stay behind, and
+keeps at most 256 MiB of pack files mapped. The commit's subject is `Restore by <writer>` for a restore and
 `Apply by <writer>` for a revert or a patch, its cause `Direct`, and an
 `Agentfs-Source` trailer names what it applies (`restore <commit> <path>`,
 `revert <commit>`, `patch <n> <tip>`). An entry already as planned is skipped; a
