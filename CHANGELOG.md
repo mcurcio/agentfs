@@ -46,6 +46,12 @@ design was reviewed on 2026-10-12.
   with no line judged; libgit2's object cache is held to 8 MiB per
   repository. A patch may carry 131,072 paths (was 4,096).
 
+- **`agentfs.patchFetchTimeout` bounds the patch remote's answer, not the
+  transfer** (tree volumes). A boot waits at most that long for the remote
+  to list its inbox; the patches listed are then fetched whole, with only
+  the stall limits of every remote call. A patch of several GB was cut off
+  at 30 seconds and, its fetch being atomic, started over at every boot.
+
 - **A CSI claim sets what its volume records; named profiles are gone**
   (the owner, 2026-12-11). Three claim annotations,
   `agentfs.mcurcio.github.io/exclude`, `attributes` and `sqlite` (on by

@@ -123,10 +123,14 @@ a view serves the volume (see [guarantees](guarantees.md)).
 A run goes in this order:
 
 1. finish each integration a crash left open;
-2. fetch `inbox/*` from the patch remote within
-   `agentfs.patchFetchTimeout` (default 30s; `0` or `off` skips it). A
-   failure logs `tree PatchFetchFailed` and the run goes on with what the
-   inbox already holds;
+2. fetch `inbox/*` from the patch remote. The remote must list its inbox
+   within `agentfs.patchFetchTimeout` (default 30s; `0` or `off` skips the
+   fetch); the patches it lists are then fetched with no time limit, only
+   the stall limits of every remote call (nothing moving for 5 minutes),
+   so a large patch, a seed from a directory above all, is fetched whole
+   however long it takes, and the run waits for it. A failure logs
+   `tree PatchFetchFailed` and the run goes on with what the inbox already
+   holds;
 3. land what is queued in the volume, so the root is the tree's state;
 4. finish each patch fork a crash left open (below);
 5. judge the inbox in number order from 1, recording each verdict on

@@ -4,7 +4,7 @@
 //! test releases
 //! it, a client killed with its push half sent, a stale ref lock planted, an
 //! operator's write, an HTTP front over `git http-backend` that can
-//! redirect and logs each login it is sent, and a front that holds each
+//! redirect, logs each login it is sent and can start each pack late, and a front that holds each
 //! push and its reply until the test lets them go ([`HeldFront`]). It runs the `git` program and
 //! depends on no agentfs crate, so the model, the conformance replay and the
 //! engines' tests may all use it.
@@ -29,6 +29,10 @@ use std::thread::JoinHandle;
 /// The bare repository's name under the home's directory, and the path an
 /// [`HttpHome`] serves it at.
 pub(crate) const REPO: &str = "home.git";
+
+/// The pack-objects hook [`TestHome::slow_packs`] writes beside the
+/// repository.
+const PACK_HOOK: &str = "pack-objects-hook";
 
 /// `O_NONBLOCK` on Linux: a FIFO opened for writing with it fails at once
 /// when no one reads it, instead of blocking.
@@ -211,6 +215,23 @@ impl TestHome {
              done\n\
              echo 'no git push above this hook' >&2\nexit 1\n",
         )
+    }
+
+    /// Every pack an [`HttpHome`] over this home serves for a fetch starts
+    /// `delay` late: `git pack-objects` runs behind a hook that sleeps
+    /// first (`uploadpack.packObjectsHook`). The listing of refs is not
+    /// delayed, so a fetch answers at once and then moves slowly.
+    ///
+    /// # Errors
+    ///
+    /// The hook could not be written.
+    pub fn slow_packs(&self, delay: std::time::Duration) -> io::Result<()> {
+        let path = self.dir.path().join(PACK_HOOK);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nsleep {}\nexec \"$@\"\n", delay.as_secs_f64()),
+        )?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
     }
 
     /// A `pre-receive` hook of `body` (POSIX shell), replacing any.
@@ -662,6 +683,13 @@ fn backend(request: &Request, root: &Path, user: &str, out: &mut impl Write) -> 
     }
     if let Some(protocol) = request.header("git-protocol") {
         cmd.env("GIT_PROTOCOL", protocol);
+    }
+    let hook = root.join(PACK_HOOK);
+    if hook.exists() {
+        // Command-line scope: git runs this hook only from protected config.
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "uploadpack.packObjectsHook")
+            .env("GIT_CONFIG_VALUE_0", &hook);
     }
     let mut child = cmd.spawn()?;
     let body = request.body.clone();

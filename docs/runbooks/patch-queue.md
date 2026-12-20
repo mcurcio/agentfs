@@ -159,7 +159,7 @@ In the volume's operator settings, `$STATE/config`
 | Key | Default | Meaning |
 |---|---|---|
 | `agentfs.patchRemote` | the only remote, if exactly one | The remote whose `inbox/*` is fetched; `none` turns the fetch off (patches already fetched still land) |
-| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the fetch; `0` or `off` skips it |
+| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the remote to list its inbox (the patches are then fetched with no time limit, only the stall limits); `0` or `off` skips the fetch |
 | `agentfs.patchAccept` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: every patch is held `not_judged` |
 
 Any other `agentfs.patch*` key is logged at boot as not built (`patches`)

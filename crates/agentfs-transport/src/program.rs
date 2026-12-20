@@ -869,12 +869,14 @@ impl Remote for GitProgram {
 
 impl GitProgram {
     /// Fetches `prefix`'s `inbox/*` from this remote into the bare
-    /// repository at `inbox` (docs/patches.md), within `timeout`: every
-    /// numbered patch ref set to the remote's value (a producer's leased
-    /// `--replace` moves one), in one atomic fetch. A remote ref whose name
-    /// is no patch number is not fetched; no ref is deleted; the volume's
-    /// own repositories are never written. Past `timeout` the call is
-    /// killed with its group, as the stop kills it.
+    /// repository at `inbox` (docs/patches.md): every numbered patch ref set
+    /// to the remote's value (a producer's leased `--replace` moves one), in
+    /// one atomic fetch. A remote ref whose name is no patch number is not
+    /// fetched; no ref is deleted; the volume's own repositories are never
+    /// written. The remote must answer, its listing of the inbox, within
+    /// `timeout`, or the call is killed with its group, as the stop kills
+    /// it. The fetch of the patches listed has no time limit but the stall
+    /// limits every call has, so a patch of any size is fetched whole.
     ///
     /// # Errors
     ///
@@ -893,7 +895,7 @@ impl GitProgram {
         let url = self.url().to_owned();
         let pattern = format!("{under}*");
         let listed = self.within(
-            deadline,
+            Some(deadline),
             timeout,
             &self.kept,
             &["ls-remote", "--refs", "--", &url, &pattern],
@@ -925,7 +927,7 @@ impl GitProgram {
             args.push(url);
             args.extend(wanted.iter().map(|name| format!("+{name}:{name}")));
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.within(deadline, timeout, inbox, &args)?;
+            self.within(None, timeout, inbox, &args)?;
         }
         let after = self.inbox_refs(inbox, &under)?;
         Ok(FetchedInbox {
@@ -936,16 +938,17 @@ impl GitProgram {
         })
     }
 
-    /// A network call in `dir` that must end by `deadline`: past it, it is
-    /// killed with its group and fails as `Unreachable`.
+    /// A network call in `dir` that must end by `deadline`, when given: past
+    /// it, it is killed with its group and fails as `Unreachable`. With no
+    /// deadline only the stall limits and the stop end it.
     fn within(
         &self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         timeout: Duration,
         dir: &Path,
         args: &[&str],
     ) -> Result<Output, RemoteFailure> {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let timed_out = || RemoteFailure::NotSent {
             label: AlarmLabel::Unreachable,
             message: format!(
@@ -953,19 +956,19 @@ impl GitProgram {
                 crate::failure::redact_url(self.url())
             ),
         };
-        if left.is_zero() {
+        if left.is_some_and(|left| left.is_zero()) {
             return Err(timed_out());
         }
         let local = remote_url::transport(self.url()) == Transport::Local;
         let out = match self
             .stop
-            .run_within(self.command(dir, args, &[]), local, Some(left))
+            .run_within(self.command(dir, args, &[]), local, left)
         {
             Ok(out) => out,
             Err(ChildError::Cancelled) => return Err(RemoteFailure::Cancelled),
             Err(ChildError::Io(e)) => return Err(self.not_sent(e.to_string().as_bytes())),
         };
-        if out.status.code().is_none() && !self.stop.cancelled() {
+        if left.is_some() && out.status.code().is_none() && !self.stop.cancelled() {
             return Err(timed_out());
         }
         self.ended(&out)?;
