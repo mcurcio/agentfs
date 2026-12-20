@@ -40,6 +40,12 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **Landing a large patch holds one piece of it in memory, not all of it.**
+  The Apply step streams its files' bytes one blob at a time; a landing on
+  the tree's unmoved head that the crossing rules leave whole fast-forwards
+  with no line judged; libgit2's object cache is held to 8 MiB per
+  repository. A patch may carry 131,072 paths (was 4,096).
+
 - **A CSI claim sets what its volume records; named profiles are gone**
   (the owner, 2026-12-11). Three claim annotations,
   `agentfs.mcurcio.github.io/exclude`, `attributes` and `sqlite` (on by
@@ -235,6 +241,12 @@ design was reviewed on 2026-10-12.
   workflows. The recording engine is covered by its Rust tests.
 
 ### Added
+
+- **A patch from a directory.** `agentfs patch submit --dir DIR` builds one
+  patch from a directory, as the volume's rules record it, and queues it: a
+  volume seeded with one Apply step and one commit, with no trip through the
+  mount. A second run sends only the paths that changed against the
+  published root (docs/patches.md, "A patch from a directory").
 
 - **Remote-backed CSI volumes.** A class with `homeRemote: <remote>` keeps
   each volume's history on that remote of its profile, its home, and a node
