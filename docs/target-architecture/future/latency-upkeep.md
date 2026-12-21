@@ -41,7 +41,7 @@ The rest of the design this page once held is built, and described where it live
 | Catching up with history at a step or a built event: the walk of the tree's overlay | Slice 3, gated |
 | A close's land, and its redo when the saved step moved. Pending closes, and a dead client's closes | Slice 4, gated, for a dead client's closes; the rest has no slice |
 | A fork's step, its untracked area's copy included | Slice 4, gated |
-| A take's inputs and its land | No slice |
+| A take's inputs and its land | [Streaming landings](../streaming-landing.md), S2 |
 | The actor's walk onto the frames a compaction carried | No slice; see "Also open" |
 | A page fill or writeback that builds a file's image from every live open's calls | No slice; see "Also open" |
 

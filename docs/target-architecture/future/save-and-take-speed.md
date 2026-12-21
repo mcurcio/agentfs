@@ -12,8 +12,10 @@ files took 238 to 241 s to become visible while the large file was queued ([perf
 ## What it proposes
 
 - A memo of parsed snapshots keyed by commit.
-- Writing only the files that changed.
+- Writing only the files a save changed.
 - Lowering the line referee's own cost on large files.
+
+A take's, a fork start's and an Apply step's memory and work per file are [streaming landings](../streaming-landing.md)'s, not this page's.
 
 Each is a change to the tree library with a measurement before and after. Milestone M1 of
 [one engine](one-engine.md) takes the first release-build figures on a many-file workload and sets the tree-view

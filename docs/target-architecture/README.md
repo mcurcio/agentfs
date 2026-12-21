@@ -51,7 +51,8 @@ Smaller slices, one page each:
 | Space limits and history truncation | [Space limits](future/space-limits.md) |
 | Where the line map lives; two renames to one path | [Line map and renames](future/line-map-and-renames.md) |
 | Refusing shared mappings | [Shared mappings](future/shared-mappings.md) |
-| Faster saves and landings with large files or many saves | [Save and take speed](future/save-and-take-speed.md) |
+| Faster saves with large files or many saves | [Save and take speed](future/save-and-take-speed.md) |
+| Takes, fork starts and Apply steps whose memory and work do not grow with the files; a tree view's per-file state on disk | [Streaming landings](streaming-landing.md) |
 | Upkeep still under the volume lock: the catch-up's overlay walk, a dead client's closes, the fork copy (gated on a figure) | [Latency and upkeep](future/latency-upkeep.md) |
 | Landing patches while a workload runs | [Live landing](future/live-landing.md) |
 | Recovery tooling beyond restore and revert | [Recovery tooling](future/recovery-tooling.md) |
