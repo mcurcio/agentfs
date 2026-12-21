@@ -18,8 +18,9 @@ runs it as its step 4, and again after it restarts the view (step 5) with
                      --restart-peak PATH --output PATH
     trees-figures.py --sample-peak PID --stop-file PATH --peak-output PATH
     trees-figures.py --sample-cgroup DIR --stop-file PATH --peak-output PATH
+                     [--release FIFO]
     trees-figures.py --landing --filesystem FS --budget PATH --output REPORT
-                     --landing-files N --landing-s S --landing-peak PATH
+                     --landing-files N --landing-peak PATH
     trees-figures.py --self-test --budget PATH
     trees-figures.py --self-test-warn --budget PATH
 
@@ -45,10 +46,14 @@ cut waste").
 
 `--landing` adds the `landing` figure to a report step 4 wrote: the tracer's
 step 6 applies a patch of 20,000 new files to the stopped volume with
-`agentfs patch apply --no-fetch`, sampled by --sample-peak, and passes its
-seconds and peak (docs/performance.md, "Landing a patch"). `--sample-cgroup`
-samples a cgroup's `anon` from its memory.stat every 50 ms, the kind job's
-figure (ci/e2e-csi-seed-memory.sh).
+`agentfs patch apply --no-fetch` in a container of its own, whose cgroup
+(the process and its `git` children) --sample-cgroup samples, and passes
+that output: its peak and its seconds (docs/performance.md, "Landing a
+patch"). `--sample-cgroup` samples a cgroup's `anon` from its memory.stat
+every 50 ms, the kind job's figure too (ci/e2e-csi-seed-memory.sh). With
+`--release FIFO` it writes a line to FIFO once its first sample is read: the
+measured process waits on that FIFO, so it cannot start, nor end, before
+the sampling does; the seconds are then counted from the release.
 
 `--sample-peak` samples one process the same way until the stop file exists,
 then writes `{"peak_anon_kib": N, "samples": M}` to --peak-output (exit 1
@@ -838,19 +843,28 @@ def sample_peak(pid, stop_file, output):
     return 0
 
 
-def sample_cgroup(directory, stop_file, output):
+def sample_cgroup(directory, stop_file, output, release=None):
     """--sample-cgroup: samples a cgroup's `anon` every 50 ms until
     `stop_file` exists (or the cgroup is gone), then writes its peak, its
     first read and the out-of-memory kills meanwhile
-    (`{"peak_anon_kib", "before_anon_kib", "samples", "oom_kill"}`); 1 when
-    no sample was read. The kind job's figure (ci/e2e-csi-seed-memory.sh):
-    every volume's `agentfs host` of a node and their `git` children are in
-    the host keeper's container."""
+    (`{"peak_anon_kib", "before_anon_kib", "samples", "oom_kill"}`, and
+    `seconds` from the release with `release`); 1 when no sample was read.
+    With `release`, a line is written to that FIFO once the first sample is
+    read, which the measured process waits on. The kind job's figure
+    (ci/e2e-csi-seed-memory.sh): every volume's `agentfs host` of a node and
+    their `git` children are in the host keeper's container; the tracer's
+    `landing`: `agentfs patch apply` and its `git` children in theirs."""
     events = cgroup_events(directory)
     sampler = PeakSampler(0, interval_s=0.05, read=lambda: cgroup_anon_kib(directory))
     before = sampler.start()
+    released = None
+    if release is not None:
+        with open(release, "w") as fifo:
+            fifo.write("go\n")
+        released = time.monotonic()
     while not os.path.exists(stop_file) and os.path.isdir(directory):
         time.sleep(sampler.interval_s)
+    seconds = None if released is None else round(time.monotonic() - released, 3)
     peak = sampler.stop()
     if peak is None:
         print(f"::warning title=landing memory::cgroup {directory} was gone before any sample",
@@ -860,7 +874,7 @@ def sample_cgroup(directory, stop_file, output):
     temporary = output + ".tmp"
     with open(temporary, "w") as out:
         json.dump({"peak_anon_kib": peak, "before_anon_kib": before,
-                   "samples": sampler.samples, "oom_kill": killed}, out)
+                   "samples": sampler.samples, "oom_kill": killed, "seconds": seconds}, out)
         out.write("\n")
     os.replace(temporary, output)
     return 0
@@ -869,19 +883,20 @@ def sample_cgroup(directory, stop_file, output):
 def landing(args, budgets):
     """--landing: the `landing` figure added to --output, the report step 4
     wrote: a patch of --landing-files files applied by `agentfs patch apply`
-    on the stopped volume in --landing-s seconds, with that process's
-    sampled RssAnon peak (--landing-peak, --sample-peak's output). Its bar
-    warns and never fails (owner, 2026-11-20)."""
-    peak = None
+    on the stopped volume, with its container's sampled `anon` peak (the
+    process and its `git` children) and its seconds from --landing-peak,
+    --sample-cgroup's output. Its bar warns and never fails (owner,
+    2026-11-20)."""
+    sampled = {}
     try:
         with open(args.landing_peak) as file:
-            peak = json.load(file).get("peak_anon_kib")
+            sampled = json.load(file)
     except (OSError, ValueError) as error:
         print(f"::warning title=tree views::could not read the landing's peak: {error}", flush=True)
-    files = args.landing_files
-    value = {"finished": args.landing_s is not None and peak is not None,
-             "files": files, "seconds": args.landing_s, "peak_anon_mib": mib(peak),
-             "kib_per_file": round(peak / files, 2) if peak is not None and files else None}
+    peak, seconds = sampled.get("peak_anon_kib"), sampled.get("seconds")
+    value = {"finished": seconds is not None and peak is not None,
+             "files": args.landing_files, "seconds": seconds, "peak_anon_mib": mib(peak),
+             "samples": sampled.get("samples"), "oom_kill": sampled.get("oom_kill")}
     held = budgets["landing"]
     warn = missed(value, held, args.filesystem)
     print(f"landing on {args.filesystem}: {json.dumps(value)}", flush=True)
@@ -1506,16 +1521,17 @@ def main():
     parser.add_argument("--sample-cgroup", metavar="DIR",
                         help="sample cgroup DIR's anon until --stop-file exists, then write its peak")
     parser.add_argument("--landing", action="store_true",
-                        help="add the landing figure (--landing-files, --landing-s, --landing-peak) "
+                        help="add the landing figure (--landing-files, --landing-peak) "
                              "to the report --output names")
+    parser.add_argument("--release", metavar="FIFO",
+                        help="with --sample-cgroup: write a line to FIFO once the first sample is read")
     parser.add_argument("--landing-files", type=int, help="with --landing: the patch's files")
-    parser.add_argument("--landing-s", type=float, help="with --landing: the patch run's seconds")
-    parser.add_argument("--landing-peak", help="with --landing: --sample-peak's output for the run")
+    parser.add_argument("--landing-peak", help="with --landing: --sample-cgroup's output for the run")
     args = parser.parse_args()
     if args.sample_cgroup is not None:
         if args.stop_file is None or args.peak_output is None:
             parser.error("--sample-cgroup needs --stop-file and --peak-output")
-        sys.exit(sample_cgroup(args.sample_cgroup, args.stop_file, args.peak_output))
+        sys.exit(sample_cgroup(args.sample_cgroup, args.stop_file, args.peak_output, args.release))
     if args.sample_peak is not None:
         if args.stop_file is None or args.peak_output is None:
             parser.error("--sample-peak needs --stop-file and --peak-output")

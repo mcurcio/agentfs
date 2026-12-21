@@ -4,7 +4,8 @@ name: landing-memory
 # container under a 1 GiB memory limit (ci/e2e-csi-seed-memory.sh;
 # docs/performance.md, "Landing a patch"): 120,000 files, then a 1%
 # re-seed, beside a second idle host, on one kind node with the chart's git
-# server as their home. A run started by hand with `image_ref` builds the
+# server as their home. It gates on the re-seed's bar and on no
+# out-of-memory kill or restart; the seed's figure only warns. A run started by hand with `image_ref` builds the
 # image from that commit instead, with this commit's script and chart: the
 # figure of another release, as the bars were set from.
 
@@ -12,14 +13,10 @@ on:
   push:
     paths: &paths
       - Dockerfile
-      - Cargo.toml
-      - Cargo.lock
-      - crates/agentfs-engine/**
-      - crates/agentfs-referee/**
-      - crates/agentfs-forms/**
-      - crates/agentfs-service/**
-      - crates/agentfs-cli/**
-      - crates/agentfs-csi/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - crates/**
+      - vendor/**
       - charts/agentfs-csi/**
       - examples/docker/git-server/**
       - ci/e2e-csi-seed-memory.sh

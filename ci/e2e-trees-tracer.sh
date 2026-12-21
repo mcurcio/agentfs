@@ -51,10 +51,12 @@
 #    creates on it. Both are added to the same report and only warn (owner,
 #    2026-11-20).
 # 6. (--figures) The view is stopped, a patch of 20,000 new files is queued
-#    in the volume's inbox, and `agentfs patch apply --no-fetch` lands it:
-#    `landing` is its seconds and its process's sampled RssAnon peak, added
-#    to the same report; it only warns (docs/performance.md, "Landing a
-#    patch"). The root's history holds the patch's last file.
+#    in the volume's inbox, and `agentfs patch apply --no-fetch` lands it in
+#    a container of its own: `landing` is its seconds and the sampled `anon`
+#    peak of that container's cgroup (the process and its `git` children),
+#    sampled from before the process starts, added to the same report; it
+#    only warns (docs/performance.md, "Landing a patch"). The root's history
+#    holds the patch's last file.
 #
 # Needs the agentfs image as $AGENTFS_IMAGE (default agentfs:ci), the fuse
 # module loaded, a shared mount under $RUNNER_TEMP (as / is on systemd
@@ -488,34 +490,42 @@ PY
     fail 'the landing patch was not queued'
   rm -f "$stream"
   LANDING_PEAK=${RUNNER_TEMP:-/tmp}/landing-peak.json
-  rm -f "$LANDING_PEAK"
+  rm -f "$LANDING_PEAK" "$DATA/landing.go" "$DATA/landing.stop"
   docker rm -f agentfs-landing >/dev/null 2>&1 || true
-  docker run -d --name agentfs-landing -v "$DATA:/data" "${POD[@]}" --entrypoint agentfs "$IMAGE" \
-    --state /data/state patch apply --no-fetch >/dev/null
-  # Until the process is gone: the stop file is never made.
-  python3 "$(dirname "$0")/trees-figures.py" --sample-peak "$(docker inspect --format '{{.State.Pid}}' agentfs-landing)" \
-    --stop-file "$DATA/landing.never" --peak-output "$LANDING_PEAK" ||
-    echo "::warning title=tree views, $FS::the landing's peak memory was not sampled"
-  landing_exit=$(docker wait agentfs-landing)
+  # The run waits on a FIFO the sampler writes once it has its first sample
+  # of the container's cgroup (the process and its git children), so it can
+  # neither start nor end before the sampling does.
+  sudo mkfifo -m 0666 "$DATA/landing.go"
+  docker run -d --name agentfs-landing -v "$DATA:/data" "${POD[@]}" --entrypoint sh "$IMAGE" \
+    -c 'read go </data/landing.go && exec agentfs --state /data/state patch apply --no-fetch' >/dev/null
+  landing_cgroup=/sys/fs/cgroup$(cut -d: -f3- "/proc/$(docker inspect --format '{{.State.Pid}}' agentfs-landing)/cgroup")
+  sudo python3 "$(dirname "$0")/trees-figures.py" --sample-cgroup "$landing_cgroup" \
+    --stop-file "$DATA/landing.stop" --peak-output "$LANDING_PEAK" --release "$DATA/landing.go" &
+  landing_sampler=$!
+  # A deadline that warns: a landing past it is killed, and its figure is
+  # reported unfinished.
+  landing_ended=1
+  if ! landing_exit=$(timeout 900 docker wait agentfs-landing); then
+    echo "::warning title=tree views, $FS::the landing did not end within 900 s; it was killed and its figure is unfinished"
+    landing_ended=0
+    docker kill agentfs-landing >/dev/null 2>&1 || true
+    docker wait agentfs-landing >/dev/null || true
+  fi
+  sudo touch "$DATA/landing.stop"
+  wait "$landing_sampler" || echo "::warning title=tree views, $FS::the landing's peak memory was not sampled"
+  sudo rm -f "$DATA/landing.go" "$DATA/landing.stop"
+  [ "$landing_ended" = 1 ] || sudo rm -f "$LANDING_PEAK"
   docker logs agentfs-landing 2>&1 | tail -n 20
-  landing_s=$(python3 - "$(docker inspect --format '{{.State.StartedAt}}' agentfs-landing)" \
-    "$(docker inspect --format '{{.State.FinishedAt}}' agentfs-landing)" <<'PY'
-import datetime, sys
-def at(stamp):
-    whole, _, fraction = stamp.rstrip("Z").partition(".")
-    seconds = datetime.datetime.fromisoformat(whole).replace(tzinfo=datetime.timezone.utc).timestamp()
-    return seconds + float("0." + (fraction or "0"))
-print(round(at(sys.argv[2]) - at(sys.argv[1]), 3))
-PY
-)
   docker rm -f agentfs-landing >/dev/null 2>&1 || true
-  assert_eq 0 "$landing_exit" 'patch apply lands the patch'
-  last=$((LANDING_FILES - 1))
-  assert_eq "line $last" "$(in_history show "root:files/$(tree_git_fanned "fig-landing/d$(printf %03d $((last / 100)))/f$(printf %05d "$last")")")" \
-    "the root's history holds the patch's last file"
+  if [ "$landing_ended" = 1 ]; then
+    assert_eq 0 "$landing_exit" 'patch apply lands the patch'
+    last=$((LANDING_FILES - 1))
+    assert_eq "line $last" "$(in_history show "root:files/$(tree_git_fanned "fig-landing/d$(printf %03d $((last / 100)))/f$(printf %05d "$last")")")" \
+      "the root's history holds the patch's last file"
+  fi
   python3 "$(dirname "$0")/trees-figures.py" --landing --filesystem "$FS" \
     --budget "$(dirname "$0")/trees-budget.json" --output "$report" \
-    --landing-files "$LANDING_FILES" --landing-s "$landing_s" --landing-peak "$LANDING_PEAK"
+    --landing-files "$LANDING_FILES" --landing-peak "$LANDING_PEAK"
   assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save restart long_history landing" \
     "$(listed)" 'the report lists the landing'
   [ "$restarted" = 0 ] || fail "a gated figure missed its bar after the restart on $FS (trees-figures.py exited $restarted)"

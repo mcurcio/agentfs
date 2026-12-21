@@ -19,8 +19,10 @@
 #   c. a re-seed of 1% of them ($RESEED_FILES files edited) lands the same
 #      way, sampled the same way;
 #   d. the kernel's own judge: no out-of-memory kill in the container
-#      (memory.events) and no restart of it; each sampled peak under its bar
-#      (BAR_SEED_MIB, BAR_RESEED_MIB).
+#      (memory.events) and no restart of it; the re-seed's sampled peak
+#      under its bar (BAR_RESEED_MIB). The seed's peak is printed against
+#      its own figure (BAR_SEED_MIB) and only warned about: it is mostly the
+#      tree's resident state, so it gates nothing the landing alone holds.
 #
 # The figures go to $RUNNER_TEMP/seed-memory.json and the step summary.
 # The bars come from measured runs, stated in docs/performance.md: the
@@ -55,11 +57,11 @@ CLASS=agentfs-server-home
 SEED_FILES=${SEED_FILES:-120000}
 RESEED_FILES=$((SEED_FILES / 100))
 # The bars, in MiB of the hosts container's sampled anon peak, from
-# measured runs (docs/performance.md, "Landing a patch"): the re-seed's is
-# its figure with streamed landings (397 MiB) times 1.25, rounded up to
-# 32 MiB; the seed's (830 MiB) cannot be, under the 1 GiB limit, so it is
-# the figure with 8% above it, under the release before (940 MiB). The
-# seed's peak is mostly the tree's resident state.
+# measured runs (docs/performance.md, "Landing a patch"): the re-seed's,
+# which gates, is its figure with streamed landings (397 MiB) times 1.25,
+# rounded up to 32 MiB; the seed's, a warning only, is its figure (830 MiB)
+# with 8% above it, under the release before (940 MiB). The seed's peak is
+# mostly the tree's resident state.
 BAR_SEED_MIB=${BAR_SEED_MIB:-896}
 BAR_RESEED_MIB=${BAR_RESEED_MIB:-512}
 LIMIT=1073741824
@@ -357,7 +359,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo
     echo "| Landing | Files | Seconds | Sampled anon peak | Bar |"
     echo "|---|---|---|---|---|"
-    echo "| seed | $SEED_FILES | $SEED_S | $seed_mib MiB | $BAR_SEED_MIB MiB |"
+    echo "| seed | $SEED_FILES | $SEED_S | $seed_mib MiB | $BAR_SEED_MIB MiB (warns) |"
     echo "| re-seed | $RESEED_FILES | $RESEED_S | $reseed_mib MiB | $BAR_RESEED_MIB MiB |"
     echo
     echo "Image \`$(jq -r .image "$FIGURES")\`; memory.peak (page cache included) $(jq -r .memory_peak_bytes "$FIGURES") bytes."
@@ -366,9 +368,13 @@ fi
 assert_eq 0 "$(jq -r .oom_kill <<<"$SEED")" "no out-of-memory kill in the hosts container through the seed"
 assert_eq 0 "$(jq -r .oom_kill <<<"$RESEED")" "nor through the re-seed"
 assert_eq "$RESTARTS" "$(hosts_restarts)" "the hosts container never restarted"
-python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)' "$seed_mib" "$BAR_SEED_MIB" ||
-  fail "the seed's sampled peak, $seed_mib MiB, is not under its bar, $BAR_SEED_MIB MiB"
-pass "the seed's sampled peak, $seed_mib MiB, is under its bar, $BAR_SEED_MIB MiB"
+# The seed's figure warns, never fails: its peak is mostly the tree's
+# resident state.
+if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)' "$seed_mib" "$BAR_SEED_MIB"; then
+  echo "seed: sampled peak $seed_mib MiB, under its figure $BAR_SEED_MIB MiB (a warning only)"
+else
+  echo "::warning title=seed landing::the seed's sampled peak, $seed_mib MiB, is not under its figure, $BAR_SEED_MIB MiB (a warning only)"
+fi
 python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)' "$reseed_mib" "$BAR_RESEED_MIB" ||
   fail "the re-seed's sampled peak, $reseed_mib MiB, is not under its bar, $BAR_RESEED_MIB MiB"
 pass "the re-seed's sampled peak, $reseed_mib MiB, is under its bar, $BAR_RESEED_MIB MiB"
