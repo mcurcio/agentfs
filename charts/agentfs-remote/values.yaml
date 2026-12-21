@@ -1,0 +1,81 @@
+# One remote of the agentfs CSI driver (docs/csi.md "Remotes and
+# credentials"), installed once per remote into the driver's namespace:
+#
+#   helm install agentfs-remote-<name> oci://ghcr.io/mcurcio/charts/agentfs-remote \
+#     --namespace agentfs-csi -f <name>.yaml
+
+# -- The remote's name, required: its remote object is the Secret
+# `agentfs-remote-<name>` and a class names it in `homeRemote` or
+# `mirrors`. Lowercase letters, digits, `-` and `.`, at most 238
+# characters; never `agentfs-server`, the driver's git server's name.
+name: ""
+
+# -- The remote's `[remote "<name>"]` git-config section, required, its
+# keys those of docs/configuration.md: `url` (required), `pushurl`,
+# `proxy`, ... Never a file key (`agentfsCredentials`, `agentfsCAInfo`,
+# `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`,
+# `agentfsLfsCredentials`: give their contents in `files`),
+# `agentfsSshAgent` or `agentfsRootBranch`, in any letter case.
+config: {}
+
+# -- The namespaces whose claims may use the remote, required: names, or
+# `["*"]` alone for any.
+claimNamespaces: []
+
+# -- Each file's contents, by its key: `agentfsCredentials`,
+# `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,
+# `agentfsKnownHosts`, `agentfsLfsCredentials`. They end up in the release
+# record. With `githubAppToken.enabled`, `agentfsCredentials` is the
+# minted token's and may not be given.
+files: {}
+
+githubAppToken:
+  # -- Mint the remote's credential as a GitHub App installation token with
+  # the External Secrets Operator (ESO, `external-secrets.io/v1` and
+  # `generators.external-secrets.io/v1alpha1`, as in ESO 3.x): a
+  # `GithubAccessToken` generator and an `ExternalSecret` that writes the
+  # whole remote object (`config`, `claimNamespaces`, `files` and
+  # `agentfsCredentials` as `username=x-access-token`, `password=<token>`).
+  # ESO is then the object's one writer: the chart renders no Secret.
+  enabled: false
+  # -- The GitHub App's id, a string of digits (quote it).
+  appID: ""
+  # -- The App's installation id, a string of digits (quote it).
+  installID: ""
+  # -- The repositories the token reaches, by name; empty: every repository
+  # the installation reaches.
+  repositories: []
+  # -- The token's permissions.
+  permissions:
+    contents: write
+  # -- The GitHub API's URL, for GitHub Enterprise Server; empty: ESO's
+  # default, GitHub's.
+  url: ""
+  privateKey:
+    # -- The Secret holding the App's private key (PEM), in the release's
+    # namespace: ESO reads it from the ExternalSecret's own namespace.
+    secretName: ""
+    # -- Its key in that Secret.
+    key: ""
+  # -- How often ESO mints a new token, a Go duration. An installation
+  # token lasts an hour: keep this well under it.
+  refreshInterval: 30m
+
+storageClass:
+  # -- Make a StorageClass whose volumes are remote-backed, homed on the
+  # driver's git server (`homeRemote: agentfs-server`, docs/csi.md
+  # "Remote-backed volumes"), each mirrored to this remote. The chart adds
+  # the four secret parameters the server needs; the CSI chart must run
+  # the server (`server.enabled`) or name one (`homeServer.url`).
+  enabled: false
+  # -- The class's name; empty: `agentfs-<name>`.
+  name: ""
+  # -- Where the volumes' patch queue is read from: `home` (the git
+  # server), `mirror` (this remote) or `none`.
+  patchRemote: home
+  # -- The agentfs volume name's template over `{pvcNamespace}`,
+  # `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's
+  # default.
+  volumeName: ""
+  # -- Annotations on the class.
+  annotations: {}

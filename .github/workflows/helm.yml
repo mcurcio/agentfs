@@ -1,9 +1,11 @@
 name: helm
 
 # The Helm charts (charts/, docs/helm.md): linted and checked against
-# deploy/ on every push and pull request, the CSI chart installed with
-# chart-testing on kind and put through ci/e2e-csi.sh. charts-publish.yml
-# publishes both charts from main and v* tags once this workflow has passed
+# deploy/ on every push and pull request, the remote chart's renders
+# checked against the Kubernetes and ESO schemas, the CSI chart installed
+# with chart-testing on kind and put through ci/e2e-csi.sh (the remote
+# chart's install is f8.yml's e2e-csi-remotes). charts-publish.yml
+# publishes the charts from main and v* tags once this workflow has passed
 # and image.yml has ended.
 
 on:
@@ -56,6 +58,9 @@ jobs:
           helm version
           helm lint --strict charts/agentfs-csi charts/agentfs-sidecar
           helm lint --strict charts/agentfs-csi -f ci/helm/deploy-csi-values.yaml
+          for values in charts/agentfs-remote/ci/*-values.yaml ci/helm/remote-origin-values.yaml; do
+            helm lint --strict charts/agentfs-remote -f "$values"
+          done
           helm dependency update deploy/examples/helm-sidecar
           helm lint --strict deploy/examples/helm-sidecar
       - name: ct lint
@@ -69,8 +74,10 @@ jobs:
           }
       - name: the charts render deploy/
         run: ci/helm-equivalence.sh
-      - name: the CSI chart refuses the remotes the driver refuses
+      - name: the remote chart refuses the remotes the driver refuses
         run: ci/helm-refusals.sh
+      - name: the remote chart's renders, checked against the Kubernetes and ESO schemas
+        run: ci/helm-remote-chart.sh
 
   e2e:
     name: e2e (CSI chart on kind)

@@ -1,0 +1,85 @@
+# {{ template "chart.name" . }}
+
+{{ template "chart.description" . }}
+
+Generated from `values.yaml` by [helm-docs](https://github.com/norwoodj/helm-docs)
+(`helm-docs --chart-search-root charts`); CI fails when it is stale. How to
+install and run it is in [docs/helm.md](../../docs/helm.md#remotes); what a
+remote object is, in [docs/csi.md](../../docs/csi.md#4-install) ("Remotes and
+credentials"), and each refusal in
+[the runbook](../../docs/runbooks/remote-objects.md).
+
+Install it once per remote, into the driver's namespace (the CSI chart's,
+[`agentfs-csi`](../agentfs-csi/README.md)), each release with its own values:
+
+```sh
+helm install agentfs-remote-example-remote oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --version <version> -f example-remote.yaml
+```
+
+```yaml
+# example-remote.yaml: a remote with a login of its own
+name: example-remote
+config:
+  url: https://git.example.com/example/agent-history.git
+claimNamespaces: [team-a, team-b]
+files:
+  agentfsCredentials: |
+    username=agentfs
+    password=<token>
+```
+
+It renders the remote object, the Secret `agentfs-remote-<name>` (`config`,
+`claimNamespaces` and each file's contents), and its grant, a Role and
+RoleBinding letting the node plugin's account `agentfs-csi-node` get, list and
+watch that one Secret. A class names the remote in `homeRemote` or `mirrors`.
+
+**A GitHub App's token.** With `githubAppToken.enabled`, the External Secrets
+Operator (ESO 3.x) writes the remote object instead, so it has one writer:
+
+- a [`GithubAccessToken`](https://external-secrets.io/latest/api/generator/github/)
+  generator (`generators.external-secrets.io/v1alpha1`) mints an installation
+  token of the App `appID`, installation `installID`, for `repositories` with
+  `permissions` (default `contents: write`), signing with the App's private
+  key, the key `privateKey.key` of the Secret `privateKey.secretName`. ESO
+  reads that Secret from the ExternalSecret's own namespace, so make it in the
+  driver's namespace.
+- an [`ExternalSecret`](https://external-secrets.io/latest/api/externalsecret/)
+  (`external-secrets.io/v1`) takes the token from the generator
+  ([`dataFrom.sourceRef.generatorRef`](https://external-secrets.io/latest/guides/generator/))
+  every `refreshInterval` (30 minutes; a token lasts an hour) and writes the
+  Secret `agentfs-remote-<name>` through its
+  [`target.template`](https://external-secrets.io/latest/guides/templating/):
+  `config`, `claimNamespaces` and the files as the plain Secret holds them, and
+  `agentfsCredentials` as `username=x-access-token`, `password=<token>`.
+
+```yaml
+name: example-remote
+config:
+  url: https://github.com/example/agent-history.git
+claimNamespaces: [team-a]
+githubAppToken:
+  enabled: true
+  appID: "12345"
+  installID: "67890"
+  repositories: [agent-history]
+  privateKey:
+    secretName: example-app-key
+    key: private-key.pem
+```
+
+ESO and its CRDs must be installed. Until ESO first writes the Secret, the
+driver refuses the remote as `missing`. CI checks these objects against ESO's
+CRDs but mints no token.
+
+**A class on the driver's git server.** With `storageClass.enabled`, the chart
+adds a StorageClass (`agentfs-<name>` unless `storageClass.name`) whose
+volumes are remote-backed, homed on the CSI chart's git server
+(`homeRemote: agentfs-server`, with the four secret parameters its admission
+policy requires) and mirrored to this remote; their patch queue is read from
+the home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
+chart must run the server (`server.enabled`) or name one (`homeServer.url`).
+
+{{ template "chart.requirementsSection" . }}
+
+{{ template "chart.valuesSection" . }}

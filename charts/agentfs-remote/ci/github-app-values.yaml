@@ -1,0 +1,17 @@
+# chart-testing's lint values (ci/ct.yaml): the GitHub App token minted by
+# ESO, and the class on the driver's git server.
+name: example-remote
+config:
+  url: https://github.com/example/history.git
+claimNamespaces: [team-a]
+githubAppToken:
+  enabled: true
+  appID: "12345"
+  installID: "67890"
+  repositories: [history]
+  privateKey:
+    secretName: example-app-key
+    key: private-key.pem
+storageClass:
+  enabled: true
+  patchRemote: mirror

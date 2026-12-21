@@ -5,7 +5,8 @@ Each remote of the CSI driver is a *remote object*: the Secret
 its `claimNamespaces` and a key per file, and its *grant*, a Role and
 RoleBinding letting the node plugin's account `agentfs-csi-node` get,
 list and watch that one Secret ([csi.md](../csi.md#4-install), "Remotes
-and credentials"). The driver reads a remote's object when a class names
+and credentials"), both made by `charts/agentfs-remote`
+([helm.md](../helm.md#remotes)) or out of band. The driver reads a remote's object when a class names
 the remote (`homeRemote`, `mirrors`), at CreateVolume and before each
 start of a volume's host. It refuses a claim the remote cannot serve, and
 a start only when the remote is the volume's home and the node holds no
@@ -93,7 +94,13 @@ create it again).
 
 No Secret `agentfs-remote-<remote>` is in the driver's namespace, and its
 grant is there (without the grant, the refusal is `not-granted`). Create
-the Secret. When a remote is removed on purpose, the classes that
+the Secret: with the chart, `helm upgrade` its release with the same values
+makes it again. With the chart's GitHub App token
+(`githubAppToken.enabled`), the External Secrets Operator writes it: until
+it has, the remote is `missing`. Read why with
+`kubectl -n agentfs-csi describe externalsecret agentfs-remote-<remote>`
+(its `Ready` condition and events: a wrong App or installation id, a key
+Secret missing from the driver's namespace, a permission the App lacks). When a remote is removed on purpose, the classes that
 name it refuse their claims until the classes are replaced. Its volumes
 keep recording: a running host keeps serving, but its node's copy of the
 remote is removed when the object is deleted, so its pushes there fail
@@ -105,7 +112,8 @@ until its object is back.
 ## not-granted
 
 The node plugin's account may not read the object: its grant is missing
-or does not name it. Make a Role in the driver's namespace with
+or does not name it. With the chart, `helm upgrade` its release with the
+same values makes the grant again; otherwise make a Role in the driver's namespace with
 `resourceNames: [agentfs-remote-<remote>]` and the verbs `get`, `list`
 and `watch` on `secrets`, and a RoleBinding of it to the ServiceAccount
 `agentfs-csi-node` (as

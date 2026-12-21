@@ -1,0 +1,231 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agentfs-remote values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "config",
+    "claimNamespaces"
+  ],
+  "properties": {
+    "global": {
+      "type": "object"
+    },
+    "name": {
+      "description": "agentfs-remote-<name> must be a Kubernetes object name (the template refuses agentfs-server, naming why)",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 238,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "config": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "propertyNames": {
+        "pattern": "^[A-Za-z][-A-Za-z0-9]*$"
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "claimNamespaces": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+      },
+      "anyOf": [
+        {
+          "maxItems": 1
+        },
+        {
+          "not": {
+            "contains": {
+              "const": "*"
+            }
+          }
+        }
+      ]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agentfsCredentials": {
+          "type": "string"
+        },
+        "agentfsCAInfo": {
+          "type": "string"
+        },
+        "agentfsSshKey": {
+          "type": "string"
+        },
+        "agentfsSshKeyPassphrase": {
+          "type": "string"
+        },
+        "agentfsKnownHosts": {
+          "type": "string"
+        },
+        "agentfsLfsCredentials": {
+          "type": "string"
+        }
+      }
+    },
+    "githubAppToken": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "appID": {
+          "type": "string",
+          "pattern": "^([0-9]+)?$"
+        },
+        "installID": {
+          "type": "string",
+          "pattern": "^([0-9]+)?$"
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "uniqueItems": true
+        },
+        "permissions": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z_]*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ]
+          }
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^(https://.+)?$"
+        },
+        "privateKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretName": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
+              "maxLength": 253
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^([-._a-zA-Z0-9]+)?$",
+              "maxLength": 253
+            }
+          }
+        },
+        "refreshInterval": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        }
+      },
+      "if": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        },
+        "required": [
+          "enabled"
+        ]
+      },
+      "then": {
+        "required": [
+          "appID",
+          "installID",
+          "privateKey"
+        ],
+        "properties": {
+          "appID": {
+            "minLength": 1
+          },
+          "installID": {
+            "minLength": 1
+          },
+          "privateKey": {
+            "required": [
+              "secretName",
+              "key"
+            ],
+            "properties": {
+              "secretName": {
+                "minLength": 1
+              },
+              "key": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "storageClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$",
+          "maxLength": 253
+        },
+        "patchRemote": {
+          "type": "string",
+          "enum": [
+            "home",
+            "mirror",
+            "none"
+          ]
+        },
+        "volumeName": {
+          "type": "string",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "\\{pvName\\}"
+            }
+          ]
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

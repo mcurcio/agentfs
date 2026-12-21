@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Checks that charts/agentfs-csi refuses to render the remotes the driver
+# Checks that charts/agentfs-remote refuses to render a remote the driver
 # refuses (docs/helm.md, "How it is tested"; docs/runbooks/remote-objects.md),
-# each naming why, and renders the ones it accepts: a claimNamespaces of `*`
-# beside other names, a file key or agentfsSshAgent in `config` in any
-# letter case, agentfsRootBranch in any case, and the reserved name.
+# and values that would make a broken one, each naming why, and renders the
+# ones it accepts: a claimNamespaces of `*` beside other names, a file key or
+# agentfsSshAgent in `config` in any letter case, agentfsRootBranch in any
+# case, the reserved name and a name no Secret can carry; with the GitHub App
+# token, a credential file beside it (two writers of one key) and an App
+# without its ids or key; a class whose volumeName lacks {pvName} or whose
+# patchRemote is unknown.
 #
 # Needs helm.
 #
@@ -18,7 +22,7 @@ on_exit 'rm -rf "$work"'
 
 render() { # values-json
   printf '%s' "$1" >"$work/values.json"
-  helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi \
+  helm template agentfs-remote charts/agentfs-remote --namespace agentfs-csi \
     -f "$work/values.json" >"$work/out" 2>&1
 }
 
@@ -35,10 +39,12 @@ accepted() { # what values-json
   pass "$1"
 }
 
-remote() { # config-json namespaces-json [name]
-  printf '{"remotes":{"%s":{"config":%s,"claimNamespaces":%s}}}' "${3:-origin}" "$1" "$2"
+# A remote's values: <config>, <namespaces>, [name], [more top-level keys].
+remote() { # config-json namespaces-json [name] [extra-json-members]
+  printf '{"name":"%s","config":%s,"claimNamespaces":%s%s}' "${3:-origin}" "$1" "$2" "${4:+,$4}"
 }
 URL='"url":"https://git.example.com/a.git"'
+APP='"enabled":true,"appID":"1","installID":"2","privateKey":{"secretName":"app-key","key":"key.pem"}'
 
 step "claimNamespaces"
 accepted "claimNamespaces [*]" "$(remote "{$URL}" '["*"]')"
@@ -46,6 +52,7 @@ accepted "claimNamespaces [a, b]" "$(remote "{$URL}" '["team-a","team-b"]')"
 refused "claimNamespaces [*, a]" "$(remote "{$URL}" '["*","team-a"]')" "claimNamespaces"
 refused "claimNamespaces [a, *]" "$(remote "{$URL}" '["team-a","*"]')" "claimNamespaces"
 refused "claimNamespaces []" "$(remote "{$URL}" '[]')" "claimNamespaces"
+refused "no url" "$(remote '{"proxy":"http://p:3128"}' '["*"]')" "url"
 
 step "file keys in config, in any letter case"
 for key in agentfsCredentials agentfscredentials AGENTFSCAINFO agentfsSSHKey \
@@ -53,15 +60,43 @@ for key in agentfsCredentials agentfscredentials AGENTFSCAINFO agentfsSSHKey \
   refused "config.$key" "$(remote "{$URL,\"$key\":\"/etc/x\"}" '["*"]')" "a path is not a remote object's"
 done
 refused "config.agentfsCredentials names its files key" \
-  "$(remote "{$URL,\"AGENTFSCREDENTIALS\":\"/etc/x\"}" '["*"]')" "remotes.origin.files.agentfsCredentials"
+  "$(remote "{$URL,\"AGENTFSCREDENTIALS\":\"/etc/x\"}" '["*"]')" "files.agentfsCredentials"
 for key in agentfsSshAgent AGENTFSSSHAGENT; do
   refused "config.$key" "$(remote "{$URL,\"$key\":\"/run/agent.sock\"}" '["*"]')" "no SSH agent socket"
 done
 for key in agentfsRootBranch AGENTFSROOTBRANCH; do
   refused "config.$key" "$(remote "{$URL,\"$key\":\"main\"}" '["*"]')" "never published"
 done
+refused "an unknown file key" "$(remote "{$URL}" '["*"]' origin '"files":{"agentfsSshAgent":"x"}')" "agentfsSshAgent"
 
 step "names"
 refused "the reserved name agentfs-server" "$(remote "{$URL}" '["*"]' agentfs-server)" "agentfs-server"
+refused "a name no Secret can carry" "$(remote "{$URL}" '["*"]' Bad_Name)" "name"
+refused "no name" "{\"config\":{$URL},\"claimNamespaces\":[\"*\"]}" "name"
+
+step "the GitHub App token"
+accepted "an App token" "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP}")"
+refused "a credential file beside the App token" \
+  "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP},\"files\":{\"agentfsCredentials\":\"x\"}")" \
+  "agentfsCredentials"
+refused "an App token without its App id" \
+  "$(remote "{$URL}" '["*"]' origin '"githubAppToken":{"enabled":true,"installID":"2","privateKey":{"secretName":"k","key":"k"}}')" \
+  "appID"
+refused "an App token without its key" \
+  "$(remote "{$URL}" '["*"]' origin '"githubAppToken":{"enabled":true,"appID":"1","installID":"2"}')" \
+  "privateKey"
+refused "an App id that is no number" \
+  "$(remote "{$URL}" '["*"]' origin '"githubAppToken":{"enabled":true,"appID":"my-app","installID":"2","privateKey":{"secretName":"k","key":"k"}}')" \
+  "appID"
+refused "a refresh interval that is no duration" \
+  "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"refreshInterval\":\"half an hour\"}")" \
+  "refreshInterval"
+
+step "the StorageClass"
+accepted "a class" "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"patchRemote":"mirror"}')"
+refused "a volumeName without {pvName}" \
+  "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"volumeName":"{pvcName}"}')" "volumeName"
+refused "an unknown patchRemote" \
+  "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"patchRemote":"origin"}')" "patchRemote"
 
 step "helm-refusals passed"

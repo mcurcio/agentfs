@@ -4,30 +4,33 @@
 # kind cluster: each remote a Secret `agentfs-remote-<remote>` in the
 # driver's namespace, which the node plugin reads by name only when a class
 # names the remote, as far as a Role and RoleBinding of its own (the grant)
-# let it. It deploys ci/k8s-csi/forks/driver (the e2e-csi overlay, its
-# provisioner retrying within 20 seconds) and checks, in order:
+# let it. Each remote the test adds is a release of charts/agentfs-remote
+# (docs/helm.md "Remotes"), which renders both. It deploys
+# ci/k8s-csi/forks/driver (the e2e-csi overlay, its provisioner retrying
+# within 20 seconds) and checks, in order:
 #
-#   1. a remote added after the install serves a new claim: its object and
-#      grant made, a class mirroring it, a claim's pod writes, and the
+#   1. a remote added after the install serves a new claim: the chart
+#      installed, a class mirroring it, a claim's pod writes, and the
 #      runner's git server holds the write; the node's copy of the remote
 #      is 0700, its files 0600;
 #   2. a rotated credential reaches the next push: the server's password
-#      changed, a write's push is refused (`auth`), the object's
-#      credential changed, and the write's push lands, with no restart;
+#      changed, a write's push is refused (`auth`), the chart upgraded with
+#      the new credential, and the write's push lands, with no restart;
 #   3. a removed mirror never stops recording: its object deleted, the
 #      node's copy goes, the running pod keeps writing and its push to the
 #      mirror fails (a new `PushFailed: late:` line); a new pod on the claim
 #      still mounts, its host started without the mirror (the plugin's line
-#      names `missing`), and writes; once the object is made again, the next
-#      host start pushes what was recorded meanwhile;
+#      names `missing`), and writes; once the chart's upgrade makes the
+#      object again, the next host start pushes what was recorded meanwhile;
 #   4. a reserved or invalid remote name is refused at CreateVolume:
 #      `agentfs-server`, and a name no Secret can carry (`Bad_Name`);
 #   5. a claim from a namespace the remote's claimNamespaces leave out is
 #      refused at CreateVolume (`claim-namespace`);
-#   6. a remote whose grant is missing is refused at CreateVolume
-#      (`not-granted`), and its claim binds once the grant is made.
+#   6. a remote whose grant is missing (deleted after the chart made it) is
+#      refused at CreateVolume (`not-granted`), and its claim binds once the
+#      chart's upgrade makes the grant again.
 #
-# Needs kind, kubectl, the image agentfs:ci loaded into the cluster
+# Needs kind, kubectl, helm, the image agentfs:ci loaded into the cluster
 # $KIND_CLUSTER (default agentfs-remotes), and the git server from
 # ci/git-http-server.sh with GIT_SERVER_EXTRA_LISTEN=$(this script gateway).
 #
@@ -61,6 +64,7 @@ diagnose() {
   kubectl get pv,storageclass -o wide
   kubectl get pvc -A -o wide
   kd get secrets,roles,rolebindings
+  helm list -n "$DNS"
   for ns in "$APPS" "$OTHER"; do
     kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -n 40
   done
@@ -84,6 +88,8 @@ diagnose) diagnose; exit 0 ;;
 esac
 
 : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
+W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-remotes.XXXXXX")
+on_exit 'rm -rf "$W"'
 
 plugin_pod() {
   kd get pod -l "$PLUGIN_LABEL" -o go-template \
@@ -131,24 +137,17 @@ server_logins() { # late's password
   } >"$GIT_SERVER_HTPASSWD"
 }
 
-# The remote object of <remote>: its repository <remote>.git on the runner's
-# git server, the login late with <password>, claims of <namespaces>.
-remote_object() { # remote password namespaces
-  kd create secret generic "agentfs-remote-$1" \
-    --from-literal=config="$(printf '[remote "%s"]\n\turl = %s/%s.git\n' "$1" "$URL" "$1")" \
-    --from-literal=claimNamespaces="$3" \
-    --from-literal=agentfsCredentials="$(printf 'username=late\npassword=%s\n' "$2")" \
-    --from-file=agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
-    --dry-run=client -o yaml | kubectl apply -f -
-}
-
-# The grant of <remote>: a Role and RoleBinding letting the node plugin's
-# account get, list and watch its object alone.
-remote_grant() { # remote
-  kd create role "agentfs-remote-$1" --verb=get,list,watch \
-    --resource=secrets --resource-name="agentfs-remote-$1"
-  kd create rolebinding "agentfs-remote-$1" --role="agentfs-remote-$1" \
-    --serviceaccount="$DNS:agentfs-csi-node"
+# The remote <remote>, charts/agentfs-remote's release installed or
+# upgraded (helm_remote): its object, with its repository <remote>.git on
+# the runner's git server, the login late with <password> and claims of
+# <namespaces>, and its grant. A Secret or grant deleted since is made
+# again.
+remote_chart() { # remote password namespaces
+  printf 'username=late\npassword=%s\n' "$2" >"$W/$1-credentials"
+  helm_remote "$1" "$URL/$1.git" \
+    --set "claimNamespaces={$3}" \
+    --set-file files.agentfsCredentials="$W/$1-credentials" \
+    --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt"
 }
 
 # A class <name> mirroring <remote>.
@@ -300,8 +299,7 @@ until_ok 120 "the CSINode lists $DRIVER" csinode_lists_driver "$NODE_NAME"
 PLUGIN=$(plugin_pod)
 
 step "(1) a remote added after the install serves a new claim"
-remote_object late late-one "$APPS"
-remote_grant late
+remote_chart late late-one "$APPS"
 mirror_class agentfs-late late
 claim "$APPS" late agentfs-late
 pod_on "$APPS" late late
@@ -318,13 +316,14 @@ step "(2) a rotated credential reaches the next push"
 server_logins late-two
 in_pod late 'printf two >/data/second.txt'
 until_ok 180 "the push of second.txt is refused with the old credential (auth)" push_refused
-remote_object late late-two "$APPS"
+remote_chart late late-two "$APPS"
 until_ok 300 "the runner's git server holds second.txt, pushed with the new credential" \
   remote_has late.git second.txt two
 assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
 
 step "(3) a removed mirror never stops recording"
 FAILED_BEFORE=$(push_failures)
+# The object alone deleted (a 404: the copy goes), its grant kept.
 kd delete secret agentfs-remote-late
 until_ok 120 "the node's copy of late is removed" copy_gone
 in_pod late 'printf three >/data/third.txt'
@@ -340,7 +339,7 @@ until_ok 60 "the plugin's line names the mirror left out (missing)" left_out_mis
 until_ok 60 "its host is started with --dropped-remote late=missing, its alarm" host_drops_late
 in_pod late 'printf four >/data/fourth.txt'
 assert_eq three "$(in_pod late 'cat /data/third.txt')" "and reads third.txt"
-remote_object late late-two "$APPS"
+remote_chart late late-two "$APPS"
 ka delete pod late --wait=true --timeout=180s
 pod_on "$APPS" late late
 ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
@@ -374,13 +373,14 @@ assert_eq Pending "$(kubectl -n "$OTHER" get pvc elsewhere -o jsonpath='{.status
   "the claim elsewhere stays Pending"
 kubectl -n "$OTHER" delete pod elsewhere --wait=false
 
-step "(6) a remote without its grant is refused, and serves once granted"
-remote_object ungranted late-two "$APPS"
+step "(6) a remote without its grant is refused, and serves once the chart grants it again"
+remote_chart ungranted late-two "$APPS"
+kd delete role,rolebinding agentfs-remote-ungranted
 mirror_class agentfs-ungranted ungranted
 claim "$APPS" ungranted agentfs-ungranted
 pod_on "$APPS" ungranted ungranted
 wait_event "$APPS" ungranted ProvisioningFailed "(not-granted, docs/runbooks/remote-objects.md)" 180
-remote_grant ungranted
+remote_chart ungranted late-two "$APPS"
 ka wait --for=condition=Ready pod/ungranted --timeout=300s >/dev/null ||
   fail "the pod ungranted never became Ready once its remote was granted"
 pass "the claim ungranted binds once its grant is made"

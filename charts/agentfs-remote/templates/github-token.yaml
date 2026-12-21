@@ -1,0 +1,73 @@
+{{- /*
+The remote's credential as a GitHub App installation token, minted by the
+External Secrets Operator (ESO 3.x): a GithubAccessToken generator
+(https://external-secrets.io/latest/api/generator/github/) and an
+ExternalSecret whose target is the remote object itself, its template
+carrying `config`, `claimNamespaces` and the files beside the token's
+`agentfsCredentials`, so ESO is the object's one writer
+(https://external-secrets.io/latest/guides/generator/ and
+https://external-secrets.io/latest/guides/templating/). ESO reads the
+App's key from the ExternalSecret's own namespace, the release's.
+*/}}
+{{- with .Values.githubAppToken }}
+{{- if .enabled }}
+{{- $name := include "agentfs-remote.objectName" $ }}
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: GithubAccessToken
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-remote.labels" $ | nindent 4 }}
+spec:
+  appID: {{ .appID | quote }}
+  installID: {{ .installID | quote }}
+  {{- with .url }}
+  url: {{ . | quote }}
+  {{- end }}
+  {{- with .repositories }}
+  repositories:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .permissions }}
+  permissions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  auth:
+    privateKey:
+      secretRef:
+        name: {{ .privateKey.secretName }}
+        key: {{ .privateKey.key }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-remote.labels" $ | nindent 4 }}
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: {{ .refreshInterval | quote }}
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: GithubAccessToken
+          name: {{ $name }}
+  target:
+    name: {{ $name }}
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      type: Opaque
+      data:
+        {{- /* ESO runs each value as a Go template: the remote's own text
+        is escaped so a "{{" in it stays literal; the token's line alone is
+        a template. */}}
+        {{- range $key, $value := include "agentfs-remote.data" $ | fromYaml }}
+        {{ $key }}: {{ $value | replace "{{" "{{ \"{{\" }}" | toJson }}
+        {{- end }}
+        agentfsCredentials: "username=x-access-token\npassword={{ "{{ .token }}" }}\n"
+{{- end }}
+{{- end }}

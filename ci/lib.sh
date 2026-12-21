@@ -274,6 +274,32 @@ runner_ca_secret() { # namespace name key
   kubectl -n "$1" create secret generic "$2" --from-file="$3=$GIT_SERVER_DIR/tls/ca.crt"
 }
 
+# Installs the remote <name> with charts/agentfs-remote (docs/helm.md
+# "Remotes") as the release agentfs-remote-<name> in the driver's namespace
+# ($DNS, default agentfs-csi), or upgrades it: its remote object at <url>,
+# for claims of any namespace, with the runner's git server's CI-only login
+# (ci/git-http-server.sh), and its grant. Further arguments go to helm
+# (`--set-file files.agentfsCAInfo=...`, `-f <values>`), after these, so
+# they win.
+helm_remote() { # name url [helm args...]
+  local name=$1 url=$2 values
+  shift 2
+  values=$(mktemp)
+  cat >"$values" <<EOF
+name: $name
+config:
+  url: $url
+claimNamespaces: ["*"]
+files:
+  agentfsCredentials: |
+    username=agentfs
+    password=ci-csi-password
+EOF
+  helm upgrade --install "agentfs-remote-$name" charts/agentfs-remote \
+    --namespace "${DNS:-agentfs-csi}" -f "$values" "$@"
+  rm -f "$values"
+}
+
 # The agentfs-csi logs of <node>, in the driver's namespace ($DNS, default
 # agentfs-csi): the node plugin's (the supervisor's lines), then the hosts
 # pod's (the host keeper's lines and every host's, each `[host <volume>]`).

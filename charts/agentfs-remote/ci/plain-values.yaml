@@ -1,0 +1,9 @@
+# chart-testing's lint values (ci/ct.yaml): a plain remote object.
+name: example-remote
+config:
+  url: https://git.example.com/example/history.git
+claimNamespaces: ["*"]
+files:
+  agentfsCredentials: |
+    username=example
+    password=REPLACE_ME

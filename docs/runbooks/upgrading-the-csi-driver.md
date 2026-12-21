@@ -140,7 +140,7 @@ in [Upgrade](#upgrade).
 ## To remote objects
 
 A release before remote objects kept every remote in the ConfigMap
-`agentfs-csi-remotes` (the chart's `remotes`, one file per remote, read
+`agentfs-csi-remotes` (the CSI chart's `remotes`, one file per remote, read
 through the flag `--remotes-dir`) and their files in a Secret mounted
 into the driver's pods: the chart's own `agentfs-csi-credentials`
 (`credentials.stringData`), or your `credentials.existingSecret`, which
@@ -168,8 +168,9 @@ are untouched: nothing is rebound.
    `agentfsSshAgent` key has no remote-object form: use `agentfsSshKey`.
    Then its grant, a Role and RoleBinding as in
    [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml).
-   With the chart, give each remote as `remotes.<remote>.config`,
-   `claimNamespaces` and `files` instead, and the upgrade renders both.
+   With Helm, install [`charts/agentfs-remote`](../helm.md#remotes) once
+   per remote instead (`name`, `config`, `claimNamespaces`, `files`): it
+   renders both.
 2. **Keep the old objects for the nodes that have not switched.** Each
    node switches only once its volumes are idle (both DaemonSets are
    `OnDelete`), and until then its node plugin and hosts pod are the

@@ -13,18 +13,11 @@ standard; the node plugin needs "privileged" (docs/helm.md):
   kubectl label --overwrite namespace {{ $.Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
 {{- end }}
 {{- end }}
-{{- if .Values.remotes }}
 
-Remotes: {{ range $i, $n := keys .Values.remotes | sortAlpha }}{{ if $i }}, {{ end }}{{ $n }}{{ end }}, each the Secret
-agentfs-remote-<name> with its grant. A remote made out of band is its owner's
-Secret, Role and RoleBinding (docs/csi.md "Remotes and credentials").
-{{- else }}
-
-No remotes are in this release: a remote is the Secret agentfs-remote-<name>
-in {{ .Release.Namespace }} and its grant, made by its owner, or set in
-remotes.<name> (docs/csi.md "Remotes and credentials"). A class names one with
-mirrors or homeRemote.
-{{- end }}
+A remote is the Secret agentfs-remote-<name> in {{ .Release.Namespace }} and its grant:
+install charts/agentfs-remote once per remote, or make both out of band
+(docs/csi.md "Remotes and credentials"). A class names one with mirrors or
+homeRemote.
 {{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 {{- if .Values.server.enabled }}
 

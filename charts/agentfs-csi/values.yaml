@@ -163,24 +163,6 @@ controller:
               matchLabels:
                 app.kubernetes.io/name: agentfs-csi-controller
 
-# -- Remotes this release makes, by name (docs/csi.md "Remotes and
-# credentials"): for each, its remote object, the Secret
-# `agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting
-# the node plugin read that one Secret. Each is
-# `{config: {<variable>: <value>}, claimNamespaces: [<namespace>...],
-# files: {<file key>: <contents>}}`: `config` is rendered as one
-# `[remote "<name>"]` git-config section (`url`, `pushurl`, `proxy`, ...;
-# every key is in docs/configuration.md), with no file key, no
-# `agentfsSshAgent` and no `agentfsRootBranch`, in any letter case;
-# `claimNamespaces` (required) names the namespaces whose claims may use
-# it, or is `["*"]` alone for any; `files` holds the contents of
-# `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`,
-# `agentfsSshKeyPassphrase`, `agentfsKnownHosts` or
-# `agentfsLfsCredentials`, which end up in the release record. A remote
-# whose owner makes its Secret and grant out of band is not listed here.
-# A StorageClass names a remote with `homeRemote` and `mirrors`.
-remotes: {}
-
 claimAdmission:
   # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`,
   # which refuses an edit, addition or removal of a claim's
@@ -314,7 +296,8 @@ server:
 # `landing: automatic` (the default): its fork claims are forks of their
 # source's volume whose changes land in it. `link: unlinked`, `landing:
 # approval` and `startFrom` are refused as not built (docs/csi.md). A
-# remote-backed class (`homeRemote: <a remote of remotes>`) keeps each
+# remote-backed class (`homeRemote: <a remote>`, its remote object made by
+# charts/agentfs-remote or out of band) keeps each
 # volume on that remote, its home, and its claims (ReadWriteOncePod) on any
 # node; `homeRemote: agentfs-server` keeps it on the chart's git server
 # (homeServer), and the chart adds the class's four secret parameters.

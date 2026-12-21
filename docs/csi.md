@@ -301,8 +301,10 @@ the driver's namespace allowing `get`, `list` and `watch` on that one
 Secret (`resourceNames`), bound to the node plugin's account
 `agentfs-csi-node`. No rule of the driver's own grants Secrets (§10). The
 remote's owner makes the object and its grant, out of band or with the
-chart's `remotes` value, which renders both ([helm.md](helm.md)); the
-example is `deploy/csi/remote-origin.yaml`.
+chart `charts/agentfs-remote`, installed once per remote, which renders
+both and can have the External Secrets Operator mint a GitHub App's token
+into the object ([helm.md](helm.md#remotes)); the example is
+`deploy/csi/remote-origin.yaml`.
 
 CreateVolume reads each remote the class names afresh and refuses the
 claim, with a `ProvisioningFailed` event, when the remote cannot serve it:
@@ -1170,15 +1172,17 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   one writer's stage, and the NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source); `ci/e2e-csi-remotes.sh`
-  (remote objects: one added after the install serving a new claim, its
-  copy 0700 with 0600 files; a rotated credential reaching the next push
-  after a push refused with the old one, with no restart; a removed mirror
+  (remote objects, each a release of `charts/agentfs-remote`: one added
+  after the install serving a new claim, its copy 0700 with 0600 files; a
+  credential rotated by the chart's upgrade reaching the next push after a
+  push refused with the old one, with no restart; a removed mirror
   never stopping recording: its copy removed, the running pod writing on
   with a new `PushFailed` line, a new pod on the claim mounting on a host
   started without the mirror (the plugin's line naming `missing`), and
-  what was recorded meanwhile pushed once the object is made again; `agentfs-server` and `Bad_Name` refused; a claim from a
-  namespace outside `claimNamespaces` refused; a remote without its grant
-  refused, `not-granted`, and its claim bound once the grant is made);
+  what was recorded meanwhile pushed once the chart makes the object again; `agentfs-server` and `Bad_Name` refused; a claim from a
+  namespace outside `claimNamespaces` refused; a remote whose grant was
+  deleted refused, `not-granted`, and its claim bound once the chart makes
+  the grant again);
   `ci/e2e-csi-home.sh` (a
   remote-backed volume whose home is the runner's git server: its PV with no
   node affinity, files and a SQLite database written on one worker, a plain

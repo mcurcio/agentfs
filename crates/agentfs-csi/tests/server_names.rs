@@ -1,7 +1,7 @@
 //! Every name on the chart's git server is built in `server_home`; the
-//! chart's templates, its admission rules (CEL), deploy/csi and the
-//! server's nginx configuration spell the same names, and this test holds
-//! them to it.
+//! CSI chart's templates, its admission rules (CEL), deploy/csi, the remote
+//! chart's class and the server's nginx configuration spell the same
+//! names, and this test holds them to it.
 
 use std::path::Path;
 
@@ -112,6 +112,16 @@ fn server_names_match_chart_and_cel() {
         &classes,
         &format!("\"{SERVER_REMOTE}\""),
     );
+    // charts/agentfs-remote's class on the server spells the same four
+    // secret parameters.
+    let remote_class = read("charts/agentfs-remote/templates/storageclass.yaml");
+    for needle in [
+        format!("homeRemote: {SERVER_REMOTE}"),
+        format!("provisioner-secret-name: {INSTALL_SECRET}"),
+        format!("node-publish-secret-name: {node_publish}"),
+    ] {
+        assert_has("agentfs-remote storageclass.yaml", &remote_class, &needle);
+    }
 
     // nginx: the repository's path and its login file from one capture.
     let nginx = read("examples/docker/git-server/nginx-homes.conf");

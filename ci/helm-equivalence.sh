@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks that the charts render what deploy/ holds (docs/helm.md):
-# charts/agentfs-csi against deploy/csi and the StorageClasses of deploy/csi/example, the sidecar library through
+# charts/agentfs-csi with charts/agentfs-remote's remote `origin` against
+# deploy/csi and the StorageClasses of deploy/csi/example, the sidecar library through
 # deploy/examples/helm-sidecar against deploy/sidecar, and the CSI chart's
 # alerts option against deploy/alerts/prometheusrule.yaml. Object by object,
 # field by field (ci/helm-equivalence.py says what is ignored).
@@ -16,7 +17,7 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 on_exit 'rm -rf "$out"'
 
-echo "== charts/agentfs-csi = deploy/csi + deploy/csi/example StorageClasses"
+echo "== charts/agentfs-csi + charts/agentfs-remote (origin) = deploy/csi + deploy/csi/example StorageClasses"
 {
   kubectl kustomize deploy/csi
   echo "---"
@@ -26,8 +27,13 @@ echo "== charts/agentfs-csi = deploy/csi + deploy/csi/example StorageClasses"
   echo "---"
   cat deploy/csi/example/home-storageclass.yaml
 } >"$out/csi-kustomize.yaml"
-helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi \
-  -f ci/helm/deploy-csi-values.yaml >"$out/csi-helm.yaml"
+{
+  helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi \
+    -f ci/helm/deploy-csi-values.yaml
+  echo "---"
+  helm template agentfs-remote-origin charts/agentfs-remote --namespace agentfs-csi \
+    -f ci/helm/remote-origin-values.yaml
+} >"$out/csi-helm.yaml"
 csi=0
 python3 ci/helm-equivalence.py "$out/csi-kustomize.yaml" "$out/csi-helm.yaml" \
   --namespace agentfs-csi || csi=$?
