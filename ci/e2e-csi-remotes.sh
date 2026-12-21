@@ -234,14 +234,19 @@ left_out_missing() {
   agentfs_node_log "$NODE" | grep -F "remote late (a mirror) at this start" | grep -F "(missing," >/dev/null
 }
 copy_gone() { ! in_plugin test -e "$COPIES/late"; }
-hosts_pod() {
-  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts --field-selector "spec.nodeName=$NODE" -o name |
-    sed -n 1p
-}
 # A host started without the mirror late is told so, and exports
-# agentfs.remote.dropped for it (docs/runbooks/remote-objects.md).
+# agentfs.remote.dropped for it (docs/runbooks/remote-objects.md). Read
+# from the node's /proc: the node image has no pgrep.
 host_drops_late() {
-  kd exec "$(hosts_pod)" -c agentfs-csi-hosts -- pgrep -af -- '--dropped-remote late=missing' >/dev/null
+  docker exec "$NODE" sh -c '
+    for d in /proc/[0-9]*; do
+      [ "${d#/proc/}" = $$ ] && continue
+      c=$(tr "\\0" " " <"$d/cmdline" 2>/dev/null) || continue
+      case "$c" in
+        *" host --launcher csi "*"--dropped-remote late=missing "*) exit 0 ;;
+      esac
+    done
+    exit 1'
 }
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
