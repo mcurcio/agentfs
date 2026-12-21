@@ -149,12 +149,18 @@ not grow with the patch's bytes. A fork made at the root's head with
 nothing in it the crossing rules take out lands as a fast-forward, its
 commit the root's next, with no line judged: the take walks the two
 commits and reads only what differs ([takes](trees.md#takes)). What a
-landing holds beyond the tree's own state grows with the patch's files at
-a few times its take record, never with the files already in the tree. A
-patch still reads as one only with at most 131,072 paths ([serving the
+landing holds beyond the tree's own state grows with the patch's files,
+about 1.7 KiB for each file it adds or edits while its commit is built,
+and with the tree in one place: the build of the patch's new fork, whose
+first entry moves every object of the tree and whose checkout lays out
+every file, about 105 bytes a file of the tree. Those figures count the
+process's Rust heap; libgit2's own allocations and the `git` children a
+build starts are counted only by the container figures. A patch still
+reads as one only with at most 131,072 paths ([serving the
 queue](#serving-the-queue-over-git)), and each of its records fits the
-journal's 96 MiB frame ([the journal](trees.md#the-journal)). The figures
-are in [performance](performance.md#landing-a-patch). History does not copy the patch's author:
+journal's 96 MiB frame ([the journal](trees.md#the-journal)). The figures,
+the whole landing's among them, are in
+[performance](performance.md#landing-a-patch). History does not copy the patch's author:
 it is the tip commit's, in `<state>/inbox.git` and on the patch remote. The fork then lands in the root by the fork rules: lines the
 workload changed since the parent are kept beside the patch's, and the
 same lines changed on both sides are a collision.

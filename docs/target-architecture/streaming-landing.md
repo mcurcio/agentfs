@@ -29,17 +29,16 @@ cuts what a landing holds beyond the tree's state; S1 to S3 make what is left fi
 
 | One local run, release build: a 4.6 GB patch of 116,858 files | Before S0 | S0 (built) | S1 | S2 | S3 |
 |---|---|---|---|---|---|
-| Peak anonymous memory while it lands | 783 MB | ~400 MB | ~130 MB | ~60 MB + working set | working set + table cache |
+| Peak anonymous memory while it lands | 783 MB | measured otherwise: [performance](../performance.md#landing-a-patch) | ~130 MB | ~60 MB + working set | working set + table cache |
 | Resident, reopened with nothing to land | ~330 MB | ~330 MB | ~60 MB | ~60 MB | the table's cache |
 | Largest patch | 131,072 paths (`MAX_PATCH_PATHS`); a take past ~280,000 files fails `TooLarge` at the 96 MiB frame | same | same | no limit from memory | same |
 | The patch's bytes written to the journal | twice (the Apply step's pieces, then the take's) | twice | twice | never: bodies name git blobs | never |
 | A fast-forward landing reads | three whole snapshots; the tree walked whole twice | the change's difference | same | same | same |
 
-S0's peak is the design's estimate. Measured on the kind job's patch of 120,000 small files, with a second idle host
-in the same 1 GiB container: 940 MiB before S0 and 830 MiB with it for the seed, 960 MiB and 397 MiB for a 1%
-re-seed ([performance](../performance.md#landing-a-patch)). The seed's figure is mostly resident state, S1 to
-S3's. Figures after S0 are design estimates; each slice's
-measure replaces them. Before S0, the 974 MB RSS is 783 MB
+S0 was not measured on this patch; its figures, the kind job's, the release figure's and the allocator test's, are in
+[performance](../performance.md#landing-a-patch), their one home. Its kind figure for a seed is mostly resident state,
+S1 to S3's, and a new fork's build still grows with the tree, which S2 and S3 remove. Figures after S0 are design
+estimates; each slice's measure replaces them. Before S0, the 974 MB RSS is 783 MB
 anonymous plus ~190 MB of clean pack pages, which the owner does not count (2026-11-20). The 783 MB: ~330 MB resident
 (every file's name, value and line map in the actor's and the builder's trees; 342 MB RSS at a reopen) and 454 MB of
 transients: the take as one JSON record (67) and its frame copy (41), the incoming snapshot with every line map (87),
@@ -52,10 +51,10 @@ process; its `git fast-import` child is in the same pod, which the kind job (`la
 |---|---|---|
 | R1 | A change is recorded before its call returns; a take is recorded at its step record, never before | AGENTS.md principle 1 |
 | R2 | History is never rewritten; every commit stays as the git model says | AGENTS.md principle 7 |
+| R3 | "Agentfs should always be streaming, even into its own queue" | the owner, 2026-12-21, asked as an absolute requirement and answered yes ([OWNER-GUIDANCE.md](../../OWNER-GUIDANCE.md)) |
 
 Background, the owner's guidance ([OWNER-GUIDANCE.md](../../OWNER-GUIDANCE.md)), not requirements:
 
-- The quote above (2026-12-21): a question and a direction, not a stated rule.
 - "I dont have a number in mind. Im just looking to cut waste", and a memory bar counts only what the kernel cannot
   reclaim (2026-11-20). No fixed memory target binds this page.
 - State formats: "drop support. we are pre-production" (2026-11-06); "go ahead and break things. we are not at a

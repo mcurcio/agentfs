@@ -507,6 +507,14 @@ path the crossing rules never carry whole (a nested repository's objects or
 locks) is refused, and so is a restore or a revert into a path the rules keep
 untracked.
 
+The step's own memory grows with its files, never with the tree, but one cost
+does grow with the tree: the build of the fork it runs on, when that fork is
+new. The fork's first built-log entry moves every object of its tree, and its
+private checkout lays out every file, both the size of the tree in today's
+formats, about 105 bytes a file of the tree
+([performance](performance.md#landing-a-patch)); the formats designed in
+[streaming landings](target-architecture/streaming-landing.md) remove it.
+
 A database group is written whole ([members and points](#members-and-points)).
 A restore whose path holds a member on either side, and a revert of a commit
 that changed one, plan the member's group as one entry at a point of the
