@@ -1704,6 +1704,7 @@ impl Journal {
                             "a record's head encoded to another length the second time",
                         ));
                     }
+                    agentfs_failpoints::hit("tree.wal_before_tail")?;
                     file.write_all_at(tail, at + (HEADER + head_len) as u64)?;
                 }
             }
@@ -2048,6 +2049,58 @@ mod tests {
         drop(journal);
         let (_, frames) = Journal::open(&dir, RecordNo::ZERO).unwrap();
         assert_eq!(frames.last().unwrap().0, small.0);
+    }
+
+    /// A crash between a long head's header and its frame's end (its head
+    /// streamed, its tail not written, no rollback run): the builder's read
+    /// finds no frame there, a reopen saves the cut frame as a torn tail
+    /// and drops it, and the next append takes its place.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_crash_inside_a_long_frame_leaves_no_record_and_the_next_takes_its_place() {
+        let (_tmp, dir, mut journal) = journal();
+        let before = journal.current.len();
+        let change = take_of(3_000);
+        let (by, pointers) = (by(), Vec::new());
+        let entry = EntryRef::Step {
+            by: &by,
+            change: &change,
+            pointers: &pointers,
+            rows: &[],
+        };
+        let crashed = {
+            let _crash = agentfs_failpoints::configure("tree.wal_before_tail=panic").unwrap();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                journal.append_ref(RecordNo::new(1), 7, entry, b"tail")
+            }))
+        };
+        assert!(crashed.is_err(), "the append crashed");
+        let on_disk = journal.current.file().metadata().unwrap().len();
+        assert!(
+            on_disk > before + 4 * SMALL_HEAD as u64,
+            "the head is on disk: {on_disk} bytes"
+        );
+        // The builder reads the segment as it lies: no frame at the cut one.
+        assert!(matches!(
+            frame_at(&journal.current, before, journal.salt, RecordNo::new(9)).unwrap(),
+            At::End
+        ));
+        drop(journal);
+        let (mut journal, frames) = Journal::open(&dir, RecordNo::ZERO).unwrap();
+        assert_eq!(frames.len(), 1, "only the checkpoint");
+        assert!(dir.join("torn").exists());
+        assert_eq!(journal.current.len(), before);
+        let small = call(1, 7, b"x");
+        journal.append(&small.0, &small.1).unwrap();
+        let At::Frame(frame, _) =
+            frame_at(&journal.current, before, journal.salt, RecordNo::new(9)).unwrap()
+        else {
+            panic!("the next frame is not where the cut one was")
+        };
+        assert_eq!(frame.0, small.0);
+        drop(journal);
+        let (_, frames) = Journal::open(&dir, RecordNo::ZERO).unwrap();
+        assert_eq!(tails(&frames[1..]), [(1, b"x".to_vec())]);
     }
 
     fn checkpoint(built: u64) -> Checkpoint {
