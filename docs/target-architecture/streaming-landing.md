@@ -35,8 +35,10 @@ cuts what a landing holds beyond the tree's state; S1 to S3 make what is left fi
 | The patch's bytes written to the journal | twice (the Apply step's pieces, then the take's) | twice | twice | never: bodies name git blobs | never |
 | A fast-forward landing reads | three whole snapshots; the tree walked whole twice | the change's difference | same | same | same |
 
-S0's peak is the design's estimate: the measured figures are the kind job's and the allocator test's, on other
-patches ([performance](../performance.md#landing-a-patch)). Figures after S0 are design estimates; each slice's
+S0's peak is the design's estimate. Measured on the kind job's patch of 120,000 small files, with a second idle host
+in the same 1 GiB container: 940 MiB before S0 and 830 MiB with it for the seed, 960 MiB and 397 MiB for a 1%
+re-seed ([performance](../performance.md#landing-a-patch)). The seed's figure is mostly resident state, S1 to
+S3's. Figures after S0 are design estimates; each slice's
 measure replaces them. Before S0, the 974 MB RSS is 783 MB
 anonymous plus ~190 MB of clean pack pages, which the owner does not count (2026-11-20). The 783 MB: ~330 MB resident
 (every file's name, value and line map in the actor's and the builder's trees; 342 MB RSS at a reopen) and 454 MB of

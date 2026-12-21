@@ -345,8 +345,9 @@ chose).
 **The release figure** (`landing` in the `image` workflow's tree views
 figures, [below](#tree-views-release-build)): a patch of 20,000 new files
 applied by `agentfs patch apply` to the stopped volume the figures left,
-its process's sampled RssAnon peak and its seconds. Its bar warns and never
-fails.
+its process's sampled RssAnon peak and its seconds: 198.9 MiB in 43.2 s on
+XFS and 197.5 MiB in 51.2 s on ext4 (bar 256 MiB and 120 s). Its bar warns
+and never fails.
 
 **The kind job** (`landing-memory.yml`, `ci/e2e-csi-seed-memory.sh`): a
 producer's patch of 120,000 files, then a re-seed of 1,200 of them, landed
@@ -355,7 +356,19 @@ container under a 1 GiB limit. Its figure is that container's `anon`
 (memory.stat) sampled every 50 ms from the pod's start until the home
 holds the landing. The kernel has no high-water mark of anonymous memory
 alone (`memory.peak` counts page cache), so a spike under 50 ms can fall
-between samples; no out-of-memory kill is the hard bound.
+between samples; no out-of-memory kill is the hard bound. The figures,
+one run each on GitHub's `ubuntu-24.04` runner:
+
+| Landing | Before takes walked two commits | With walked takes | Bar |
+|---|---|---|---|
+| 120,000 new files | 940 MiB, 254 s | 830 MiB, 258 s | 896 MiB |
+| 1,200 of them edited | 960 MiB, 198 s | 397 MiB, 257 s | 512 MiB |
+
+Neither run was killed. The seed's peak stays near the limit: most of it
+is the tree's resident state (every file's name, value and line map in the
+actor's and the builder's trees), which walked takes do not change. The
+re-seed no longer holds the whole tree twice. The job takes about 22
+minutes.
 
 ## Tree views, release build
 

@@ -54,11 +54,14 @@ PORT=18443
 CLASS=agentfs-server-home
 SEED_FILES=${SEED_FILES:-120000}
 RESEED_FILES=$((SEED_FILES / 100))
-# The bars, in MiB of the hosts container's sampled anon peak: each the
-# figure of the release with streamed landings times 1.25, rounded up to
-# 32 MiB (docs/performance.md, "Landing a patch", gives the runs).
-BAR_SEED_MIB=${BAR_SEED_MIB:-1024}
-BAR_RESEED_MIB=${BAR_RESEED_MIB:-1024}
+# The bars, in MiB of the hosts container's sampled anon peak, from
+# measured runs (docs/performance.md, "Landing a patch"): the re-seed's is
+# its figure with streamed landings (397 MiB) times 1.25, rounded up to
+# 32 MiB; the seed's (830 MiB) cannot be, under the 1 GiB limit, so it is
+# the figure with 8% above it, under the release before (940 MiB). The
+# seed's peak is mostly the tree's resident state.
+BAR_SEED_MIB=${BAR_SEED_MIB:-896}
+BAR_RESEED_MIB=${BAR_RESEED_MIB:-512}
 LIMIT=1073741824
 WORK=$(mktemp -d)
 CA=$WORK/ca.crt
