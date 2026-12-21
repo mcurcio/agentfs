@@ -1,7 +1,9 @@
 # Streaming landings and the file table on disk
 
-**Proposed, not built.** This page proposes that a take, a fork's start and an Apply step land with memory that does
-not grow with the files they change, and that a tree view's per-file state lives on disk. Each slice's commit moves
+**Proposed; S0 built.** This page proposes that a take, a fork's start and an Apply step land with memory that does
+not grow with the files they change, and that a tree view's per-file state lives on disk. S0, a patch's landing
+walked rather than read whole, is built: [trees](../trees.md#takes), [patches](../patches.md#landing-a-patch) and
+[performance](../performance.md#landing-a-patch) describe it. Each slice's commit moves
 what it builds into [trees](../trees.md), [patches](../patches.md) and the library pages; the last one deletes this
 page.
 
@@ -22,10 +24,10 @@ its own queue", asked as an absolute requirement and answered yes. S4 is planned
 ## Before and after
 
 The goal that orders the slices: a consumer seeds about 120,000 small files as one patch into a CSI volume whose
-hosts pod has a 1 GiB memory limit (the chart's `hosts.resources`), shared by every `agentfs host` on the node. S0
-delivers it; S1 to S3 make what is left fixed.
+hosts pod has a 1 GiB memory limit (the chart's `hosts.resources`), shared by every `agentfs host` on the node. S0, built,
+cuts what a landing holds beyond the tree's state; S1 to S3 make what is left fixed.
 
-| One local run, release build: a 4.6 GB patch of 116,858 files | Today | S0 | S1 | S2 | S3 |
+| One local run, release build: a 4.6 GB patch of 116,858 files | Before S0 | S0 (built) | S1 | S2 | S3 |
 |---|---|---|---|---|---|
 | Peak anonymous memory while it lands | 783 MB | ~400 MB | ~130 MB | ~60 MB + working set | working set + table cache |
 | Resident, reopened with nothing to land | ~330 MB | ~330 MB | ~60 MB | ~60 MB | the table's cache |
@@ -33,12 +35,14 @@ delivers it; S1 to S3 make what is left fixed.
 | The patch's bytes written to the journal | twice (the Apply step's pieces, then the take's) | twice | twice | never: bodies name git blobs | never |
 | A fast-forward landing reads | three whole snapshots; the tree walked whole twice | the change's difference | same | same | same |
 
-Figures after "Today" are design estimates; each slice's measure replaces them. Today's 974 MB RSS is 783 MB
+S0's peak is the design's estimate: the measured figures are the kind job's and the allocator test's, on other
+patches ([performance](../performance.md#landing-a-patch)). Figures after S0 are design estimates; each slice's
+measure replaces them. Before S0, the 974 MB RSS is 783 MB
 anonymous plus ~190 MB of clean pack pages, which the owner does not count (2026-11-20). The 783 MB: ~330 MB resident
 (every file's name, value and line map in the actor's and the builder's trees; 342 MB RSS at a reopen) and 454 MB of
 transients: the take as one JSON record (67) and its frame copy (41), the incoming snapshot with every line map (87),
 line bytes (55), the diff (28), tree clones (76), the builder's whole-tree rebuild (100). Figures count the host
-process; its `git fast-import` child is in the same pod, which S0's kind check measures whole.
+process; its `git fast-import` child is in the same pod, which the kind job (`landing-memory.yml`) measures whole.
 
 ## Requirements and background
 
@@ -208,47 +212,6 @@ Two format bumps, not one: S3's table replaces the checkpoint, itself a state fo
 would make S2 the whole project. Every slice's fast tests run at small N (1,000 against 10,000 files); large sizes
 are release figures only, which warn and do not fail (the owner, 2026-11-13 and 2026-11-20).
 
-### S0, the tracer (no format change)
-
-A patch landing, cut so that what it holds beyond the tree's resident state does not grow with the files: its fork
-start, its Apply step and its fast-forward take. Non-goals: the resident state, the record's own size, takes that
-judge, syncs.
-
-- The decision walks base against incoming. It asks the crossing rules only of the changed paths, looking up each
-  path's directories for `HEAD`, `objects` and `refs` on both sides, and takes the plan's keys and the consulted keys
-  from the same walk. No whole snapshot, no line map beyond the record's, no diff.
-- Each file's bytes come from its store's reader on the incoming commit: a lines or whole file's blob, a database
-  member's pieces. No line bytes are read.
-- The record is serialized once, straight into its frame; no tree clone beyond the one the transition writes.
-- The builder moves the ref and edits its trees by the take's lists: no whole snapshot, no install. A fork made at
-  its upstream's head writes its first commit as edits, not whole.
-- The fork start and the Apply step's plan read the base by walking it, not as a whole snapshot.
-
-Done when:
-
-- **A hard transient bar.** A counting allocator, as `crates/agentfs-engine/tests/tree_overlay_alloc.rs` counts,
-  measures the peak live bytes during a patch landing minus the live bytes just before it, at 1,000 and 10,000 files.
-  It stays under 2 times the step record's encoded length (today's is about 7 times), and the bytes per added file
-  between the two sizes stay under a fixed slope. The test runs red on today's code before S0 starts.
-- **A full oracle.** The test `fast_forward_matches_the_judge` compares the streamed decision with
-  `agentfs_referee::land`, `touches` and `consulted` on generated cases. It compares the whole take record (files,
-  names, directories, lengths), the plan's and the read keys, and every file's bytes. Cases: nested repositories with
-  locks changed and unchanged, deletes the crossing rules keep, deep and keyed `.git` paths, database groups,
-  directory metadata changes, symbolic links and renames. The oracle is a cargo feature of the engine's tests
-  (`oracle`), on in the conformance replay and off in the allocator test, where it would count the snapshots it
-  builds.
-- **The builder's tree checked.** After a fast-forward, and after a fork made at a commit, the next commit's tree id
-  equals the tree id a whole listing gives (the oracle and the conformance replay check it).
-- **Crash and regression tests.** The crash-point and failpoint tests (kills at `tree.take_decide` and
-  `tree.take_apply`) and the phase-1 regression tier pass.
-- **The consumer's goal, numerically.** A kind job seeds 120,000 small files as one patch into a volume whose hosts
-  pod has a 1 GiB memory limit (an example limit), beside a second idle host, then sends a re-seed that changes 1% of
-  them. It reads the hosts pod's cgroup anonymous high-water mark and asserts it stays under a stated bar well below
-  today's figure. The job is shown red on the release before S0. It runs in its own workflow, its time stated.
-
-Docs: trees.md "Takes" and "The Apply step"; patches.md "Landing a patch"; performance.md's landing figure, and a
-release figure in `image.yml`.
-
 ### Open review findings on S1 to S3
 
 A second review (2026-12-21) found these still open; S1 to S3 do not start until a design pass settles them:
@@ -316,10 +279,10 @@ or its entries); the view's page drops for a large body off the lock; `fast-impo
 
 | Code today | Change | Cost |
 |---|---|---|
-| `journal/mod.rs`: `TakeRecord`, `ForkStart`, `Change::Apply` hold every file; `Entry::Bytes` holds their bytes; `MAX_FRAME` caps them | S0 serializes them once; S2 gives them a fixed head and a body digest, and drops `Bytes` for them | large: the record types, `fold.rs`, `compaction.rs`, `built_log.rs` |
-| `takes.rs` `decide`, `record_take`: three snapshots, clones, a trial transition, every byte appended under the lock | S0 walks a fast-forward; S2 moves numbering, forms and D1 to the worker and appends one record | large |
-| `history/take.rs` `plan_landing`, `decide_landing`, `take_bytes`; the `cfg(debug_assertions)` check | S0's walk and the oracle test; S4's judge and `Lookups` | medium in S0; large in S4 |
-| `history/builder.rs` `take`, `fork_start`: `snapshot()`, `install`, a pass over every name; `whole` for a fork at a commit | S0 edits by the take's lists; S2 reads bodies; S3 writes rows | large |
+| `journal/mod.rs`: `TakeRecord`, `ForkStart`, `Change::Apply` hold every file; `Entry::Bytes` holds their bytes; `MAX_FRAME` caps them; each step is encoded by reference straight into its frame (S0) | S2 gives them a fixed head and a body digest, and drops `Bytes` for them | large: the record types, `fold.rs`, `compaction.rs`, `built_log.rs` |
+| `takes.rs` `decide`, `record_take`: a fast-forward walked (`history/fast_forward.rs`, S0); a judged landing's three snapshots; a trial transition and every byte appended under the lock | S2 moves numbering, forms and D1 to the worker and appends one record | large |
+| `history/take.rs` `plan_landing`, `decide_landing` for a landing that judges, `take_bytes`; `tree_actor/oracle.rs`, the streamed decision against the judge in test builds | S4's judge and `Lookups` | large |
+| `history/builder.rs` `take`, `fork_start`: edits by the take's lists (S0), the tree held in memory | S2 reads bodies; S3 writes rows | large |
 | `tree.rs` `Tree`, `Files`, `Names`, `Dirs`: imbl maps of every file, values included; `journal/compaction.rs` `Checkpoint` with `objects` and `locals` | S1 drops values; S3 makes the built layer a table handle and the checkpoint the table's durable commit | large, in S1 and S3 |
 | `MAX_PATCH_PATHS` in `agentfs-contracts`, `inbox.rs`, `admit.rs` | S2 drops it; the recording engine's own cap stays until it is deleted | small |
 

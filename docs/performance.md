@@ -305,6 +305,53 @@ are read once at open and the sync plan asks git once per commit, not
 once per line. About a third of the run is inside `queue_plan` but in none
 of its measured parts.
 
+### Landing a patch
+
+A patch lands as a fork's Apply step and a take ([patches](patches.md#landing-a-patch)).
+What the landing holds beyond the tree's own state is measured three ways.
+
+**The allocator test** (`crates/agentfs-engine/tests/tree_landing_alloc.rs`,
+a debug build, locally): a counting allocator over each phase of a patch's
+landing into a warm volume, with the builder held while the actor works so
+each phase has one allocating thread. A phase's transient is its peak of
+live bytes less the larger of what was live before and after it. Bytes:
+
+| Landing | Take record | Largest phase transient | Its phase | Left resident |
+|---|---|---|---|---|
+| 1,000 new files | 334,327 | 1,600,709 (4.8 records) | the Apply step's build | 1,542,579 |
+| 10,000 new files | 3,345,727 | 17,469,219 (5.2 records) | the Apply step's build | 15,787,073 |
+| 100 edited, over 1,000 | 27,729 | 305,267 | the Apply step's build | 42,918 |
+| 100 edited, over 10,000 | 27,729 | 1,204,875 | the Apply step's build | -2,571,571 |
+
+The take itself holds 10.6 MB at 10,000 files (3.2 records): the decided
+take's paths and values in memory, about twice its record, and the tree's
+shape as the take moves it. A build's phase holds the commit's edits and
+pack for every file the patch adds, about 1.7 KiB a file in all, and the
+take's build 13.1 MB. The test's bars: each phase under 6 take
+records, 2,048 bytes a file between the two seeds (1,763 measured), and the
+re-seed over 10,000 files within 1.75 times the re-seed over 1,000 (1.25
+measured), leaving out the new fork's build: the fork's first built-log
+entry moves every object of its tree, and its checkout lays out every file,
+both the size of the tree by their formats. Before takes walked two
+commits, a take judged two whole snapshots: the take of 10,000 files held
+31.6 MB (9.6 records), 3,165 bytes a file, and a re-seed of 100 over 10,000
+files held 57 MB, 9.8 times the same re-seed over 1,000.
+
+**The release figure** (`landing` in the `image` workflow's tree views
+figures, [below](#tree-views-release-build)): a patch of 20,000 new files
+applied by `agentfs patch apply` to the stopped volume the figures left,
+its process's sampled RssAnon peak and its seconds. Its bar warns and never
+fails.
+
+**The kind job** (`landing-memory.yml`, `ci/e2e-csi-seed-memory.sh`): a
+producer's patch of 120,000 files, then a re-seed of 1,200 of them, landed
+on the CSI driver beside a second idle host, with the host keeper's
+container under a 1 GiB limit. Its figure is that container's `anon`
+(memory.stat) sampled every 50 ms from the pod's start until the home
+holds the landing. The kernel has no high-water mark of anonymous memory
+alone (`memory.peak` counts page cache), so a spike under 50 ms can fall
+between samples; no out-of-memory kill is the hard bound.
+
 ## Tree views, release build
 
 The `image` workflow runs seven flat workloads through a tree view of the

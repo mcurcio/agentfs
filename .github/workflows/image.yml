@@ -302,7 +302,8 @@ jobs:
   # build"). Each workload has its own deadline (ci/trees-budget.json), so
   # step 4 ends in about fifteen minutes whatever the figures; a gated
   # figure (the many-file `create`) that misses its bar fails the job, any
-  # other is a warning.
+  # other is a warning. Its step 6 adds `landing`: a patch of 20,000 files
+  # applied to the stopped volume (docs/performance.md, "Landing a patch").
   trees-tracer:
     name: e2e (tree views tracer in the image, ${{ matrix.fs }})
     needs: build

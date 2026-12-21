@@ -470,7 +470,8 @@ change was written against. The commit must be on the root's first-parent line;
 one off it is refused (`NotOnLine`) and nothing is written. A second call under
 an open key returns that fork, whatever commit it names. The create is one
 journal step, `Change::Fork` with its start: the start's files are read as a
-take of that commit reads them, so the fork holds the same files, object
+take of that commit reads them, walking only what differs between the
+upstream's head and the start commit, so the fork holds the same files, object
 numbers and line versions a fork made when the root's head was that commit
 would hold. Its landing is judged by the ordinary rules: a fork made at `B` and
 saved decides as a fork made when the head was `B` whose sync was not taken
@@ -499,7 +500,9 @@ keeps at most 256 MiB of pack files mapped. The commit's subject is `Restore by 
 plan that changes nothing records nothing. A plan whose path has a pending save
 waits for it. The plans are read from history on a stopped volume: a restore's
 plan is the commit's files under the path (removing what the commit lacks), and
-a revert's is the commit's change undone over its first parent. A revert of a
+a revert's is the commit's change undone over its first parent. A patch's plan
+reads its parent commit only at the paths the patch changes and the folders
+above them. A revert of a
 path the crossing rules never carry whole (a nested repository's objects or
 locks) is refused, and so is a restore or a revert into a path the rules keep
 untracked.
@@ -1591,11 +1594,22 @@ the library describes ([landing directories, metadata and
 links](library/engine.md#landing-directories-metadata-and-links)); a landing that
 fast-forwards takes the fork's commit, directories and all. A landing made on
 the tree's head with nothing the crossing rules take out is that fast-forward
-with no line judged: every version in it replaces the tree's, so the judgement,
-whose memory and time grow with every line, is skipped (debug builds run it
-too and check the two agree). A take reads its files' bytes one blob at a time,
-as the Apply step does ([the Apply step](#the-apply-step)). A take never leaves
-an entry without its directory.
+with no line judged: every version in it replaces the tree's, so no judgement
+runs. The take walks two commits, the tree's head and the fork's, folder by
+folder, and reads only the folders whose ids differ; it holds no whole
+snapshot of either side. Its bytes come from the store on the fork's commit,
+one blob at a time, as the Apply step reads them ([the Apply
+step](#the-apply-step)). Test builds with the engine's `oracle` feature
+compare each such take with the judge's reading of the whole trees, and the
+commit after it with a whole listing ([test
+builds](library/engine.md#test-builds)). A take never leaves an entry without
+its directory.
+
+A take's step costs its own change. The actor's tree and the builder apply
+the take's own lists (the files it moves, the names it places, its
+directories), and the step touches only the keys it changed, so a later
+take or save conflicts with it only on those. The builder writes the next
+commit as edits of those keys on the tree's last commit.
 
 A take reads other trees' commits with no tree's object numbers: the files it
 adds get the receiving tree's own numbers when its step is recorded, and the

@@ -50,6 +50,11 @@
 #    its sampled RssAnon peak until that line; `long_history` is 2,000 more
 #    creates on it. Both are added to the same report and only warn (owner,
 #    2026-11-20).
+# 6. (--figures) The view is stopped, a patch of 20,000 new files is queued
+#    in the volume's inbox, and `agentfs patch apply --no-fetch` lands it:
+#    `landing` is its seconds and its process's sampled RssAnon peak, added
+#    to the same report; it only warns (docs/performance.md, "Landing a
+#    patch"). The root's history holds the patch's last file.
 #
 # Needs the agentfs image as $AGENTFS_IMAGE (default agentfs:ci), the fuse
 # module loaded, a shared mount under $RUNNER_TEMP (as / is on systemd
@@ -449,6 +454,70 @@ PY
   if [ "$n" -gt 0 ] && drained long_history; then
     assert_eq "$n" "$(in_history show "root:files/$(tree_git_fanned "fig-history-$n")")" "long history create $n is in history"
   fi
+
+  step "6. landing: a patch of 20,000 files applied to the stopped volume"
+  docker stop -t 600 "$NAME" >/dev/null
+  LANDING_FILES=20000
+  landing_ref=refs/agentfs/t/v0/inbox/0000000001
+  base=$(in_history rev-parse root)
+  # The inbox as the volume makes it (crates/agentfs-engine/src/inbox.rs):
+  # a bare repository borrowing history's objects. This volume has no patch
+  # remote, so nothing made it yet.
+  in_state sh -c 'test -d /data/state/inbox.git || {
+    git init -q --bare /data/state/inbox.git &&
+    echo ../../history.git/objects >/data/state/inbox.git/objects/info/alternates; }'
+  # The patch: one commit on the root's head adding fig-landing/dNNN/fNNNNN,
+  # each `line N`, at the place a commit holds a file (docs/trees.md).
+  stream=${RUNNER_TEMP:-/tmp}/landing.stream
+  python3 - "$LANDING_FILES" "$base" "$landing_ref" >"$stream" <<'PY'
+import hashlib, sys
+files, base, ref = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+out = sys.stdout.buffer
+message = b"a patch of %d files" % files
+out.write(b"commit %s\ncommitter producer <producer@example.invalid> 1700000000 +0000\n" % ref.encode())
+out.write(b"data %d\n%s\nfrom %s\n" % (len(message), message, base.encode()))
+for i in range(files):
+    path = b"fig-landing/d%03d/f%05d" % (i // 100, i)
+    hex = hashlib.sha1(b"blob %d\0" % len(path) + path).hexdigest().encode()
+    data = b"line %d\n" % i
+    out.write(b"M 100644 inline files/%s/%s/%s\ndata %d\n%s\n" % (hex[:2], hex[2:4], path, len(data), data))
+out.write(b"done\n")
+PY
+  docker run --rm -i -v "$DATA:/data" --entrypoint git "$IMAGE" \
+    --git-dir /data/state/inbox.git fast-import --quiet --done <"$stream" ||
+    fail 'the landing patch was not queued'
+  rm -f "$stream"
+  LANDING_PEAK=${RUNNER_TEMP:-/tmp}/landing-peak.json
+  rm -f "$LANDING_PEAK"
+  docker rm -f agentfs-landing >/dev/null 2>&1 || true
+  docker run -d --name agentfs-landing -v "$DATA:/data" "${POD[@]}" --entrypoint agentfs "$IMAGE" \
+    --state /data/state patch apply --no-fetch >/dev/null
+  # Until the process is gone: the stop file is never made.
+  python3 "$(dirname "$0")/trees-figures.py" --sample-peak "$(docker inspect --format '{{.State.Pid}}' agentfs-landing)" \
+    --stop-file "$DATA/landing.never" --peak-output "$LANDING_PEAK" ||
+    echo "::warning title=tree views, $FS::the landing's peak memory was not sampled"
+  landing_exit=$(docker wait agentfs-landing)
+  docker logs agentfs-landing 2>&1 | tail -n 20
+  landing_s=$(python3 - "$(docker inspect --format '{{.State.StartedAt}}' agentfs-landing)" \
+    "$(docker inspect --format '{{.State.FinishedAt}}' agentfs-landing)" <<'PY'
+import datetime, sys
+def at(stamp):
+    whole, _, fraction = stamp.rstrip("Z").partition(".")
+    seconds = datetime.datetime.fromisoformat(whole).replace(tzinfo=datetime.timezone.utc).timestamp()
+    return seconds + float("0." + (fraction or "0"))
+print(round(at(sys.argv[2]) - at(sys.argv[1]), 3))
+PY
+)
+  docker rm -f agentfs-landing >/dev/null 2>&1 || true
+  assert_eq 0 "$landing_exit" 'patch apply lands the patch'
+  last=$((LANDING_FILES - 1))
+  assert_eq "line $last" "$(in_history show "root:files/$(tree_git_fanned "fig-landing/d$(printf %03d $((last / 100)))/f$(printf %05d "$last")")")" \
+    "the root's history holds the patch's last file"
+  python3 "$(dirname "$0")/trees-figures.py" --landing --filesystem "$FS" \
+    --budget "$(dirname "$0")/trees-budget.json" --output "$report" \
+    --landing-files "$LANDING_FILES" --landing-s "$landing_s" --landing-peak "$LANDING_PEAK"
+  assert_eq "close_4k create memory_create close_64m close_1g write_1g history_1g memory_1g close_frag write_1m atomic_save restart long_history landing" \
+    "$(listed)" 'the report lists the landing'
   [ "$restarted" = 0 ] || fail "a gated figure missed its bar after the restart on $FS (trees-figures.py exited $restarted)"
   [ "$gated" = 0 ] || fail "a gated figure missed its bar on $FS (trees-figures.py exited $gated)"
 fi

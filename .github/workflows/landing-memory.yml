@@ -1,0 +1,117 @@
+name: landing-memory
+
+# A seed patch's landing on the CSI driver, measured in the host keeper's
+# container under a 1 GiB memory limit (ci/e2e-csi-seed-memory.sh;
+# docs/performance.md, "Landing a patch"): 120,000 files, then a 1%
+# re-seed, beside a second idle host, on one kind node with the chart's git
+# server as their home. A run started by hand with `image_ref` builds the
+# image from that commit instead, with this commit's script and chart: the
+# figure of another release, as the bars were set from.
+
+on:
+  push:
+    paths: &paths
+      - Dockerfile
+      - Cargo.toml
+      - Cargo.lock
+      - crates/agentfs-engine/**
+      - crates/agentfs-referee/**
+      - crates/agentfs-forms/**
+      - crates/agentfs-service/**
+      - crates/agentfs-cli/**
+      - crates/agentfs-csi/**
+      - charts/agentfs-csi/**
+      - examples/docker/git-server/**
+      - ci/e2e-csi-seed-memory.sh
+      - ci/trees-figures.py
+      - ci/lib.sh
+      - ci/tree-git-test-lib.sh
+      - ci/kind/**
+      - ci/install-kind.sh
+      - ci/kind-cluster.sh
+      - .github/actions/docker-hub-mirror/**
+      - .github/actions/kind/**
+      - .github/workflows/landing-memory.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: A commit to build the image from (empty, this run's commit)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: landing-memory-${{ github.ref }}-${{ inputs.image_ref || 'self' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HELM_VERSION: v3.22.1
+
+jobs:
+  seed-memory:
+    name: e2e (a seed's landing in 1 GiB)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: the image's source
+        if: inputs.image_ref != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.image_ref }}
+          path: src
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: ./.github/actions/docker-hub-mirror
+        with:
+          buildx: true
+      # The image as image.yml builds it, from its cache (read only here);
+      # with image_ref, from that commit's source.
+      - name: build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.image_ref != '' && 'src' || '.' }}
+          push: false
+          load: true
+          tags: agentfs:ci
+          cache-from: type=gha,scope=agentfs-image
+          provenance: false
+      - name: build the git server image
+        run: |
+          docker build -t agentfs-git-server:ci \
+            --build-arg AGENTFS_IMAGE=agentfs:ci \
+            examples/docker/git-server
+      - name: FUSE
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: |
+          ci/kind-cluster.sh agentfs-seed ci/kind/cluster.yaml 120s
+          kind load docker-image agentfs:ci agentfs-git-server:ci --name agentfs-seed
+          kubectl get nodes -o wide
+      - run: ci/e2e-csi-seed-memory.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: seed-memory
+          path: ${{ runner.temp }}/seed-memory.json
+          retention-days: 90
+          if-no-files-found: warn
+      - name: diagnose
+        if: failure()
+        run: ci/e2e-csi-seed-memory.sh diagnose
+      - name: clean up
+        if: always()
+        run: kind delete cluster --name agentfs-seed || true
