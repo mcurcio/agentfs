@@ -252,11 +252,13 @@ sample_start() { # name
     --stop-file "$WORK/$1.stop" --peak-output "$WORK/$1.json" &
   SAMPLER=$!
 }
+# Stops the sampler and sets SAMPLED to its figures. Run in this shell, not
+# a command substitution: only this shell can wait for the sampler.
 sample_stop() { # name
   sudo touch "$WORK/$1.stop"
   wait "$SAMPLER" || fail "the $1 landing's memory was not sampled"
   SAMPLER=
-  sudo cat "$WORK/$1.json"
+  SAMPLED=$(sudo cat "$WORK/$1.json")
 }
 mib_of() { jq -r '(.peak_anon_kib / 1024 * 10 | round) / 10' <<<"$1"; } # sample json
 # A landing: the pod on `seed` started, its patch landed before it serves,
@@ -270,7 +272,8 @@ land() { # name path bytes
   local ready_s=$((SECONDS - started))
   until_ok 900 "the home's root holds the $1 landing" home_holds "$2" "$3"
   LANDED_S=$((SECONDS - started))
-  LANDED=$(sample_stop "$1")
+  sample_stop "$1"
+  LANDED=$SAMPLED
   echo "$1: pod Ready after ${ready_s}s, the home holds it after ${LANDED_S}s: $LANDED"
 }
 
