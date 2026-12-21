@@ -18,8 +18,10 @@
 //!   stops the host once the volume is idle.
 //! - **Starting a host** first prepares the volume from its claim record:
 //!   it reads every remote object the record names and writes the node's
-//!   copy of each (one deleted or broken since is `FAILED_PRECONDITION`;
-//!   docs/runbooks/remote-objects.md), writes the claim's composed
+//!   copy of each (one deleted or refused since stops the start only when
+//!   it is a remote-backed volume's home with no copy here: a mirror never
+//!   stops a volume recording; docs/runbooks/remote-objects.md), writes
+//!   the claim's composed
 //!   rule files (the SQLite lines, unless its `sqlite` is off, then the
 //!   claim's own) and `volume.config` (its `agentfs.patchRemote`) into the
 //!   volume directory, and for a node-homed volume makes the state's
@@ -598,6 +600,89 @@ pub enum RemoteIncludes {
     Without,
 }
 
+/// The remotes a volume's host uses ([`Supervisor::remotes_of`]).
+#[derive(Debug, Default)]
+struct UsedRemotes {
+    /// A remote-backed volume's home, unless it is the chart's git server.
+    home: Option<RemoteName>,
+    /// Each mirror.
+    mirrors: Vec<RemoteName>,
+}
+
+impl UsedRemotes {
+    /// The home, then each mirror.
+    fn all(&self) -> impl Iterator<Item = &RemoteName> {
+        self.home.iter().chain(&self.mirrors)
+    }
+}
+
+/// What a remote is to a volume: whether its host can start without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteRole {
+    /// The volume's home: its host cannot start without it.
+    Home,
+    /// A mirror (the patch remote is one of these two): its host records
+    /// without it.
+    Mirror,
+}
+
+impl std::fmt::Display for RemoteRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Home => "its home",
+            Self::Mirror => "a mirror",
+        })
+    }
+}
+
+/// A scratch directory under the node state (`creating/<handle>`), made
+/// empty (0700) and removed whole when dropped: CreateVolume's copies of
+/// a remote's credentials never outlive the call, whichever way it ends.
+struct ScratchArea {
+    dir: PathBuf,
+}
+
+impl ScratchArea {
+    /// `dir` made afresh, anything left there removed first.
+    fn make(dir: PathBuf) -> Result<Self, Error> {
+        let area = Self { dir };
+        area.clear()?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&area.dir)
+            .map_err(|e| Error::io(format!("creating {}", area.dir.display()), e))?;
+        Ok(area)
+    }
+
+    /// Removes the directory, its error answered.
+    fn remove(self) -> Result<(), Error> {
+        self.clear()
+    }
+
+    fn clear(&self) -> Result<(), Error> {
+        remove_tree(&self.dir)
+    }
+}
+
+impl Drop for ScratchArea {
+    fn drop(&mut self) {
+        if let Err(e) = self.clear() {
+            eprintln!("{e}");
+        }
+    }
+}
+
+/// Removes `dir` and everything under it; one already gone is done.
+fn remove_tree(dir: &Path) -> Result<(), Error> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(Error::io(format!("removing {}", dir.display()), e))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A file the plugin writes before a host starts: written whole (a
 /// temporary file, fsynced, renamed, the directory fsynced), its directory
 /// made (0700).
@@ -967,42 +1052,76 @@ impl Supervisor {
     }
 
     /// The remotes `volume`'s host uses, from its claim record: a
-    /// remote-backed volume's home (never the chart's git server), then
+    /// remote-backed volume's home (never the chart's git server), and
     /// each mirror. A volume with no record uses none.
-    fn remotes_of(&self, volume: &str) -> Vec<RemoteName> {
+    fn remotes_of(&self, volume: &str) -> UsedRemotes {
         let layout = self.layout();
         if let Ok(Some(ClaimRecord {
             claim: ClaimKind::Remote { home, settings, .. },
             ..
         })) = records::load_claim(layout, volume)
         {
-            return (home.as_str() != SERVER_REMOTE)
-                .then_some(home)
-                .into_iter()
-                .chain(settings.mirrors)
-                .collect();
+            return UsedRemotes {
+                home: (home.as_str() != SERVER_REMOTE).then_some(home),
+                mirrors: settings.mirrors,
+            };
         }
-        match records::load_volume_claim(layout, volume) {
-            Ok(Some((_, settings))) => settings.mirrors,
-            _ => Vec::new(),
+        UsedRemotes {
+            home: None,
+            mirrors: match records::load_volume_claim(layout, volume) {
+                Ok(Some((_, settings))) => settings.mirrors,
+                _ => Vec::new(),
+            },
         }
     }
 
     /// Before a host's start, each remote it uses read and written as its
-    /// node-state copy ([`Self::refresh_remote`]).
+    /// node-state copy ([`Self::refresh_remote`]). A remote refused or not
+    /// read refuses the start only when it is the volume's home and this
+    /// node holds no copy of it: the host cannot record without its home.
+    /// Otherwise the host starts on the copy there is or, for a mirror
+    /// with none, without that mirror; the refusal is logged naming its
+    /// kind, and the remote's watch, which runs while the host does, reads
+    /// the object again (docs/runbooks/remote-objects.md).
     async fn refresh_remotes(&self, volume: &str) -> Result<(), Error> {
-        for remote in self.remotes_of(volume) {
-            self.refresh_remote(&remote).await?;
+        let used = self.remotes_of(volume);
+        let roles = used.home.iter().map(|home| (home, RemoteRole::Home)).chain(
+            used.mirrors
+                .iter()
+                .map(|mirror| (mirror, RemoteRole::Mirror)),
+        );
+        for (remote, role) in roles {
+            let Err(e) = self.refresh_remote(remote).await else {
+                continue;
+            };
+            let name = remote.as_str();
+            let copy = self.layout().remote_config(name).is_file();
+            match (copy, role) {
+                (true, _) => eprintln!(
+                    "volume {volume}: remote {name} ({role}) at this start: {e}; the host \
+                     starts on this node's copy of it, and the remote's watch reads its object \
+                     again"
+                ),
+                (false, RemoteRole::Mirror) => eprintln!(
+                    "volume {volume}: remote {name} ({role}) at this start: {e}; this node \
+                     holds no copy of it, so the host starts without it: the volume records, \
+                     and pushes nothing to {name} and runs no patch from it until the object \
+                     is fixed and its host starts again"
+                ),
+                (false, RemoteRole::Home) => return Err(e),
+            }
         }
         Ok(())
     }
 
     /// `remote`'s node-state copy brought up to its object, read now: the
-    /// copy written ([`remotes::lay_out`]) and the start goes on. No
-    /// object (404) removes the copy and refuses the start; no grant (403)
-    /// or a refused object refuses it and keeps the copy, so a passing 403
-    /// never wipes live credentials. An API not reached starts on the
-    /// copy there is, and with none is `UNAVAILABLE`.
+    /// copy written ([`remotes::lay_out`]). No object (404) removes the
+    /// copy, as the watch does at a delete, and is
+    /// [`remotes::RemoteRefusal::Missing`]; no grant (403) or a refused
+    /// object is its refusal and keeps the copy, so a passing 403 never
+    /// wipes live credentials; an API not reached is `UNAVAILABLE`, the
+    /// copy kept. What a refusal does to the start is
+    /// [`Self::refresh_remotes`]'s.
     async fn refresh_remote(&self, remote: &RemoteName) -> Result<(), Error> {
         let object = object_name(remote)?;
         let name = remote.as_str();
@@ -1024,20 +1143,9 @@ impl Supervisor {
                 remote: name.to_owned(),
             }
             .into()),
-            Err(SourceError::Unreached(why)) => {
-                if self.layout().remote_config(name).is_file() {
-                    eprintln!(
-                        "remote {name}'s object {object} was not read ({why}): the host starts \
-                         on its node-state copy"
-                    );
-                    Ok(())
-                } else {
-                    Err(Error::Unavailable(format!(
-                        "remote {name}'s object {object} was not read, and this node holds no \
-                         copy of it: {why}"
-                    )))
-                }
-            }
+            Err(SourceError::Unreached(why)) => Err(Error::Unavailable(format!(
+                "remote {name}'s object {object} was not read: {why}"
+            ))),
         }
     }
 
@@ -1059,7 +1167,7 @@ impl Supervisor {
         let volumes: Vec<String> = self.hosts().keys().cloned().collect();
         volumes
             .iter()
-            .any(|volume| self.remotes_of(volume).contains(remote))
+            .any(|volume| self.remotes_of(volume).all().any(|used| used == remote))
     }
 
     /// Watches `remote`'s object while a host in service on this node uses
@@ -1244,22 +1352,14 @@ impl Supervisor {
         let layout = self.layout();
         let objects = self.read_remotes(&params.definitions()).await?;
         let scratch = Layout {
-            base: layout.node_state.join("creating"),
+            base: layout.creating_dir(),
             ..layout.clone()
         };
-        let dir = scratch.volume_dir(handle);
-        let remove = || match fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                Err(Error::io(format!("removing {}", dir.display()), e))
-            }
-            _ => Ok(()),
-        };
-        remove()?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        // Removed on every exit, the call's error and the task's drop (a
+        // plugin stopping) included; one a killed plugin left is swept at
+        // its next start ([`Self::sweep_scratch`]).
+        let area = ScratchArea::make(scratch.volume_dir(handle))?;
+        let dir = area.dir.clone();
         let first = match server {
             None => None,
             Some((repo, login)) => {
@@ -1278,17 +1378,12 @@ impl Supervisor {
                 Some(settings)
             }
         };
-        let mut definitions = Vec::new();
-        for object in &objects {
-            let laid = remotes::lay_out(object, &dir.join("remotes").join(object.remote.as_str()));
-            match laid {
-                Ok(config) => definitions.push(config),
-                Err(e) => {
-                    remove()?;
-                    return Err(e.into());
-                }
-            }
-        }
+        let definitions = objects
+            .iter()
+            .map(|object| {
+                remotes::lay_out(object, &dir.join("remotes").join(object.remote.as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let settings = dir.join("volume.config");
         write_whole(&settings, &volume_config(params.patch_remote.as_ref()))?;
         let includes: Vec<PathBuf> = first
@@ -1325,7 +1420,7 @@ impl Supervisor {
             },
             Err(e) => Err(e),
         };
-        remove()?;
+        area.remove()?;
         made
     }
 
@@ -1360,27 +1455,32 @@ impl Supervisor {
         })
     }
 
-    /// The node-state copies' configs of `names`, which a start's refresh
-    /// wrote ([`Self::refresh_remotes`]): `FAILED_PRECONDITION` for one
-    /// with no copy.
-    fn copies(&self, names: &[RemoteName]) -> Result<Vec<PathBuf>, Error> {
-        names
-            .iter()
-            .map(|name| {
-                let config = self.layout().remote_config(name.as_str());
-                if config.is_file() {
-                    Ok(config)
-                } else {
-                    Err(Error::FailedPrecondition(format!(
-                        "remote {name} has no copy on node {}: its object was never read here \
-                         ({})",
-                        self.cfg.node_id,
-                        remotes::RUNBOOK,
-                        name = name.as_str()
-                    )))
-                }
-            })
-            .collect()
+    /// The node-state copies' configs a start includes, which its refresh
+    /// wrote ([`Self::refresh_remotes`]): the home's, then each mirror's
+    /// that this node holds. A mirror with no copy is left out (the refresh
+    /// logged why); a home with none is `FAILED_PRECONDITION`.
+    fn copies(
+        &self,
+        home: Option<&RemoteName>,
+        mirrors: &[RemoteName],
+    ) -> Result<Vec<PathBuf>, Error> {
+        let config = |name: &RemoteName| self.layout().remote_config(name.as_str());
+        let mut copies = Vec::new();
+        if let Some(home) = home {
+            let at = config(home);
+            if !at.is_file() {
+                return Err(Error::FailedPrecondition(format!(
+                    "remote {name}, the volume's home, has no copy on node {}: its object was \
+                     never read here ({})",
+                    self.cfg.node_id,
+                    remotes::RUNBOOK,
+                    name = home.as_str()
+                )));
+            }
+            copies.push(at);
+        }
+        copies.extend(mirrors.iter().map(config).filter(|at| at.is_file()));
+        Ok(copies)
     }
 
     /// Prepares a volume's start from its claim: its composed rule files
@@ -1389,8 +1489,8 @@ impl Supervisor {
     /// chart's git server, as its home or its server mirror, its own
     /// settings ([`Self::server_includes`]; a server mirror's only once
     /// NodePublish has brought its login), with [`RemoteIncludes::Copies`]
-    /// the home's node-state copy and each mirror's (sorted), then
-    /// `volume.config`.
+    /// the home's node-state copy and each mirror's this node holds
+    /// (`copies`), then `volume.config`.
     pub fn prepare(
         &self,
         volume: &str,
@@ -1399,15 +1499,10 @@ impl Supervisor {
         remotes: RemoteIncludes,
     ) -> Result<Prepared, Error> {
         let layout = self.layout();
-        let names: Vec<RemoteName> = home
-            .remote
-            .filter(|_| !home.is_server())
-            .cloned()
-            .into_iter()
-            .chain(settings.mirrors.iter().cloned())
-            .collect();
         let definitions = match remotes {
-            RemoteIncludes::Copies => self.copies(&names)?,
+            RemoteIncludes::Copies => {
+                self.copies(home.remote.filter(|_| !home.is_server()), &settings.mirrors)?
+            }
             RemoteIncludes::Without => Vec::new(),
         };
         let mut includes = Vec::new();
@@ -1709,7 +1804,7 @@ impl Supervisor {
             },
         );
         self.watch(volume.to_owned(), generation, exited);
-        for remote in self.remotes_of(volume) {
+        for remote in self.remotes_of(volume).all().cloned().collect::<Vec<_>>() {
             self.watch_remote(remote);
         }
     }
@@ -2798,7 +2893,22 @@ impl Supervisor {
         }
     }
 
-    /// At plugin start: `running`, the keeper's hosts, adopted first
+    /// At plugin start, before any call is served: every scratch area a
+    /// plugin killed during a CreateVolume left (`creating/`, `checking/`),
+    /// removed with the remote credentials it may hold.
+    fn sweep_scratch(&self) {
+        for dir in [self.layout().creating_dir(), self.layout().checking_dir()] {
+            if dir.exists() {
+                eprintln!("removing {}, left by an earlier plugin", dir.display());
+            }
+            if let Err(e) = remove_tree(&dir) {
+                eprintln!("{e}");
+            }
+        }
+    }
+
+    /// At plugin start: scratch areas swept (`sweep_scratch`);
+    /// `running`, the keeper's hosts, adopted first
     /// ([`Supervisor::adopt`]: connect, hello, open the recorded views they
     /// do not serve, close the served views no record names, reconcile);
     /// then records whose target is gone dropped (a remote-backed claim's
@@ -2808,6 +2918,7 @@ impl Supervisor {
     /// claim no record names forgotten, unreadable records and
     /// recording-format volumes named and left alone.
     pub async fn reconcile(self: &Arc<Self>, running: Vec<KeptHost>) -> ReconcileReport {
+        self.sweep_scratch();
         // The running hosts hold the node from before the first rollout
         // state: the caller starts the switch's watch after the reconcile.
         for kept in &running {

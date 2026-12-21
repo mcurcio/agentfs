@@ -373,7 +373,19 @@
             "items": {
               "type": "string",
               "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
-            }
+            },
+            "anyOf": [
+              {
+                "maxItems": 1
+              },
+              {
+                "not": {
+                  "contains": {
+                    "const": "*"
+                  }
+                }
+              }
+            ]
           },
           "files": {
             "type": "object",

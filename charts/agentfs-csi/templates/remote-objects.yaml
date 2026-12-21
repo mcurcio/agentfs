@@ -6,7 +6,9 @@ credentials"). A StorageClass names the remote with `homeRemote` or
 `mirrors`. A remote made out of band, by its owner, is the same three
 objects; this chart makes only those in `remotes`.
 */}}
-{{- $fileKeys := list "agentfsCredentials" "agentfsCAInfo" "agentfsSshKey" "agentfsSshKeyPassphrase" "agentfsKnownHosts" "agentfsLfsCredentials" }}
+{{- /* Each file key by its lowercase form: git config keys are
+case-insensitive, so a file key is refused in any case. */}}
+{{- $fileKeys := dict "agentfscredentials" "agentfsCredentials" "agentfscainfo" "agentfsCAInfo" "agentfssshkey" "agentfsSshKey" "agentfssshkeypassphrase" "agentfsSshKeyPassphrase" "agentfsknownhosts" "agentfsKnownHosts" "agentfslfscredentials" "agentfsLfsCredentials" }}
 {{- range $name, $remote := .Values.remotes }}
 {{- if eq $name "agentfs-server" }}
 {{- fail "remotes: agentfs-server is the chart's git server's name: give the remote another" }}
@@ -18,8 +20,11 @@ objects; this chart makes only those in `remotes`.
 {{- if eq (lower $key) "agentfsrootbranch" }}
 {{- fail (printf "remotes.%s.config.agentfsRootBranch: a volume's history is never published on a remote of the CSI driver (docs/csi.md)" $name) }}
 {{- end }}
-{{- if or (has $key $fileKeys) (eq $key "agentfsSshAgent") }}
-{{- fail (printf "remotes.%s.config.%s: a path is not a remote object's: give the file's contents as remotes.%s.files.%s (docs/csi.md)" $name $key $name $key) }}
+{{- if hasKey $fileKeys (lower $key) }}
+{{- fail (printf "remotes.%s.config.%s: a path is not a remote object's: give the file's contents as remotes.%s.files.%s (docs/csi.md)" $name $key $name (get $fileKeys (lower $key))) }}
+{{- end }}
+{{- if eq (lower $key) "agentfssshagent" }}
+{{- fail (printf "remotes.%s.config.%s: no SSH agent socket comes from a Secret: give the key itself as remotes.%s.files.agentfsSshKey (docs/csi.md)" $name $key $name) }}
 {{- end }}
 {{- end }}
 {{- $text := printf "[remote %q]\n" $name }}

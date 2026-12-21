@@ -2065,6 +2065,99 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     assert!(!n.layout.volume_dir("v").exists());
 }
 
+/// A create on a home that fails before its `agentfs init` (here: the
+/// chart's git server named, and this plugin reaches none) leaves no
+/// scratch area, nor one an earlier call left: the remotes' copies in it
+/// hold credentials.
+///
+/// Mutation: drop `ScratchArea`'s `Drop` → `creating/v` is left.
+#[tokio::test(start_paused = true)]
+async fn a_create_on_home_that_fails_early_leaves_no_scratch_area() {
+    let n = Node::new();
+    let scratch = n.layout.creating_dir().join("v");
+    fs::create_dir_all(scratch.join("remotes/server")).unwrap();
+    fs::write(
+        scratch.join("remotes/server/agentfsCredentials"),
+        "password=x\n",
+    )
+    .unwrap();
+    let params = node_params("n-v");
+    let home = RemoteName::parse("server").unwrap();
+    let id: VolumeId = HOME_ID.parse().unwrap();
+    let repo = agentfs_contracts::identity::ServerPath::of(
+        agentfs_contracts::identity::InstallId::parse("install").unwrap(),
+        id,
+    );
+    let login =
+        agentfs_csi::server_home::Login::generate(agentfs_contracts::identity::LoginUser::first(
+            id,
+            agentfs_contracts::identity::LoginKind::Writer,
+        ))
+        .unwrap();
+    let start = n.sup.hold_start("v").await;
+    let e = n
+        .sup
+        .create_on_home(&start, &params, &home, Some((&repo, &login)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::FailedPrecondition(m) if m.contains("reaches none")),
+        "{e:?}"
+    );
+    assert!(!scratch.exists(), "{}", scratch.display());
+}
+
+/// A create on a home whose task is dropped while its `agentfs init` runs
+/// (the plugin stopping: its runtime ends) removes its scratch area, and
+/// the next plugin's start sweeps whatever a killed one left under
+/// `creating/` and `checking/`.
+///
+/// Mutation: drop `ScratchArea`'s `Drop` → the area outlives the runtime;
+/// drop the sweep from `reconcile` → the planted areas stay.
+#[test]
+fn a_stopped_create_leaves_no_scratch_area_and_a_start_sweeps_them() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (n, scratch) = runtime.block_on(async {
+        let n = Node::new();
+        n.fake.world.lock().unwrap().held_inits = true;
+        let params = node_params("n-v");
+        let home = RemoteName::parse("server").unwrap();
+        let start = n.sup.hold_start("v").await;
+        let create = n.sup.create_on_home(&start, &params, &home, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), create)
+                .await
+                .is_err(),
+            "the init still runs"
+        );
+        let scratch = n.layout.creating_dir().join("v");
+        assert!(scratch.exists(), "the init runs in its scratch area");
+        (n, scratch)
+    });
+    drop(runtime);
+    assert!(!scratch.exists(), "{}", scratch.display());
+
+    let left = n.layout.creating_dir().join("w/remotes/server");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("agentfsCredentials"), "password=x\n").unwrap();
+    fs::create_dir_all(n.layout.checking_dir()).unwrap();
+    fs::write(n.layout.checking_dir().join("server.0011223344556677"), "x").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        n.restart().reconcile(Vec::new()).await;
+    });
+    assert!(!n.layout.creating_dir().exists());
+    assert!(!n.layout.checking_dir().exists());
+}
+
 /// One CSI call that asks its volume's host one request.
 #[derive(Debug, Clone, Copy)]
 enum Call {
@@ -2683,13 +2776,21 @@ async fn a_start_writes_the_remote_copy_before_the_host() {
     assert!(includes.contains(&copy.join("config")), "{includes:?}");
 }
 
+/// The includes installed into node volume `v`'s state area.
+fn includes_of(n: &Node, v: &str) -> Vec<PathBuf> {
+    agentfs_engine::operator_settings::OperatorSettings::read(&n.layout.state(v))
+        .unwrap()
+        .includes()
+        .to_vec()
+}
+
 /// While a host uses a remote, its object is watched: a rotated
 /// credential replaces the copy's file in place (the host re-reads it at
-/// its next push), and a deleted object removes the copy. Only a delete
-/// removes it: a 403 at the next start refuses the start and keeps the
-/// copy, so a passing 403 never wipes live credentials.
+/// its next push), and a deleted object removes the copy. A 403 at another
+/// volume's start keeps the copy, so a passing 403 never wipes live
+/// credentials, and that volume starts on it.
 ///
-/// Mutation: remove the copy on a 403 → the copy is gone after the refusal.
+/// Mutation: remove the copy on a 403 → the copy is gone after the start.
 #[tokio::test(start_paused = true)]
 async fn a_watch_carries_a_rotation_and_a_delete_and_a_403_keeps_the_copy() {
     let n = Node::new();
@@ -2721,17 +2822,14 @@ async fn a_watch_carries_a_rotation_and_a_delete_and_a_403_keeps_the_copy() {
     })
     .await;
 
-    // A 403 at a start: refused, the copy kept.
+    // A 403 at a start: the start goes on, on the copy, which is kept.
     n.remotes
         .fail("server", SourceError::NotGranted("forbidden".into()));
     mirrored_volume(&n, "w");
     let b = n.target("b");
-    let e = n.sup.publish(n.view("w", "w", &b)).await.unwrap_err();
-    assert!(
-        matches!(&e, Error::FailedPrecondition(m) if m.contains("not-granted")),
-        "{e:?}"
-    );
+    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
     assert!(read().contains("password=two"), "a 403 keeps the copy");
+    assert!(includes_of(&n, "w").contains(&n.layout.remote_config("server")));
 
     // Deleted: the watch removes the copy.
     set("two");
@@ -2742,42 +2840,131 @@ async fn a_watch_carries_a_rotation_and_a_delete_and_a_403_keeps_the_copy() {
     .await;
 }
 
-/// A start with no object (404) removes the copy and is refused naming
-/// the missing object; with the API unreached it starts on the copy there
-/// is, and with none it is UNAVAILABLE.
+/// A mirror refused at a host's start never refuses it: the volume
+/// records whatever the mirror's object says. The API unreached, a 403 or
+/// a refused object start on the node's copy, kept as it was; a deleted
+/// object (404) removes the copy, and the host starts without the mirror,
+/// as it does for any refusal on a node holding no copy.
+///
+/// Mutation: refuse the start on a mirror's refusal (the release before)
+/// → the publishes fail.
 #[tokio::test(start_paused = true)]
-async fn a_start_without_an_object_or_an_api() {
+async fn a_mirror_refused_at_a_start_never_stops_recording() {
     let n = Node::new();
     mirrored_volume(&n, "v");
     let a = n.target("a");
     n.sup.publish(n.view("v", "v", &a)).await.unwrap();
-    assert!(n.layout.remote_config("server").is_file());
+    let copy = n.layout.remote_config("server");
+    let written = fs::read_to_string(&copy).unwrap();
 
-    // The API unreached: a second volume starts on the copy.
-    n.remotes
-        .fail("server", SourceError::Unreached("no answer".into()));
-    mirrored_volume(&n, "w");
-    let b = n.target("b");
-    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
+    // With the copy: the API unreached, a 403, a refused object.
+    let refusals = [
+        ("w", Some(SourceError::Unreached("no answer".into()))),
+        ("x", Some(SourceError::NotGranted("forbidden".into()))),
+        ("y", None),
+    ];
+    for (v, error) in refusals {
+        match error {
+            Some(error) => n.remotes.fail("server", error),
+            None => n.remotes.set(
+                "server",
+                &[
+                    (
+                        "config",
+                        "[remote \"server\"]\n\turl = https://h.example/s.git\n\tagentfsRootBranch = main\n",
+                    ),
+                    ("claimNamespaces", "*"),
+                ],
+            ),
+        }
+        mirrored_volume(&n, v);
+        let target = n.target(&format!("t-{v}"));
+        n.sup.publish(n.view(v, v, &target)).await.unwrap();
+        assert!(includes_of(&n, v).contains(&copy), "{v}: on the copy");
+        assert_eq!(
+            fs::read_to_string(&copy).unwrap(),
+            written,
+            "{v}: the copy kept"
+        );
+    }
 
-    // Deleted: the next start is refused, the copy removed.
+    // Deleted: the copy is removed and the host starts without the mirror.
     n.remotes.delete("server");
-    mirrored_volume(&n, "x");
-    let c = n.target("c");
-    let e = n.sup.publish(n.view("x", "x", &c)).await.unwrap_err();
+    mirrored_volume(&n, "z");
+    let target = n.target("t-z");
+    n.sup.publish(n.view("z", "z", &target)).await.unwrap();
+    assert!(!n.layout.remote_copy("server").exists());
+    assert_eq!(includes_of(&n, "z"), vec![n.layout.volume_settings("z")]);
+
+    // No copy and a 403, or the API unreached: started without it too.
+    for (v, error) in [
+        ("p", SourceError::NotGranted("forbidden".into())),
+        ("q", SourceError::Unreached("no answer".into())),
+    ] {
+        n.remotes.fail("server", error);
+        mirrored_volume(&n, v);
+        let target = n.target(&format!("t-{v}"));
+        n.sup.publish(n.view(v, v, &target)).await.unwrap();
+        assert_eq!(includes_of(&n, v), vec![n.layout.volume_settings(v)]);
+    }
+
+    // Fixed: the next start includes the mirror again.
+    n.remotes.set(
+        "server",
+        &[("config", SERVER_CONFIG), ("claimNamespaces", "*")],
+    );
+    mirrored_volume(&n, "r");
+    let target = n.target("t-r");
+    n.sup.publish(n.view("r", "r", &target)).await.unwrap();
+    assert!(includes_of(&n, "r").contains(&copy));
+}
+
+/// A remote-backed volume cannot record without its home: a home refused
+/// at a start with no copy on the node refuses the start, naming the
+/// refusal, and no host is started. With a copy, a 403 or the API
+/// unreached start on it.
+///
+/// Mutation: start without the home's copy → a host is spawned.
+#[tokio::test(start_paused = true)]
+async fn a_home_refused_without_a_copy_refuses_the_start() {
+    let n = Node::new();
+    n.remote("v");
+    n.remotes.delete("server");
+    let a = n.target("a");
+    let e = n.sup.publish(n.view("v", "v", &a)).await.unwrap_err();
     assert!(
         matches!(&e, Error::FailedPrecondition(m)
             if m.contains("missing") && m.contains("agentfs-remote-server")),
         "{e:?}"
     );
-    assert!(!n.layout.remote_copy("server").exists());
+    assert!(n.fake.world.lock().unwrap().specs.is_empty(), "no host");
 
-    // Unreached with no copy: UNAVAILABLE.
     n.remotes
         .fail("server", SourceError::Unreached("no answer".into()));
-    let e = n.sup.publish(n.view("x", "x", &c)).await.unwrap_err();
+    let e = n.sup.publish(n.view("v", "v", &a)).await.unwrap_err();
     assert!(
-        matches!(&e, Error::Unavailable(m) if m.contains("no copy")),
+        matches!(&e, Error::Unavailable(m) if m.contains("was not read")),
         "{e:?}"
+    );
+    assert!(n.fake.world.lock().unwrap().specs.is_empty(), "no host");
+
+    // With a copy written once, a 403 starts on it.
+    n.remotes.set(
+        "server",
+        &[("config", SERVER_CONFIG), ("claimNamespaces", "*")],
+    );
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    n.remotes
+        .fail("server", SourceError::NotGranted("forbidden".into()));
+    n.remote_with("w", "6f1b3c1e-0d4e-4c55-9d43-3a8a2f0c6a11");
+    let b = n.target("b");
+    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
+    let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
+    assert_eq!(
+        arg_values(&spec, "--include"),
+        vec![
+            n.layout.remote_config("server"),
+            n.layout.volume_settings("w")
+        ]
     );
 }

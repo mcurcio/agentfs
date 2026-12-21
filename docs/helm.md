@@ -49,7 +49,7 @@ remotes:
   origin:
     config:
       url: https://git.example.com/acme/agent-history.git
-    claimNamespaces: [team-a, team-b]   # or ["*"] for any
+    claimNamespaces: [team-a, team-b]   # or ["*"] alone for any
 storageClasses:
   - name: agentfs
     parameters:
@@ -389,7 +389,11 @@ on every push and pull request:
   (chart-testing, [`ci/ct.yaml`](../ci/ct.yaml): Chart.yaml schema,
   yamllint, the values in `charts/agentfs-csi/ci/`), the READMEs current
   with helm-docs ([`ci/install-helm-docs.sh`](../ci/install-helm-docs.sh)),
-  and §5's equivalence.
+  §5's equivalence, and [`ci/helm-refusals.sh`](../ci/helm-refusals.sh):
+  the CSI chart refuses to render a remote the driver refuses (a
+  `claimNamespaces` with `*` beside other names, a file key,
+  `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter case,
+  the name `agentfs-server`), naming why.
 - **e2e (CSI chart on kind):** the image built as image.yml builds it,
   a kind cluster, then `ct install` of `charts/agentfs-csi`
   ([`ci/helm-csi-install.sh`](../ci/helm-csi-install.sh)) with the image

@@ -170,9 +170,10 @@ controller:
 # `{config: {<variable>: <value>}, claimNamespaces: [<namespace>...],
 # files: {<file key>: <contents>}}`: `config` is rendered as one
 # `[remote "<name>"]` git-config section (`url`, `pushurl`, `proxy`, ...;
-# every key is in docs/configuration.md), with no file key and no
-# `agentfsRootBranch`; `claimNamespaces` (required) names the namespaces
-# whose claims may use it, `["*"]` for any; `files` holds the contents of
+# every key is in docs/configuration.md), with no file key, no
+# `agentfsSshAgent` and no `agentfsRootBranch`, in any letter case;
+# `claimNamespaces` (required) names the namespaces whose claims may use
+# it, or is `["*"]` alone for any; `files` holds the contents of
 # `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`,
 # `agentfsSshKeyPassphrase`, `agentfsKnownHosts` or
 # `agentfsLfsCredentials`, which end up in the release record. A remote

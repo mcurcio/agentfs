@@ -69,6 +69,8 @@ jobs:
           }
       - name: the charts render deploy/
         run: ci/helm-equivalence.sh
+      - name: the CSI chart refuses the remotes the driver refuses
+        run: ci/helm-refusals.sh
 
   e2e:
     name: e2e (CSI chart on kind)

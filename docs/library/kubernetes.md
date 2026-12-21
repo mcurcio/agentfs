@@ -97,7 +97,7 @@ Every multi-node access mode is refused.
 
 | CSI call | What happens |
 |---|---|
-| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area under `<nodeState>/creating/`, reads its `home created <id>` or `home adopted <id>` line, and removes the scratch area. The answer's CSI volume id is the volume's id, `identity::claim_id(<pv>)`, as for every volume; its context is the identity naming the home, and its topology the plugin's (`controller::plugin_topology`). A definition that sets `agentfsRootBranch` is refused first. ReadWriteOncePod only. On the chart's git server, or with `serverMirror`, `controller::create_on_server` runs first, under the volume's start lock: a dry-run create of the Secret `agentfs-home-<pv>` (one that exists is a finished create), new `VolumeLogins`, `revoke` then `ensure` of each repository with the logins' hashes (`ServerOps`), the `init` with the writer login, then the Secret, the create's last write |
+| CreateVolume (`homeRemote`) | `Supervisor::create_on_home` runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area under `<nodeState>/creating/`, reads its `home created <id>` or `home adopted <id>` line, and removes the scratch area (a `ScratchArea`, removed when dropped, so on every exit; `Supervisor::reconcile` sweeps `creating/` and `checking/` at the plugin's start). The answer's CSI volume id is the volume's id, `identity::claim_id(<pv>)`, as for every volume; its context is the identity naming the home, and its topology the plugin's (`controller::plugin_topology`). A definition that sets `agentfsRootBranch` is refused first. ReadWriteOncePod only. On the chart's git server, or with `serverMirror`, `controller::create_on_server` runs first, under the volume's start lock: a dry-run create of the Secret `agentfs-home-<pv>` (one that exists is a finished create), new `VolumeLogins`, `revoke` then `ensure` of each repository with the logins' hashes (`ServerOps`), the `init` with the writer login, then the Secret, the create's last write |
 | CreateVolume | Inspects `<base>/<id>/state` first (a recording-format state area is `ALREADY_EXISTS`, naming the moving runbook). Then `ControllerService` reads the claim (`ClaimReader`: the PV name must end in its uid) and checks its annotations (`ClaimSettings`) and the class's remote objects, read afresh (`RemoteObject`: each refusal, and the claim's namespace against `claimNamespaces`); `Supervisor::ensure` writes `volume.config` and the rule files under `rules/`, runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <base>/<id>/volume.config` (Volume's ensure; the remotes' copies are included from the host's first start) and installs the rule files, and `csi.json` is written with the settings. The request's topology must include this node (`RESOURCE_EXHAUSTED` otherwise). A fork class makes a fork claim ([CSI](../csi.md#14-forks)) |
 | ControllerPublish | `attach::publish`: no work and no publish context, only a verdict. A remote-backed volume (a context whose identity names a home, read by the identity's one parser, or this node's claim record of one) is attached to any node. A node plugin (`Held`) attaches a node-homed volume or a fork claim it holds (a directory under its base path) to its own node only, and answers `NOT_FOUND` for another node, or for its own node when it does not hold the volume. The controller Deployment holds nothing: it attaches a volume whose context names an agentfs volume to the node asked, which the PV's node affinity chose. A volume no context names is `NOT_FOUND` |
 | ControllerUnpublish | `attach::unpublish`: always OK once a volume id is given |
@@ -222,9 +222,13 @@ locks order its calls, each named for what it orders:
   settings change only while it is not.
 - **Starting a host** is first admitted by the node's switch (`UNAVAILABLE`
   while the node switches), reads each remote object the volume names and
-  writes the node's copy of it (`refresh_remotes`: a deleted object is
-  `missing`, a refused read keeps the copy, an unreachable API uses the copy
-  there or is `UNAVAILABLE`), then watches each while a host uses it
+  writes the node's copy of it (`refresh_remotes`: a deleted object removes
+  the copy, a refused read or object and an unreachable API keep it; a
+  refusal stops the start only for a remote-backed volume's home with no
+  copy, `FAILED_PRECONDITION`, or `UNAVAILABLE` when the API is not
+  reached; otherwise the host starts on the copy or, for a mirror with
+  none, without it, and the refusal is logged with its kind; `copies`
+  includes the home's copy and each mirror's the node holds), then watches each while a host uses it
   (`watch_remote`, the copy rewritten at each change, removed at a delete),
   installs the rule files again, asks `Hosts::start`
   for the volume's host (`HostSpec`: the handle, the volume's name, a
@@ -261,7 +265,9 @@ locks order its calls, each named for what it orders:
   open; lines later than that miss the exit's error text.
 - **Release** starts the volume's host with no view and stops it; its exit 0
   is Volume's release verdict.
-- **Reconcile**, at plugin start (`reconcile(running)`), first adopts the
+- **Reconcile**, at plugin start (`reconcile(running)`), first removes the
+  scratch areas a killed plugin left under `creating/` and `checking/`
+  (`sweep_scratch`), then adopts the
   hosts the keeper reports running: for each it connects, reads the hello's
   served views, opens each recorded view the host does not serve whose
   target is still there, closes each served view no record names, and sends
@@ -350,6 +356,7 @@ opens every view again (crash-only). The plugin takes the node lock,
 <node-state>/published/<pv>.json   the claim's published view
 <node-state>/run/                  root's, 0700: supervisor.lock, keeper.lock, keeper.sock, hosts/<generation>.sock
 <node-state>/remotes/<remote>/     the node's copy of a remote object, 0700: config and its files, 0600
+<node-state>/creating/, checking/  CreateVolume's scratch copies, removed after each call and swept at the plugin's start
 ```
 
 Records are JSON written whole (a temporary file renamed over it, mode 0600).

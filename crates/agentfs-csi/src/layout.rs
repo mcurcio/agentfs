@@ -119,8 +119,16 @@ impl Layout {
         self.remote_copy(remote).join(crate::remotes::CONFIG_KEY)
     }
 
+    /// `<node_state>/creating`: CreateVolume's scratch state areas of
+    /// remote-backed volumes, each removed after its call and every one at
+    /// the plugin's start.
+    pub fn creating_dir(&self) -> PathBuf {
+        self.node_state.join("creating")
+    }
+
     /// `<node_state>/checking`: where CreateVolume writes a remote's config
-    /// to check it, each file removed after.
+    /// to check it, each file removed after, and every one at the plugin's
+    /// start.
     pub fn checking_dir(&self) -> PathBuf {
         self.node_state.join("checking")
     }

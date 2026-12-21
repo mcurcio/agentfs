@@ -163,15 +163,44 @@ directories and their PVs are untouched: nothing is rebound.
    [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml).
    With the chart, give each remote as `remotes.<remote>.config`,
    `claimNamespaces` and `files` instead, and the upgrade renders both.
-2. **Upgrade** (above). Each node switches once its volumes are idle; a
+2. **Keep the old objects for the nodes that have not switched.** Each
+   node switches only once its volumes are idle (both DaemonSets are
+   `OnDelete`), and until then its node plugin and hosts pod are the
+   earlier release's, reading the ConfigMap and the Secret through their
+   mounts. The chart no longer renders them, so `helm upgrade` would
+   delete them; keep them with Helm's own annotation first:
+
+   ```sh
+   kubectl -n agentfs-csi annotate configmap agentfs-csi-remotes helm.sh/resource-policy=keep
+   kubectl -n agentfs-csi annotate secret agentfs-csi-credentials helm.sh/resource-policy=keep
+   ```
+
+   `kubectl apply -k deploy/csi` deletes nothing, so with the manifests
+   they stay as they are. Deleted early, a node that has not switched
+   keeps the files its kubelet last wrote, but a credential changed after
+   that never reaches its pushes, and a pod of it started again (a node
+   reboot) cannot mount the missing objects and stays in
+   `ContainerCreating` until its two agentfs pods are deleted, which
+   switches the node.
+3. **Upgrade** (above). Each node switches once its volumes are idle; a
    volume's next host start reads its remotes' objects and writes the
-   node's copies.
-3. **Check** that no start is refused: `kubectl get events -A
-   --field-selector reason=FailedMount` names no remote refusal.
-4. **Delete the old objects** once every node runs this release:
+   node's copies. Until every node has switched:
+   - a credential rotated in a remote object reaches only the switched
+     nodes: rotate it in `agentfs-csi-credentials` too;
+   - a claim provisioned on a node that has not switched goes through the
+     earlier release's CreateVolume, which reads the ConfigMap and has no
+     namespace check: `claimNamespaces` holds only for claims a switched
+     node provisions.
+4. **Check** that no start is refused: `kubectl get events -A
+   --field-selector reason=FailedMount` names no remote refusal, and the
+   node plugins' logs have no `at this start:` line
+   ([remote objects](remote-objects.md)).
+5. **Delete the old objects** once every node runs this release (every
+   node plugin and hosts pod on the new image:
+   `kubectl -n agentfs-csi get pods -l 'app.kubernetes.io/name in
+   (agentfs-csi-node,agentfs-csi-hosts)' -o wide` and their images):
    `kubectl -n agentfs-csi delete configmap agentfs-csi-remotes` and
-   `kubectl -n agentfs-csi delete secret agentfs-csi-credentials` (the
-   chart removes its own copies at the upgrade).
+   `kubectl -n agentfs-csi delete secret agentfs-csi-credentials`.
 
 CI upgrades main's driver of the release with named profiles this way,
 its remote `origin` made as an object before the switch

@@ -7,8 +7,9 @@ RoleBinding letting the node plugin's account `agentfs-csi-node` get,
 list and watch that one Secret ([csi.md](../csi.md#4-install), "Remotes
 and credentials"). The driver reads a remote's object when a class names
 the remote (`homeRemote`, `mirrors`), at CreateVolume and before each
-start of a volume's host, and refuses a claim or a start the remote
-cannot serve. Each refusal names its kind, one section below, and says
+start of a volume's host. It refuses a claim the remote cannot serve, and
+a start only when the remote is the volume's home and the node holds no
+copy of it. Each refusal names its kind, one section below, and says
 what to change.
 
 ## How it shows
@@ -20,15 +21,31 @@ what to change.
   docs/runbooks/remote-objects.md)`. The provisioner retries; once the
   object is fixed the claim binds with no other step.
 - **At a host's start** (a pod's NodePublish, a crash restart, a
-  DeleteVolume's drain): the pod stays in `ContainerCreating`, with a
-  `FailedMount` event naming the refusal. The kubelet retries; once the
-  object is fixed the pod starts.
+  DeleteVolume's drain), only when the remote is a remote-backed
+  volume's home (`homeRemote`) and the node holds no copy of it: the pod
+  stays in `ContainerCreating`, with a `FailedMount` event naming the
+  refusal. The kubelet retries; once the object is fixed the pod starts.
+  A home's refusal with a copy on the node starts on the copy.
+- **A mirror or the patch remote at a host's start** never refuses it:
+  the volume records. The host starts on the node's copy of the remote
+  or, with none (a deleted object removes it), without the remote, and
+  the node plugin's log names it:
+  `volume <v>: remote <r> (a mirror) at this start: <refusal>; ...`.
+  A host on a stale copy shows `PushFailed` lines when its credential no
+  longer works ([stuck-pushes.md](stuck-pushes.md)); a host without the
+  remote pushes nothing there, and logs `PatchBlocked` when it is the
+  patch remote. Once the object is fixed, the volume's next host start
+  (its next pod) writes the copy and pushes what was recorded meanwhile.
 - A remote that is refused never stops a running host: it keeps the
-  node's copy it started with, rewritten while the object changes.
+  node's copy it started with, rewritten while the object changes, and
+  its pushes fail with `PushFailed` once a deleted object removes the
+  copy.
 
 ```sh
 kubectl get events -A --field-selector reason=ProvisioningFailed
 kubectl get events -A --field-selector reason=FailedMount
+kubectl -n agentfs-csi logs -l app.kubernetes.io/name=agentfs-csi-node -c agentfs-csi | grep 'at this start'
+kubectl -n agentfs-csi logs -l app.kubernetes.io/name=agentfs-csi-hosts | grep -E 'PushFailed|PatchBlocked'
 kubectl -n agentfs-csi get secret agentfs-remote-<remote> -o jsonpath='{.data}' | jq 'keys'
 kubectl -n agentfs-csi get role,rolebinding agentfs-remote-<remote>
 kubectl auth can-i get secret/agentfs-remote-<remote> -n agentfs-csi \
@@ -55,9 +72,12 @@ create it again).
 No Secret `agentfs-remote-<remote>` is in the driver's namespace, and its
 grant is there (without the grant, the refusal is `not-granted`). Create
 the Secret. When a remote is removed on purpose, the classes that
-name it refuse their claims and every next start of their volumes until
-the classes are replaced: a running volume keeps its host, but its node's
-copy of the remote is removed when the object is deleted.
+name it refuse their claims until the classes are replaced. Its volumes
+keep recording: a running host keeps serving, but its node's copy of the
+remote is removed when the object is deleted, so its pushes there fail
+(`PushFailed`), and each later start of a volume mirroring it starts
+without it. A remote-backed volume whose home it is cannot start again
+until its object is back.
 
 ## not-granted
 
@@ -68,7 +88,8 @@ and `watch` on `secrets`, and a RoleBinding of it to the ServiceAccount
 `agentfs-csi-node` (as
 [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml)).
 The `kubectl auth can-i` line above answers `yes` once it holds. A node
-keeps its copy of a remote whose grant is withdrawn while a host uses it.
+keeps its copy of a remote whose grant is withdrawn, and its volumes'
+hosts start on it.
 A remote with neither an object nor a grant shows as `not-granted`: the
 node plugin may not ask about a Secret it is not granted, so it cannot
 tell that one is missing. Make both.
@@ -106,7 +127,14 @@ Remove the key.
 The claim's namespace is not in the remote's `claimNamespaces`
 (`PERMISSION_DENIED`). Either the claim belongs elsewhere, or the remote's
 owner adds the namespace to `claimNamespaces` (comma-separated; `*` admits
-any). Only CreateVolume judges it: a volume made before keeps its remote.
+any, and is given alone). Only CreateVolume judges it: a volume made
+before keeps its remote, and a static PV, which never goes through
+CreateVolume, uses the remotes its attributes name whatever its claim's
+namespace. Only who may create PersistentVolumes can make one.
+
+During an upgrade to remote objects, a node whose plugin has not switched
+yet runs the earlier release's CreateVolume, which has no namespace
+check ([upgrading](upgrading-the-csi-driver.md#to-remote-objects)).
 
 ## claim-namespace-unknown
 

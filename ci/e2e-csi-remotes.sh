@@ -14,9 +14,12 @@
 #   2. a rotated credential reaches the next push: the server's password
 #      changed, a write's push is refused (`auth`), the object's
 #      credential changed, and the write's push lands, with no restart;
-#   3. a removed remote is refused at the next start: its object deleted,
-#      the node's copy goes, and a new pod on the claim is refused
-#      (`missing`) until the object is made again;
+#   3. a removed mirror never stops recording: its object deleted, the
+#      node's copy goes, the running pod keeps writing and its push to the
+#      mirror fails (a new `PushFailed: late:` line); a new pod on the claim
+#      still mounts, its host started without the mirror (the plugin's line
+#      names `missing`), and writes; once the object is made again, the next
+#      host start pushes what was recorded meanwhile;
 #   4. a reserved or invalid remote name is refused at CreateVolume:
 #      `agentfs-server`, and a name no Secret can carry (`Bad_Name`);
 #   5. a claim from a namespace the remote's claimNamespaces leave out is
@@ -224,6 +227,12 @@ remote_has() { # repo path content
   [ -n "$ref" ] && [ "$("${git[@]}" show "$ref:files/$(tree_git_fanned "$2")" 2>/dev/null)" = "$3" ]
 }
 push_refused() { agentfs_node_log "$NODE" | grep -F "PushFailed: late: auth" >/dev/null; }
+# How many PushFailed lines of late the node's logs hold.
+push_failures() { agentfs_node_log "$NODE" | grep -cF "PushFailed: late:" || true; }
+push_failed_since() { [ "$(push_failures)" -gt "$1" ]; }
+left_out_missing() {
+  agentfs_node_log "$NODE" | grep -F "remote late (a mirror) at this start" | grep -F "(missing," >/dev/null
+}
 copy_gone() { ! in_plugin test -e "$COPIES/late"; }
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
@@ -300,14 +309,31 @@ until_ok 300 "the runner's git server holds second.txt, pushed with the new cred
   remote_has late.git second.txt two
 assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
 
-step "(3) a removed remote is refused at the next start"
+step "(3) a removed mirror never stops recording"
+FAILED_BEFORE=$(push_failures)
 kd delete secret agentfs-remote-late
 until_ok 120 "the node's copy of late is removed" copy_gone
+in_pod late 'printf three >/data/third.txt'
+until_ok 180 "the push of third.txt to late fails: a new PushFailed line" \
+  push_failed_since "$FAILED_BEFORE"
+assert_eq three "$(in_pod late 'cat /data/third.txt')" "the pod late keeps writing"
 ka delete pod late --wait=true --timeout=180s
 pod_on "$APPS" late late
-wait_event "$APPS" late FailedMount "(missing, docs/runbooks/remote-objects.md)" 240
+ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
+  fail "the pod late never became Ready: a removed mirror refused its host's start"
+pass "a host restart on the claim still mounts"
+until_ok 60 "the plugin's line names the mirror left out (missing)" left_out_missing
+in_pod late 'printf four >/data/fourth.txt'
+assert_eq three "$(in_pod late 'cat /data/third.txt')" "and reads third.txt"
 remote_object late late-two "$APPS"
-until_ok 300 "the pod late starts once the object is made again" pod_ready late
+ka delete pod late --wait=true --timeout=180s
+pod_on "$APPS" late late
+ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
+  fail "the pod late never became Ready once the object was made again"
+until_ok 300 "the runner's git server holds third.txt, recorded while the mirror was gone" \
+  remote_has late.git third.txt three
+until_ok 120 "and fourth.txt, written on a host started without the mirror" \
+  remote_has late.git fourth.txt four
 assert_eq two "$(in_pod late 'cat /data/second.txt')" "and reads second.txt"
 
 step "(4) a reserved or invalid remote name is refused"
