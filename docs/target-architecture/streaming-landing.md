@@ -18,8 +18,9 @@ We read "its own queue" as the journal, where every step waits for history, and 
 lands from: both stream under this design. That reading is ours. The second question's answer is yes, and the design
 is shaped as that kind of store ([the shape](#the-shape)).
 
-Every landing streams, colliding ones included: the owner, 2026-12-21, "Agentfs should always be streaming, even into
-its own queue", asked as an absolute requirement and answered yes. S4 is planned work ([S4](#s4-landings-that-judge)).
+Later the same day the owner set the bar: "I only really wanted it if it made things faster. If it's adding complexity
+and slowing things down, it sounds bad" (2026-12-21). A slice is built only when it is shown faster; S1 to S4 wait on
+that.
 
 ## Before and after
 
@@ -51,7 +52,7 @@ process; its `git fast-import` child is in the same pod, which the kind job (`la
 |---|---|---|
 | R1 | A change is recorded before its call returns; a take is recorded at its step record, never before | AGENTS.md principle 1 |
 | R2 | History is never rewritten; every commit stays as the git model says | AGENTS.md principle 7 |
-| R3 | "Agentfs should always be streaming, even into its own queue" | the owner, 2026-12-21, asked as an absolute requirement and answered yes ([OWNER-GUIDANCE.md](../../OWNER-GUIDANCE.md)) |
+| R3 | "Agentfs should always be streaming, even into its own queue" | the owner, 2026-12-21, guidance, judged by speed ([OWNER-GUIDANCE.md](../../OWNER-GUIDANCE.md)) |
 
 Background, the owner's guidance ([OWNER-GUIDANCE.md](../../OWNER-GUIDANCE.md)), not requirements:
 
@@ -237,9 +238,8 @@ every sync. S4 streams landings: the judge takes one identity at a time from the
 anything else. Syncs stay whole in either answer: their name fixed point, orphan loop and kept groups, and R6.1's
 "shows the same" test, are not designed to stream; a later slice takes them if a figure shows the need.
 
-The binding sentence: "Every landing, colliding ones included, lands in the working set." S0 to S3 alone are not the
-finished design. S4 is the largest slice, about S2 and S3 together (an estimate): the referee's entry points are
-rewritten and every engine call site of them moves.
+S4 is the largest slice, about S2 and S3 together (an estimate): the referee's entry points are rewritten and every
+engine call site of them moves. It is built only if a measured landing shows it faster.
 
 <details><summary>What S4 must get right (the merge rules, the review's corrections)</summary>
 
