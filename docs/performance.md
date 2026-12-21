@@ -348,8 +348,7 @@ What grows with the tree: the build of a new fork. Its first built-log
 entry moves every object of its tree, and its checkout lays out every file,
 both the size of the tree by their formats: about 105 bytes a file of the
 tree (1,248,899 bytes over 10,000 files against 305,259 over 1,000). It is a
-known cost that S2's and S3's formats remove
-([streaming landings](target-architecture/streaming-landing.md)). Every other
+known cost of today's formats. Every other
 phase of a 100-file re-seed over 10,000 files is within 1.45 times the same
 re-seed over 1,000 (651,234 bytes against 450,530, both the take's build).
 

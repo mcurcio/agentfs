@@ -512,8 +512,7 @@ does grow with the tree: the build of the fork it runs on, when that fork is
 new. The fork's first built-log entry moves every object of its tree, and its
 private checkout lays out every file, both the size of the tree in today's
 formats, about 105 bytes a file of the tree
-([performance](performance.md#landing-a-patch)); the formats designed in
-[streaming landings](target-architecture/streaming-landing.md) remove it.
+([performance](performance.md#landing-a-patch)).
 
 A database group is written whole ([members and points](#members-and-points)).
 A restore whose path holds a member on either side, and a revert of a commit
