@@ -16,9 +16,8 @@ We read "its own queue" as the journal, where every step waits for history, and 
 lands from: both stream under this design. That reading is ours. The second question's answer is yes, and the design
 is shaped as that kind of store ([the shape](#the-shape)).
 
-| Open question | Kind | Where |
-|---|---|---|
-| Q1. Build S4 (streaming for landings that judge lines) now, or defer it until a figure needs it? | absolute requirement | [S4](#s4-landings-that-judge) |
+Every landing streams, colliding ones included: the owner, 2026-12-21, "Agentfs should always be streaming, even into
+its own queue", asked as an absolute requirement and answered yes. S4 is planned work ([S4](#s4-landings-that-judge)).
 
 ## Before and after
 
@@ -265,7 +264,7 @@ object number; and an alternative to weigh, a sorted base level in the body form
 | **S1** (no format change) | Line maps out of the resident state: a built file's value is its `lines/` leaf's blob id, parsed on demand through a fixed-size cache keyed by that id; saves since the built point keep theirs in the overlay | the allocator's live bytes per file after a reopen, at 1,000 and 10,000 files, under a bar set from the first measure; phase-1 regression and the conformance replay pass; the reopen figure warns above its bar | trees.md "File maps" and "The view"; performance.md |
 | **S2** (format `agentfs-trees-16`) | Bodies for takes, fork starts and Apply steps; no byte copies; fixed step records; a frozen layer per body; the builder reads bodies in order; the inbox's plan streams into the body; `MAX_PATCH_PATHS` dropped from the contracts, the inbox's admission and `serve-git`'s pre-receive (its reason was memory) | the allocator's peak during a patch landing and a fork's start grows less than 1.75 times from 1,000 to 10,000 files; kills before a body's fsync, before its directory's fsync and after its record each reopen consistently, with no body left unnamed; a refused take unlinks its body; ENOSPC while writing a body fails the take and a save beside it records; format 15 is refused naming the runbook; phase-1 and conformance pass; a release figure lands 300,000 files | trees.md "The journal", "Takes", "The Apply step"; patches.md (no path limit); the upgrading runbook (format 16); architecture.md's module map |
 | **S3** (format `agentfs-trees-17`) | The file table as the checkpoint; the actor's and the builder's built trees deleted; reads under the overlay; forks' rows; the read transaction swapped at each built event | the allocator's resident bytes after a reopen grow less than 1.2 times from 1,000 to 10,000 files; a kill at each point of a batch (pack, rows, built log, refs) and of a compaction (durable commit, trim) reopens with the same files; an unclean open replays only records after the durable point; a fork's rows equal its upstream's at its fork step; phase-1 and conformance pass | trees.md "The journal", "Recovery", "History trails the files"; architecture.md Technology choices; the recovery runbook |
-| **S4** (gated on Q1) | Landings that judge lines, streamed: [below](#s4-landings-that-judge) | the frozen oracle agrees on every generated case below; the allocator's peak during a colliding landing grows less than 1.75 times from 1,000 to 10,000 files; phase-1 and conformance pass | trees.md "Takes" and "Collisions"; the engine library page |
+| **S4** | Landings that judge lines, streamed: [below](#s4-landings-that-judge) | the frozen oracle agrees on every generated case below; the allocator's peak during a colliding landing grows less than 1.75 times from 1,000 to 10,000 files; phase-1 and conformance pass | trees.md "Takes" and "Collisions"; the engine library page |
 
 ### S4: landings that judge
 
@@ -274,17 +273,9 @@ every sync. S4 streams landings: the judge takes one identity at a time from the
 anything else. Syncs stay whole in either answer: their name fixed point, orphan loop and kept groups, and R6.1's
 "shows the same" test, are not designed to stream; a later slice takes them if a figure shows the need.
 
-**Q1 (absolute requirement).** *Must a landing that judges lines hold memory that does not grow with the files it
-changes, even at the cost of S4 now?* Binding sentence if yes: "Every landing, colliding ones included, lands in the
-working set." It rules out shipping S0 to S3 alone as the finished design.
-
-| | No: defer S4 until a figure shows a judged landing over budget (recommended) | Yes: build S4 after S3 |
-|---|---|---|
-| Gives | the measured case (a seed, a patch on an unmoved head) and the resident state fixed, soonest | every landing bounded |
-| Costs | a large patch onto a moved head, or a large colliding fork landing, still holds three snapshots: hundreds of MB at 100,000 files | the largest slice, about S2 and S3 together (an estimate): the referee's entry points rewritten, every engine call site of them moved |
-| The owner sees | the same history; large judged landings can still take hundreds of MB | the same history; any landing fits the working set |
-
-The answer decides whether S4 is planned work or a parked slice.
+The binding sentence: "Every landing, colliding ones included, lands in the working set." S0 to S3 alone are not the
+finished design. S4 is the largest slice, about S2 and S3 together (an estimate): the referee's entry points are
+rewritten and every engine call site of them moves.
 
 <details><summary>What S4 must get right (the merge rules, the review's corrections)</summary>
 
