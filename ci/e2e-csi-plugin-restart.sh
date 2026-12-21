@@ -184,7 +184,7 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
-runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
 kubectl apply -k ci/k8s-csi/driver
 new_plugin ""
 kd wait --for=condition=Ready pod -l "$HOSTS_LABEL" --timeout=300s >/dev/null ||

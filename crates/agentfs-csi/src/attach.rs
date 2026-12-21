@@ -266,7 +266,6 @@ mod tests {
     fn layout(base: PathBuf) -> Layout {
         Layout {
             node_state: base.join("node"),
-            remotes: base.join("remotes"),
             base,
         }
     }

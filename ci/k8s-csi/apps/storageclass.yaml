@@ -1,5 +1,5 @@
 # The e2e-csi class: each volume mirrored to the remote `origin`
-# (ci/k8s-csi/driver/remotes), and the claim's volume kept on its node when
+# (ci/k8s-csi/driver/remote-origin-patch.yaml), and the claim's volume kept on its node when
 # the claim is deleted (the only onDelete built).
 apiVersion: storage.k8s.io/v1
 kind: StorageClass

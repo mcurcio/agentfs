@@ -43,6 +43,7 @@ use agentfs_csi::launcher::{AgentfsLauncher, Launcher, PluginIdentity, ProcessSp
 use agentfs_csi::layout::Layout;
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
+use agentfs_csi::remotes::FixedRemotes;
 use agentfs_csi::server;
 use agentfs_csi::supervisor::{NodeConfig, Supervisor};
 use agentfs_engine::state_area::TreeStateArea;
@@ -160,6 +161,8 @@ struct Driver {
     log: Arc<watch::Sender<Vec<String>>>,
     hosts: Arc<TapHosts>,
     claims: Arc<FakeClaims>,
+    /// The remote objects the plugin reads, kept across its restarts.
+    remotes: Arc<FixedRemotes>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -212,11 +215,9 @@ impl Driver {
         let dir = tempfile::tempdir().unwrap();
         // Absolute: `agentfs init --include` takes an absolute path.
         let root = dir.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("remotes")).unwrap();
         let layout = Layout {
             base: root.join("base"),
             node_state: root.join("node"),
-            remotes: root.join("remotes"),
         };
         let log = Arc::new(watch::channel(Vec::new()).0);
         let launcher = Arc::new(Tap {
@@ -228,7 +229,8 @@ impl Driver {
                 .unwrap(),
             log: log.clone(),
         });
-        Self::start_in(dir, layout, launcher, hosts, log).await
+        let remotes = Arc::new(FixedRemotes::default());
+        Self::start_in(dir, layout, launcher, hosts, log, remotes).await
     }
 
     /// The plugin started over `dir` with the node's `hosts`, reconciling
@@ -239,15 +241,13 @@ impl Driver {
         launcher: Arc<Tap>,
         hosts: Arc<TapHosts>,
         log: Arc<watch::Sender<Vec<String>>>,
+        remotes: Arc<FixedRemotes>,
     ) -> Self {
         let claims = Arc::new(FakeClaims::default());
         let root = dir.path().canonicalize().unwrap();
-        let supervisor = Supervisor::new(
-            NodeConfig::new("node-1", layout.clone()),
-            launcher,
-            hosts.clone(),
-            Arc::new(KernelMounter),
-        );
+        let mut config = NodeConfig::new("node-1", layout.clone());
+        config.remotes = remotes.clone();
+        let supervisor = Supervisor::new(config, launcher, hosts.clone(), Arc::new(KernelMounter));
         supervisor.reconcile(hosts.inner.running()).await;
         let socket = root.join("csi.sock");
         let bound = server::bind(&socket).unwrap();
@@ -282,6 +282,7 @@ impl Driver {
             log,
             hosts,
             claims,
+            remotes,
             stop: Some(stop),
             task: Some(task),
         }
@@ -347,7 +348,16 @@ impl Driver {
             inner: AgentfsLauncher::new(env!("CARGO_BIN_EXE_agentfs")),
             log: self.log.clone(),
         });
-        Self::start_in(self.dir, self.layout, launcher, self.hosts, self.log).await
+        let remotes = self.remotes.clone();
+        Self::start_in(
+            self.dir,
+            self.layout,
+            launcher,
+            self.hosts,
+            self.log,
+            remotes,
+        )
+        .await
     }
 }
 
@@ -1294,11 +1304,16 @@ async fn the_tracer_through_the_plugin() {
         .status()
         .unwrap();
     assert!(made.success());
-    fs::write(
-        d.layout.remotes.join("home"),
-        format!("[remote \"home\"]\n\turl = {}\n", home.display()),
-    )
-    .unwrap();
+    d.remotes.set(
+        "home",
+        &[
+            (
+                "config",
+                &format!("[remote \"home\"]\n\turl = {}\n", home.display()),
+            ),
+            ("claimNamespaces", "apps"),
+        ],
+    );
     *d.claims.data_uid.lock().unwrap() = HOME_PV.to_owned();
     let request = CreateVolumeRequest {
         name: HOME_PV.into(),

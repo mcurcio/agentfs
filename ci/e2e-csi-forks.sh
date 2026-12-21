@@ -225,7 +225,7 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
-runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
 kubectl apply -k ci/k8s-csi/forks/driver
 until_ok 300 "a node plugin pod exists" has_plugin_pod
 plugin_ready

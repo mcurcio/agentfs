@@ -1,0 +1,59 @@
+# The remote `origin` (docs/csi.md "Remotes and credentials"): its remote
+# object, the Secret agentfs-remote-origin, and its grant, a Role and
+# RoleBinding letting the node plugin read that one Secret. The node plugin
+# reads it by name when a class names `origin` (homeRemote, mirrors), and
+# writes its node-state copy for the volumes' hosts; a rotated credential
+# reaches the next push, with no restart.
+#
+# `config` is the [remote "origin"] section with no file key; each file
+# (agentfsCredentials, agentfsCAInfo, agentfsSshKey, agentfsSshKeyPassphrase,
+# agentfsKnownHosts, agentfsLfsCredentials) is a key of its own holding the
+# file's contents. `claimNamespaces` names the namespaces whose claims may
+# use the remote ("*" for any). Create the real Secret out of band rather
+# than committing it:
+#
+#   kubectl -n agentfs-csi create secret generic agentfs-remote-origin \
+#     --from-literal=config=$'[remote "origin"]\n\turl = "https://git.example.com/acme/agent-history.git"\n' \
+#     --from-literal=claimNamespaces=agentfs-example \
+#     --from-literal=agentfsCredentials=$'username=agentfs\npassword=<token>\n'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentfs-remote-origin
+  namespace: agentfs-csi
+type: Opaque
+stringData:
+  config: |
+    [remote "origin"]
+    	url = "https://git.example.com/acme/agent-history.git"
+  claimNamespaces: agentfs-example
+  agentfsCredentials: |
+    username=agentfs
+    password=REPLACE_ME
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-remote-origin
+  namespace: agentfs-csi
+rules:
+  # The node plugin reads the remote's object by its name: a get, and a
+  # list and watch with the field selector metadata.name=<it>.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agentfs-remote-origin]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-remote-origin
+  namespace: agentfs-csi
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-remote-origin
+  apiGroup: rbac.authorization.k8s.io

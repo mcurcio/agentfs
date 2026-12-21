@@ -1,226 +1,1083 @@
-//! The install's remote definitions (docs/csi.md, "Remotes and credentials"):
-//! one git-config file per remote in `--remotes-dir`, named by the remote,
-//! holding only its own `[remote "<name>"]` section (the chart's `remotes`,
-//! the ConfigMap `agentfs-csi-remotes`). Logins are files of the
-//! credentials Secret, named by path. A definition on its own makes no
-//! volume push anywhere: a StorageClass names it (`homeRemote`, `mirrors`).
+//! The install's remotes (docs/csi.md, "Remotes and credentials"): each one
+//! a **remote object**, the Secret `agentfs-remote-<remote>` in the
+//! driver's namespace, which the node plugin reads by name, and only for
+//! the remotes a StorageClass names (`homeRemote`, `mirrors`). Its owner
+//! makes it, and a **grant** (a Role and RoleBinding naming that one
+//! Secret) lets the node plugin read it.
 //!
-//! Each named definition is read and checked at CreateVolume and again at
-//! every host start, so a definition removed or broken since fails there
-//! (`FAILED_PRECONDITION`, retried once the operator fixes it).
+//! An object holds `config`, its one `[remote "<name>"]` section with no
+//! file key; `claimNamespaces`, the namespaces whose claims may use it
+//! (`*` for any); and the contents of each file the section uses, under the
+//! git key's own name ([`FILE_KEYS`]). The node plugin writes them as the
+//! remote's **node-state copy**, `<node-state>/remotes/<name>/`, which the
+//! hosts read (they hold no API token): each file, then `config`, the
+//! section with every file key set to its file's path there
+//! ([`lay_out`]).
+//!
+//! Every refusal is a [`RemoteRefusal`]: at CreateVolume, which reads each
+//! object afresh and writes no copy, and at each host start.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::identity::SERVER_REMOTE;
-use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_engine::operator_settings::OperatorSettings;
+use serde_json::Value;
 
-use crate::claim::ClaimError;
+use crate::error::Error;
+use crate::kube::{Kube, KubeError, secret_bytes};
+use crate::server_admin::write_atomic;
 
-/// The directory of the remote definitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteDefinitions {
-    pub dir: PathBuf,
+/// The prefix of every remote object's name: `agentfs-remote-<remote>`.
+/// No name of the driver's own Secrets (`agentfs-git-server-install`,
+/// `agentfs-home-<pv>`) starts with it.
+pub const OBJECT_PREFIX: &str = "agentfs-remote-";
+
+/// The longest remote name an object can carry: a Secret's name is at most
+/// 253 characters.
+pub const MAX_REMOTE: usize = 253 - OBJECT_PREFIX.len();
+
+/// The data key of the remote's `[remote "<name>"]` section.
+pub const CONFIG_KEY: &str = "config";
+
+/// The data key of the namespaces whose claims may use the remote.
+pub const NAMESPACES_KEY: &str = "claimNamespaces";
+
+/// The file keys an object may hold, each the contents of the file the git
+/// key of that name points at.
+pub const FILE_KEYS: [&str; 6] = [
+    "agentfsCredentials",
+    "agentfsCAInfo",
+    "agentfsSshKey",
+    "agentfsSshKeyPassphrase",
+    "agentfsKnownHosts",
+    "agentfsLfsCredentials",
+];
+
+/// The SSH agent's socket key: a path no Secret can supply.
+const SSH_AGENT_KEY: &str = "agentfsSshAgent";
+
+/// The runbook of every refusal.
+pub const RUNBOOK: &str = "docs/runbooks/remote-objects.md";
+
+/// Why a remote cannot be used. Each names its kind, the runbook's heading.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteRefusal {
+    #[error(
+        "remote {remote}: {SERVER_REMOTE} is the reserved name of the chart's git server; name \
+         it with homeRemote: {SERVER_REMOTE} or serverMirror, never as a remote object \
+         (reserved-name, {RUNBOOK})"
+    )]
+    ReservedName { remote: String },
+    #[error(
+        "remote {remote} cannot name a remote object: {OBJECT_PREFIX}{remote} must be a \
+         Kubernetes object name (lowercase letters, digits, '-' and '.'; at most {MAX_REMOTE} \
+         characters for the remote) (not-an-object-name, {RUNBOOK})"
+    )]
+    NotAnObjectName { remote: String },
+    #[error(
+        "remote {remote} has no remote object: create the Secret {OBJECT_PREFIX}{remote} in the \
+         driver's namespace (missing, {RUNBOOK})"
+    )]
+    Missing { remote: String },
+    #[error(
+        "the node plugin may not read the remote object {OBJECT_PREFIX}{remote}: make its grant, \
+         a Role and RoleBinding letting the node plugin's account get, list and watch that one \
+         Secret (not-granted, {RUNBOOK})"
+    )]
+    NotGranted { remote: String },
+    #[error("remote {remote}'s object: {why} (bad-definition, {RUNBOOK})")]
+    BadDefinition { remote: String, why: String },
+    #[error(
+        "remote {remote}'s config sets {key}, a path: give the file's contents under the data \
+         key {key} instead (path-in-config, {RUNBOOK})"
+    )]
+    PathInConfig { remote: String, key: String },
+    #[error(
+        "remote {remote}'s object holds the data key {key}, which is none of config, \
+         claimNamespaces, {}{} (unknown-data-key, {RUNBOOK})",
+        FILE_KEYS.join(", "),
+        if key == SSH_AGENT_KEY { "; no SSH agent socket comes from a Secret" } else { "" }
+    )]
+    UnknownDataKey { remote: String, key: String },
+    #[error(
+        "claim namespace {namespace} may not use remote {remote}: its claimNamespaces are \
+         {allowed} (claim-namespace, {RUNBOOK})"
+    )]
+    ClaimNamespace {
+        remote: String,
+        namespace: String,
+        allowed: String,
+    },
+    #[error(
+        "remote {remote} admits claims by namespace, and this claim's namespace is unknown: run \
+         csi-provisioner with --extra-create-metadata (claim-namespace-unknown, {RUNBOOK})"
+    )]
+    ClaimNamespaceUnknown { remote: String },
 }
 
-impl RemoteDefinitions {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+impl RemoteRefusal {
+    /// The refusal's kind, as the runbook names it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ReservedName { .. } => "reserved-name",
+            Self::NotAnObjectName { .. } => "not-an-object-name",
+            Self::Missing { .. } => "missing",
+            Self::NotGranted { .. } => "not-granted",
+            Self::BadDefinition { .. } => "bad-definition",
+            Self::PathInConfig { .. } => "path-in-config",
+            Self::UnknownDataKey { .. } => "unknown-data-key",
+            Self::ClaimNamespace { .. } => "claim-namespace",
+            Self::ClaimNamespaceUnknown { .. } => "claim-namespace-unknown",
+        }
     }
+}
 
-    /// The definition file of `name`, checked: it exists, sets no include,
-    /// sets only keys of `[remote "<name>"]`, binds exactly that one
-    /// mirrored remote with nothing left out, and publishes no branch.
-    /// `agentfs-server` is the chart's git server's reserved name, never a
-    /// definition.
+/// A refusal as a CSI call's error: a claim from a namespace the remote
+/// does not admit is `PERMISSION_DENIED`; every other names something the
+/// operator or the remote's owner fixes, `FAILED_PRECONDITION`, retried.
+impl From<RemoteRefusal> for Error {
+    fn from(refusal: RemoteRefusal) -> Self {
+        match refusal {
+            RemoteRefusal::ClaimNamespace { .. } => Self::PermissionDenied(refusal.to_string()),
+            _ => Self::FailedPrecondition(refusal.to_string()),
+        }
+    }
+}
+
+/// The name of `remote`'s object, `agentfs-remote-<remote>`.
+///
+/// # Errors
+///
+/// [`RemoteRefusal::ReservedName`] for `agentfs-server`;
+/// [`RemoteRefusal::NotAnObjectName`] for a name no Secret can carry.
+pub fn object_name(remote: &RemoteName) -> Result<String, RemoteRefusal> {
+    let text = remote.as_str();
+    if text == SERVER_REMOTE {
+        return Err(RemoteRefusal::ReservedName {
+            remote: text.to_owned(),
+        });
+    }
+    let name = format!("{OBJECT_PREFIX}{text}");
+    if text.len() > MAX_REMOTE || !is_object_name(&name) {
+        return Err(RemoteRefusal::NotAnObjectName {
+            remote: text.to_owned(),
+        });
+    }
+    Ok(name)
+}
+
+/// A DNS subdomain (RFC 1123), as Kubernetes names a Secret: dot-separated
+/// labels of lowercase letters, digits and '-', each starting and ending
+/// with a letter or digit; at most 253 characters.
+fn is_object_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+        })
+}
+
+/// The namespaces whose claims may use a remote (`claimNamespaces`):
+/// `*`, any; else a comma-separated list. Required: an object without it
+/// is refused, so none is open by omission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimNamespaces {
+    Any,
+    Only(BTreeSet<Label>),
+}
+
+impl ClaimNamespaces {
+    /// `*`, or one or more namespaces separated by commas (spaces around
+    /// each are ignored).
     ///
     /// # Errors
     ///
-    /// [`ClaimError::UndefinedRemote`], [`ClaimError::Definition`],
-    /// [`ClaimError::PublishedBranch`].
-    pub fn definition(&self, name: &RemoteName) -> Result<PathBuf, ClaimError> {
-        let bad = |why: String| ClaimError::Definition {
-            remote: name.as_str().to_owned(),
+    /// Why the text is neither.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text == "*" {
+            return Ok(Self::Any);
+        }
+        let mut only = BTreeSet::new();
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() || part == "*" {
+                return Err(format!(
+                    "claimNamespaces {text:?} is neither \"*\" nor a comma-separated list of \
+                     namespaces"
+                ));
+            }
+            let namespace =
+                Label::parse(part).map_err(|e| format!("claimNamespaces names {part:?}: {e}"))?;
+            only.insert(namespace);
+        }
+        Ok(Self::Only(only))
+    }
+
+    /// Whether a claim in `namespace` may use the remote.
+    pub fn admits(&self, namespace: &Label) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(only) => only.contains(namespace),
+        }
+    }
+}
+
+impl std::fmt::Display for ClaimNamespaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any => f.write_str("*"),
+            Self::Only(only) => {
+                let names: Vec<&str> = only.iter().map(Label::as_str).collect();
+                f.write_str(&names.join(","))
+            }
+        }
+    }
+}
+
+/// A remote object's data, each key's bytes.
+pub type ObjectData = BTreeMap<String, Vec<u8>>;
+
+/// One remote object, its keys parsed. Its `config` is checked only once
+/// written out ([`lay_out`], [`check`]), as git reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteObject {
+    pub remote: RemoteName,
+    config: String,
+    pub claim_namespaces: ClaimNamespaces,
+    /// Each file key's contents, by key.
+    files: BTreeMap<&'static str, Vec<u8>>,
+}
+
+impl RemoteObject {
+    /// The object of `remote` from its data.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteRefusal::UnknownDataKey`] for a key that is none of
+    /// [`CONFIG_KEY`], [`NAMESPACES_KEY`] and [`FILE_KEYS`];
+    /// [`RemoteRefusal::BadDefinition`] for a missing or unreadable
+    /// `config` or `claimNamespaces`.
+    pub fn parse(remote: &RemoteName, data: &ObjectData) -> Result<Self, RemoteRefusal> {
+        let bad = |why: String| RemoteRefusal::BadDefinition {
+            remote: remote.as_str().to_owned(),
             why,
         };
-        if name.as_str() == SERVER_REMOTE {
-            return Err(bad(format!(
-                "{SERVER_REMOTE} is the reserved name of the chart's git server: name it with \
-                 homeRemote: {SERVER_REMOTE} or serverMirror, never as a definition"
-            )));
-        }
-        let path = self.dir.join(name.as_str());
-        if !path.is_file() {
-            return Err(ClaimError::UndefinedRemote {
-                remote: name.clone(),
-            });
-        }
-        check_file(name, &path).map_err(|why| {
-            if why == PUBLISHED {
-                ClaimError::PublishedBranch {
-                    remote: name.clone(),
-                }
-            } else {
-                bad(why)
+        let mut files = BTreeMap::new();
+        for (key, value) in data {
+            if key == CONFIG_KEY || key == NAMESPACES_KEY {
+                continue;
             }
-        })?;
-        Ok(path)
+            match FILE_KEYS.iter().find(|k| **k == key) {
+                Some(k) => {
+                    files.insert(*k, value.clone());
+                }
+                None => {
+                    return Err(RemoteRefusal::UnknownDataKey {
+                        remote: remote.as_str().to_owned(),
+                        key: key.clone(),
+                    });
+                }
+            }
+        }
+        let text = |key: &str| -> Result<String, RemoteRefusal> {
+            let bytes = data.get(key).ok_or_else(|| {
+                bad(format!(
+                    "it has no {key}{}",
+                    if key == NAMESPACES_KEY {
+                        ": name the namespaces whose claims may use it, or \"*\" for any"
+                    } else {
+                        ": its [remote \"<name>\"] section, with its url"
+                    }
+                ))
+            })?;
+            String::from_utf8(bytes.clone()).map_err(|_| bad(format!("its {key} is not UTF-8")))
+        };
+        let config = text(CONFIG_KEY)?;
+        let claim_namespaces = ClaimNamespaces::parse(&text(NAMESPACES_KEY)?).map_err(bad)?;
+        Ok(Self {
+            remote: remote.clone(),
+            config,
+            claim_namespaces,
+            files,
+        })
     }
 
-    /// The definition files of `names`, in their order.
+    /// Whether a claim in `namespace` may use the remote; `None`, a claim
+    /// whose namespace is unknown, is refused.
     ///
     /// # Errors
     ///
-    /// As [`Self::definition`], for the first that fails.
-    pub fn definitions<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a RemoteName>,
-    ) -> Result<Vec<PathBuf>, ClaimError> {
-        names.into_iter().map(|n| self.definition(n)).collect()
+    /// [`RemoteRefusal::ClaimNamespace`], naming the allowed ones, or
+    /// [`RemoteRefusal::ClaimNamespaceUnknown`].
+    pub fn admits(&self, namespace: Option<&Label>) -> Result<(), RemoteRefusal> {
+        let remote = self.remote.as_str().to_owned();
+        let namespace = namespace.ok_or(RemoteRefusal::ClaimNamespaceUnknown {
+            remote: remote.clone(),
+        })?;
+        if self.claim_namespaces.admits(namespace) {
+            Ok(())
+        } else {
+            Err(RemoteRefusal::ClaimNamespace {
+                remote,
+                namespace: namespace.as_str().to_owned(),
+                allowed: self.claim_namespaces.to_string(),
+            })
+        }
+    }
+
+    /// The config the hosts include, its files in `dir`: the object's
+    /// section as given, then a section of its own setting each file key
+    /// to `<dir>/<key>`.
+    fn composed(&self, dir: &Path) -> String {
+        let mut text = self.config.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if !self.files.is_empty() {
+            text.push_str(&format!("[remote \"{}\"]\n", self.remote.as_str()));
+            for key in self.files.keys() {
+                let path = dir.join(key).display().to_string();
+                let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
+                text.push_str(&format!("\t{key} = \"{quoted}\"\n"));
+            }
+        }
+        text
     }
 }
 
-/// The checks of one definition file, as the reason a definition is
-/// refused; a published branch is [`PUBLISHED`].
-fn check_file(name: &RemoteName, path: &Path) -> Result<(), String> {
-    let settings = OperatorSettings::read_file(path)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+/// A copy or a check that did not finish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LayOutError {
+    #[error(transparent)]
+    Refused(#[from] RemoteRefusal),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<LayOutError> for Error {
+    fn from(e: LayOutError) -> Self {
+        match e {
+            LayOutError::Refused(refusal) => refusal.into(),
+            LayOutError::Io(e) => Self::Internal(e),
+        }
+    }
+}
+
+fn io_error(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> LayOutError {
+    move |e| LayOutError::Io(format!("{what}: {e}"))
+}
+
+/// A directory, mode 0700, made with its parents.
+fn make_dir(dir: &Path) -> Result<(), LayOutError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error(format!("creating {}", dir.display())))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(io_error(format!("setting the mode of {}", dir.display())))
+}
+
+/// The name of the config being checked, beside where it goes.
+const CHECKED: &str = "config.new";
+
+/// `object`'s copy in `dir` (0700): each file (0600), then `config`
+/// (0600), each written whole and renamed into place, so a host never
+/// reads a `config` naming a file not yet written. The config is written
+/// and checked first ([`check`]): a refused one changes nothing. Files
+/// the object no longer holds are removed after. Its path, `<dir>/config`.
+///
+/// # Errors
+///
+/// [`LayOutError::Refused`] for a refused config; [`LayOutError::Io`].
+pub fn lay_out(object: &RemoteObject, dir: &Path) -> Result<PathBuf, LayOutError> {
+    make_dir(dir)?;
+    let staged = dir.join(CHECKED);
+    checked(object, dir, &staged)?;
+    let write = |path: &Path, bytes: &[u8]| {
+        write_atomic(path, bytes, 0o600).map_err(|e| LayOutError::Io(e.to_string()))
+    };
+    for (key, bytes) in &object.files {
+        write(&dir.join(key), bytes)?;
+    }
+    let config = dir.join(CONFIG_KEY);
+    fs::rename(&staged, &config).map_err(io_error(format!("renaming {}", staged.display())))?;
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(io_error(format!("syncing {}", dir.display())))?;
+    for entry in fs::read_dir(dir).map_err(io_error(format!("reading {}", dir.display())))? {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kept = name == CONFIG_KEY || object.files.contains_key(name.as_str());
+        if !kept && !name.starts_with('.') {
+            fs::remove_file(entry.path())
+                .map_err(io_error(format!("removing {}", entry.path().display())))?;
+        }
+    }
+    Ok(config)
+}
+
+/// Checks `object`'s config as a copy in `dir` would hold it, writing
+/// only the config, to `scratch` (a file), removed after.
+///
+/// # Errors
+///
+/// As [`lay_out`].
+pub fn check(object: &RemoteObject, dir: &Path, scratch: &Path) -> Result<(), LayOutError> {
+    if let Some(parent) = scratch.parent() {
+        make_dir(parent)?;
+    }
+    let result = checked(object, dir, scratch);
+    match fs::remove_file(scratch) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(io_error(format!("removing {}", scratch.display()))(e));
+        }
+        _ => {}
+    }
+    result
+}
+
+/// Writes `object`'s config, its files in `dir`, to `at` (0600) and
+/// checks it as git reads it; a refused one is removed.
+fn checked(object: &RemoteObject, dir: &Path, at: &Path) -> Result<(), LayOutError> {
+    write_atomic(at, object.composed(dir).as_bytes(), 0o600)
+        .map_err(|e| LayOutError::Io(e.to_string()))?;
+    let result = check_config(object, at);
+    if result.is_err() {
+        let _ = fs::remove_file(at);
+    }
+    result
+}
+
+/// The checks of a composed config at `path`: it sets no include; the
+/// object's own section sets no file key (only the section the plugin
+/// appends does, its last entries); it sets only keys of its own
+/// `[remote "<name>"]` section; it binds exactly that one mirrored remote
+/// with nothing left out; and it publishes no branch.
+fn check_config(object: &RemoteObject, path: &Path) -> Result<(), LayOutError> {
+    let name = &object.remote;
+    let bad = |why: String| RemoteRefusal::BadDefinition {
+        remote: name.as_str().to_owned(),
+        why,
+    };
+    let settings = OperatorSettings::read_file(path).map_err(|e| bad(format!("{e}")))?;
     if !settings.includes().is_empty() {
-        return Err("it sets include.path: a definition is one file, with no includes".into());
+        return Err(bad(
+            "its config sets include.path: a remote is one section, with no includes".into(),
+        )
+        .into());
     }
     let section = format!("remote.{}.", name.as_str());
-    for (key, _) in settings.entries() {
+    let entries: Vec<(&str, &str)> = settings.entries().collect();
+    let given = entries.len().saturating_sub(object.files.len());
+    for (key, _) in &entries[..given] {
+        if let Some(variable) = key.strip_prefix(&section)
+            && let Some(file_key) = FILE_KEYS
+                .iter()
+                .chain([&SSH_AGENT_KEY])
+                .find(|k| k.eq_ignore_ascii_case(variable))
+        {
+            return Err(RemoteRefusal::PathInConfig {
+                remote: name.as_str().to_owned(),
+                key: (*file_key).to_owned(),
+            }
+            .into());
+        }
+    }
+    for (key, _) in &entries {
         let own = key
             .strip_prefix(&section)
             .is_some_and(|variable| !variable.is_empty() && !variable.contains('.'));
         if !own {
-            return Err(format!(
-                "it sets {key}: a definition sets only keys of its own [remote \"{}\"] section",
+            return Err(bad(format!(
+                "its config sets {key}: a remote's config sets only keys of its own [remote \
+                 \"{}\"] section",
                 name.as_str()
-            ));
+            ))
+            .into());
         }
     }
     let remotes = settings.remotes();
     if let Some(left) = remotes.left_out.first() {
-        return Err(format!(
+        return Err(bad(format!(
             "{} = {} leaves it out: {}",
             left.key, left.value, left.why
-        ));
+        ))
+        .into());
     }
     match remotes.mirrored.as_slice() {
         [spec] if spec.name == *name => {
             if spec.published.is_some() {
-                return Err(PUBLISHED.into());
+                return Err(bad(
+                    "its config sets agentfsRootBranch: a published branch belongs to one \
+                     volume, and a remote is shared by every volume of every class that names \
+                     it; remove it"
+                        .into(),
+                )
+                .into());
             }
             Ok(())
         }
-        _ => Err(format!(
-            "it defines no remote {}: a definition holds [remote \"{}\"] with its url",
+        _ => Err(bad(format!(
+            "its config defines no remote {}: it holds [remote \"{}\"] with its url",
             name.as_str(),
             name.as_str()
-        )),
+        ))
+        .into()),
     }
 }
 
-/// The reason text of a published branch, told apart by [`RemoteDefinitions::definition`].
-const PUBLISHED: &str = "agentfsRootBranch";
+/// Removes the copy in `dir`; none is no error.
+///
+/// # Errors
+///
+/// [`LayOutError::Io`].
+pub fn remove_copy(dir: &Path) -> Result<(), LayOutError> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(io_error(format!("removing {}", dir.display()))(e))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Why a remote object was not read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    /// The API refused the read (403): no grant names the object.
+    #[error("{0}")]
+    NotGranted(String),
+    /// No answer, or one that can pass (a 5xx, a timeout).
+    #[error("{0}")]
+    Unreached(String),
+}
+
+/// What a watch round saw of one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The object as it is now.
+    Object(ObjectData),
+    /// It does not exist (deleted, or a list that does not hold it).
+    Deleted,
+    /// Nothing changed this round.
+    Quiet,
+}
+
+/// Where the node plugin reads remote objects: the Kubernetes API in a
+/// pod ([`LiveRemotes`]).
+#[tonic::async_trait]
+pub trait RemoteSource: Send + Sync + std::fmt::Debug {
+    /// The data of the object named `object`; `None` when it does not
+    /// exist (404).
+    async fn read(&self, object: &str) -> Result<Option<ObjectData>, SourceError>;
+
+    /// One round of a watch of `object` from `version` (`None`: read it
+    /// whole first and set `version`), ending when the source ends it:
+    /// its last change.
+    async fn next_change(
+        &self,
+        object: &str,
+        version: &mut Option<String>,
+    ) -> Result<Change, SourceError>;
+}
+
+/// No source: a node plugin outside a pod (csi-sanity). Every read is
+/// unreached, so only a class that names no remote serves.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoRemotes;
+
+const NO_SOURCE: &str =
+    "this node plugin runs outside a pod and reads no remote object (no Kubernetes API)";
+
+#[tonic::async_trait]
+impl RemoteSource for NoRemotes {
+    async fn read(&self, _: &str) -> Result<Option<ObjectData>, SourceError> {
+        Err(SourceError::Unreached(NO_SOURCE.into()))
+    }
+
+    async fn next_change(&self, _: &str, _: &mut Option<String>) -> Result<Change, SourceError> {
+        Err(SourceError::Unreached(NO_SOURCE.into()))
+    }
+}
+
+/// Remote objects through the Kubernetes API, as Secrets of `namespace`,
+/// each read by its name: a `get`, and a list and watch with the field
+/// selector `metadata.name=<object>`, which a grant's `resourceNames`
+/// admits.
+#[derive(Debug, Clone)]
+pub struct LiveRemotes {
+    pub kube: Kube,
+    pub namespace: String,
+}
+
+impl LiveRemotes {
+    fn collection(&self, object: &str) -> String {
+        format!(
+            "/api/v1/namespaces/{}/secrets?fieldSelector=metadata.name%3D{object}",
+            self.namespace
+        )
+    }
+}
+
+fn source_error(e: KubeError) -> SourceError {
+    match e {
+        KubeError::Refused { status: 403, .. } => SourceError::NotGranted(e.to_string()),
+        e => SourceError::Unreached(e.to_string()),
+    }
+}
+
+#[tonic::async_trait]
+impl RemoteSource for LiveRemotes {
+    async fn read(&self, object: &str) -> Result<Option<ObjectData>, SourceError> {
+        let path = format!("/api/v1/namespaces/{}/secrets/{object}", self.namespace);
+        Ok(self
+            .kube
+            .get(&path)
+            .await
+            .map_err(source_error)?
+            .map(|secret| secret_bytes(&secret)))
+    }
+
+    async fn next_change(
+        &self,
+        object: &str,
+        version: &mut Option<String>,
+    ) -> Result<Change, SourceError> {
+        use tokio_stream::StreamExt as _;
+        let path = self.collection(object);
+        let Some(from) = version.clone() else {
+            let (items, at) = self.kube.list(&path).await.map_err(source_error)?;
+            *version = Some(at);
+            return Ok(of_list(&items, object));
+        };
+        let mut events = self.kube.watch(&path, &from).await.map_err(source_error)?;
+        let mut change = Change::Quiet;
+        while let Some(event) = events.next().await {
+            let (object_seen, next) = match event.map_err(source_error)? {
+                crate::kube::WatchEvent::Added(o) | crate::kube::WatchEvent::Modified(o) => {
+                    (o.clone(), Change::Object(secret_bytes(&o)))
+                }
+                crate::kube::WatchEvent::Deleted(o) => (o, Change::Deleted),
+                crate::kube::WatchEvent::Gone => {
+                    // The version is gone: the next round reads it whole.
+                    *version = None;
+                    return Ok(change);
+                }
+            };
+            if let Some(at) = object_seen["metadata"]["resourceVersion"].as_str() {
+                *version = Some(at.to_owned());
+            }
+            change = next;
+        }
+        Ok(change)
+    }
+}
+
+/// What a list of one object's name says of it.
+fn of_list(items: &[Value], object: &str) -> Change {
+    items
+        .iter()
+        .find(|item| item["metadata"]["name"].as_str() == Some(object))
+        .map_or(Change::Deleted, |item| Change::Object(secret_bytes(item)))
+}
+
+/// Remote objects held in memory, for tests and tools that run a node
+/// plugin without a cluster: each object's data, or the error its read
+/// answers. A watch round answers at once with what is held now.
+#[derive(Debug, Default)]
+pub struct FixedRemotes {
+    objects: std::sync::Mutex<BTreeMap<String, Result<ObjectData, SourceError>>>,
+    changed: tokio::sync::Notify,
+}
+
+impl FixedRemotes {
+    /// Sets `remote`'s object to `data` (its keys and text values).
+    pub fn set(&self, remote: &str, data: &[(&str, &str)]) {
+        let data = data
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+            .collect();
+        self.put(remote, Ok(data));
+    }
+
+    /// Makes every read of `remote`'s object answer `error`.
+    pub fn fail(&self, remote: &str, error: SourceError) {
+        self.put(remote, Err(error));
+    }
+
+    /// Deletes `remote`'s object.
+    pub fn delete(&self, remote: &str) {
+        self.objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&format!("{OBJECT_PREFIX}{remote}"));
+        self.changed.notify_waiters();
+    }
+
+    fn put(&self, remote: &str, value: Result<ObjectData, SourceError>) {
+        self.objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(format!("{OBJECT_PREFIX}{remote}"), value);
+        self.changed.notify_waiters();
+    }
+
+    fn now(&self, object: &str) -> Result<Option<ObjectData>, SourceError> {
+        self.objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(object)
+            .cloned()
+            .transpose()
+    }
+}
+
+#[tonic::async_trait]
+impl RemoteSource for FixedRemotes {
+    async fn read(&self, object: &str) -> Result<Option<ObjectData>, SourceError> {
+        self.now(object)
+    }
+
+    async fn next_change(
+        &self,
+        object: &str,
+        version: &mut Option<String>,
+    ) -> Result<Change, SourceError> {
+        if version.is_some() {
+            self.changed.notified().await;
+        }
+        *version = Some(String::new());
+        Ok(self.now(object)?.map_or(Change::Deleted, Change::Object))
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn defs(files: &[(&str, &str)]) -> (tempfile::TempDir, RemoteDefinitions) {
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in files {
-            std::fs::write(dir.path().join(name), text).unwrap();
-        }
-        let defs = RemoteDefinitions::new(dir.path());
-        (dir, defs)
-    }
-
     fn name(text: &str) -> RemoteName {
         RemoteName::parse(text).unwrap()
     }
 
-    const ORIGIN: &str = "[remote \"origin\"]\n\turl = \"https://git.example.com/a.git\"\n\tagentfsCredentials = \"/etc/agentfs-csi/credentials/origin\"\n";
-
-    #[test]
-    fn a_definition_of_its_own_section_passes() {
-        let (dir, d) = defs(&[("origin", ORIGIN)]);
-        assert_eq!(
-            d.definition(&name("origin")).unwrap(),
-            dir.path().join("origin")
-        );
-        assert_eq!(d.definitions([&name("origin")]).unwrap().len(), 1);
+    fn data(pairs: &[(&str, &str)]) -> ObjectData {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+            .collect()
     }
 
+    const ORIGIN: &str = "[remote \"origin\"]\n\turl = https://git.example.com/a.git\n";
+
+    fn origin(extra: &[(&str, &str)]) -> ObjectData {
+        let mut d = data(&[(CONFIG_KEY, ORIGIN), (NAMESPACES_KEY, "*")]);
+        d.extend(data(extra));
+        d
+    }
+
+    /// The object name is the prefix and the remote; the reserved name, a
+    /// name with an uppercase letter or '_', and one over 238 characters
+    /// are refused, each by its kind.
+    ///
+    /// Mutation: drop the length bound → the 239-character name passes.
     #[test]
-    fn every_refusal() {
-        let cases: &[(&str, &str, &str)] = &[
+    fn object_names() {
+        assert_eq!(
+            object_name(&name("origin")).unwrap(),
+            "agentfs-remote-origin"
+        );
+        assert_eq!(object_name(&name("a.b-c")).unwrap(), "agentfs-remote-a.b-c");
+        assert_eq!(
+            object_name(&name(&"o".repeat(MAX_REMOTE))).unwrap().len(),
+            253
+        );
+        assert_eq!(
+            object_name(&name(SERVER_REMOTE)).unwrap_err().kind(),
+            "reserved-name"
+        );
+        for bad in ["Origin", "a_b", "a-", "a.-b", &"o".repeat(MAX_REMOTE + 1)] {
+            assert_eq!(
+                object_name(&name(bad)).unwrap_err().kind(),
+                "not-an-object-name",
+                "{bad}"
+            );
+        }
+    }
+
+    /// `*` admits any namespace, a list only its own; an empty value, an
+    /// empty element or `*` in a list is refused.
+    #[test]
+    fn claim_namespaces() {
+        let ns = |t: &str| Label::parse(t).unwrap();
+        assert!(ClaimNamespaces::parse(" * ").unwrap().admits(&ns("any")));
+        let only = ClaimNamespaces::parse("apps, tools").unwrap();
+        assert!(only.admits(&ns("apps")) && only.admits(&ns("tools")));
+        assert!(!only.admits(&ns("other")));
+        assert_eq!(only.to_string(), "apps,tools");
+        for bad in ["", "a,,b", "a,*", " "] {
+            assert!(ClaimNamespaces::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A claim's namespace is judged by the object: admitted, refused
+    /// naming the allowed ones, and unknown (no metadata) refused. The
+    /// refusals are PERMISSION_DENIED and FAILED_PRECONDITION.
+    #[test]
+    fn a_claim_namespace_is_judged() {
+        let mut d = origin(&[]);
+        d.insert(NAMESPACES_KEY.into(), b"apps".to_vec());
+        let object = RemoteObject::parse(&name("origin"), &d).unwrap();
+        let apps = Label::parse("apps").unwrap();
+        let other = Label::parse("other").unwrap();
+        object.admits(Some(&apps)).unwrap();
+        let refused = object.admits(Some(&other)).unwrap_err();
+        assert_eq!(refused.kind(), "claim-namespace");
+        assert!(
+            refused.to_string().contains("claimNamespaces are apps"),
+            "{refused}"
+        );
+        assert!(matches!(Error::from(refused), Error::PermissionDenied(_)));
+        let unknown = object.admits(None).unwrap_err();
+        assert_eq!(unknown.kind(), "claim-namespace-unknown");
+        assert!(matches!(Error::from(unknown), Error::FailedPrecondition(_)));
+    }
+
+    /// The data keys: an unknown key and `agentfsSshAgent` are refused;
+    /// a missing config or claimNamespaces is a bad definition, so an
+    /// object with no namespaces is never open to all.
+    #[test]
+    fn data_keys() {
+        let remote = name("origin");
+        for key in ["agentfsSshAgent", "token", "url"] {
+            let e = RemoteObject::parse(&remote, &origin(&[(key, "x")])).unwrap_err();
+            assert_eq!(e.kind(), "unknown-data-key", "{key}");
+        }
+        let e = RemoteObject::parse(&remote, &origin(&[("agentfsSshAgent", "x")])).unwrap_err();
+        assert!(e.to_string().contains("no SSH agent socket"), "{e}");
+        let e = RemoteObject::parse(&remote, &data(&[(CONFIG_KEY, ORIGIN)])).unwrap_err();
+        assert_eq!(e.kind(), "bad-definition");
+        assert!(e.to_string().contains("no claimNamespaces"), "{e}");
+        let e = RemoteObject::parse(&remote, &data(&[(NAMESPACES_KEY, "*")])).unwrap_err();
+        assert!(e.to_string().contains("no config"), "{e}");
+        RemoteObject::parse(&remote, &origin(&[("agentfsCredentials", "u")])).unwrap();
+    }
+
+    /// A copy: the directory 0700, each file 0600 with the object's bytes,
+    /// and `config` naming each file by its path there; the hosts read it
+    /// as a mirrored remote with those files. A later object without a
+    /// file removes it; a refused object leaves the copy as it was.
+    ///
+    /// Mutation: write config without the file keys → the credentials are
+    /// not bound.
+    #[test]
+    fn a_copy_is_laid_out_and_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("remotes/origin");
+        let object = RemoteObject::parse(
+            &name("origin"),
+            &origin(&[
+                ("agentfsCredentials", "username=u\npassword=p\n"),
+                ("agentfsCAInfo", "ca"),
+            ]),
+        )
+        .unwrap();
+        let config = lay_out(&object, &dir).unwrap();
+        assert_eq!(config, dir.join("config"));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        for file in ["config", "agentfsCredentials", "agentfsCAInfo"] {
+            assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("agentfsCredentials")).unwrap(),
+            "username=u\npassword=p\n"
+        );
+        let settings = OperatorSettings::read_file(&config).unwrap();
+        let remotes = settings.remotes();
+        assert!(remotes.left_out.is_empty(), "{remotes:?}");
+        let spec = &remotes.mirrored[0];
+        assert_eq!(spec.files.credentials, Some(dir.join("agentfsCredentials")));
+        assert_eq!(spec.files.ca_info, Some(dir.join("agentfsCAInfo")));
+
+        // Rotated, and the CA dropped: the credentials replaced, the CA gone.
+        let rotated = RemoteObject::parse(
+            &name("origin"),
+            &origin(&[("agentfsCredentials", "username=u\npassword=q\n")]),
+        )
+        .unwrap();
+        lay_out(&rotated, &dir).unwrap();
+        assert!(
+            fs::read_to_string(dir.join("agentfsCredentials"))
+                .unwrap()
+                .contains("password=q")
+        );
+        assert!(!dir.join("agentfsCAInfo").exists());
+        assert!(!dir.join(CHECKED).exists());
+
+        // Refused: nothing of the copy changes.
+        let before = fs::read_to_string(&config).unwrap();
+        let bad = RemoteObject::parse(
+            &name("origin"),
+            &data(&[
+                (
+                    CONFIG_KEY,
+                    "[remote \"origin\"]\n\turl = https://h/a.git\n\tagentfsRootBranch = main\n",
+                ),
+                (NAMESPACES_KEY, "*"),
+                ("agentfsCredentials", "username=u\npassword=r\n"),
+            ]),
+        )
+        .unwrap();
+        let e = lay_out(&bad, &dir).unwrap_err();
+        assert!(e.to_string().contains("agentfsRootBranch"), "{e}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), before);
+        assert!(
+            fs::read_to_string(dir.join("agentfsCredentials"))
+                .unwrap()
+                .contains("password=q"),
+            "a refused object writes no file"
+        );
+        assert!(!dir.join(CHECKED).exists());
+        remove_copy(&dir).unwrap();
+        assert!(!dir.exists());
+        remove_copy(&dir).unwrap();
+    }
+
+    /// Every refusal of a config, each by its kind and reason, through the
+    /// check CreateVolume runs (nothing left in the scratch file).
+    #[test]
+    fn every_config_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &str, &str, &str)] = &[
             (
                 "a",
                 "[agentfs]\n\toverlayLimit = 1g\n[remote \"a\"]\n\turl = https://h/a.git\n",
+                "bad-definition",
                 "agentfs.overlaylimit",
             ),
             (
                 "b",
                 "[remote \"b\"]\n\turl = https://h/b.git\n[remote \"x\"]\n\turl = https://h/x.git\n",
+                "bad-definition",
                 "remote.x.url",
             ),
             (
                 "c",
                 "[include]\n\tpath = /etc/other\n[remote \"c\"]\n\turl = https://h/c.git\n",
+                "bad-definition",
                 "include",
             ),
             (
                 "d",
                 "[remote \"other\"]\n\turl = https://h/d.git\n",
+                "bad-definition",
                 "remote.other.url",
             ),
             (
                 "e",
-                "[remote \"e\"]\n\turl = https://h/e.git\n\tagentfsCredentials = relative/path\n",
-                "leaves it out",
+                "[remote \"e\"]\n\turl = https://h/e.git\n\tagentfsCredentials = /etc/c\n",
+                "path-in-config",
+                "agentfsCredentials",
             ),
             (
                 "f",
                 "[remote \"f\"]\n\tpushurl = https://h/f.git\n",
+                "bad-definition",
                 "defines no remote f",
             ),
+            (
+                "g",
+                "[remote \"g\"]\n\turl = ssh://git@h/g.git\n\tagentfssshagent = /run/agent\n",
+                "path-in-config",
+                "agentfsSshAgent",
+            ),
+            (
+                "h",
+                "[remote \"h\"]\n\turl = https://h/h.git\n\tagentfsRootBranch = main\n",
+                "bad-definition",
+                "agentfsRootBranch",
+            ),
         ];
-        let files: Vec<(&str, &str)> = cases.iter().map(|(n, t, _)| (*n, *t)).collect();
-        let (_dir, d) = defs(&files);
-        for (n, _, want) in cases {
-            let e = d.definition(&name(n)).unwrap_err();
-            assert!(
-                matches!(e, ClaimError::Definition { .. }) && e.to_string().contains(want),
-                "{n}: {e}"
-            );
+        for (remote, config, kind, why) in cases {
+            let object = RemoteObject::parse(
+                &name(remote),
+                &data(&[(CONFIG_KEY, config), (NAMESPACES_KEY, "*")]),
+            )
+            .unwrap();
+            let scratch = root.path().join("check/config");
+            let e = check(&object, &root.path().join(remote), &scratch).unwrap_err();
+            let LayOutError::Refused(refusal) = &e else {
+                panic!("{remote}: {e}")
+            };
+            assert_eq!(refusal.kind(), *kind, "{remote}: {e}");
+            assert!(e.to_string().contains(why), "{remote}: {e}");
+            assert!(!scratch.exists(), "{remote}");
         }
+        // A login over http:// is judged with the files the object holds.
+        let object = RemoteObject::parse(
+            &name("p"),
+            &data(&[
+                (CONFIG_KEY, "[remote \"p\"]\n\turl = http://h/p.git\n"),
+                (NAMESPACES_KEY, "*"),
+                ("agentfsCredentials", "username=u\npassword=p\n"),
+            ]),
+        )
+        .unwrap();
+        let e = check(
+            &object,
+            &root.path().join("p"),
+            &root.path().join("check/p"),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("leaves it out"), "{e}");
     }
 
+    /// A watch's first round lists the object by name; a list without it
+    /// is a delete, the one change that removes a copy.
     #[test]
-    fn a_published_branch_a_missing_file_and_the_reserved_name() {
-        let (_dir, d) = defs(&[
-            (
-                "pub",
-                "[remote \"pub\"]\n\turl = https://h/p.git\n\tagentfsRootBranch = main\n",
-            ),
-            (SERVER_REMOTE, ORIGIN),
-        ]);
+    fn a_list_without_the_object_is_a_delete() {
+        let item = serde_json::json!({
+            "metadata": {"name": "agentfs-remote-origin"},
+            "data": {"config": "eA=="},
+        });
         assert_eq!(
-            d.definition(&name("pub")).unwrap_err(),
-            ClaimError::PublishedBranch {
-                remote: name("pub")
-            }
+            of_list(std::slice::from_ref(&item), "agentfs-remote-origin"),
+            Change::Object(data(&[("config", "x")]))
         );
-        assert_eq!(
-            d.definition(&name("nowhere")).unwrap_err(),
-            ClaimError::UndefinedRemote {
-                remote: name("nowhere")
-            }
-        );
-        let e = d.definition(&name(SERVER_REMOTE)).unwrap_err();
-        assert!(e.to_string().contains("reserved"), "{e}");
+        assert_eq!(of_list(&[], "agentfs-remote-origin"), Change::Deleted);
+        assert_eq!(of_list(&[item], "agentfs-remote-other"), Change::Deleted);
+    }
+
+    /// A 403 is not granted; any other failure is unreached, which keeps
+    /// a copy.
+    #[test]
+    fn a_403_is_not_granted() {
+        let refused = |status| KubeError::Refused {
+            what: "GET".into(),
+            status,
+            message: String::new(),
+        };
+        assert!(matches!(
+            source_error(refused(403)),
+            SourceError::NotGranted(_)
+        ));
+        assert!(matches!(
+            source_error(refused(500)),
+            SourceError::Unreached(_)
+        ));
+        assert!(matches!(
+            source_error(KubeError::Unreached("x".into())),
+            SourceError::Unreached(_)
+        ));
     }
 }

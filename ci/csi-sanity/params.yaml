@@ -1,6 +1,6 @@
-# CreateVolume parameters for csi-sanity (ci/csi-sanity.sh): a mirror,
-# the remote in ci/csi-sanity/remotes. onDelete is retain, the only
-# disposition built. csi-sanity passes no claim, so every volume has the
-# default claim settings.
-mirrors: sanity
+# CreateVolume parameters for csi-sanity (ci/csi-sanity.sh). No remote:
+# outside a cluster the driver reads no remote object (docs/csi.md
+# "Remotes and credentials"), which crates/agentfs-csi/tests and the kind
+# jobs cover. onDelete is retain, the only disposition built. csi-sanity
+# passes no claim, so every volume has the default claim settings.
 onDelete: retain

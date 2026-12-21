@@ -1,5 +1,5 @@
 # A remote-backed class (docs/csi.md "Remote-backed volumes"): each claim's
-# volume lives on its home, the remote `origin` (deploy/csi/remotes/origin), which must
+# volume lives on its home, the remote `origin` (deploy/csi/remote-origin.yaml), which must
 # advertise `atomic` (a git server running git's receive-pack does).
 # CreateVolume makes the volume there and answers only the plugin's
 # topology, so the PV pins no node: the pod may land on any node running

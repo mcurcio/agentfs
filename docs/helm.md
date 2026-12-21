@@ -17,7 +17,7 @@ checks that they do (§5).
 
 | Chart | Type | What |
 |---|---|---|
-| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, remote definitions, credentials, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, remote objects with their grants, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
@@ -31,17 +31,14 @@ have fixed names, and object names do not carry the release name.
 
 The node plugin is privileged (csi.md §10). Helm installs into a
 namespace that already exists, so create it with the Pod Security labels
-first (the same as [`deploy/csi/namespace.yaml`](../deploy/csi/namespace.yaml)),
-and the credentials Secret out of band:
+first (the same as [`deploy/csi/namespace.yaml`](../deploy/csi/namespace.yaml)):
 
 ```sh
 kubectl apply -f deploy/csi/namespace.yaml        # or create and label agentfs-csi
-kubectl -n agentfs-csi create secret generic agentfs-csi-credentials \
-  --from-literal=origin=$'username=agentfs\npassword=<token>'
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  --set credentials.existingSecret=agentfs-csi-credentials \
-  -f values.yaml
+  -f values.yaml \
+  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
 ```
 
 where `values.yaml` defines the remotes and names the classes and their
@@ -50,8 +47,9 @@ parameters:
 ```yaml
 remotes:
   origin:
-    url: https://git.example.com/acme/agent-history.git
-    agentfsCredentials: /etc/agentfs-csi/credentials/origin
+    config:
+      url: https://git.example.com/acme/agent-history.git
+    claimNamespaces: [team-a, team-b]   # or ["*"] for any
 storageClasses:
   - name: agentfs
     parameters:
@@ -67,11 +65,23 @@ storageClasses:
       fork: "true"
 ```
 
-Each remote is a git-config `[remote "<name>"]` section, its keys as
-written (csi.md §4). What a volume records is its claim's, from the
+Each entry of `remotes` renders the remote's object, the Secret
+`agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting the
+node plugin read that one Secret ([csi.md](csi.md#4-install), "Remotes and
+credentials"). `config` is the remote's `[remote "<name>"]` section, its
+keys as `values.schema.json`, so an unknown key, a file key or a wrong
+type fails the install; `files` holds each file's contents (the
+credentials, CA, SSH key and passphrase, known hosts, LFS credentials).
+A remote whose owner keeps its login out of the release record is not
+listed: its owner makes the Secret and the grant out of band, as
+[`deploy/csi/remote-origin.yaml`](../deploy/csi/remote-origin.yaml) shows,
+and a remote added that way serves new claims with no upgrade of the
+chart.
+
+What a volume records is its claim's, from the
 claim's `agentfs.mcurcio.github.io/` annotations (csi.md §4, "Claim
 settings"). Each volume's host pushes to its class's home and mirrors,
-with the credentials they name ([remotes](remotes.md#tree-volumes)), and logs each mirrored
+with the credentials their objects hold ([remotes](remotes.md#tree-volumes)), and logs each mirrored
 remote's `url` as not built `(alarms)` at every start, because push
 failures are stderr lines, not alarms yet (csi.md §1).
 
@@ -119,7 +129,13 @@ of its volumes is in use; a change to the plugin's pod alone rolls it at
 once, cutting nothing (csi.md §9). Never delete a node's plugin pod by hand
 during an upgrade
 ([runbooks/upgrading-the-csi-driver.md](runbooks/upgrading-the-csi-driver.md)).
-Remote definitions reach the running pods without a restart: each host start and CreateVolume reads them again (csi.md §4).
+Remote objects reach the running pods without a restart: CreateVolume and each host start read them again, and a running host's copy follows its object (csi.md §4).
+
+**Breaking change from earlier releases.** The ConfigMap
+`agentfs-csi-remotes`, the Secret `agentfs-csi-credentials`, the
+`credentials` value and the driver's `--remotes-dir` flag are gone: each
+remote is a remote object. Move each remote before upgrading
+([upgrading](runbooks/upgrading-the-csi-driver.md#to-remote-objects)).
 
 ### The git server
 
@@ -240,8 +256,7 @@ The defaults are those of `deploy/`, with these differences:
 |---|---|---|
 | `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is the version, `0.1.0`, never a moving tag (a repository test checks it) |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
-| `remotes` | none | `deploy/csi`'s `origin` is a placeholder remote, which each host of its example class pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
-| `credentials.existingSecret` | empty: the chart renders an empty `agentfs-csi-credentials` Secret | set it to keep secrets out of the release record |
+| `remotes` | none | `deploy/csi`'s `origin` is a placeholder remote object, which each host of its example class pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `storageClasses` | none | they belong to the workloads' operator; `deploy/csi/example` has two |
 
 StorageClass `parameters` are passed to the driver as written

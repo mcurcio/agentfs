@@ -589,7 +589,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
 | `volume.rs` | The supported access modes |
 | `claim.rs` | A claim's settings: its three annotations checked (the Rules domain's checks, the SQLite switch, unknown keys, a fork claim's), the rule files they make, the context's 4096-byte limit ([csi](csi.md#4-install)) |
-| `remotes.rs` | The install's remote definitions, one git-config file per remote in `--remotes-dir`, each read and checked where a class names it ([csi](csi.md#4-install)) |
+| `remotes.rs` | The remote objects: each remote's Secret `agentfs-remote-<remote>` read by name through its grant (`LiveRemotes`) where a class names it, parsed and checked (the refusals, `claimNamespaces`), and laid out as the node's copy of it ([csi](csi.md#4-install)) |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |
 | `evict.rs` | The node plugin's eviction watch: this driver's PersistentVolumes listed, then watched, and `agentfs evict` run for each settled cache whose volume none names (`gone`, the pure decision) |
 | `layout.rs` | Where the driver keeps things |

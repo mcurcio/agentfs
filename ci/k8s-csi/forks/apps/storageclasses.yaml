@@ -2,7 +2,7 @@
 # agentfs-fork, with its landing written out). A fork claim's fork lives in
 # its source's volume, so it needs no remote of its own. The source
 # volume's host pushes its prefix (refs/agentfs/<volume>/v0/) to the
-# remote `origin` (ci/k8s-csi/driver/remotes) and logs it at each boot
+# remote `origin` (ci/k8s-csi/driver/remote-origin-patch.yaml) and logs it at each boot
 # (`not built: remote.origin.url (alarms): ...`), which the scripts check:
 # a fork's changes reach the remote once they land in the source's root.
 # Its SQLite databases are database groups (docs/trees.md, "Members and

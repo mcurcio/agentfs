@@ -50,6 +50,7 @@
 - [The history service is down](runbooks/history-service-down.md)
 - [The chart's git server as a home](runbooks/home-server.md)
 - [Recovering CSI volumes](runbooks/csi-recovery.md)
+- [A remote object refused](runbooks/remote-objects.md)
 - [Upgrading the CSI driver](runbooks/upgrading-the-csi-driver.md)
 - [Moving a CSI volume](runbooks/moving.md)
 - [The start branch moved](runbooks/start-branch-moved.md)

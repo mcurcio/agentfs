@@ -238,8 +238,8 @@ its `git` children read.
   `mirrored` ([service](service.md#mirrors)).
 - `entries()` gives every entry, key and value, in file order with includes
   resolved in place, for a caller that must know what a file sets beside
-  what it binds (the CSI driver's check that a remote definition sets only
-  its own section).
+  what it binds (the CSI driver's check that a remote object's config sets
+  only its own section).
 - `not_built()` lists every configured key whose capability tree volumes do not
   build in full, one per key, sorted. Each is a `NotBuilt { key, capability }`.
   A `remote.<name>.url` is judged by `remotes()`: `Alarms` for a mirrored

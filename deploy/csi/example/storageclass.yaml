@@ -14,8 +14,8 @@ parameters:
   # DeleteVolume keeps the volume's directory on its node, its history
   # with it, once no pod uses it. `retain` is the only choice built.
   onDelete: retain
-  # Each volume's host pushes its history to these remotes of the
-  # agentfs-csi-remotes ConfigMap (deploy/csi/remotes), under
+  # Each volume's host pushes its history to these remotes, each a remote
+  # object (deploy/csi/remote-origin.yaml), under
   # refs/agentfs/<volume>/v<major>/.
   mirrors: origin
 # Always Delete (the admission policy in deploy/csi refuses any other):

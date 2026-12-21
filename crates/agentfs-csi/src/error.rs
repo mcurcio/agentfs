@@ -17,6 +17,10 @@ pub enum Error {
     /// The call cannot succeed in the current state (`FAILED_PRECONDITION`).
     #[error("{0}")]
     FailedPrecondition(String),
+    /// The caller may not have what it asks for (`PERMISSION_DENIED`): a
+    /// claim from a namespace a remote does not admit.
+    #[error("{0}")]
+    PermissionDenied(String),
     /// Another call on the same object got in first (`ABORTED`).
     #[error("{0}")]
     Aborted(String),
@@ -46,6 +50,7 @@ impl From<Error> for tonic::Status {
             Error::NotFound(m) => tonic::Status::not_found(m),
             Error::AlreadyExists(m) => tonic::Status::already_exists(m),
             Error::FailedPrecondition(m) => tonic::Status::failed_precondition(m),
+            Error::PermissionDenied(m) => tonic::Status::permission_denied(m),
             Error::Aborted(m) => tonic::Status::aborted(m),
             Error::Unavailable(m) => tonic::Status::unavailable(m),
             Error::ResourceExhausted(m) => tonic::Status::resource_exhausted(m),
@@ -70,6 +75,10 @@ mod tests {
             (
                 Error::FailedPrecondition("a".into()),
                 tonic::Code::FailedPrecondition,
+            ),
+            (
+                Error::PermissionDenied("a".into()),
+                tonic::Code::PermissionDenied,
             ),
             (Error::Aborted("a".into()), tonic::Code::Aborted),
             (Error::Unavailable("a".into()), tonic::Code::Unavailable),

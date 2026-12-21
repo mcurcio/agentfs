@@ -48,7 +48,6 @@ spec:
           args:
             - --base-path=/var/lib/agentfs-csi/volumes
             - --node-state=/var/lib/agentfs-csi/node
-            - --remotes-dir=/etc/agentfs-csi/remotes
             - hosts
           env:
             - name: NODE_NAME
@@ -79,8 +78,6 @@ spec:
             # The node's state: the keeper's lock and socket (run/), the
             # hosts' control sockets and the caches of remote-backed volumes.
             - { name: node-state, mountPath: /var/lib/agentfs-csi/node }
-            - { name: remotes, mountPath: /etc/agentfs-csi/remotes, readOnly: true }
-            - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
       volumes:
         - name: kubelet-dir
@@ -91,7 +88,3 @@ spec:
           hostPath: { path: /var/lib/agentfs-csi/node, type: DirectoryOrCreate }
         - name: dev-fuse
           hostPath: { path: /dev/fuse, type: CharDevice }
-        - name: remotes
-          configMap: { name: agentfs-csi-remotes }
-        - name: credentials
-          secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }

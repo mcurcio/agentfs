@@ -40,6 +40,24 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **Breaking: each CSI remote is a remote object.** A remote of the CSI
+  driver is the Secret `agentfs-remote-<remote>` in the driver's namespace
+  (`config`, a required `claimNamespaces`, and each file's contents under
+  its own key), which the node plugin reads by name, only for a remote a
+  class names, through a Role and RoleBinding of its own (its grant). Before
+  each host start it writes the node's copy of the remote (files first,
+  `config` last, 0700 and 0600) and, while a host uses it, rewrites the copy
+  whenever the object changes, so a rotated credential reaches the next
+  push; a deleted object removes the copy. CreateVolume refuses a claim
+  whose namespace the remote's `claimNamespaces` leave out
+  (`PERMISSION_DENIED`), and every refusal names its kind and
+  `docs/runbooks/remote-objects.md`. The ConfigMap `agentfs-csi-remotes`,
+  the Secret `agentfs-csi-credentials`, the chart's `credentials` value and
+  the flag `--remotes-dir` are removed, and the chart's `remotes` value
+  changes shape (`config`, `claimNamespaces`, `files`), rendering each
+  remote's Secret and grant. Move each remote before upgrading
+  (`docs/runbooks/upgrading-the-csi-driver.md`, "To remote objects").
+
 - **A patch lands in memory that does not grow with its files beyond the
   tree's own.** A landing on the tree's head walks the two commits and reads
   only the folders that differ, with no whole snapshot of either side; a

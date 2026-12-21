@@ -6,8 +6,9 @@
 //! layout is placed through it, each directory before what it holds, so a
 //! path under an untracked directory is untracked too; their settings are
 //! read as the operator settings file's include, and every key tree volumes
-//! do not build is classified. The CSI example's remote and claim are set
-//! up as the driver sets a volume up: `agentfs init --include`, then the
+//! do not build is classified. The CSI example's remote object and claim
+//! are set up as the driver sets a volume up: the object's copy laid out,
+//! `agentfs init --include`, then the
 //! claim's rules installed into the state area. The sidecar's manifest and the sidecar chart are checked
 //! for crash recovery, the sealed mount point and the read-only emptyDir
 //! fence, and no manifest names a backing tree.
@@ -58,20 +59,51 @@ fn example_annotations() -> BTreeMap<String, String> {
     found
 }
 
+/// The `stringData` of the first object of `deploy/csi/remote-origin.yaml`
+/// (its Secret), each value a block literal (`key: |`) or a plain scalar,
+/// by key.
+fn example_remote_object() -> agentfs_csi::remotes::ObjectData {
+    let text = std::fs::read_to_string(repo_root().join("deploy/csi/remote-origin.yaml")).unwrap();
+    let secret = text.split("\n---\n").next().unwrap();
+    let mut found = agentfs_csi::remotes::ObjectData::new();
+    let mut lines = secret
+        .lines()
+        .skip_while(|line| *line != "stringData:")
+        .skip(1)
+        .peekable();
+    while let Some(line) = lines.next() {
+        let Some((key, value)) = line.strip_prefix("  ").and_then(|l| l.split_once(": ")) else {
+            break;
+        };
+        if value != "|" {
+            found.insert(key.to_owned(), value.as_bytes().to_vec());
+            continue;
+        }
+        let mut block = String::new();
+        while let Some(next) = lines.next_if(|next| next.starts_with("    ")) {
+            block.push_str(&next[4..]);
+            block.push('\n');
+        }
+        found.insert(key.to_owned(), block.into_bytes());
+    }
+    found
+}
+
 /// The CSI example as the driver sets a volume of the example class up:
-/// the remote definition `deploy/csi/remotes/origin` passes the driver's
-/// checks, `agentfs init --include` takes it and the volume's own settings,
-/// and the claim's annotations (deploy/csi/example/pvc.yaml) pass the
-/// driver's checks and are installed as the volume's rules. Its remote is
-/// mirrored, with its url logged as not built (`alarms`) and its
-/// credentials built, and its rules place paths, its SQLite files as
-/// database groups.
+/// the remote object `deploy/csi/remote-origin.yaml` passes the driver's
+/// checks and admits the example's namespace, its copy is laid out,
+/// `agentfs init --include` takes it and the volume's own settings, and the
+/// claim's annotations (deploy/csi/example/pvc.yaml) pass the driver's
+/// checks and are installed as the volume's rules. Its remote is mirrored,
+/// with its url logged as not built (`alarms`) and its credentials built,
+/// and its rules place paths, its SQLite files as database groups.
 #[test]
 fn the_csi_example_remote_and_claim_load() {
-    let remotes =
-        agentfs_csi::remotes::RemoteDefinitions::new(repo_root().join("deploy/csi/remotes"));
     let origin = agentfs_contracts::name::RemoteName::parse("origin").unwrap();
-    let definition = remotes.definition(&origin).unwrap();
+    let object =
+        agentfs_csi::remotes::RemoteObject::parse(&origin, &example_remote_object()).unwrap();
+    let example = agentfs_contracts::name::Label::parse("agentfs-example").unwrap();
+    object.admits(Some(&example)).unwrap();
     let annotations = example_annotations();
     assert_eq!(annotations.len(), 2, "{annotations:?}");
     let claim = agentfs_csi::claim::ClaimSettings::from_annotations(&annotations).unwrap();
@@ -79,6 +111,7 @@ fn the_csi_example_remote_and_claim_load() {
         .check(agentfs_csi::claim::Source::Annotations)
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let definition = agentfs_csi::remotes::lay_out(&object, &dir.path().join("origin")).unwrap();
     let state = dir.path().join("state");
     let volume_config = dir.path().join("volume.config");
     std::fs::write(&volume_config, agentfs_csi::supervisor::volume_config(None)).unwrap();

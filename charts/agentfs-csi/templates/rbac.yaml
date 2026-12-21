@@ -1,9 +1,9 @@
 # The driver's whole RBAC inventory (docs/csi.md
 # "Security"). No rule grants snapshots, pods only for the switch at an
 # idle node (below), and secrets only for the chart's git server (below,
-# and server.yaml). The node plugin's account is
-# used by csi-provisioner (`--node-deployment`), and by agentfs-csi only
-# when it reaches the chart's git server; the attacher's account
+# and server.yaml) and each remote's grant (remote-objects.yaml, or the
+# remote owner's own). The node plugin's account is used by
+# csi-provisioner (`--node-deployment`) and by agentfs-csi; the attacher's account
 # (below) is used by csi-attacher alone. RBAC cannot scope PVs by
 # driver or node: provisioner-admission.yaml narrows these rights to this
 # driver's PVs on the token's own node and remote-backed volumes' PVs,

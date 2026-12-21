@@ -36,9 +36,11 @@ spec:
     spec:
       serviceAccountName: agentfs-csi-node
       # The token (the `api-token` volume) is mounted into csi-provisioner
-      # and agentfs-csi: its eviction watch lists and watches PVs, and with
-      # the chart's git server (homeServer) it creates each volume's login
-      # Secret: create only, `agentfs-home-*` only (home-admission.yaml).
+      # and agentfs-csi: its eviction watch lists and watches PVs, it reads
+      # the remote objects its grants name (agentfs-remote-<name>, by name),
+      # and with the chart's git server (homeServer) it creates each
+      # volume's login Secret: create only, `agentfs-home-*` only
+      # (home-admission.yaml).
       automountServiceAccountToken: false
       {{- with .Values.node.priorityClassName }}
       priorityClassName: {{ . }}
@@ -72,7 +74,6 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --base-path={{ .Values.basePath.path }}
             - --node-state={{ .Values.node.stateDir }}
-            - --remotes-dir=/etc/agentfs-csi/remotes
             {{- with $homeServer }}
             - --server-url={{ . }}
             - --server-ca=/etc/agentfs-csi/server-ca/ca.crt
@@ -112,8 +113,6 @@ spec:
             - { name: kubelet-dir, mountPath: {{ $kubelet }}, mountPropagation: Bidirectional }
             - { name: base, mountPath: {{ .Values.basePath.path }}, mountPropagation: HostToContainer }
             - { name: node-state, mountPath: {{ .Values.node.stateDir }} }
-            - { name: remotes, mountPath: /etc/agentfs-csi/remotes, readOnly: true }
-            - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
             - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
             {{- if $homeServer }}
@@ -190,10 +189,6 @@ spec:
           hostPath: { path: {{ .Values.node.stateDir }}, type: DirectoryOrCreate }
         - name: dev-fuse
           hostPath: { path: /dev/fuse, type: CharDevice }
-        - name: remotes
-          configMap: { name: agentfs-csi-remotes }
-        - name: credentials
-          secret: { secretName: {{ include "agentfs-csi.credentialsSecret" . }}, defaultMode: 0400 }
         {{- if $homeServer }}
         # The git server's CA (homeServer.caConfigMap), optional: until it
         # exists, server-homed calls are UNAVAILABLE and nothing else waits.

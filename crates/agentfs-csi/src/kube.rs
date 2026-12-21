@@ -8,7 +8,9 @@
 //! switch to a new release watching its two agentfs pods and their
 //! DaemonSets' revisions, and deleting those pods (`crate::rollout`), and
 //! CreateVolume reading the claim it provisions once, for its uid and
-//! annotations (`crate::controller::LiveClaims`). REST over
+//! annotations (`crate::controller::LiveClaims`), and the node plugin
+//! reading the remote objects its classes name, each by its name, and
+//! watching those its hosts use (`crate::remotes::LiveRemotes`). REST over
 //! HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's. A watch is one request the API
@@ -269,7 +271,7 @@ impl Kube {
 
     /// The data of the install's own login Secret ([`INSTALL_SECRET`]) in
     /// `namespace`, decoded; none when it does not exist. The server's
-    /// setup reads it; no other Secret is read.
+    /// setup reads it.
     ///
     /// # Errors
     ///
@@ -468,6 +470,25 @@ fn secret(
         },
         "data": encoded,
     })
+}
+
+/// A Secret's data, each key's bytes decoded from base64; a key that is
+/// not base64 is left out.
+pub fn secret_bytes(object: &Value) -> BTreeMap<String, Vec<u8>> {
+    object
+        .get("data")
+        .and_then(Value::as_object)
+        .map(|data| {
+            data.iter()
+                .filter_map(|(k, v)| {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(v.as_str()?)
+                        .ok()?;
+                    Some((k.clone(), bytes))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// An object's data as text: a Secret's decoded from base64.

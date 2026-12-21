@@ -1,0 +1,120 @@
+# Runbook: a remote object refused
+
+Each remote of the CSI driver is a *remote object*: the Secret
+`agentfs-remote-<remote>` in the driver's namespace, with its `config`,
+its `claimNamespaces` and a key per file, and its *grant*, a Role and
+RoleBinding letting the node plugin's account `agentfs-csi-node` get,
+list and watch that one Secret ([csi.md](../csi.md#4-install), "Remotes
+and credentials"). The driver reads a remote's object when a class names
+the remote (`homeRemote`, `mirrors`), at CreateVolume and before each
+start of a volume's host, and refuses a claim or a start the remote
+cannot serve. Each refusal names its kind, one section below, and says
+what to change.
+
+## How it shows
+
+- **At CreateVolume:** the claim stays `Pending`, with a
+  `ProvisioningFailed` event naming the refusal and its kind, for example
+  `remote origin has no remote object: create the Secret
+  agentfs-remote-origin in the driver's namespace (missing,
+  docs/runbooks/remote-objects.md)`. The provisioner retries; once the
+  object is fixed the claim binds with no other step.
+- **At a host's start** (a pod's NodePublish, a crash restart, a
+  DeleteVolume's drain): the pod stays in `ContainerCreating`, with a
+  `FailedMount` event naming the refusal. The kubelet retries; once the
+  object is fixed the pod starts.
+- A remote that is refused never stops a running host: it keeps the
+  node's copy it started with, rewritten while the object changes.
+
+```sh
+kubectl get events -A --field-selector reason=ProvisioningFailed
+kubectl get events -A --field-selector reason=FailedMount
+kubectl -n agentfs-csi get secret agentfs-remote-<remote> -o jsonpath='{.data}' | jq 'keys'
+kubectl -n agentfs-csi get role,rolebinding agentfs-remote-<remote>
+kubectl auth can-i get secret/agentfs-remote-<remote> -n agentfs-csi \
+  --as=system:serviceaccount:agentfs-csi:agentfs-csi-node
+```
+
+## reserved-name
+
+The remote is named `agentfs-server`, the chart's git server's reserved
+name. The server is named by `homeRemote: agentfs-server` or
+`serverMirror: "true"` on a class, never by a remote object, and never as
+a mirror. Rename the remote and its object.
+
+## not-an-object-name
+
+`agentfs-remote-<remote>` is not a Kubernetes object name: a remote name
+of uppercase letters or `_`, for example, or longer than 238 characters.
+Rename the remote to lowercase letters, digits, `-` and `.`, and name it
+so in its class (a class's parameters are immutable: delete the class and
+create it again).
+
+## missing
+
+No Secret `agentfs-remote-<remote>` is in the driver's namespace. Create
+it, with its grant. When a remote is removed on purpose, the classes that
+name it refuse their claims and every next start of their volumes until
+the classes are replaced: a running volume keeps its host, but its node's
+copy of the remote is removed when the object is deleted.
+
+## not-granted
+
+The node plugin's account may not read the object: its grant is missing
+or does not name it. Make a Role in the driver's namespace with
+`resourceNames: [agentfs-remote-<remote>]` and the verbs `get`, `list`
+and `watch` on `secrets`, and a RoleBinding of it to the ServiceAccount
+`agentfs-csi-node` (as
+[`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml)).
+The `kubectl auth can-i` line above answers `yes` once it holds. A node
+keeps its copy of a remote whose grant is withdrawn while a host uses it.
+
+## bad-definition
+
+The object's data is not a remote of its name: no `config` or no
+`claimNamespaces`, a `config` that is not one `[remote "<remote>"]`
+section of its own (an include, a key outside it, a section the volume
+leaves out, for example one without `url`), a `claimNamespaces` that is
+empty or names something other than `*` or namespaces, or a `config` that
+sets `agentfsRootBranch`: a published branch belongs to one volume, and a
+remote is shared by every volume of every class that names it. The event
+says which. Fix the Secret's data; the next CreateVolume and host start
+read it afresh.
+
+## path-in-config
+
+The `config` sets a file key (`agentfsCredentials`, `agentfsCAInfo`,
+`agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`,
+`agentfsLfsCredentials`) as a path. A remote object carries the file's
+contents instead: remove the key from `config` and put the contents under
+a data key of the same name. The node's copy holds them as a file, 0600,
+and its config names it.
+
+## unknown-data-key
+
+The object holds a data key that is none of `config`, `claimNamespaces`
+or the six file keys. `agentfsSshAgent` is one: an SSH agent's socket
+cannot come from a Secret, so give the key itself as `agentfsSshKey`.
+Remove the key.
+
+## claim-namespace
+
+The claim's namespace is not in the remote's `claimNamespaces`
+(`PERMISSION_DENIED`). Either the claim belongs elsewhere, or the remote's
+owner adds the namespace to `claimNamespaces` (comma-separated; `*` admits
+any). Only CreateVolume judges it: a volume made before keeps its remote.
+
+## claim-namespace-unknown
+
+The provisioner passed no claim namespace, so `claimNamespaces` cannot be
+judged: csi-provisioner runs without `--extra-create-metadata`. The
+shipped manifests and chart set it; restore it.
+
+## Related
+
+- [csi.md](../csi.md#4-install), "Remotes and credentials": what a remote
+  object holds and how the node's copy follows it.
+- [upgrading-the-csi-driver.md](upgrading-the-csi-driver.md#to-remote-objects):
+  moving a release's remotes to remote objects.
+- [stuck-pushes.md](stuck-pushes.md): a remote that is served but whose
+  pushes fail.

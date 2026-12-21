@@ -448,7 +448,6 @@ mod tests {
         Layout {
             base: "/b".into(),
             node_state: "/n".into(),
-            remotes: "/r".into(),
         }
     }
 

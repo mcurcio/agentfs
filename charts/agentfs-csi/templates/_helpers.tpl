@@ -36,10 +36,6 @@ imagePullPolicy: {{ . }}
 image: {{ include "agentfs-csi.image" (dict "image" .image "tag" "") }}
 {{- end }}
 
-{{- define "agentfs-csi.credentialsSecret" -}}
-{{- .Values.credentials.existingSecret | default "agentfs-csi-credentials" }}
-{{- end }}
-
 {{/*
 The chart's git server as the home of remote-backed volumes, for the node
 plugins: its URL (homeServer.url, else the chart's own Service with

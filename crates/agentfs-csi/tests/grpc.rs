@@ -38,6 +38,7 @@ use agentfs_csi::params::VolumeParams;
 use agentfs_csi::records::{
     self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, VolumeSettings,
 };
+use agentfs_csi::remotes::FixedRemotes;
 use agentfs_csi::server;
 use agentfs_csi::supervisor::{NodeConfig, Supervisor};
 use agentfs_csi::volume::MULTI_NODE;
@@ -48,6 +49,9 @@ struct Driver {
     channel: Channel,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The remote objects its node plugin reads: `server` and `origin`,
+    /// each admitting the namespace `apps`.
+    remotes: Arc<FixedRemotes>,
 }
 
 impl Driver {
@@ -67,15 +71,11 @@ impl Driver {
         let layout = Layout {
             base: dir.path().join("base"),
             node_state: dir.path().join("node"),
-            remotes: dir.path().join("remotes"),
         };
-        fs::create_dir_all(&layout.remotes).unwrap();
+        let remotes = Arc::new(FixedRemotes::default());
         for remote in ["server", "origin"] {
-            fs::write(
-                layout.remotes.join(remote),
-                format!("[remote \"{remote}\"]\n\turl = https://h.example/{remote}.git\n"),
-            )
-            .unwrap();
+            let config = format!("[remote \"{remote}\"]\n\turl = https://h.example/{remote}.git\n");
+            remotes.set(remote, &[("config", &config), ("claimNamespaces", "apps")]);
         }
         let socket = dir.path().join("csi.sock");
         let (stop, stopped) = oneshot::channel::<()>();
@@ -93,12 +93,10 @@ impl Driver {
         let launcher = Arc::new(AgentfsLauncher::new(bin));
         let hosts =
             SpawnedHosts::new(launcher.clone(), layout.clone(), Default::default()).unwrap();
-        let supervisor = Supervisor::new(
-            NodeConfig::new("node-1", layout.clone()),
-            launcher,
-            Arc::new(hosts),
-            Arc::new(KernelMounter),
-        );
+        let mut config = NodeConfig::new("node-1", layout.clone());
+        config.remotes = remotes.clone();
+        let supervisor =
+            Supervisor::new(config, launcher, Arc::new(hosts), Arc::new(KernelMounter));
         let bound = server::bind(&socket).unwrap();
         let task = tokio::spawn({
             let mut controller =
@@ -123,6 +121,7 @@ impl Driver {
             channel,
             stop: Some(stop),
             task: Some(task),
+            remotes,
         }
     }
 
@@ -923,7 +922,6 @@ async fn a_stopping_driver_refuses_connects_while_calls_finish() {
     let layout = Layout {
         base: dir.path().join("base"),
         node_state: dir.path().join("node"),
-        remotes: dir.path().join("remotes"),
     };
     let launcher = Arc::new(AgentfsLauncher::new("/bin/false"));
     let hosts = SpawnedHosts::new(launcher.clone(), layout.clone(), Default::default()).unwrap();
@@ -1015,7 +1013,7 @@ async fn every_handle_is_the_volume_id() {
     assert!(!d.layout.volume_dir("pvc-1").exists());
     let parsed = VolumeParams::from_context(&made.volume_id, &made.volume_context).unwrap();
     assert_eq!(parsed.id(), claim_id("pvc-1"));
-    let mut r = create_req(HOME_PV, &[("homeRemote", "server")]);
+    let mut r = create_req(HOME_PV, &in_apps(&[("homeRemote", "server")]));
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let remote = c
         .create_volume(r)
@@ -1042,7 +1040,7 @@ async fn a_retried_create_keeps_its_id() {
     let mut c = d.controller();
     let mut made = Vec::new();
     for _ in 0..2 {
-        let mut r = create_req(HOME_PV, &[("homeRemote", "server")]);
+        let mut r = create_req(HOME_PV, &in_apps(&[("homeRemote", "server")]));
         r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
         let volume = c
             .create_volume(r)
@@ -1067,7 +1065,7 @@ async fn a_retried_create_keeps_its_id() {
 async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
     let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
-    let params = [("homeRemote", "server")];
+    let params = in_apps(&[("homeRemote", "server")]);
     for mode in [
         Mode::SingleNodeWriter,
         Mode::SingleNodeMultiWriter,
@@ -1124,7 +1122,7 @@ async fn a_remote_backed_create_is_rwop_only_and_names_no_node() {
 #[tokio::test]
 async fn a_remote_backed_create_that_hangs_holds_no_other_call() {
     let d = Driver::start_with(Some("exec sleep 600")).await;
-    let mut r = create_req(HOME_PV, &[("homeRemote", "server")]);
+    let mut r = create_req(HOME_PV, &in_apps(&[("homeRemote", "server")]));
     r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
     let mut c = d.controller();
     let create = tokio::spawn(async move { c.create_volume(r).await });
@@ -1148,46 +1146,123 @@ async fn a_remote_backed_create_that_hangs_holds_no_other_call() {
     d.stop().await;
 }
 
-/// A remote definition that sets `agentfsRootBranch` (every volume of
+/// A remote object whose config sets `agentfsRootBranch` (every volume of
 /// every class naming it would push that one published branch), one that
-/// sets another section, and an undefined mirror: CreateVolume refuses
-/// each, FAILED_PRECONDITION (retried once the operator fixes it), and runs
-/// no init.
+/// sets another section, one that names a file by path, one with an
+/// unknown data key, a missing object and one the node plugin may not
+/// read: CreateVolume refuses each, FAILED_PRECONDITION naming its kind
+/// (retried once the owner fixes it), and runs no init and writes no
+/// copy. A claim from a namespace the object does not admit is
+/// PERMISSION_DENIED naming the allowed ones, and one whose namespace is
+/// unknown (no `--extra-create-metadata`) is refused too.
+///
+/// Mutation: skip the namespace check → the claim from `other` is made.
 #[tokio::test]
-async fn a_class_naming_a_bad_or_undefined_definition_is_refused() {
+async fn a_class_naming_a_bad_or_undefined_remote_is_refused() {
     let d = Driver::start_with(Some(FAKE_INIT)).await;
     let mut c = d.controller();
-    for (config, why) in [
-        (
-            "[remote \"server\"]\n\turl = /srv/git/r.git\n\tagentfsRootBranch = main\n",
-            "agentfsRootBranch",
-        ),
-        (
-            "[remote \"server\"]\n\turl = /srv/git/r.git\n[agentfs]\n\toverlayLimit = 1g\n",
-            "agentfs.overlaylimit",
-        ),
-    ] {
-        fs::write(d.layout.remotes.join("server"), config).unwrap();
-        let mut r = create_req(HOME_PV, &[("homeRemote", "server")]);
+    let home = |namespace: Option<&'static str>| {
+        let mut params = vec![("homeRemote", "server")];
+        if let Some(ns) = namespace {
+            params.push((agentfs_csi::params::PVC_NAMESPACE, ns));
+        }
+        let mut r = create_req(HOME_PV, &params);
         r.volume_capabilities = vec![mount_cap(Mode::SingleNodeSingleWriter)];
-        let err = c.create_volume(r).await.unwrap_err();
-        assert_eq!(err.code(), Code::FailedPrecondition, "{config}: {err:?}");
-        assert!(err.message().contains(why), "{err:?}");
+        r
+    };
+    let refused = |e: tonic::Status, code: Code, why: &str| {
+        assert_eq!(e.code(), code, "{why}: {e:?}");
+        assert!(e.message().contains(why), "{why}: {e:?}");
         assert!(
             !d.layout.node_state.join("creating").exists(),
             "no init ran"
         );
+        assert!(!d.layout.remote_copy("server").exists(), "no copy");
+    };
+    for (data, why) in [
+        (
+            vec![(
+                "config",
+                "[remote \"server\"]\n\turl = /srv/git/r.git\n\tagentfsRootBranch = main\n",
+            )],
+            "agentfsRootBranch",
+        ),
+        (
+            vec![(
+                "config",
+                "[remote \"server\"]\n\turl = /srv/git/r.git\n[agentfs]\n\toverlayLimit = 1g\n",
+            )],
+            "agentfs.overlaylimit",
+        ),
+        (
+            vec![(
+                "config",
+                "[remote \"server\"]\n\turl = https://h/r.git\n\tagentfsCredentials = /etc/c\n",
+            )],
+            "path-in-config",
+        ),
+        (
+            vec![
+                ("config", "[remote \"server\"]\n\turl = https://h/r.git\n"),
+                ("token", "t"),
+            ],
+            "unknown-data-key",
+        ),
+    ] {
+        let mut data = data;
+        data.push(("claimNamespaces", "*"));
+        d.remotes.set("server", &data);
+        refused(
+            c.create_volume(home(Some("apps"))).await.unwrap_err(),
+            Code::FailedPrecondition,
+            why,
+        );
     }
+    d.remotes.set(
+        "server",
+        &[
+            ("config", "[remote \"server\"]\n\turl = https://h/r.git\n"),
+            ("claimNamespaces", "apps"),
+        ],
+    );
+    refused(
+        c.create_volume(home(Some("other"))).await.unwrap_err(),
+        Code::PermissionDenied,
+        "claimNamespaces are apps",
+    );
+    refused(
+        c.create_volume(home(None)).await.unwrap_err(),
+        Code::FailedPrecondition,
+        "claim-namespace-unknown",
+    );
+    d.remotes.fail(
+        "server",
+        agentfs_csi::remotes::SourceError::NotGranted("forbidden".into()),
+    );
+    refused(
+        c.create_volume(home(Some("apps"))).await.unwrap_err(),
+        Code::FailedPrecondition,
+        "not-granted",
+    );
     let err = c
-        .create_volume(create_req("v", &[("mirrors", "nowhere")]))
+        .create_volume(create_req("v", &in_apps(&[("mirrors", "nowhere")])))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
     assert!(
-        err.message().contains("remote nowhere is not defined"),
+        err.message().contains("agentfs-remote-nowhere") && err.message().contains("missing"),
         "{err:?}"
     );
     d.stop().await;
+}
+
+/// `params` and the claim's namespace, `apps`, as the provisioner passes
+/// it (`--extra-create-metadata`): the namespace every remote object of
+/// the tests' driver admits.
+fn in_apps(params: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let mut params = params.to_vec();
+    params.push((agentfs_csi::params::PVC_NAMESPACE, "apps"));
+    params
 }
 
 /// CreateVolume of a class homed on the chart's git server
@@ -1326,8 +1401,6 @@ async fn deleting_a_remote_backed_volume_keeps_it_on_its_home() {
 #[tokio::test]
 async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let remotes = dir.path().join("remotes");
-    fs::create_dir(&remotes).unwrap();
     let base = dir.path().join("volumes");
     let socket = dir.path().join("csi.sock");
     let log = dir.path().join("plugin.log");
@@ -1348,8 +1421,6 @@ async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
         .arg(format!("--endpoint=unix://{}", socket.display()))
         .arg("--node-id=node-1")
-        .arg("--remotes-dir")
-        .arg(&remotes)
         .arg("--base-path")
         .arg(&base)
         .arg("--node-state")

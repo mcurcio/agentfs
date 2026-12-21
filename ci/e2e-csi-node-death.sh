@@ -192,14 +192,13 @@ image:
   tag: ci
 remotes:
   origin:
-    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
-    agentfsCAInfo: /etc/agentfs-csi/credentials/ci-origin-ca
-credentials:
-  stringData:
-    ci-origin: |
-      username=agentfs
-      password=ci-csi-password
+    config:
+      url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    claimNamespaces: ["*"]
+    files:
+      agentfsCredentials: |
+        username=agentfs
+        password=ci-csi-password
 storageClasses:
   - name: agentfs-home-ci
     parameters:
@@ -207,7 +206,7 @@ storageClasses:
 EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
-  --set-file credentials.stringData.ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
+  --set-file remotes.origin.files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
   --wait --timeout 5m
 for node in "$NODE_A" "$NODE_B"; do
   until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"

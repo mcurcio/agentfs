@@ -12,10 +12,16 @@ kubectl create namespace agentfs-csi
 kubectl label namespace agentfs-csi pod-security.kubernetes.io/enforce=privileged
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  --set credentials.existingSecret=agentfs-csi-credentials \
-  --set remotes.origin.url=https://git.example.com/acme/agent-history.git \
-  --set remotes.origin.agentfsCredentials=/etc/agentfs-csi/credentials/origin
+  --set remotes.origin.config.url=https://git.example.com/acme/agent-history.git \
+  --set 'remotes.origin.claimNamespaces={agents}' \
+  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
 ```
+
+**Breaking in this release:** a remote is its own Secret,
+`agentfs-remote-<name>`, with a grant for the node plugin; the values
+`credentials.*` and the flat `remotes.<name>.<key>` are gone, and so are the
+ConfigMap `agentfs-csi-remotes`, the Secret `agentfs-csi-credentials` and the
+flag `--remotes-dir` ([upgrading](../../docs/runbooks/upgrading-the-csi-driver.md#to-remote-objects)).
 
 {{ template "chart.requirementsSection" . }}
 

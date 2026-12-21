@@ -2,8 +2,8 @@
 //! node about the pod (docs/csi.md).
 //!
 //! Where a volume's history is pushed, and with which login, is set only by
-//! its StorageClass from the install's remote definitions
-//! ([`crate::remotes`]), never by a claim. A claim sets only what is
+//! its StorageClass from the remote objects ([`crate::remotes`]), never by
+//! a claim. A claim sets only what is
 //! recorded, through its annotations ([`crate::claim`]).
 //!
 //! | Parameter | Meaning |
@@ -11,8 +11,8 @@
 //! | `volumeName` | the agentfs volume name, a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}`; default [`DEFAULT_TEMPLATE`] (with the provisioner's `--extra-create-metadata`), else the PV name |
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
-//! | `homeRemote` | a remote-backed volume: the remote definition that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
-//! | `mirrors` | remote definitions the volume also pushes to, comma-separated; never the home, never `agentfs-server` |
+//! | `homeRemote` | a remote-backed volume: the remote (its remote object) that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
+//! | `mirrors` | remotes the volume also pushes to, comma-separated; never the home, never `agentfs-server` |
 //! | `patchRemote` | where the patch queue reads: `none`, the home, a mirror, or `agentfs-server` beside `serverMirror`; default the home, else `none` |
 //! | `serverMirror` | `"true"`: a plain repository for the claim on the chart's git server, `<install>/<id>.git`, beside any home but the server, with its own logins; `"false"` or absent: none |
 //!
@@ -203,7 +203,7 @@ pub enum ParamError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeParams {
     pub identity: ClaimIdentity,
-    /// The remote definitions it mirrors, sorted, none twice.
+    /// The remotes it mirrors, sorted, none twice.
     pub mirrors: Vec<RemoteName>,
     /// Where its patch queue reads; `None`: no patch remote.
     pub patch_remote: Option<RemoteName>,
@@ -508,8 +508,8 @@ impl VolumeParams {
         !matches!(self.identity.home, VolumeHome::Node)
     }
 
-    /// The remote definitions it names: its home's when the home is a
-    /// definition (not the chart's git server), then its mirrors.
+    /// The remotes it names, each a remote object: its home when the home
+    /// is a remote (not the chart's git server), then its mirrors.
     pub fn definitions(&self) -> Vec<RemoteName> {
         let home = match &self.identity.home {
             VolumeHome::Remote(remote) => Some(remote.clone()),

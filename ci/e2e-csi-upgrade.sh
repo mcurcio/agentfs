@@ -192,7 +192,7 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
-runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
 kubectl apply -k ci/k8s-csi/driver
 PLUGIN=$(new_pod "$PLUGIN_LABEL" "")
 HOSTS=$(new_pod "$HOSTS_LABEL" "")
