@@ -52,8 +52,9 @@ create it again).
 
 ## missing
 
-No Secret `agentfs-remote-<remote>` is in the driver's namespace. Create
-it, with its grant. When a remote is removed on purpose, the classes that
+No Secret `agentfs-remote-<remote>` is in the driver's namespace, and its
+grant is there (without the grant, the refusal is `not-granted`). Create
+the Secret. When a remote is removed on purpose, the classes that
 name it refuse their claims and every next start of their volumes until
 the classes are replaced: a running volume keeps its host, but its node's
 copy of the remote is removed when the object is deleted.
@@ -68,6 +69,9 @@ and `watch` on `secrets`, and a RoleBinding of it to the ServiceAccount
 [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml)).
 The `kubectl auth can-i` line above answers `yes` once it holds. A node
 keeps its copy of a remote whose grant is withdrawn while a host uses it.
+A remote with neither an object nor a grant shows as `not-granted`: the
+node plugin may not ask about a Secret it is not granted, so it cannot
+tell that one is missing. Make both.
 
 ## bad-definition
 

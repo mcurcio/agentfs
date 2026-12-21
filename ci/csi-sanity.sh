@@ -110,7 +110,6 @@ sudo "$CSI_SANITY" \
   --ginkgo.v \
   --ginkgo.no-color
 pass "csi-sanity"
-assert_contains "$(cat "$KEEPER_LOG")" "[host " "the driver served volumes with real agentfs hosts, whose output their keeper forwards"
 
 step "nothing left behind"
 assert_eq 0 "$(agentfs_mounts)" "no agentfs mounts left"

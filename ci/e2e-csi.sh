@@ -762,7 +762,10 @@ wait_event rwx ProvisioningFailed multi-node 180
 wait_event ondelete-delete ProvisioningFailed "onDelete: delete is not built on tree volumes" 180
 wait_event start-from ProvisioningFailed "startFrom is not built on tree volumes" 180
 wait_event profile ProvisioningFailed "the StorageClass parameter \`profile\` is deleted" 180
-wait_event undefined-mirror ProvisioningFailed "remote nowhere is not defined in this install" 180
+# No object and no grant: the node plugin may not read it, so it cannot
+# tell a missing object from an ungranted one (docs/runbooks/remote-objects.md).
+wait_event undefined-mirror ProvisioningFailed "agentfs-remote-nowhere" 180
+wait_event undefined-mirror ProvisioningFailed "(not-granted, docs/runbooks/remote-objects.md)" 10
 wait_event bad-attributes ProvisioningFailed "agentfs.mcurcio.github.io/attributes: info/attributes line 1" 180
 for claim in ondelete-delete start-from profile undefined-mirror bad-attributes; do
   assert_eq Pending "$(ka get pvc "$claim" -o jsonpath='{.status.phase}')" "the claim $claim stays Pending"

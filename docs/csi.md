@@ -1064,9 +1064,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - **csi-sanity** (`ci/csi-sanity.sh`, the `csi-sanity` job of the ci workflow):
   csi-test against `agentfs-csi` with real `agentfs init` and `agentfs host`
   children and FUSE views, then no agentfs mount, published record or host left
-  behind, every deleted volume kept, and each host's output forwarded by
-  its keeper. Its class names no remote: outside a cluster the driver
-  reads no remote object.
+  behind, and every deleted volume kept. Its class names no remote:
+  outside a cluster the driver reads no remote object.
 - **kind** (`ci/e2e-csi.sh`, the `e2e-csi` job of the image workflow, and
   against the chart in the helm workflow): the controller Ready, each of
   its pods' livenessprobe answering and its disruption budget, the
