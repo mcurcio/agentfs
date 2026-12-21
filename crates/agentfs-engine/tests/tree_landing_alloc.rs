@@ -8,7 +8,10 @@
 //! actor records, and runs alone while the test thread waits in a settle.
 //!
 //! A phase's figure is its transient: the peak of live bytes during it less
-//! the live bytes it leaves. What a landing leaves resident (every new
+//! the larger of the live bytes before and after it. The values a phase
+//! defers to the drop thread drop at its end, and a build's phase ends once
+//! the compactor is done with it: no other thread's timing moves a figure.
+//! What a landing leaves resident (every new
 //! file's name, value and map in the actor's and the builder's trees) is the
 //! tree's state, not the landing's, and is printed beside it.
 //!
@@ -111,11 +114,15 @@ struct Figure {
     resident: i64,
 }
 
-/// Runs `f` as one phase.
-fn phase<R>(f: impl FnOnce() -> R) -> (R, Figure) {
+/// Runs `f` as one phase of `rec`'s volume. The values its work defers to
+/// the drop thread are dropped at its end, so the figure does not depend on
+/// when that thread runs.
+fn phase<R>(rec: &Recording, f: impl FnOnce() -> R) -> (R, Figure) {
+    rec.history().hold_drops(true);
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let out = f();
+    rec.history().hold_drops(false);
     let after = LIVE.load(Ordering::Relaxed);
     let peak = PEAK.load(Ordering::Relaxed).max(after);
     (
@@ -269,12 +276,14 @@ impl Volume {
         n
     }
 
-    /// The held builder released and its batch built, the actor caught up
-    /// at its built event: a build's phase holds all its work, and the next
-    /// phase none of it.
+    /// The held builder released and its batch built, the compactor done
+    /// with that build (a compaction it made due runs on its own thread) and
+    /// the actor caught up at its built event: a build's phase holds all its
+    /// work, and the next phase none of it.
     fn build(&self) {
         release();
-        self.rec.settle().unwrap();
+        let built = self.rec.settle().unwrap();
+        self.rec.history().wait_compactor(built).unwrap();
         self.rec.actor().unwrap().on_built();
     }
 
@@ -283,6 +292,7 @@ impl Volume {
     /// with the builder held from the decision, its build), and the largest
     /// record of the Apply phase and of the take phase.
     fn land(&mut self, n: u64) -> Landing {
+        let rec = Arc::clone(&self.rec);
         let inbox = InboxRepo::open(self.dir.path(), &Prefix::of(&identity().name))
             .unwrap()
             .unwrap();
@@ -295,13 +305,13 @@ impl Volume {
         let base = patch.base.unwrap();
         self.rec.settle().unwrap();
         let _ = self.rec.actor().unwrap().take_largest_head();
-        let (plan, plan_fig) = phase(|| inbox.plan(&patch, &self.rec).unwrap());
+        let (plan, plan_fig) = phase(&rec, || inbox.plan(&patch, &self.rec).unwrap());
         let mut trees =
             TreesService::restore(TreeStore::new(Arc::clone(&self.rec)), Events).unwrap();
         // The fork's start and the Apply step, the builder held.
         hold();
         let key = ForkKey::parse(&format!("patch-{n}-{}", patch.tip)).unwrap();
-        let (fork, start_fig) = phase(|| {
+        let (fork, start_fig) = phase(&rec, || {
             trees
                 .create_at(
                     key.clone(),
@@ -317,18 +327,20 @@ impl Volume {
             tip: patch.tip,
             author: patch.author.clone(),
         };
-        let (step, apply_fig) = phase(|| session.lock().unwrap().apply(&plan, &source).unwrap());
+        let (step, apply_fig) = phase(&rec, || {
+            session.lock().unwrap().apply(&plan, &source).unwrap()
+        });
         assert!(matches!(step, PathStep::Done(Applied::Recorded { .. })));
         let apply_head = self.rec.actor().unwrap().take_largest_head();
-        let (_, apply_build) = phase(|| self.build());
+        let (_, apply_build) = phase(&rec, || self.build());
         // The take: decided with the builder free (it has nothing to build),
         // held from the decision while it lands.
         HOLD_ON_DECIDE.with(|h| h.set(true));
-        let (progress, take_fig) = phase(|| self.rec.progress().unwrap());
+        let (progress, take_fig) = phase(&rec, || self.rec.progress().unwrap());
         assert_eq!(progress, Progress::Landed);
         assert!(!HOLD_ON_DECIDE.with(Cell::get), "the take was decided");
         let take_head = self.rec.actor().unwrap().take_largest_head();
-        let (_, take_build) = phase(|| self.build());
+        let (_, take_build) = phase(&rec, || self.build());
         // The patch run ends its fork once its landing is in, as the
         // service does; the actor catches up at the built event (the taken
         // files' maps moved onto the checkout the build wrote, which the
@@ -341,7 +353,7 @@ impl Volume {
                 &PodContext::default(),
             )
             .unwrap();
-        let (_, caught_up) = phase(|| {
+        let (_, caught_up) = phase(&rec, || {
             trees.settle(&Nobody).unwrap();
             assert_eq!(self.rec.progress().unwrap(), Progress::Empty);
             self.rec.settle().unwrap();
@@ -506,9 +518,10 @@ fn a_patch_landing_holds_no_memory_that_grows_with_its_files() {
     let re = large_re.transient_but(fork_build) as f64
         / small_re.transient_but(fork_build).max(1) as f64;
     eprintln!(
-        "slope {slope:.0} B a file (bar {SLOPE}); re-seed ratio {re:.2} (bar 1.75) less its \
-         new fork's build, {} B over 10,000 and {} B over 1,000",
-        large_re.figures[3].1.transient, small_re.figures[3].1.transient
+        "slope {slope:.0} B a file (bar {SLOPE}); re-seed ratio {re:.2} (bar 1.75): {} B over \
+         10,000 and {} B over 1,000, less its new fork's build",
+        large_re.transient_but(fork_build),
+        small_re.transient_but(fork_build)
     );
     let mut failed = Vec::new();
     for (what, landing) in [("1,000", &small), ("10,000", &large)] {

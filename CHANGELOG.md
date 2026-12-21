@@ -46,7 +46,7 @@ design was reviewed on 2026-10-12.
   fork's start and a patch's plan read their commit the same way; the take's
   step and its build apply the take's own lists and touch only its keys; a
   long record is streamed into its frame. A take of 10,000 new files held
-  31.6 MB beyond the tree's state and now holds 10.6 MB, and a re-seed of 100
+  31.6 MB beyond the tree's state and now holds 7.7 MB, and a re-seed of 100
   files no longer grows with the tree (docs/performance.md, "Landing a
   patch").
 

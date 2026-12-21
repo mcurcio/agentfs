@@ -911,6 +911,18 @@ impl History {
         self.inner.drops.defer(values);
     }
 
+    /// Test builds: holds the deferred drops while `held`, and when released
+    /// returns once every value deferred so far is dropped: a measured phase
+    /// frees what its work let go at its end, never at a time the scheduler
+    /// picks (the allocator tests).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_drops(&self, held: bool) {
+        self.inner.drops.hold(held);
+        if !held {
+            self.inner.drops.wait_dropped();
+        }
+    }
+
     /// Every value deferred so far dropped: the actor's shutdown, after the
     /// builder has stopped and before the lease is released.
     pub(in crate::tree_actor) fn finish_drops(&self) {
