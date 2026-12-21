@@ -446,3 +446,43 @@ fn the_ci_readers_read_plain_and_keyed_files_of_an_envelope_4_commit() {
         assert_eq!(bash.stdout, bytes, "ci/tree-git-test-lib.sh {path}");
     }
 }
+
+/// A landing of 5,000 changed keyed files is decided in time: each keyed
+/// file's bytes are found by its key in one pass, never by a search of
+/// every changed file for each one (which takes minutes at this size). The
+/// files are made in the root and a fork renames their directory onto a
+/// `.git` spelling: one step that changes every one of them.
+#[test]
+fn a_landing_of_many_keyed_files_is_decided_in_time() {
+    const FILES: usize = 5_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    v.mkdir(ROOT, "r", ATTRS, &writer("w")).unwrap();
+    v.mkdir(ROOT, "r/x", ATTRS, &writer("w")).unwrap();
+    for i in 0..FILES {
+        put(
+            &mut v,
+            ROOT,
+            &format!("r/x/f{i:05}"),
+            format!("{i}\n").as_bytes(),
+        );
+    }
+    while v.progress().unwrap() {}
+    let fork = rowless_fork(&mut v);
+    while v.progress().unwrap() {}
+    v.rename(fork, "r/x", "r/.GIT", RenameMode::Replace, &writer("w"))
+        .unwrap();
+    v.settle().unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(v.take_next(ROOT).unwrap(), Took::Taken);
+    let took = started.elapsed();
+    eprintln!("{FILES} keyed files landed in {took:?}");
+    assert_eq!(
+        v.read(ROOT, &format!("r/.GIT/f{:05}", FILES - 1)).unwrap(),
+        format!("{}\n", FILES - 1).into_bytes()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "{FILES} keyed files took {took:?} to land"
+    );
+}

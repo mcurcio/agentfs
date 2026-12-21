@@ -212,9 +212,6 @@ impl Library {
         root_owner: Option<FileOwner>,
         grouped: bool,
     ) -> Result<Self, CallError> {
-        // Every streamed landing of a replay is checked against the judge's
-        // whole reading (docs/library/engine.md, "Test builds").
-        agentfs_engine::tree_actor::oracle::arm();
         let turns = Turns::new();
         let mut volume = Recording::create_with(
             dir,

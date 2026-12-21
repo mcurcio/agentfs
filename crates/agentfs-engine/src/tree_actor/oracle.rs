@@ -1,14 +1,17 @@
 //! Test builds only (the `oracle` feature): every streamed decision checked
-//! against the judge's whole reading, in a process that armed it
-//! (docs/library/engine.md, "Test builds"). A fast-forward walked from two
-//! commits is compared with `agentfs_referee::land`, `touches` and
-//! `consulted` on whole snapshots and with the bytes `take_bytes`
-//! assembles; a fork's start with the whole one; and the commit after either
-//! with the tree id a whole listing of the tree gives.
+//! against the judge's whole reading (docs/library/engine.md, "Test
+//! builds"). A fast-forward walked from two commits is compared with
+//! `agentfs_referee::land`, `touches` and `consulted` on whole snapshots and
+//! with the bytes `take_bytes` assembles; a landing the walk refuses with
+//! the judge's decision; a fork's start with the whole one; a patch's plan's
+//! reads of its base with the base's whole layout; and the commit after a
+//! head moved to a commit the builder did not write with the tree id a whole
+//! listing of the tree gives.
 //!
-//! Cargo unifies a feature across a workspace build, so the feature only
-//! compiles the checks in: [`arm`] turns them on. A test that measures
-//! memory leaves them off and asserts `!armed()`.
+//! Armed from the start in every process the feature is compiled into:
+//! Cargo unifies a feature across a workspace build, so every test that
+//! links the engine checks its landings. A test that measures memory calls
+//! [`disarm`] first and asserts `!armed()`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -33,12 +36,49 @@ use agentfs_contracts::TreeId;
 use agentfs_referee::MergeFileIdentity;
 use agentfs_referee::queue::Key;
 
-static ARMED: AtomicBool = AtomicBool::new(false);
-static COMPARED: AtomicU64 = AtomicU64::new(0);
+static ARMED: AtomicBool = AtomicBool::new(true);
 
-/// Arms the comparisons in this process.
-pub fn arm() {
-    ARMED.store(true, Ordering::SeqCst);
+/// One kind of comparison, each counted on its own.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tree_actor) enum Check {
+    FastForward,
+    Refusal,
+    Start,
+    Listing,
+    Layout,
+}
+
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The comparisons this process has made, by kind: a test reads them
+/// before and after, so it shows which check ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// Fast-forwards the walk decided, compared with the judge's landing.
+    pub fast_forwards: u64,
+    /// Landings on the tree's head the walk left to the judge, which the
+    /// judge did not take whole either.
+    pub refusals: u64,
+    /// Forks' starts the walk decided, compared with the whole start.
+    pub starts: u64,
+    /// Commits after a moved head, compared with a whole listing.
+    pub listings: u64,
+    /// Patch plans whose reads of their base were compared with its whole
+    /// layout.
+    pub layouts: u64,
+}
+
+impl Compared {
+    /// Every comparison, of any kind.
+    pub fn total(&self) -> u64 {
+        self.fast_forwards + self.refusals + self.starts + self.listings + self.layouts
+    }
+}
+
+/// Turns the comparisons off in this process: a test that measures memory
+/// the comparisons' whole readings would add to.
+pub fn disarm() {
+    ARMED.store(false, Ordering::SeqCst);
 }
 
 /// Whether the comparisons run in this process.
@@ -46,13 +86,25 @@ pub fn armed() -> bool {
     ARMED.load(Ordering::SeqCst)
 }
 
-/// The comparisons run since the process started: a test reads it before
-/// and after, so it proves it compared.
-pub fn compared() -> u64 {
-    COMPARED.load(Ordering::SeqCst)
+/// The comparisons made since the process started, by kind.
+pub fn compared() -> Compared {
+    let count = |check: Check| COUNTS[check as usize].load(Ordering::SeqCst);
+    Compared {
+        fast_forwards: count(Check::FastForward),
+        refusals: count(Check::Refusal),
+        starts: count(Check::Start),
+        listings: count(Check::Listing),
+        layouts: count(Check::Layout),
+    }
 }
 
-fn disagrees(what: impl Into<String>) -> Error {
+/// One comparison of `check` made and agreed.
+pub(in crate::tree_actor) fn counted(check: Check) {
+    COUNTS[check as usize].fetch_add(1, Ordering::SeqCst);
+}
+
+/// A disagreement, said on stderr and returned.
+pub(in crate::tree_actor) fn disagrees(what: impl Into<String>) -> Error {
     let what = what.into();
     eprintln!("tree OracleDisagrees: {what}");
     Error::OracleDisagrees(what)
@@ -145,7 +197,7 @@ pub(in crate::tree_actor) fn fast_forward(
     if digest(&streamed.bytes)? != digest(&whole)? {
         return Err(disagrees("the files' bytes differ"));
     }
-    COMPARED.fetch_add(1, Ordering::SeqCst);
+    counted(Check::FastForward);
     Ok(())
 }
 
@@ -191,7 +243,7 @@ pub(in crate::tree_actor) fn fork_start(
     if digest(&streamed.bytes)? != digest(&whole)? {
         return Err(disagrees("a start's files' bytes differ"));
     }
-    COMPARED.fetch_add(1, Ordering::SeqCst);
+    counted(Check::Start);
     Ok(())
 }
 
@@ -210,7 +262,7 @@ pub(in crate::tree_actor) fn refused(head: &TakeHead) -> Result<()> {
             "the walk refused a change the judge took whole as a fast-forward",
         ));
     }
-    COMPARED.fetch_add(1, Ordering::SeqCst);
+    counted(Check::Refusal);
     Ok(())
 }
 
@@ -327,6 +379,6 @@ pub(in crate::tree_actor) fn whole_listing(
             "the commit after a head the builder did not write lists otherwise than the whole tree at {differ}"
         )));
     }
-    COMPARED.fetch_add(1, Ordering::SeqCst);
+    counted(Check::Listing);
     Ok(())
 }

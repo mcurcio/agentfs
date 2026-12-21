@@ -47,15 +47,29 @@ pub fn crossing(path: &str, is_git_dir: impl Fn(&str) -> bool) -> Crossing {
     };
     let name = inside.rsplit('/').next().unwrap_or(inside);
     let in_objects = inside.starts_with("objects/");
-    if name.ends_with(".lock")
-        || (in_objects && (name.starts_with("tmp_") || name.starts_with(".tmp-")))
-    {
+    if never_by_name(name, in_objects) {
         Crossing::Never
     } else if in_objects {
         Crossing::KeepsDeletes
     } else {
         Crossing::Crosses
     }
+}
+
+/// Whether a file named `name` inside a git directory never crosses: a
+/// lock anywhere, a temporary object under `objects/` (`in_objects`). The
+/// one home of the names [`crossing`] calls [`Crossing::Never`].
+fn never_by_name(name: &str, in_objects: bool) -> bool {
+    name.ends_with(".lock")
+        || (in_objects && (name.starts_with("tmp_") || name.starts_with(".tmp-")))
+}
+
+/// Whether `path`'s name alone may make it a path that never crosses: true
+/// for every path [`crossing`] calls [`Crossing::Never`], whatever
+/// directories are git directories, so a caller that holds no snapshot
+/// keeps only the paths that may never cross before it asks [`crossing`].
+pub fn may_never_cross(path: &str) -> bool {
+    never_by_name(path.rsplit('/').next().unwrap_or(path), true)
 }
 
 /// The part of `path` inside its innermost git directory, `None` outside one:
@@ -318,6 +332,31 @@ mod tests {
             "r/.git/objects/pack/.tmp-12-pack-x3.pack",
         ] {
             assert_eq!(plain(path), Crossing::Never, "{path}");
+        }
+    }
+
+    /// The name test holds for every path that never crosses, wherever its
+    /// git directory is, and for no name that crosses whatever it is under.
+    #[test]
+    fn the_name_test_holds_for_every_path_that_never_crosses() {
+        let everywhere = |dir: &str| dir.is_empty() || dir == "c";
+        for path in [
+            "r/.git/index.lock",
+            "x.lock",
+            "c/objects/ab/tmp_obj_1",
+            "objects/pack/.tmp-1-pack.pack",
+        ] {
+            assert_eq!(crossing(path, everywhere), Crossing::Never, "{path}");
+            assert!(may_never_cross(path), "{path}");
+        }
+        for path in [
+            "a.lock/x",
+            "r/.git/index",
+            "tmp_dir/x",
+            "r/.git/objects/ab/cd",
+        ] {
+            assert_ne!(crossing(path, everywhere), Crossing::Never, "{path}");
+            assert!(!may_never_cross(path), "{path}");
         }
     }
 

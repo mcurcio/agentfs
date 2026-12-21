@@ -199,7 +199,7 @@ fn read_change_with(
     }
     for (id, pair) in &mut change.ids {
         if !pair.names_differ {
-            let held = format::lookup(repo, trees.1, &format::names_path(*id))?
+            let held = format::lookup_leaf(repo, trees.1, &format::names_path(*id))?
                 .map(|blob| format::read_names(repo, blob))
                 .transpose()?
                 .ok_or(Error::Format)?;
@@ -242,16 +242,19 @@ fn read_change_with(
             }
         }
     }
-    for (key, oid) in keyed_blobs {
-        // Each keyed file's leaf, changed with it, gave its path.
-        let path = change
+    if !keyed_blobs.is_empty() {
+        // Each keyed file's leaf, changed with it, gave its path: one pass
+        // over the tip's keyed files, each blob found by its key.
+        for (path, _) in change
             .ids
             .values()
-            .filter_map(|pair| pair.tip.file.as_ref().map(|(path, _)| path))
-            .find(|path| format::keyed(path) && format::key_of(path) == key)
-            .cloned();
-        if let Some(path) = path {
-            change.blobs.insert(path, oid);
+            .filter_map(|pair| pair.tip.file.as_ref())
+        {
+            if format::keyed(path)
+                && let Some(oid) = keyed_blobs.remove(&format::key_of(path))
+            {
+                change.blobs.insert(path.clone(), oid);
+            }
         }
     }
     Ok(change)
@@ -279,14 +282,15 @@ impl Repositories<'_> {
                 format!("{dir}/{name}")
             }
         };
+        // Each a leaf, never a folder, as `Bare::of` reads a live file and
+        // a recorded directory.
         let side = |tree: Oid| -> Result<bool> {
-            Ok(
-                format::lookup(self.repo, tree, &format::lines_path(&joined("HEAD")))?.is_some()
-                    && format::lookup(self.repo, tree, &format::dir_path(&joined("objects")))?
-                        .is_some()
-                    && format::lookup(self.repo, tree, &format::dir_path(&joined("refs")))?
-                        .is_some(),
-            )
+            let held = |path: String| -> Result<bool> {
+                Ok(format::lookup_leaf(self.repo, tree, &path)?.is_some())
+            };
+            Ok(held(format::lines_path(&joined("HEAD")))?
+                && held(format::dir_path(&joined("objects")))?
+                && held(format::dir_path(&joined("refs")))?)
         };
         let answer = match side(self.trees.0).and_then(|b| Ok(b || side(self.trees.1)?)) {
             Ok(answer) => answer,
@@ -356,7 +360,7 @@ pub(in crate::tree_actor) fn fast_forward(
             now,
             |dir| repositories.is_git_dir(dir),
             |path| {
-                taken = format::lookup(repo, change.trees.1, &format::lines_path(path))
+                taken = format::lookup_leaf(repo, change.trees.1, &format::lines_path(path))
                     .map(|leaf| leaf.is_some());
                 *taken.as_ref().unwrap_or(&false)
             },

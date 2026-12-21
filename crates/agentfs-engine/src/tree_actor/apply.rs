@@ -431,6 +431,8 @@ impl Recording {
             };
             wanted.insert(path.as_str().to_owned(), Held::File { blob: *blob, meta });
         }
+        #[cfg(feature = "oracle")]
+        before.matches_layout(oid(base))?;
         let entries = self.plan(&held, &wanted)?;
         Ok(ApplyPlan {
             entries,
@@ -734,13 +736,6 @@ fn new_meta(kind: Kind, perm: u32, owner: agentfs_contracts::clients::FileOwner)
     )
 }
 
-/// Whether a path's name may make it one that never crosses (a lock, a
-/// temporary object): what the crossing rules read first, before they look
-/// for the git directory above it.
-fn maybe_never(path: &str) -> bool {
-    path.contains(".lock") || path.contains("tmp_") || path.contains(".tmp-")
-}
-
 /// One entry of a commit's layout as a plan reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Held {
@@ -821,7 +816,7 @@ fn held_file(
     meta: Meta,
     length: impl FnOnce() -> Result<Option<u64>>,
 ) -> Result<Held> {
-    let blob = format::lookup(repo, tree, &format::entry_path(Folder::Files.name(), path))?;
+    let blob = format::lookup_leaf(repo, tree, &format::entry_path(Folder::Files.name(), path))?;
     Ok(match blob {
         Some(blob) => Held::File { blob, meta },
         None => Held::Opaque {
@@ -859,7 +854,7 @@ impl<'r> CommitLayout<'r> {
         if let Some(read) = self.read.borrow().get(path) {
             return Ok(read.clone());
         }
-        let held = match format::lookup(self.repo, self.tree, &format::dir_path(path))? {
+        let held = match format::lookup_leaf(self.repo, self.tree, &format::dir_path(path))? {
             Some(blob) => {
                 let (at, meta) = format::read_dir_at(self.repo, &format::key_of(path), blob)?;
                 if at != path {
@@ -880,9 +875,42 @@ impl<'r> CommitLayout<'r> {
 
     /// The root directory's metadata.
     fn root(&self) -> Result<Option<Meta>> {
-        format::lookup(self.repo, self.tree, &format::dir_path(""))?
+        format::lookup_leaf(self.repo, self.tree, &format::dir_path(""))?
             .map(|blob| Ok(format::read_dir_at(self.repo, format::ROOT_DIR, blob)?.1))
             .transpose()
+    }
+
+    /// Test builds with the oracle armed: every path read so far, and the
+    /// root, as the whole layout of `commit` (this layout's) holds them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OracleDisagrees`] naming the first path that differs; a
+    /// failed read.
+    #[cfg(feature = "oracle")]
+    fn matches_layout(&self, commit: Oid) -> Result<()> {
+        use super::oracle;
+        if !oracle::armed() {
+            return Ok(());
+        }
+        let whole = layout(self.repo, commit)?;
+        for (path, read) in self.read.borrow().iter() {
+            if whole.get(path) != read.as_ref() {
+                return Err(oracle::disagrees(format!(
+                    "a plan read {path:?} as {read:?}, the whole layout holds {:?}",
+                    whole.get(path)
+                )));
+            }
+        }
+        let root = format::read_commit_snapshot(self.repo, commit)?
+            .dirs
+            .get("")
+            .copied();
+        if self.root()? != root {
+            return Err(oracle::disagrees("a plan read the root otherwise"));
+        }
+        oracle::counted(oracle::Check::Layout);
+        Ok(())
     }
 }
 
@@ -1042,14 +1070,17 @@ impl TreeActor {
             repo.read_commit(at).map_err(|_| Error::NotFound)?;
         }
         // The upstream's files at paths that may never cross: the walk
-        // reads them whether or not they changed.
+        // reads them whether or not they changed. A named object always has
+        // an identity (only a take's new object lacks one, until the same
+        // step names it); one without is no tree a step left, as the
+        // builder's start of the fork says too.
         let t = self.tree(upstream)?;
         let held: Vec<MergeFileIdentity> = t
             .names
             .iter()
-            .filter(|(path, _)| maybe_never(path))
-            .filter_map(|(_, object)| t.identity_of(*object))
-            .collect();
+            .filter(|(path, _)| agentfs_referee::crossing::may_never_cross(path))
+            .map(|(_, object)| t.identity_of(*object).ok_or(Error::Format))
+            .collect::<Result<_>>()?;
         let Some((streamed, locks)) = fast_forward::fork_start(repo, head, at, &held)? else {
             return Ok(None);
         };
@@ -1090,7 +1121,7 @@ impl TreeActor {
         let t = self.tree(tree)?;
         Ok(t.names.iter().any(|(path, _)| {
             let path: &str = path;
-            maybe_never(path)
+            agentfs_referee::crossing::may_never_cross(path)
                 && plan::never_crosses(
                     path,
                     |p| t.names.get(p).is_some(),

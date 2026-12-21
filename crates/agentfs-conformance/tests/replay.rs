@@ -74,6 +74,26 @@ fn a_collision_replays_the_same_on_the_library() {
     passes(&w);
 }
 
+/// A fork's save lands on the library as a fast-forward the walk decides, and the
+/// engine's oracle, armed in this build, compared it with the judge's whole reading
+/// (docs/library/engine.md, "Test builds").
+#[test]
+fn a_fast_forward_on_the_library_is_compared_with_the_judge() {
+    use agentfs_engine::tree_actor::oracle;
+    let mut w = world();
+    let f = w.create_fork(TreeId::ROOT);
+    save(&mut w, &Client::Fork(f), "c", &[at(0, "s\n")]);
+    drain(&mut w);
+    let before = oracle::compared();
+    passes(&w);
+    let after = oracle::compared();
+    assert!(oracle::armed());
+    assert!(
+        after.fast_forwards > before.fast_forwards,
+        "no fast-forward compared: {before:?} then {after:?}"
+    );
+}
+
 /// The compare can fail: one byte of what the trace says the root shows, changed.
 #[test]
 fn a_changed_byte_in_the_trace_is_a_mismatch() {

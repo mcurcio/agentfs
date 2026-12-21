@@ -1,16 +1,18 @@
 //! The streamed landing checked against the judge (docs/trees.md, "Takes";
-//! docs/library/engine.md, "Test builds"): with the oracle armed, every
-//! fast-forward the walk decides is compared with `agentfs_referee::land`,
-//! `touches` and `consulted` on whole snapshots and with the bytes the
-//! judge's take assembles, and every landing the walk leaves to the judge
-//! must not be one the judge takes whole. Each case lands a fork's change
-//! into the root and reads the root back.
+//! docs/library/engine.md, "Test builds"): with the oracle armed (it is
+//! from the start in every test build), every fast-forward the walk decides
+//! is compared with `agentfs_referee::land`, `touches` and `consulted` on
+//! whole snapshots and with the bytes the judge's take assembles, and every
+//! landing on the tree's head the walk leaves to the judge must not be one
+//! the judge takes whole. Each case lands a fork's change into the root,
+//! says how many of its steps each check compared, and reads the root back.
 
 use crate::trees;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::{Attrs, Kind, Perm};
 use agentfs_engine::tree_actor::{RenameMode, TreeActor, oracle};
+use git2::Oid;
 use trees::{ATTRS, new_actor, rowless_fork, writer};
 
 const ROOT: TreeId = TreeId::Root;
@@ -99,29 +101,53 @@ fn crossing(entries: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// One case: the root seeded by `seed`, a fork changed by `change`, its
-/// change landed; the oracle compared it, and the root reads as the fork
-/// but for what never crosses (and an object the fork deleted, which the
-/// root keeps).
-fn case(name: &str, seed: Ops, change: Ops) {
-    oracle::arm();
+/// What one case's landings compared: fast-forwards the walk decided, and
+/// landings on the root's head it left to the judge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Expect {
+    fast_forwards: u64,
+    refusals: u64,
+}
+
+const fn ff(fast_forwards: u64) -> Expect {
+    Expect {
+        fast_forwards,
+        refusals: 0,
+    }
+}
+
+const fn refused(fast_forwards: u64, refusals: u64) -> Expect {
+    Expect {
+        fast_forwards,
+        refusals,
+    }
+}
+
+/// One case: the root seeded by `seed`, a fork changed by `change`, each of
+/// its steps landed; the oracle compared each as `expect` says, and the
+/// root reads as the fork but for what never crosses (and an object the
+/// fork deleted, which the root keeps).
+fn case(name: &str, seed: Ops, change: Ops, expect: Expect) {
     let tmp = tempfile::tempdir().unwrap();
     let mut v = new_actor(tmp.path());
     seed(&mut v, ROOT);
     while v.progress().unwrap() {}
     let fork = rowless_fork(&mut v);
     while v.progress().unwrap() {}
-    // A lock held in the root is left out of the fork by the fork's own
-    // start commit, so its change is no fast-forward of the root: the judge
-    // decides it, and the oracle checks only that the walk did too.
-    let at_root = v.head(ROOT).unwrap() == v.head(fork).unwrap();
+    assert_eq!(
+        v.head(ROOT).unwrap(),
+        v.head(fork).unwrap(),
+        "{name}: the fork starts at the root's head"
+    );
     let before = oracle::compared();
     change(&mut v, fork);
     while v.progress().unwrap() {}
-    assert!(
-        oracle::compared() > before || !at_root,
-        "{name}: no landing was compared"
-    );
+    let after = oracle::compared();
+    let ran = Expect {
+        fast_forwards: after.fast_forwards - before.fast_forwards,
+        refusals: after.refusals - before.refusals,
+    };
+    assert_eq!(ran, expect, "{name}: the checks that ran");
     let (mut root, mut theirs) = (crossing(contents(&v, ROOT)), crossing(contents(&v, fork)));
     // The root keeps an object a fork deletes; a new file at its path is
     // another identity, whose name collides with the kept one and loses.
@@ -130,6 +156,22 @@ fn case(name: &str, seed: Ops, change: Ops) {
         theirs.retain(|(p, _)| p != "r/objects/ab/cd");
     }
     assert_eq!(root, theirs, "{name}");
+}
+
+/// A name `n` such that `<dir>/n`'s fan-out folders are `<dir>`'s own: a
+/// file there puts a folder at `<dir>`'s entry path in `lines/`.
+fn sharing_fanout(dir: &str) -> String {
+    let fanout = |path: &str| {
+        Oid::hash_object(git2::ObjectType::Blob, path.as_bytes())
+            .unwrap()
+            .to_string()[..4]
+            .to_owned()
+    };
+    let want = fanout(dir);
+    (0u32..)
+        .map(|i| format!("n{i}"))
+        .find(|n| fanout(&format!("{dir}/{n}")) == want)
+        .unwrap()
 }
 
 /// A nested repository `r` with its `HEAD`, an object and a ref, and its index.
@@ -144,35 +186,75 @@ fn repository(v: &mut TreeActor, tree: TreeId) {
 
 #[test]
 fn fast_forward_matches_the_judge() {
-    let cases: &[(&str, Ops, Ops)] = &[
+    let cases: &[(&str, Ops, Ops, Expect)] = &[
         (
             "a plain edit",
             |v, t| put(v, t, "a", b"a\n"),
             |v, t| put(v, t, "a", b"a2\n"),
+            ff(1),
         ),
-        ("a lock made", repository, |v, t| {
-            put(v, t, "r/index.lock", b"lock\n");
-        }),
+        (
+            "a lock made",
+            repository,
+            |v, t| put(v, t, "r/index.lock", b"lock\n"),
+            refused(0, 1),
+        ),
+        // A lock left as it was beside an edit: `b` turns into a bare
+        // repository, so its unchanged `x.lock` is one that never crosses
+        // on the tip; the walk asks only about what changed, the judge
+        // keeps the root's copy, the tip's.
         (
             "an unchanged lock beside an edit",
+            |v, t| put(v, t, "b/x.lock", b"lock\n"),
             |v, t| {
-                repository(v, t);
-                put(v, t, "r/index.lock", b"lock\n");
+                put(v, t, "b/HEAD", b"ref: refs/heads/main\n");
+                v.mkdir(t, "b/objects", ATTRS, &writer("w")).unwrap();
+                v.mkdir(t, "b/refs", ATTRS, &writer("w")).unwrap();
+                put(v, t, "notes", b"notes\n");
             },
-            |v, t| put(v, t, "notes", b"notes\n"),
+            ff(6),
+        ),
+        // A folder at a directory's `HEAD` entry path (a deeper file whose
+        // fan-out folders are `r/HEAD`'s) is no `HEAD` file: `r` is no bare
+        // repository, and its lock crosses as any file does.
+        (
+            "a folder where a repository's HEAD would be",
+            |v, t| {
+                put(
+                    v,
+                    t,
+                    &format!("r/HEAD/{}", sharing_fanout("r/HEAD")),
+                    b"x\n",
+                );
+                put(v, t, "r/objects/o", b"o\n");
+                put(v, t, "r/refs/x", b"x\n");
+            },
+            |v, t| put(v, t, "r/z.lock", b"lock\n"),
+            ff(2),
         ),
         // A fork never sees the root's locks: it takes its own, as git does
         // to write an index.
-        ("a lock renamed onto the index", repository, |v, t| {
-            put(v, t, "r/index.lock", b"new index\n");
-            rename(v, t, "r/index.lock", "r/index");
-        }),
-        ("a temporary object written", repository, |v, t| {
-            put(v, t, "r/objects/ab/tmp_obj_1", b"tmp\n");
-        }),
-        ("an object deleted", repository, |v, t| {
-            unlink(v, t, "r/objects/ab/cd");
-        }),
+        (
+            "a lock renamed onto the index",
+            repository,
+            |v, t| {
+                put(v, t, "r/index.lock", b"new index\n");
+                rename(v, t, "r/index.lock", "r/index");
+            },
+            refused(0, 1),
+        ),
+        (
+            "a temporary object written",
+            repository,
+            |v, t| put(v, t, "r/objects/ab/tmp_obj_1", b"tmp\n"),
+            refused(0, 1),
+        ),
+        (
+            "an object deleted",
+            repository,
+            |v, t| unlink(v, t, "r/objects/ab/cd"),
+            refused(0, 1),
+        ),
         (
             "an object deleted and its path taken",
             repository,
@@ -180,17 +262,22 @@ fn fast_forward_matches_the_judge() {
                 unlink(v, t, "r/objects/ab/cd");
                 put(v, t, "r/objects/ab/cd", b"another\n");
             },
+            refused(0, 1),
         ),
-        ("keyed paths changed and removed", repository, |v, t| {
-            put(v, t, "k/.git/HEAD", b"ref: refs/heads/other\n");
-            unlink(v, t, "k/.git/config");
-        }),
+        (
+            "keyed paths changed and removed",
+            repository,
+            |v, t| {
+                put(v, t, "k/.git/HEAD", b"ref: refs/heads/other\n");
+                unlink(v, t, "k/.git/config");
+            },
+            ff(2),
+        ),
         (
             "a keyed path renamed onto a plain one",
             repository,
-            |v, t| {
-                rename(v, t, "k/.git/config", "k/config");
-            },
+            |v, t| rename(v, t, "k/.git/config", "k/config"),
+            ff(1),
         ),
         (
             "a deep path",
@@ -199,13 +286,13 @@ fn fast_forward_matches_the_judge() {
                 let deep = (0..40).map(|i| format!("p{i}")).collect::<Vec<_>>();
                 put(v, t, &format!("{}/leaf", deep.join("/")), b"deep\n");
             },
+            ff(42),
         ),
         (
             "a directory's mode",
             |v, t| put(v, t, "d/a", b"a\n"),
-            |v, t| {
-                chmod(v, t, "d", 0o700);
-            },
+            |v, t| chmod(v, t, "d", 0o700),
+            ff(1),
         ),
         (
             "a directory removed whole",
@@ -214,6 +301,7 @@ fn fast_forward_matches_the_judge() {
                 unlink(v, t, "d/a");
                 v.rmdir(t, "d", &writer("w")).unwrap();
             },
+            ff(2),
         ),
         (
             "an empty directory made",
@@ -221,13 +309,13 @@ fn fast_forward_matches_the_judge() {
             |v, t| {
                 v.mkdir(t, "e", ATTRS, &writer("w")).unwrap();
             },
+            ff(1),
         ),
         (
             "a link made",
             |v, t| put(v, t, "a", b"a\n"),
-            |v, t| {
-                symlink(v, t, "l", "a");
-            },
+            |v, t| symlink(v, t, "l", "a"),
+            ff(1),
         ),
         (
             "a link retargeted",
@@ -239,6 +327,7 @@ fn fast_forward_matches_the_judge() {
                 symlink(v, t, "l.tmp", "b");
                 rename(v, t, "l.tmp", "l");
             },
+            ff(2),
         ),
         (
             "a link replaced by a file",
@@ -247,13 +336,13 @@ fn fast_forward_matches_the_judge() {
                 put(v, t, "l.tmp", b"file\n");
                 rename(v, t, "l.tmp", "l");
             },
+            ff(3),
         ),
         (
             "a rename",
             |v, t| put(v, t, "a", b"a\n"),
-            |v, t| {
-                rename(v, t, "a", "b");
-            },
+            |v, t| rename(v, t, "a", "b"),
+            ff(1),
         ),
         (
             "a swap",
@@ -266,6 +355,7 @@ fn fast_forward_matches_the_judge() {
                 rename(v, t, "b", "a");
                 rename(v, t, "t", "b");
             },
+            ff(3),
         ),
         (
             "a rename over a file",
@@ -274,6 +364,7 @@ fn fast_forward_matches_the_judge() {
                 put(v, t, "b", b"b\n");
             },
             |v, t| rename(v, t, "a", "b"),
+            ff(1),
         ),
         (
             "a rename with an edit",
@@ -282,11 +373,20 @@ fn fast_forward_matches_the_judge() {
                 rename(v, t, "a", "b");
                 put(v, t, "b", b"b2\n");
             },
+            ff(2),
         ),
     ];
-    for (name, seed, change) in cases {
-        case(name, *seed, *change);
+    let mut failed = Vec::new();
+    for (name, seed, change, expect) in cases {
+        if let Err(e) = std::panic::catch_unwind(|| case(name, *seed, *change, *expect)) {
+            failed.push(
+                e.downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| (*name).to_owned()),
+            );
+        }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// splitmix64: the generated cases' seeded random numbers.
@@ -318,18 +418,35 @@ const UNIVERSE: [&str; 12] = [
     "l",
 ];
 
-/// 6 to 20 operations over [`UNIVERSE`] drawn by `rng`.
+/// The generated cases' directories, each made, removed or given a mode.
+const DIRS: [&str; 4] = ["d", "e", "deep/x", "r/objects/ab"];
+
+/// Whether `path`'s directory exists and every directory above it, or it
+/// is at the root.
+fn placeable(v: &TreeActor, tree: TreeId, path: &str) -> bool {
+    path.rsplit_once('/')
+        .is_none_or(|(dir, _)| v.node(tree, dir).is_ok_and(|n| n.meta.kind == Kind::Dir))
+}
+
+/// 6 to 20 operations over [`UNIVERSE`] and [`DIRS`] drawn by `rng`:
+/// writes, unlinks, renames, modes, links, and directories made, removed
+/// and given a mode.
 fn operations(v: &mut TreeActor, tree: TreeId, rng: &mut Rng) {
     for _ in 0..6 + rng.below(15) {
         let path = UNIVERSE[rng.below(UNIVERSE.len() as u64) as usize];
         let other = UNIVERSE[rng.below(UNIVERSE.len() as u64) as usize];
-        let exists = v.node(tree, path).is_ok_and(|n| n.meta.kind != Kind::Dir);
-        match rng.below(5) {
+        let dir = DIRS[rng.below(DIRS.len() as u64) as usize];
+        let node = v.node(tree, path).ok().map(|n| n.meta.kind);
+        let exists = node.is_some_and(|k| k != Kind::Dir);
+        match rng.below(9) {
             0 | 1 => {
                 let parent_is_file = path.rsplit_once('/').is_some_and(|(dir, _)| {
                     v.node(tree, dir).is_ok_and(|n| n.meta.kind != Kind::Dir)
                 });
-                if !parent_is_file {
+                if !parent_is_file && node != Some(Kind::Dir) {
+                    if node == Some(Kind::Symlink) {
+                        unlink(v, tree, path);
+                    }
                     put(
                         v,
                         tree,
@@ -349,19 +466,40 @@ fn operations(v: &mut TreeActor, tree: TreeId, rng: &mut Rng) {
                     rename(v, tree, path, other);
                 }
             }
-            4 if exists => chmod(v, tree, path, 0o600 + rng.below(2) as u32 * 0o100),
+            4 if node == Some(Kind::File) => {
+                chmod(v, tree, path, 0o600 + rng.below(2) as u32 * 0o100);
+            }
+            5 if node.is_none() && placeable(v, tree, path) => {
+                symlink(v, tree, path, other);
+            }
+            6 => match v.node(tree, dir).ok().map(|n| n.meta.kind) {
+                None if placeable(v, tree, dir) => {
+                    v.mkdir(tree, dir, ATTRS, &writer("w")).unwrap();
+                }
+                Some(Kind::Dir) if v.children(tree, dir, 0, usize::MAX).unwrap().is_empty() => {
+                    v.rmdir(tree, dir, &writer("w")).unwrap();
+                }
+                _ => {}
+            },
+            7 if v.node(tree, dir).is_ok_and(|n| n.meta.kind == Kind::Dir) => {
+                chmod(v, tree, dir, 0o700 + rng.below(2) as u32 * 0o055);
+            }
             _ => {}
         }
     }
 }
 
-/// Seeds 1 to 24: a root and a fork each given random operations, the
-/// fork's change landed; a failing seed is named.
+/// Seeds 1 to 32: a root and a fork each given random operations, the
+/// fork's change landed; a failing seed is named. Every landing on the
+/// root's head is compared, and the seeds between them compare both
+/// fast-forwards and refusals, each several times (116 and 8 today: a
+/// refusal's judged landing moves the root's head, so the fork's later
+/// steps are the judge's alone).
 #[test]
 fn generated_changes_match_the_judge() {
-    oracle::arm();
-    let mut compared = 0;
-    for seed in 1..=24 {
+    let mut fast_forwards = 0;
+    let mut refusals = 0;
+    for seed in 1..=32 {
         let tmp = tempfile::tempdir().unwrap();
         let mut v = new_actor(tmp.path());
         let mut rng = Rng(seed);
@@ -377,15 +515,19 @@ fn generated_changes_match_the_judge() {
         operations(&mut v, fork, &mut rng);
         let changed = v.head(fork).unwrap() != start;
         while v.progress().unwrap() {}
+        let after = oracle::compared();
+        let ran = (after.fast_forwards - before.fast_forwards) + (after.refusals - before.refusals);
         assert!(
-            oracle::compared() > before || !(at_root && changed),
+            ran > 0 || !(at_root && changed),
             "seed {seed}: a change landed with no comparison"
         );
-        compared += u64::from(oracle::compared() > before);
+        fast_forwards += after.fast_forwards - before.fast_forwards;
+        refusals += after.refusals - before.refusals;
     }
+    eprintln!("compared {fast_forwards} fast-forwards and {refusals} refusals");
     assert!(
-        compared >= 8,
-        "only {compared} of 24 seeds compared a landing"
+        fast_forwards >= 80 && refusals >= 5,
+        "only {fast_forwards} fast-forwards and {refusals} refusals compared over 32 seeds"
     );
 }
 
@@ -395,18 +537,20 @@ fn generated_changes_match_the_judge() {
 /// a lock, at the root's head and at a commit.
 #[test]
 fn the_commit_after_a_moved_head_lists_as_a_whole() {
-    oracle::arm();
     let tmp = tempfile::tempdir().unwrap();
     let mut v = new_actor(tmp.path());
     repository(&mut v, ROOT);
     put(&mut v, ROOT, "a", b"a\n");
     let older = v.head(ROOT).unwrap();
     let listed = |what: &str, v: &mut TreeActor, change: &mut dyn FnMut(&mut TreeActor)| {
-        let before = oracle::compared();
+        let before = oracle::compared().listings;
         change(v);
         while v.progress().unwrap() {}
         v.settle().unwrap();
-        assert!(oracle::compared() > before, "{what}: nothing compared");
+        assert!(
+            oracle::compared().listings > before,
+            "{what}: no listing compared"
+        );
     };
     // A fast-forward, then a save in the root.
     listed("a fast-forward", &mut v, &mut |v| {

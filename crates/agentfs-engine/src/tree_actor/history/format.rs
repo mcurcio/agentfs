@@ -191,7 +191,7 @@ fn read_keyed_leaf(bytes: &[u8]) -> Result<(String, Vec<u8>)> {
 /// through the forms' codec ([`leaf::decode`]), which alone knows a leaf's
 /// shape for every store.
 fn leaf_of(repo: &TreeGit, tree: Oid, name: &str) -> Result<Option<leaf::Leaf>> {
-    let Some(blob) = lookup(repo, tree, &lines_path(name))? else {
+    let Some(blob) = lookup_leaf(repo, tree, &lines_path(name))? else {
         return Ok(None);
     };
     let bytes = repo.read_blob(blob)?;
@@ -243,7 +243,7 @@ pub(in crate::tree_actor) fn leaf_at(
     tree: Oid,
     name: &str,
 ) -> Result<Option<(leaf::Leaf, Oid)>> {
-    let Some(blob) = lookup(repo, tree, &lines_path(name))? else {
+    let Some(blob) = lookup_leaf(repo, tree, &lines_path(name))? else {
         return Ok(None);
     };
     Ok(Some((leaf_in(repo, name, blob)?, blob)))
@@ -749,6 +749,20 @@ pub(in crate::tree_actor) fn lookup(repo: &TreeGit, tree: Oid, path: &str) -> Re
     Ok(lookup_entry(repo, tree, path)?.map(|(oid, _)| oid))
 }
 
+/// The leaf at `path` under tree `tree`: a blob, never a folder. A file's
+/// path nests under its fan-out folders, so a folder at a file's entry
+/// path is a deeper file's (`d/HEAD/x` beside `d/HEAD`, whose fan-outs
+/// agree), never a file there.
+pub(in crate::tree_actor) fn lookup_leaf(
+    repo: &TreeGit,
+    tree: Oid,
+    path: &str,
+) -> Result<Option<Oid>> {
+    Ok(lookup_entry(repo, tree, path)?
+        .filter(|(_, mode)| *mode != FOLDER)
+        .map(|(oid, _)| oid))
+}
+
 /// The object at `path` (slash-separated) under tree `tree` and its git
 /// mode, if any.
 pub(in crate::tree_actor) fn lookup_entry(
@@ -772,7 +786,7 @@ pub(in crate::tree_actor) fn file_of(
     if !message::is_envelope(&commit.message) {
         return Ok(None);
     }
-    let Some(names) = lookup(repo, commit.tree, &names_path(identity))? else {
+    let Some(names) = lookup_leaf(repo, commit.tree, &names_path(identity))? else {
         return Ok(None);
     };
     let history: NameHistory = serde_json::from_slice(&repo.read_blob(names)?)?;
@@ -819,7 +833,7 @@ fn record_meta(
     let tree = repo.read_commit(commit)?.tree;
     match record {
         agentfs_referee::Record::Dir(path) => {
-            let Some(blob) = lookup(repo, tree, &dir_path(path))? else {
+            let Some(blob) = lookup_leaf(repo, tree, &dir_path(path))? else {
                 return Ok(None);
             };
             let (at, meta) = read_dir_record(repo, blob)?;
@@ -829,7 +843,7 @@ fn record_meta(
             Ok(Some(meta))
         }
         agentfs_referee::Record::Meta(id) => {
-            let Some(names) = lookup(repo, tree, &names_path(id))? else {
+            let Some(names) = lookup_leaf(repo, tree, &names_path(id))? else {
                 return Ok(None);
             };
             let history: NameHistory = serde_json::from_slice(&repo.read_blob(names)?)?;
