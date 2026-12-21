@@ -864,6 +864,21 @@ its build would (`ok   library features`). With it:
   | `History::wait_compactor(through)` | Once the compactor is done with a built event at or past `through` (`History::compactor_through`) |
   | `stages::holds_on_this_thread()` | How many holds of the actor's lock the calling thread has begun |
 
+A second test feature, `oracle`, compiles in `tree_actor::oracle`, which
+checks the streamed landing against the judge. It is off until a test arms
+it, because a workspace build turns a feature on for every crate that links
+the engine:
+
+| Call | Does |
+|---|---|
+| `oracle::arm()` | Arms the checks in this process: every fast-forward the walk decides is compared with `agentfs_referee::land`, `touches` and `consulted` over whole snapshots and with the bytes the judge's take assembles, and every landing the walk leaves to the judge must not be one the judge takes whole. A disagreement fails the take with `Error::OracleDisagrees` |
+| `oracle::armed()` | Whether this process armed it |
+| `oracle::compared()` | The comparisons made since it was armed, so a test shows that it compared |
+
+The engine's own tests and `agentfs-conformance` turn `oracle` on, and
+conformance arms it in its library replays. `ci/check-deps.sh` fails when
+the library crate's build would turn it on.
+
 `TreeActor::record_rows` and `close_writer` are crate-private in every build.
 The engine's own tests reach these items through a dev-dependency on itself
 with the feature; the FUSE layer's and the binary's tests, the binary's

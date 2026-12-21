@@ -309,6 +309,48 @@ impl Commit for GitCommit<'_> {
     }
 }
 
+/// One file of a commit read back with its `files/` (or keyed) blob already
+/// known from a walk: a store's read of that entry names the blob with no
+/// lookup, and any other entry it reads (a member's pieces) is looked up in
+/// the commit as [`GitCommit`] does. Nothing is cached past the file.
+pub(in crate::tree_actor) struct KnownFile<'a> {
+    commit: GitCommit<'a>,
+    name: &'a str,
+    blob: Option<Oid>,
+}
+
+impl<'a> KnownFile<'a> {
+    /// File `name` of `commit` (its tree `tree`), its bytes' blob `blob` where known.
+    pub(in crate::tree_actor) fn new(
+        repo: &'a TreeGit,
+        tree: Oid,
+        images: &'a Blobs,
+        name: &'a str,
+        blob: Option<Oid>,
+    ) -> Self {
+        Self {
+            commit: GitCommit { repo, tree, images },
+            name,
+            blob,
+        }
+    }
+}
+
+impl Commit for KnownFile<'_> {
+    fn blob(&self, at: Place<'_>) -> PortResult<Option<Box<dyn Image + Send + Sync>>> {
+        match self.blob {
+            Some(oid)
+                if at.folder == Folder::Files && at.name == self.name && at.within.is_none() =>
+            {
+                super::take::blob_image(self.commit.repo, oid)
+                    .map(Some)
+                    .map_err(PortError::new)
+            }
+            _ => self.commit.blob(at),
+        }
+    }
+}
+
 /// A tree's private checkout under the state area's `trees/<tree>/`, which
 /// the views read: made `head`'s, rewriting only what differs from
 /// `previous`, what it holds now.

@@ -1608,7 +1608,10 @@ fn area_bytes(run: &Run, name: &str) -> Vec<u8> {
 /// `-wal` among them, and the root's area is written from its pieces.
 #[test]
 fn a_forks_point_lands_whole_over_an_unchanged_group() {
-    use agentfs_engine::tree_actor::Took;
+    use agentfs_engine::tree_actor::{Took, oracle};
+    // The streamed fast-forward of a database group is checked against the
+    // judge (tree_landing_oracle).
+    oracle::arm();
     let tmp = tempfile::tempdir().unwrap();
     let (root, fork, fork_id) = root_and_fork(tmp.path());
     let db = fork.open_member("s.db");
@@ -1619,6 +1622,7 @@ fn a_forks_point_lands_whole_over_an_unchanged_group() {
     fork.close("s.db", db);
     fork.settle();
     assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    assert_eq!(oracle::compared(), 1, "the group's landing was compared");
     root.settle();
     let head = head_of(tmp.path(), "refs/heads/root");
     assert_eq!(

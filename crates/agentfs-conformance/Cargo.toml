@@ -14,7 +14,7 @@ rank = "tests"
 [dependencies]
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 # With the engine's test-only surface: the replay creates volumes and gates compaction.
-agentfs-engine = { version = "0.1.0", path = "../agentfs-engine", features = ["test-util"] }
+agentfs-engine = { version = "0.1.0", path = "../agentfs-engine", features = ["test-util", "oracle"] }
 agentfs-model = { version = "0.0.0", path = "../agentfs-model" }
 # The home replay (home.rs): the volume made on its home by Rule L's create.
 agentfs-replication = { version = "0.1.0", path = "../agentfs-replication" }

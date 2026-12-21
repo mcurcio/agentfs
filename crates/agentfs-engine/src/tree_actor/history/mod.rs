@@ -6,6 +6,7 @@ pub(super) mod builder;
 pub(super) mod built;
 pub(super) mod built_log;
 pub(super) mod compactor;
+pub(super) mod fast_forward;
 pub(super) mod feed;
 pub(super) mod format;
 pub(super) mod lag;
@@ -17,6 +18,7 @@ pub(super) mod retired;
 pub(super) mod take;
 pub(super) mod upstreams;
 pub(super) mod verify;
+pub(super) mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};

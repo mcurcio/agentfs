@@ -65,7 +65,7 @@ visibility = { version = "0.1.1", optional = true }
 
 [dev-dependencies]
 # Itself with `test-util`: its own tests/ reach the test-only surface.
-agentfs-engine = { path = ".", features = ["test-util"] }
+agentfs-engine = { path = ".", features = ["test-util", "oracle"] }
 # The Volume domain over the real state area (tests/it/state_area.rs).
 agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
 # The Trees domain over the store adapter (tests/it/tree_store.rs).
@@ -83,3 +83,8 @@ failpoints = ["agentfs-failpoints/failpoints"]
 # (docs/library/engine.md, "Test builds"). Off by default; the library never
 # turns it on.
 test-util = ["dep:visibility"]
+# Test builds only: the oracle that checks every streamed landing against the
+# judge's whole reading, compiled in and armed at run time
+# (`tree_actor::oracle::arm`; docs/library/engine.md, "Test builds"). Off by
+# default; the library never turns it on.
+oracle = []

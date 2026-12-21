@@ -50,7 +50,8 @@ pub(in crate::tree_actor) struct Decision {
     pub decided_at: RecordNo,
     /// The tree's head step the decision saw ([`TakeInputs::head_step`]).
     pub head_at: RecordNo,
-    /// Touched keys, plus held keys that cut its sync or blocked an earlier entry.
+    /// The keys it read beside those it writes: rule 14's, and held keys
+    /// that cut its sync or blocked an earlier entry.
     pub reads: BTreeSet<Key>,
     /// Its plan's keys (a losing change's files included, R9.1).
     pub writes: BTreeSet<Key>,
@@ -81,6 +82,11 @@ pub(in crate::tree_actor) enum Refused {
 /// is the entry it is deciding when it fails: the queue's first, or the one
 /// it planned or decided last.
 ///
+/// A root entry made on the tree's head is decided by walking its commit
+/// ([`plan::fast_forward`]); entries are planned only while a held key
+/// keeps one waiting (with none held, the first is let go). Any other
+/// landing, and a fork's sync, is judged on whole snapshots.
+///
 /// # Errors
 ///
 /// A failed read of history, or a judgement that fails.
@@ -98,37 +104,71 @@ pub(in crate::tree_actor) fn decide(
     *deciding = Some(entries[0].0.clone());
     agentfs_failpoints::hit("tree.take_decide")?;
     let open = &inputs.held;
+    let Some(upstream) = inputs.upstream else {
+        return decide_landing(snapshot, inputs, &entries, deciding, started);
+    };
     let mine = history::tree_snapshot(snapshot.repo(), snapshot.tree_at(tree)?)?;
-    let mut plans = Vec::new();
-    let mut cuts = Vec::new();
-    let planning = Timer::start(Which::QueuePlan);
     // A fork's entries are sync markers, each planned alike from the
     // upstream's commits the fork lacks: P1 takes the first or none.
-    let planned = if inputs.upstream.is_some() {
-        &entries[..1]
-    } else {
-        &entries[..]
+    let cut = {
+        let _planning = Timer::start(Which::QueuePlan);
+        plan::plan_sync(snapshot, tree, upstream, &mine, open)?
     };
-    for (entry, oid) in planned {
-        *deciding = Some(entry.clone());
-        match inputs.upstream {
-            None => {
-                plans.push(plan::plan_landing(snapshot, *oid)?);
-                cuts.push(None);
-            }
-            Some(upstream) => {
-                let cut = plan::plan_sync(snapshot, tree, upstream, &mine, open)?;
-                plans.push(queue::Plan {
-                    source: upstream,
-                    files: cut.keys().clone(),
-                });
-                cuts.push(Some(cut));
+    let plans = [queue::Plan {
+        source: upstream,
+        files: cut.keys().clone(),
+    }];
+    if queue::eligible(&plans, open).is_none() {
+        return Ok(None);
+    }
+    let [plan_of] = plans;
+    let mut reads: BTreeSet<Key> = cut.held().iter().cloned().collect();
+    let entry = entries[0].0.clone();
+    let decided = plan::decide_sync(snapshot, tree, upstream, cut)?;
+    reads.extend(decided.reads.iter().cloned());
+    judged(
+        snapshot,
+        inputs,
+        (entry, plan_of),
+        &mine,
+        decided,
+        reads,
+        started,
+    )
+    .map(Some)
+}
+
+/// A root entry decided: planned in order while held keys keep entries
+/// waiting (P1), then walked when it is a fast-forward of the tree's head,
+/// else judged.
+fn decide_landing(
+    snapshot: &BuiltSnapshot,
+    inputs: &TakeInputs,
+    entries: &[(String, git2::Oid)],
+    deciding: &mut Option<String>,
+    started: Instant,
+) -> Result<Option<Decision>> {
+    let tree = inputs.tree;
+    let open = &inputs.held;
+    let repo = snapshot.repo();
+    let mut plans = Vec::new();
+    let index = if open.is_empty() {
+        0
+    } else {
+        let _planning = Timer::start(Which::QueuePlan);
+        let mut found = None;
+        for (entry, oid) in entries {
+            *deciding = Some(entry.clone());
+            plans.push(plan::plan_landing(snapshot, *oid)?);
+            if let Some(index) = queue::eligible(&plans, open) {
+                found = Some(index);
+                break;
             }
         }
-    }
-    drop(planning);
-    let Some(index) = queue::eligible(&plans, open) else {
-        return Ok(None);
+        match found {
+            Some(index) => index,
+            None => return Ok(None),
+        }
     };
     // The held keys that blocked an earlier entry: were one let go, an atomic
     // take would take that entry first.
@@ -138,37 +178,111 @@ pub(in crate::tree_actor) fn decide(
         .collect();
     let (entry, incoming) = entries[index].clone();
     *deciding = Some(entry.clone());
-    let decided = match (cuts.swap_remove(index), inputs.upstream) {
-        (Some(cut), Some(upstream)) => {
-            reads.extend(cut.held().iter().cloned());
-            plan::decide_sync(snapshot, tree, upstream, cut)?
-        }
-        _ => plan::decide_landing(snapshot, tree, &mine, incoming)?,
+    let commit = repo.read_commit(incoming)?;
+    let base = *commit.parents.first().ok_or(Error::Format)?;
+    let source = history::message::tree_of(&commit.message)?.ok_or(Error::Format)?;
+    let current = snapshot.head(tree).ok_or(Error::NotFound)?;
+    if base == current
+        && let Some(streamed) = history::fast_forward::fast_forward(repo, base, incoming)?
+    {
+        #[cfg(feature = "oracle")]
+        super::oracle::fast_forward(snapshot, tree, incoming, &streamed)?;
+        let history::fast_forward::Streamed {
+            files,
+            names,
+            dirs,
+            plan: writes,
+            consulted,
+            bytes,
+        } = streamed;
+        reads.extend(consulted);
+        let lens = bytes.lens();
+        let chunks = TakeRecord::chunks_for(lens.iter().sum());
+        return Ok(Some(Decision {
+            tree,
+            source,
+            entry: entry.clone(),
+            decided_at: snapshot.at(),
+            head_at: inputs.head_step,
+            reads,
+            writes,
+            take: TakeRecord {
+                entry,
+                whole: true,
+                decided_at: snapshot.at(),
+                head: TakeHead::FastForward {
+                    to: incoming.to_string(),
+                },
+                files,
+                names,
+                collisions: Vec::new(),
+                dirs,
+                lens,
+                chunks,
+                forms: Vec::new(),
+                kept: bytes.kept(),
+            },
+            bytes,
+            started,
+        }));
+    }
+    let plan_of = match plans.into_iter().nth(index) {
+        Some(plan_of) => plan_of,
+        None => plan::plan_landing(snapshot, incoming)?,
     };
+    let mine = history::tree_snapshot(repo, snapshot.tree_at(tree)?)?;
+    let decided = plan::decide_landing(snapshot, tree, &mine, incoming)?;
+    #[cfg(feature = "oracle")]
+    if base == current {
+        super::oracle::refused(&decided.head)?;
+    }
+    reads.extend(decided.reads.iter().cloned());
+    judged(
+        snapshot,
+        inputs,
+        (entry, plan_of),
+        &mine,
+        decided,
+        reads,
+        started,
+    )
+    .map(Some)
+}
+
+/// A judged take's decision: its record diffed from the tree as built
+/// (`mine`), its bytes assembled from its sources.
+fn judged(
+    snapshot: &BuiltSnapshot,
+    inputs: &TakeInputs,
+    (entry, plan_of): (String, queue::Plan),
+    mine: &agentfs_referee::Snapshot,
+    decided: Decided,
+    reads: BTreeSet<Key>,
+    started: Instant,
+) -> Result<Decision> {
+    let tree = inputs.tree;
     let Decided {
         head,
         snapshot: after,
         collisions,
         entry_done,
         sources,
-        reads: consulted,
+        reads: _,
     } = decided;
-    reads.extend(consulted);
-    let mut writes = plans[index].files.clone();
+    let mut writes = plan_of.files;
     let (files, names, dirs) = match &after {
         Some(after) => {
-            writes.extend(agentfs_referee::touches(&mine, after));
-            take_diff(&mine, after)
+            writes.extend(agentfs_referee::touches(mine, after));
+            take_diff(mine, after)
         }
         None => Default::default(),
     };
-    reads.extend(writes.iter().cloned());
     let bytes = plan::take_bytes(snapshot, tree, &files, &sources)?;
     let lens = bytes.lens();
     let chunks = TakeRecord::chunks_for(lens.iter().sum());
-    Ok(Some(Decision {
+    Ok(Decision {
         tree,
-        source: plans[index].source,
+        source: plan_of.source,
         entry: entry.clone(),
         decided_at: snapshot.at(),
         head_at: inputs.head_step,
@@ -192,7 +306,7 @@ pub(in crate::tree_actor) fn decide(
         },
         bytes,
         started,
-    }))
+    })
 }
 
 /// The actor as a take reaches it: locked only to read inputs and to land.
@@ -626,6 +740,7 @@ impl TreeActor {
             decision
                 .reads
                 .iter()
+                .chain(&decision.writes)
                 .any(|key| touched.get(key).is_some_and(|at| *at > decision.decided_at))
         });
         if changed {

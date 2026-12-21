@@ -54,6 +54,44 @@ use agentfs_referee::{MergeFileIdentity, NameHistory};
 
 /// An event commit's one blob: its chain's row, as the store wrote it.
 pub(in crate::tree_actor) const ROW_FILE: &str = "row.json";
+
+/// A tree commit's top folders, each laid out under two fan-out levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::tree_actor) enum Top {
+    /// `files/`: a file's bytes at its path.
+    Files,
+    /// `keyed-files/`: a keyed file's bytes at its key.
+    KeyedFiles,
+    /// `lines/`: a file's leaf at its path.
+    Lines,
+    /// `keyed-lines/`: a keyed file's leaf, with its path, at its key.
+    KeyedLines,
+    /// `names/`: a name history at its identity.
+    Names,
+    /// `dirs/`: a directory's record at its key, and `dirs/root`.
+    Dirs,
+}
+
+impl Top {
+    /// Its folder's name in a commit.
+    pub(in crate::tree_actor) const fn name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::KeyedFiles => "keyed-files",
+            Self::Lines => LINES,
+            Self::KeyedLines => KEYED_LINES,
+            Self::Names => NAMES,
+            Self::Dirs => DIRS,
+        }
+    }
+
+    /// Whether its leaves are named by a key (a path's whole blob id), not
+    /// by the path or identity they hold.
+    pub(in crate::tree_actor) const fn is_keyed(self) -> bool {
+        matches!(self, Self::KeyedFiles | Self::KeyedLines | Self::Dirs)
+    }
+}
+
 const LINES: &str = "lines";
 /// The prefix of a keyed entry's top folder: `keyed-files`, `keyed-lines`,
 /// `keyed-pieces`.
@@ -63,9 +101,9 @@ const KEYED_LINES: &str = "keyed-lines";
 const NAMES: &str = "names";
 const DIRS: &str = "dirs";
 /// The root directory's record, beside the fan-out folders of `dirs/`.
-const ROOT_DIR: &str = "root";
+pub(in crate::tree_actor) const ROOT_DIR: &str = "root";
 /// A tree entry's mode for a folder.
-const FOLDER: u32 = 0o040000;
+pub(in crate::tree_actor) const FOLDER: u32 = 0o040000;
 
 /// The two fan-out folders of `name`: hex digits 1-2 and 3-4 of its bytes'
 /// Git blob id. The one hash of the layout.
@@ -167,6 +205,92 @@ fn leaf_of(repo: &TreeGit, tree: Oid, name: &str) -> Result<Option<leaf::Leaf>> 
         bytes
     };
     Ok(Some(leaf::decode(&bytes)?))
+}
+
+/// The leaf in blob `blob` of the `lines/` (`keyed: false`, at path `name`)
+/// or `keyed-lines/` (`keyed: true`, at key `name`) folder: its tree name
+/// and its leaf. A keyed leaf whose path is not its key's, a plain one at a
+/// path history keys, or a directory's metadata is [`Error::Format`].
+pub(in crate::tree_actor) fn read_leaf(
+    repo: &TreeGit,
+    keyed_leaf: bool,
+    name: &str,
+    blob: Oid,
+) -> Result<(String, leaf::Leaf)> {
+    let bytes = repo.read_blob(blob)?;
+    let (path, leaf) = if keyed_leaf {
+        let (path, leaf) = read_keyed_leaf(&bytes)?;
+        if dir_key(&path) != name {
+            return Err(Error::Format);
+        }
+        (path, leaf::decode(&leaf)?)
+    } else {
+        if keyed(name) {
+            return Err(Error::Format);
+        }
+        (name.to_owned(), leaf::decode(&bytes)?)
+    };
+    if leaf.meta.kind == Kind::Dir {
+        return Err(Error::Format);
+    }
+    Ok((path, leaf))
+}
+
+/// The leaf a commit's tree `tree` holds for tree name `name`, and its blob:
+/// one point lookup ([`leaf_of`]'s read, with the blob it came from).
+pub(in crate::tree_actor) fn leaf_at(
+    repo: &TreeGit,
+    tree: Oid,
+    name: &str,
+) -> Result<Option<(leaf::Leaf, Oid)>> {
+    let Some(blob) = lookup(repo, tree, &lines_path(name))? else {
+        return Ok(None);
+    };
+    Ok(Some((leaf_in(repo, name, blob)?, blob)))
+}
+
+/// The leaf of tree name `name` in blob `blob`, keyed or not as `name` is.
+pub(in crate::tree_actor) fn leaf_in(repo: &TreeGit, name: &str, blob: Oid) -> Result<leaf::Leaf> {
+    let key = if keyed(name) {
+        dir_key(name)
+    } else {
+        name.to_owned()
+    };
+    let (path, leaf) = read_leaf(repo, keyed(name), &key, blob)?;
+    if path != name {
+        return Err(Error::Format);
+    }
+    Ok(leaf)
+}
+
+/// The name history in blob `blob`.
+pub(in crate::tree_actor) fn read_names(repo: &TreeGit, blob: Oid) -> Result<NameHistory> {
+    Ok(serde_json::from_slice(&repo.read_blob(blob)?)?)
+}
+
+/// The directory record in blob `blob` of `dirs/` at leaf `name` (a key, or
+/// `root`): its path and metadata. A record not at its path's key is
+/// [`Error::Format`].
+pub(in crate::tree_actor) fn read_dir_at(
+    repo: &TreeGit,
+    name: &str,
+    blob: Oid,
+) -> Result<(String, Meta)> {
+    let (path, meta) = read_dir_record(repo, blob)?;
+    let at_its_key = if name == ROOT_DIR {
+        path.is_empty()
+    } else {
+        !path.is_empty() && dir_key(&path) == name
+    };
+    if !at_its_key {
+        return Err(Error::Format);
+    }
+    Ok((path, meta))
+}
+
+/// The key a keyed path's or a directory's leaf is named by.
+pub(in crate::tree_actor) fn key_of(path: &str) -> String {
+    dir_key(path)
 }
 
 /// A file identity's name history in a commit: `names/<cc>/<dd>/<id>`.
@@ -632,18 +756,7 @@ pub(in crate::tree_actor) fn lookup_entry(
     tree: Oid,
     path: &str,
 ) -> Result<Option<(Oid, u32)>> {
-    let mut at = (tree, 0o040000);
-    for part in path.split('/') {
-        match repo
-            .list_tree(at.0)?
-            .into_iter()
-            .find(|e| e.name == part.as_bytes())
-        {
-            Some(found) => at = (found.oid, found.mode),
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(at))
+    Ok(repo.entry_at(tree, path)?)
 }
 
 /// One live file of a commit, by identity: its value and its name, which

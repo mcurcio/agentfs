@@ -907,6 +907,10 @@ pub(super) struct Journal {
     /// The next frame starts a new segment once the current one has a record
     /// and the frame would take it past this (`Upkeep::segment_bytes`).
     segment_bytes: u64,
+    /// Tests: the longest record head appended since the last
+    /// [`Journal::take_largest_head`].
+    #[cfg(any(test, feature = "test-util"))]
+    largest_head: u64,
 }
 
 fn crc_body(head: &[u8], tail: &[u8]) -> u32 {
@@ -1354,6 +1358,8 @@ impl Journal {
                 unknown: false,
                 durability,
                 segment_bytes,
+                #[cfg(any(test, feature = "test-util"))]
+                largest_head: 0,
             },
             frames,
             published,
@@ -1423,6 +1429,10 @@ impl Journal {
             return Err(e.into());
         }
         segment.set_len(at + bytes.len() as u64);
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            self.largest_head = self.largest_head.max(head.len() as u64);
+        }
         self.durability.appended_to(record.seq);
         Ok(FramePos::new(
             segment,
@@ -1450,6 +1460,13 @@ impl Journal {
     #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Tests: the longest record head appended since the last call, and
+    /// starts over.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_largest_head(&mut self) -> u64 {
+        std::mem::take(&mut self.largest_head)
     }
 
     /// The linked segments' first records, in order.

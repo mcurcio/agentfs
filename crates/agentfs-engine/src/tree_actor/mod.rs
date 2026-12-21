@@ -20,6 +20,8 @@ mod history;
 mod journal;
 mod lay_out;
 mod meta;
+#[cfg(feature = "oracle")]
+pub mod oracle;
 mod pointers;
 mod points;
 mod recording;
@@ -298,6 +300,12 @@ pub enum Error {
     /// "Homes"): nothing is served.
     #[error("the home's tips cannot be laid out: {0}")]
     HomeUnfit(String),
+    /// Test builds with the `oracle` feature armed: a streamed decision
+    /// disagreed with the judge's whole reading (docs/library/engine.md,
+    /// "Test builds").
+    #[cfg(feature = "oracle")]
+    #[error("the oracle disagrees: {0}")]
+    OracleDisagrees(String),
 }
 
 /// Why a record was not appended: the journal's append, apart from every
@@ -1511,6 +1519,15 @@ impl TreeActor {
         F: FnOnce(TreeId, RecordNo) -> Result<Vec<RowWrite>>,
     {
         self.fork_from(upstream, None, rows)
+    }
+
+    /// Tests: the longest journal record head (its JSON, no tail) appended
+    /// since the last call; the next call starts over. What the landing's
+    /// allocator test compares a landing's memory with.
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn take_largest_head(&mut self) -> u64 {
+        self.journal.take_largest_head()
     }
 
     /// One step: a fork of the root whose branch starts at `base`, a commit

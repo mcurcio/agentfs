@@ -5,7 +5,8 @@
 # only; `ssh` adds russh with ring and never OpenSSL or libssh2; only `https`
 # brings OpenSSL. The library: no recording engine, no FUSE, no
 # OpenTelemetry SDK or exporter, no TLS and no libssh2, and no crate of the
-# workspace with a test build's feature (test-util, failpoints) turned on.
+# workspace with a test build's feature (test-util, failpoints, oracle)
+# turned on.
 # The landing rules (agentfs-referee) and the storage forms (agentfs-forms):
 # each built alone, so agentfs-lines' I/O half (its `io` feature) is off and
 # a call into it does not compile; and what each links holds no git, no
@@ -58,7 +59,7 @@ found=$(grep -Ex "agentfs-core|fuser|opentelemetry_sdk|opentelemetry-otlp|$NO_TL
 echo "ok   library"
 
 features=$(cargo tree --locked -p agentfs -e normal,features --prefix none --format '{p}')
-found=$(grep -E '^agentfs-[a-z-]+ feature "(test-util|failpoints)"' <<<"$features" | sort -u || true)
+found=$(grep -E '^agentfs-[a-z-]+ feature "(test-util|failpoints|oracle)"' <<<"$features" | sort -u || true)
 [ -z "$found" ] || fail "library turns on $(echo "$found" | tr '\n' ' ')"
 echo "ok   library features"
 

@@ -209,23 +209,27 @@ pub(crate) fn landing(base: &Snapshot, incoming: &Snapshot) -> Result<(Snapshot,
     Ok((base, incoming))
 }
 
-/// Whether the crossing rules leave a landing of `incoming`, made on
-/// `base`, as it is: nothing of either taken out as never crossing, and no
-/// delete kept back ([`landing`]). Such a change made on the upstream's
-/// current version lands whole as its own snapshot (R5.5, a fast-forward),
-/// with no line judged.
-///
-/// # Errors
-///
-/// A snapshot whose names do not read.
-pub fn crosses_whole(base: &Snapshot, incoming: &Snapshot) -> Result<bool> {
-    let (crossed_base, crossed) = landing(base, incoming)?;
-    Ok(same(&crossed_base, base) && same(&crossed, incoming))
-}
-
-/// Whether two snapshots hold the same files, names and directories.
-fn same(a: &Snapshot, b: &Snapshot) -> bool {
-    a.files == b.files && a.names == b.names && a.dirs == b.dirs
+/// Whether the crossing rules leave one identity's change as it is ([`landing`]): neither side
+/// holds it live at a `Never` path, and it is not a delete they keep back (live in `base` at a
+/// `KeepsDeletes` path, not live in `tip`, and `taken` false for that path: no other file of
+/// `tip` took it). `base` and `tip` are its live paths on each side; `is_git_dir` names the bare
+/// repositories of either side. A change made on the upstream's current version whose every
+/// changed identity crosses as it is lands whole as its own snapshot (R5.5, a fast-forward),
+/// with no line judged. Pure and total.
+pub fn crosses_as_is(
+    base: Option<&str>,
+    tip: Option<&str>,
+    is_git_dir: impl Fn(&str) -> bool,
+    taken: impl FnOnce(&str) -> bool,
+) -> bool {
+    let never = |path: &str| crossing(path, &is_git_dir) == Crossing::Never;
+    if base.is_some_and(never) || tip.is_some_and(never) {
+        return false;
+    }
+    match (base, tip) {
+        (Some(path), None) if crossing(path, &is_git_dir) == Crossing::KeepsDeletes => taken(path),
+        _ => true,
+    }
 }
 
 /// What a sync shows of `upstream` to `fork`: the upstream's files live at
@@ -670,5 +674,114 @@ mod tests {
         unlink(&mut fork, 1, 10, None);
         let landed = land(&base, &base, &fork);
         assert_eq!(at(&landed, "d/objects/ab/cd"), None);
+    }
+
+    /// The whole check `crosses_as_is` replaced: whether [`landing`] leaves both sides as they
+    /// are. The test's oracle.
+    fn crosses_whole(base: &Snapshot, incoming: &Snapshot) -> bool {
+        let same = |a: &Snapshot, b: &Snapshot| {
+            a.files == b.files && a.names == b.names && a.dirs == b.dirs
+        };
+        let (crossed_base, crossed) = landing(base, incoming).unwrap();
+        same(&crossed_base, base) && same(&crossed, incoming)
+    }
+
+    /// `crosses_as_is` over every changed identity, its repositories judged on both sides
+    /// and `taken` a live file of `incoming` at the path.
+    fn crosses_streamed(base: &Snapshot, incoming: &Snapshot) -> bool {
+        let bare = Bare::of(&[base, incoming]).unwrap();
+        let taken = live_paths(incoming).unwrap();
+        let ids: BTreeSet<MergeFileIdentity> = base
+            .files
+            .keys()
+            .chain(incoming.files.keys())
+            .chain(base.names.keys())
+            .chain(incoming.names.keys())
+            .copied()
+            .collect();
+        ids.into_iter()
+            .filter(|id| {
+                base.files.get(id) != incoming.files.get(id)
+                    || base.names.get(id) != incoming.names.get(id)
+            })
+            .all(|id| {
+                crosses_as_is(
+                    live(base, id).unwrap(),
+                    live(incoming, id).unwrap(),
+                    |dir| bare.0.contains(dir),
+                    |path| taken.contains(path),
+                )
+            })
+    }
+
+    /// Whether a file sits live at a `Never` path, unchanged, on both sides: the one case the
+    /// whole check refused and the streamed check takes (the landing keeps the tree's copy,
+    /// which is the change's).
+    fn unchanged_never(base: &Snapshot, incoming: &Snapshot) -> bool {
+        let bare = Bare::of(&[base, incoming]).unwrap();
+        base.files.keys().any(|id| {
+            base.files.get(id) == incoming.files.get(id)
+                && base.names.get(id) == incoming.names.get(id)
+                && live(base, *id)
+                    .unwrap()
+                    .is_some_and(|path| bare.crossing(path) == Crossing::Never)
+        })
+    }
+
+    /// The streamed check asks only of the changed identities, and agrees with the whole one
+    /// on every change but an unchanged lock on both sides.
+    #[test]
+    fn crossing_as_is_per_identity_agrees_with_the_whole_landing() {
+        let base = repository();
+        let mut cases = Vec::new();
+        // A plain change: crosses.
+        let mut plain = base.clone();
+        whole(&mut plain, 9, "notes.md", 9);
+        cases.push((base.clone(), plain));
+        // A lock made: never.
+        let mut lock = base.clone();
+        whole(&mut lock, 9, "r/.git/index.lock", 9);
+        cases.push((base.clone(), lock.clone()));
+        // A lock renamed onto the index.
+        let mut renamed = lock.clone();
+        unlink(&mut renamed, 4, 10, Some(9));
+        rename(&mut renamed, 9, "r/.git/index", 11);
+        cases.push((lock.clone(), renamed));
+        // An unchanged lock beside a plain change.
+        let mut beside = lock.clone();
+        whole(&mut beside, 10, "notes.md", 12);
+        cases.push((lock.clone(), beside));
+        // An object's delete, kept; and one whose path another file took.
+        let mut deleted = base.clone();
+        unlink(&mut deleted, 1, 10, None);
+        cases.push((base.clone(), deleted.clone()));
+        let mut took = deleted.clone();
+        whole(&mut took, 11, "r/.git/objects/ab/cd", 13);
+        cases.push((base.clone(), took));
+        // A temporary object written.
+        let mut tmp = base.clone();
+        whole(&mut tmp, 12, "r/.git/objects/ab/tmp_obj_1", 14);
+        cases.push((base.clone(), tmp));
+        // A bare repository's object deleted.
+        let mut bare_deleted = bare();
+        unlink(&mut bare_deleted, 1, 10, None);
+        cases.push((bare(), bare_deleted));
+        for (n, (base, incoming)) in cases.iter().enumerate() {
+            let whole = crosses_whole(base, incoming);
+            let streamed = crosses_streamed(base, incoming);
+            if whole {
+                assert!(streamed, "case {n}: the whole check crosses");
+            } else if streamed {
+                assert!(
+                    unchanged_never(base, incoming),
+                    "case {n}: {whole} {streamed}"
+                );
+            }
+        }
+        assert!(!crosses_streamed(&cases[1].0, &cases[1].1));
+        assert!(crosses_streamed(&cases[3].0, &cases[3].1));
+        assert!(!crosses_whole(&cases[3].0, &cases[3].1));
+        assert!(!crosses_streamed(&cases[4].0, &cases[4].1));
+        assert!(crosses_streamed(&cases[5].0, &cases[5].1));
     }
 }
