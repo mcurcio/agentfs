@@ -141,14 +141,20 @@ in [Upgrade](#upgrade).
 
 A release before remote objects kept every remote in the ConfigMap
 `agentfs-csi-remotes` (the chart's `remotes`, one file per remote, read
-through the flag `--remotes-dir`) and their files in the Secret
-`agentfs-csi-credentials` (the chart's `credentials`), mounted into the
-driver's pods. This release has none of them: each remote is a remote
-object, the Secret `agentfs-remote-<remote>` with its grant
-([csi.md](../csi.md#4-install), "Remotes and credentials"), and a node
-plugin of this release refuses a start naming a remote with no object
-(`missing`, [remote objects](remote-objects.md)). Volumes, their
-directories and their PVs are untouched: nothing is rebound.
+through the flag `--remotes-dir`) and their files in a Secret mounted
+into the driver's pods: the chart's own `agentfs-csi-credentials`
+(`credentials.stringData`), or your `credentials.existingSecret`, which
+the chart then did not render. This release has none of them: each remote
+is a remote object, the Secret `agentfs-remote-<remote>` with its grant
+([csi.md](../csi.md#4-install), "Remotes and credentials"). A node plugin
+of this release refuses a start only for a remote-backed volume's home
+(`homeRemote`) with no object and no copy on the node (`missing`,
+[remote objects](remote-objects.md)); a mirror or patch remote with no
+object is dropped from the start: the volume records without it, and the
+host raises `AgentfsRemoteDropped`
+([remote objects](remote-objects.md#a-mirror-dropped-at-a-start)) until a
+start after its object is made. Volumes, their directories and their PVs
+are untouched: nothing is rebound.
 
 1. **Make each remote's object and grant before the upgrade.** For each
    file of the ConfigMap, a Secret `agentfs-remote-<remote>` holding:
@@ -156,7 +162,8 @@ directories and their PVs are untouched: nothing is rebound.
    (`agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`,
    `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials`)
    removed; under each removed key's name, the contents of the file it
-   named (its key in `agentfs-csi-credentials`); and `claimNamespaces`, the
+   named (its key in `agentfs-csi-credentials`, or your
+   `credentials.existingSecret`); and `claimNamespaces`, the
    namespaces whose claims use the remote (`*` for any). An
    `agentfsSshAgent` key has no remote-object form: use `agentfsSshKey`.
    Then its grant, a Role and RoleBinding as in
@@ -168,13 +175,16 @@ directories and their PVs are untouched: nothing is rebound.
    `OnDelete`), and until then its node plugin and hosts pod are the
    earlier release's, reading the ConfigMap and the Secret through their
    mounts. The chart no longer renders them, so `helm upgrade` would
-   delete them; keep them with Helm's own annotation first:
+   delete the ones Helm owns; keep them with Helm's own annotation first:
 
    ```sh
    kubectl -n agentfs-csi annotate configmap agentfs-csi-remotes helm.sh/resource-policy=keep
    kubectl -n agentfs-csi annotate secret agentfs-csi-credentials helm.sh/resource-policy=keep
    ```
 
+   Annotate the Secret only when Helm owns it, the chart's own
+   `agentfs-csi-credentials`: your `credentials.existingSecret` was never
+   the chart's, so `helm upgrade` leaves it as it is.
    `kubectl apply -k deploy/csi` deletes nothing, so with the manifests
    they stay as they are. Deleted early, a node that has not switched
    keeps the files its kubelet last wrote, but a credential changed after
@@ -186,21 +196,23 @@ directories and their PVs are untouched: nothing is rebound.
    volume's next host start reads its remotes' objects and writes the
    node's copies. Until every node has switched:
    - a credential rotated in a remote object reaches only the switched
-     nodes: rotate it in `agentfs-csi-credentials` too;
+     nodes: rotate it in `agentfs-csi-credentials`, or your
+     `credentials.existingSecret`, too;
    - a claim provisioned on a node that has not switched goes through the
      earlier release's CreateVolume, which reads the ConfigMap and has no
      namespace check: `claimNamespaces` holds only for claims a switched
      node provisions.
-4. **Check** that no start is refused: `kubectl get events -A
-   --field-selector reason=FailedMount` names no remote refusal, and the
-   node plugins' logs have no `at this start:` line
-   ([remote objects](remote-objects.md)).
+4. **Check** that no start is refused or dropped a mirror: `kubectl get
+   events -A --field-selector reason=FailedMount` names no remote refusal,
+   `AgentfsRemoteDropped` does not fire, and the node plugins' logs have
+   no `at this start:` line ([remote objects](remote-objects.md)).
 5. **Delete the old objects** once every node runs this release (every
    node plugin and hosts pod on the new image:
    `kubectl -n agentfs-csi get pods -l 'app.kubernetes.io/name in
    (agentfs-csi-node,agentfs-csi-hosts)' -o wide` and their images):
    `kubectl -n agentfs-csi delete configmap agentfs-csi-remotes` and
-   `kubectl -n agentfs-csi delete secret agentfs-csi-credentials`.
+   `kubectl -n agentfs-csi delete secret agentfs-csi-credentials` (or your
+   `credentials.existingSecret`).
 
 CI upgrades main's driver of the release with named profiles this way,
 its remote `origin` made as an object before the switch

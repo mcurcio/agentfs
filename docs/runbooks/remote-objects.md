@@ -32,10 +32,10 @@ what to change.
   the node plugin's log names it:
   `volume <v>: remote <r> (a mirror) at this start: <refusal>; ...`.
   A host on a stale copy shows `PushFailed` lines when its credential no
-  longer works ([stuck-pushes.md](stuck-pushes.md)); a host without the
-  remote pushes nothing there, and logs `PatchBlocked` when it is the
-  patch remote. Once the object is fixed, the volume's next host start
-  (its next pod) writes the copy and pushes what was recorded meanwhile.
+  longer works ([stuck-pushes.md](stuck-pushes.md)). A host started
+  without the remote raises an alarm: the gauge `agentfs.remote.dropped`
+  and the alert `AgentfsRemoteDropped`
+  ([below](#a-mirror-dropped-at-a-start)).
 - A remote that is refused never stops a running host: it keeps the
   node's copy it started with, rewritten while the object changes, and
   its pushes fail with `PushFailed` once a deleted object removes the
@@ -51,6 +51,28 @@ kubectl -n agentfs-csi get role,rolebinding agentfs-remote-<remote>
 kubectl auth can-i get secret/agentfs-remote-<remote> -n agentfs-csi \
   --as=system:serviceaccount:agentfs-csi:agentfs-csi-node
 ```
+
+## A mirror dropped at a start
+
+A volume's host started without a mirror, or without its patch remote:
+the remote's object was refused or not read at the start, and the node
+held no copy of it. The volume records; nothing is pushed to the remote,
+and a patch remote's queue is not fetched (`PatchBlocked` in the host's
+log). The node plugin starts the host with `--dropped-remote
+<remote>=<kind>`, and the host exports `agentfs.remote.dropped` (1, by
+`remote` and `reason`, the volume as `agentfs_volume`) for its life;
+the example alert `AgentfsRemoteDropped` warns while it does
+([telemetry](../telemetry.md)). The kind is one of the sections of this
+page, or `unreached` (the Kubernetes API did not answer the read: the
+plugin's log names why) or `copy-failed` (the node's copy could not be
+written: a full or read-only node state directory).
+
+Fix the remote by its kind's section. A running host picks the mirror up
+only at its next start: the remote's watch writes the node's copy once
+the object is back, but the host keeps the includes it started with.
+The volume's next host start (its next pod, or a crash restart) includes
+the mirror, pushes everything recorded meanwhile, and no longer exports
+the gauge. To start it now, restart the workload's pod.
 
 ## reserved-name
 
@@ -76,7 +98,8 @@ name it refuse their claims until the classes are replaced. Its volumes
 keep recording: a running host keeps serving, but its node's copy of the
 remote is removed when the object is deleted, so its pushes there fail
 (`PushFailed`), and each later start of a volume mirroring it starts
-without it. A remote-backed volume whose home it is cannot start again
+without it and raises `AgentfsRemoteDropped`
+([above](#a-mirror-dropped-at-a-start)). A remote-backed volume whose home it is cannot start again
 until its object is back.
 
 ## not-granted

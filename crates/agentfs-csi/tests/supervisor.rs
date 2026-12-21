@@ -302,6 +302,7 @@ impl Fake {
                 &spec.volume,
                 &spec.name,
                 &PluginIdentity::default(),
+                &spec.dropped,
                 control.clone(),
             ),
             Some(home) => home_host_spec(
@@ -310,6 +311,7 @@ impl Fake {
                 &spec.name,
                 &PluginIdentity::default(),
                 home,
+                &spec.dropped,
                 control.clone(),
             ),
         };
@@ -2294,6 +2296,7 @@ async fn a_remote_backed_hosts_adoption_asks_no_publish() {
             exclude: None,
             attributes: None,
         }),
+        dropped: Vec::new(),
     });
     let report = n.sup.reconcile(n.fake.running()).await;
     assert_eq!((report.reconnected, report.hosts), (1, 0), "{report:?}");
@@ -2844,10 +2847,13 @@ async fn a_watch_carries_a_rotation_and_a_delete_and_a_403_keeps_the_copy() {
 /// records whatever the mirror's object says. The API unreached, a 403 or
 /// a refused object start on the node's copy, kept as it was; a deleted
 /// object (404) removes the copy, and the host starts without the mirror,
-/// as it does for any refusal on a node holding no copy.
+/// as it does for any refusal on a node holding no copy, told so by a
+/// `--dropped-remote` naming the refusal's kind (its alarm,
+/// `agentfs.remote.dropped`); a host on a copy is told of none.
 ///
 /// Mutation: refuse the start on a mirror's refusal (the release before)
-/// → the publishes fail.
+/// → the publishes fail. Mutation: leave out `--dropped-remote` → no
+/// dropped remote is named.
 #[tokio::test(start_paused = true)]
 async fn a_mirror_refused_at_a_start_never_stops_recording() {
     let n = Node::new();
@@ -2881,6 +2887,7 @@ async fn a_mirror_refused_at_a_start_never_stops_recording() {
         let target = n.target(&format!("t-{v}"));
         n.sup.publish(n.view(v, v, &target)).await.unwrap();
         assert!(includes_of(&n, v).contains(&copy), "{v}: on the copy");
+        assert!(dropped_of(&n).is_empty(), "{v}: no mirror dropped");
         assert_eq!(
             fs::read_to_string(&copy).unwrap(),
             written,
@@ -2895,17 +2902,23 @@ async fn a_mirror_refused_at_a_start_never_stops_recording() {
     n.sup.publish(n.view("z", "z", &target)).await.unwrap();
     assert!(!n.layout.remote_copy("server").exists());
     assert_eq!(includes_of(&n, "z"), vec![n.layout.volume_settings("z")]);
+    assert_eq!(dropped_of(&n), ["server=missing"]);
 
     // No copy and a 403, or the API unreached: started without it too.
-    for (v, error) in [
-        ("p", SourceError::NotGranted("forbidden".into())),
-        ("q", SourceError::Unreached("no answer".into())),
+    for (v, error, kind) in [
+        (
+            "p",
+            SourceError::NotGranted("forbidden".into()),
+            "not-granted",
+        ),
+        ("q", SourceError::Unreached("no answer".into()), "unreached"),
     ] {
         n.remotes.fail("server", error);
         mirrored_volume(&n, v);
         let target = n.target(&format!("t-{v}"));
         n.sup.publish(n.view(v, v, &target)).await.unwrap();
         assert_eq!(includes_of(&n, v), vec![n.layout.volume_settings(v)]);
+        assert_eq!(dropped_of(&n), [format!("server={kind}")]);
     }
 
     // Fixed: the next start includes the mirror again.
@@ -2917,6 +2930,16 @@ async fn a_mirror_refused_at_a_start_never_stops_recording() {
     let target = n.target("t-r");
     n.sup.publish(n.view("r", "r", &target)).await.unwrap();
     assert!(includes_of(&n, "r").contains(&copy));
+    assert!(dropped_of(&n).is_empty());
+}
+
+/// The `--dropped-remote` values of the last host started.
+fn dropped_of(n: &Node) -> Vec<String> {
+    let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
+    arg_values(&spec, "--dropped-remote")
+        .iter()
+        .map(|v| v.display().to_string())
+        .collect()
 }
 
 /// A remote-backed volume cannot record without its home: a home refused

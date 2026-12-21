@@ -9,7 +9,8 @@ record and alarm event, with its attributes, and how to turn export on.
 `fork finish` and `fork abandon` export telemetry (`restore` and `revert`
 export none); a front (`mount` or `record` with `--history-service`)
 exports its own. `host`, the CSI driver's per-volume process, exports
-the `agentfs.not_built` gauge, the patch gauges, the latency figures ([below](#the-volume-lock)) and the
+the `agentfs.not_built` gauge, the mirrors its start left out
+(`agentfs.remote.dropped`), the patch gauges, the latency figures ([below](#the-volume-lock)) and the
 export-failure counter through the
 `OTEL_*` variables the node plugin passes on ([csi.md](csi.md#9-operations));
 the plugin itself exports nothing.
@@ -72,6 +73,7 @@ SDK and the exporter.
 | `agentfs.start.moved` | gauge, per remote (the start remote of a started volume) | 1 while the start-branch alarm holds, as the last push to that remote saw it; 0 before the first push and after one that does not raise it |
 | `agentfs.push.limited` | counter, per remote | Pushes that sent only part of the backlog because it was over `agentfsMaxPushSize` |
 | `agentfs.remote.misconfigured` | gauge, per remote | 1 for each invalid `[remote]` section |
+| `agentfs.remote.dropped` | gauge (`{remote}`), per remote and `reason` | 1, for the host's life, for each mirror the CSI driver started a volume's host without (`agentfs host --dropped-remote`): its remote object refused or not read at the start, and no copy of it on the node, so the volume records without it; `reason` is the refusal's kind (`missing`, `not-granted`, `bad-definition`, ..., or `unreached`, `copy-failed`). No point when none was. The volume is the resource's `agentfs.volume`. Alert `AgentfsRemoteDropped` ([runbook](runbooks/remote-objects.md#a-mirror-dropped-at-a-start)) |
 | `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build in full yet: `alarms` (a mirrored remote: its pushes run, and their failures are stderr lines, never alarms; [remotes](remotes.md#the-log-lines)), `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
@@ -401,7 +403,13 @@ its stop's push, and promtool's unit tests its threshold. So are
 while `agentfs_home_forks_left` is above zero), both linking
 [stuck-pushes.md](runbooks/stuck-pushes.md#homes): the workflow checks
 that the same host exports their metrics, and promtool's unit tests check
-when they fire. The other
+when they fire. `AgentfsRemoteDropped` (warning, while
+`agentfs_remote_dropped` is above zero) is for a CSI volume's host started
+without a mirror it could not read, labelled with the volume, the remote
+and the refusal's kind, and links
+[remote-objects.md](runbooks/remote-objects.md#a-mirror-dropped-at-a-start):
+the workflow checks that a host given `--dropped-remote` exports it, and
+promtool's unit tests check when it fires. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's
 metrics, which no launcher emits any more; promtool's unit tests check
 them.

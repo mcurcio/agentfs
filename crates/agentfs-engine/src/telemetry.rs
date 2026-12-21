@@ -5,6 +5,7 @@
 //! the failed takes (`agentfs.takes.failing`, `agentfs.takes.failed`), and
 //! the landings that dropped a fork's save (`agentfs.takes.collided`), and
 //! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`), and
+//! the mirrors a host was started without (`agentfs.remote.dropped`), and
 //! a remote-backed volume's home (`agentfs.home.unsettled_age`,
 //! `.fenced_saves`, `.stops_refused`, `.forks_left`, `.ref_locked`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
@@ -13,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
+use agentfs_contracts::host::DroppedRemote;
 use agentfs_contracts::patches::QueueCounts;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
@@ -24,6 +26,7 @@ use crate::tree_actor::{CollisionCounts, TakeFailureCounts, UnverifiedCounts};
 /// Metric names.
 mod names {
     pub const NOT_BUILT: &str = "agentfs.not_built";
+    pub const REMOTE_DROPPED: &str = "agentfs.remote.dropped";
     pub const HISTORY_UNVERIFIED: &str = "agentfs.history.unverified";
     pub const TAKES_FAILING: &str = "agentfs.takes.failing";
     pub const TAKES_FAILED: &str = "agentfs.takes.failed";
@@ -89,6 +92,35 @@ fn observe_not_built(meter: &Meter, not_built: &[NotBuilt]) {
         .with_callback(move |observer| {
             for (capability, count) in &counts {
                 observer.observe(*count, &[KeyValue::new("capability", capability.as_str())]);
+            }
+        })
+        .build();
+}
+
+/// Registers `agentfs.remote.dropped` (gauge, unit `{remote}`) on
+/// `meter`: 1 for each mirror the host's starter left out of its start
+/// (`agentfs host --dropped-remote`), attributes `remote` and `reason`
+/// (the refusal's kind); no point when none was. The volume is the
+/// resource's `agentfs.volume`. Call once per process. A host picks a
+/// mirror up again only at its next start, so the point stands for the
+/// host's life.
+pub fn observe_dropped_remotes(meter: &Meter, dropped: &[DroppedRemote]) {
+    let points: Vec<[KeyValue; 2]> = dropped
+        .iter()
+        .map(|d| {
+            [
+                KeyValue::new("remote", d.remote.as_str().to_owned()),
+                KeyValue::new("reason", d.kind.clone()),
+            ]
+        })
+        .collect();
+    meter
+        .u64_observable_gauge(names::REMOTE_DROPPED)
+        .with_unit("{remote}")
+        .with_description("Mirrors this host was started without: its remote could not be read")
+        .with_callback(move |observer| {
+            for attributes in &points {
+                observer.observe(1, attributes);
             }
         })
         .build();

@@ -120,6 +120,7 @@ fn spec(volume: &str) -> HostSpec {
         volume: volume.into(),
         name: VolumeName::parse(volume).unwrap(),
         home: None,
+        dropped: Vec::new(),
     }
 }
 

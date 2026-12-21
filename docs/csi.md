@@ -348,11 +348,17 @@ A start that goes on despite a refusal logs it in the node plugin's log,
 naming the volume, the remote, its role and the refusal's kind:
 `volume <v>: remote <r> (a mirror) at this start: <refusal>; ...`. A host
 on a copy whose credential no longer works raises `PushFailed` at each
-push ([stuck pushes](runbooks/stuck-pushes.md)); a host started without a
-mirror pushes nothing there, and one started without its patch remote
-logs `PatchBlocked` and runs no patch, until the object is fixed and the
-volume's host starts again (its next pod), which writes the copy and
-pushes what was recorded meanwhile. A volume being created
+push ([stuck pushes](runbooks/stuck-pushes.md)). A host started without a
+mirror is told which, with the refusal's kind (`agentfs host
+--dropped-remote <r>=<kind>`, the kind `unreached` for an API not reached),
+and exports the gauge `agentfs.remote.dropped` for its life, labelled with
+the volume, the remote and the kind; the example alert
+`AgentfsRemoteDropped` fires on it ([telemetry](telemetry.md)). Such a
+host pushes nothing to the mirror, and one started without its patch
+remote logs `PatchBlocked` and runs no patch. A running host picks the
+mirror up only at its next start: once the object is fixed, the volume's
+next host start (its next pod) writes the copy, pushes what was recorded
+meanwhile, and no longer exports the gauge. A volume being created
 (CreateVolume) records nothing yet, so it is refused for any of these.
 
 Each named remote is
@@ -766,9 +772,11 @@ CreateVolume and DeleteVolume answer.
 
 **Telemetry.** The hosts pod passes its `OTEL_*` variables on to every host,
 which exports its metrics, the `agentfs.not_built` gauge per volume among
-them, and `agentfs.host.open_files` and `agentfs.host.quiet`, which show how
-often a node could switch to a new release ([telemetry](telemetry.md)); the
-alert `AgentfsNotBuilt` fires on the first. `deploy/csi` sets
+them, `agentfs.remote.dropped` for each mirror its start left out (§4,
+"Remotes and credentials"), and `agentfs.host.open_files` and
+`agentfs.host.quiet`, which show how often a node could switch to a new
+release ([telemetry](telemetry.md)); the alerts `AgentfsNotBuilt` and
+`AgentfsRemoteDropped` fire on the first two. `deploy/csi` sets
 `OTEL_SDK_DISABLED=true` in both pods: point the variables at your collector
 to turn it on. The plugin and the keeper export nothing themselves.
 

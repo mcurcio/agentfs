@@ -223,16 +223,20 @@ locks order its calls, each named for what it orders:
 - **Starting a host** is first admitted by the node's switch (`UNAVAILABLE`
   while the node switches), reads each remote object the volume names and
   writes the node's copy of it (`refresh_remotes`: a deleted object removes
-  the copy, a refused read or object and an unreachable API keep it; a
-  refusal stops the start only for a remote-backed volume's home with no
-  copy, `FAILED_PRECONDITION`, or `UNAVAILABLE` when the API is not
-  reached; otherwise the host starts on the copy or, for a mirror with
-  none, without it, and the refusal is logged with its kind; `copies`
-  includes the home's copy and each mirror's the node holds), then watches each while a host uses it
+  the copy, a refused read or object and an unreachable API keep it, each
+  remote not read kept as `Refreshed` with its kind; `start_copies`, the one
+  rule of what the start does with them: a refusal stops the start only
+  for a remote-backed volume's home with no copy, `FAILED_PRECONDITION`,
+  or `UNAVAILABLE` when the API is not reached; otherwise the host starts
+  on the copy or, for a mirror with none, without it, the mirror named as
+  dropped with its kind; the start includes the home's copy and each
+  mirror's the node holds, and logs each refusal), then watches each while a host uses it
   (`watch_remote`, the copy rewritten at each change, removed at a delete),
   installs the rule files again, asks `Hosts::start`
   for the volume's host (`HostSpec`: the handle, the volume's name, a
-  remote-backed volume's home), connects to its control socket, reads its
+  remote-backed volume's home, and the mirrors dropped, which the host is
+  started with as `--dropped-remote` and exports as
+  `agentfs.remote.dropped`), connects to its control socket, reads its
   `Hello` (checking the volume's name and the protocol version: another
   version is `FAILED_PRECONDITION` and never tried again), then opens every
   recorded view of the volume whose target is

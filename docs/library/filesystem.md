@@ -836,6 +836,13 @@ choices (`--writer`, `--read-only`, `--on-stale-mount`) are not used: the
 request names the label and access, and a stale mount of the view's own
 source is always stacked over.
 
+**A mirror left out** (`--dropped-remote REMOTE=KIND`, repeatable). A
+starter that could not give the host a mirror's definition names it, with
+why (the CSI driver's refusal kinds, [remote-objects](../runbooks/remote-objects.md));
+the host records without the mirror and exports `agentfs.remote.dropped`
+for it, by `remote` and `reason`, for its life. The value is
+`agentfs_contracts::host::DroppedRemote`.
+
 **A remote-backed volume** (`--home REMOTE --volume-id UUID --cache
 ROOT`). The host takes the lock `<ROOT>/locks/<id>` (exit 75 while another
 holds it), resumes the cache `<ROOT>/caches/<id>/` from its phase record,

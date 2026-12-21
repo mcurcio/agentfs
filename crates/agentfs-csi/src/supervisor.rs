@@ -114,7 +114,7 @@
 //!   out of service are one step under it, as are joining it and taking
 //!   the host's client, so a publish never gets a host being stopped.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -123,7 +123,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use agentfs_contracts::host::{Refusal, RefusalKind, Reply, Request, TreeRef, ViewRequest};
+use agentfs_contracts::host::{
+    DroppedRemote, Refusal, RefusalKind, Reply, Request, TreeRef, ViewRequest,
+};
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName, VolumeName};
 use agentfs_contracts::phase::{Answer, Blocked, Phase, PhaseRecord};
 use agentfs_contracts::pod::PodContext;
@@ -549,6 +551,8 @@ pub struct Prepared {
     pub includes: Vec<PathBuf>,
     pub exclude: PathBuf,
     pub attributes: PathBuf,
+    /// The mirrors the start leaves out ([`start_copies`]).
+    pub dropped: Vec<DroppedRemote>,
 }
 
 /// The home a claim names, for [`Supervisor::prepare`]: `remote` `None`
@@ -592,10 +596,11 @@ const WATCH_BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const WATCH_BACKOFF_MOST: Duration = Duration::from_secs(300);
 
 /// Whether a volume's includes name its remotes' node-state copies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RemoteIncludes {
-    /// A start's: the copies its refresh wrote.
-    Copies,
+    /// A start's: the copies its refresh wrote, and what it could not
+    /// read.
+    Copies(Refreshed),
     /// A create's init: none; the volume's first start installs them.
     Without,
 }
@@ -633,6 +638,97 @@ impl std::fmt::Display for RemoteRole {
             Self::Mirror => "a mirror",
         })
     }
+}
+
+/// The kind of a remote whose source did not answer at a start's refresh.
+const KIND_UNREACHED: &str = "unreached";
+/// The kind of a remote whose node-state copy could not be written.
+const KIND_COPY_FAILED: &str = "copy-failed";
+
+/// A remote a start's refresh could not read ([`Supervisor::refresh_remote`]):
+/// its kind, as the runbook names a refusal ([`remotes::RemoteRefusal::kind`])
+/// or [`KIND_UNREACHED`] or [`KIND_COPY_FAILED`], and the error a start it
+/// refuses answers with.
+#[derive(Debug, Clone)]
+struct Unread {
+    kind: &'static str,
+    error: Error,
+}
+
+impl Unread {
+    fn refused(refusal: remotes::RemoteRefusal) -> Self {
+        Self {
+            kind: refusal.kind(),
+            error: refusal.into(),
+        }
+    }
+}
+
+/// What a start's refresh found: each remote the volume uses that could
+/// not be read. Only [`Supervisor::refresh_remotes`] makes one, so a
+/// start's includes ([`RemoteIncludes::Copies`]) always follow a refresh.
+#[derive(Debug)]
+pub struct Refreshed {
+    unread: BTreeMap<RemoteName, Unread>,
+}
+
+/// The node-state copies a start includes, and the mirrors it leaves out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartCopies {
+    includes: Vec<PathBuf>,
+    dropped: Vec<DroppedRemote>,
+}
+
+/// The one rule of what a start does with its remotes, from what its
+/// refresh found and the node's copies (`copy`: a remote's config, when
+/// node `node` holds it). The home's copy comes first, then each mirror's
+/// the node holds. A home with no copy refuses the start: the host cannot
+/// record without it. It answers with its refresh's error or, when its
+/// object was read and its copy is gone since (a delete the watch carried),
+/// `FAILED_PRECONDITION`. A mirror with no copy is left out and named in
+/// `dropped`, with its refresh's kind, or `missing` when its copy is gone
+/// since; the volume records without it. A remote refused with a copy
+/// starts on the copy.
+fn start_copies(
+    home: Option<&RemoteName>,
+    mirrors: &[RemoteName],
+    refreshed: &Refreshed,
+    copy: impl Fn(&RemoteName) -> Option<PathBuf>,
+    node: &str,
+) -> Result<StartCopies, Error> {
+    let mut copies = StartCopies::default();
+    if let Some(home) = home {
+        let Some(at) = copy(home) else {
+            return Err(match refreshed.unread.get(home) {
+                Some(unread) => unread.error.clone(),
+                None => Error::FailedPrecondition(format!(
+                    "remote {name}, the volume's home, has no copy on node {node}: its object \
+                     was removed since it was read ({})",
+                    remotes::RUNBOOK,
+                    name = home.as_str()
+                )),
+            });
+        };
+        copies.includes.push(at);
+    }
+    for mirror in mirrors {
+        match copy(mirror) {
+            Some(at) => copies.includes.push(at),
+            None => {
+                let kind = refreshed.unread.get(mirror).map_or(
+                    remotes::RemoteRefusal::Missing {
+                        remote: mirror.as_str().to_owned(),
+                    }
+                    .kind(),
+                    |unread| unread.kind,
+                );
+                copies
+                    .dropped
+                    .push(DroppedRemote::new(mirror.clone(), kind).map_err(Error::Internal)?);
+            }
+        }
+    }
+    Ok(copies)
 }
 
 /// A scratch directory under the node state (`creating/<handle>`), made
@@ -1076,42 +1172,18 @@ impl Supervisor {
     }
 
     /// Before a host's start, each remote it uses read and written as its
-    /// node-state copy ([`Self::refresh_remote`]). A remote refused or not
-    /// read refuses the start only when it is the volume's home and this
-    /// node holds no copy of it: the host cannot record without its home.
-    /// Otherwise the host starts on the copy there is or, for a mirror
-    /// with none, without that mirror; the refusal is logged naming its
-    /// kind, and the remote's watch, which runs while the host does, reads
-    /// the object again (docs/runbooks/remote-objects.md).
-    async fn refresh_remotes(&self, volume: &str) -> Result<(), Error> {
-        let used = self.remotes_of(volume);
-        let roles = used.home.iter().map(|home| (home, RemoteRole::Home)).chain(
-            used.mirrors
-                .iter()
-                .map(|mirror| (mirror, RemoteRole::Mirror)),
-        );
-        for (remote, role) in roles {
-            let Err(e) = self.refresh_remote(remote).await else {
-                continue;
-            };
-            let name = remote.as_str();
-            let copy = self.layout().remote_config(name).is_file();
-            match (copy, role) {
-                (true, _) => eprintln!(
-                    "volume {volume}: remote {name} ({role}) at this start: {e}; the host \
-                     starts on this node's copy of it, and the remote's watch reads its object \
-                     again"
-                ),
-                (false, RemoteRole::Mirror) => eprintln!(
-                    "volume {volume}: remote {name} ({role}) at this start: {e}; this node \
-                     holds no copy of it, so the host starts without it: the volume records, \
-                     and pushes nothing to {name} and runs no patch from it until the object \
-                     is fixed and its host starts again"
-                ),
-                (false, RemoteRole::Home) => return Err(e),
+    /// node-state copy ([`Self::refresh_remote`]), and each that could not
+    /// be read kept with its refusal. What the start does with them is
+    /// [`start_copies`]'s: the remote's watch, which runs while the host
+    /// does, reads the object again (docs/runbooks/remote-objects.md).
+    async fn refresh_remotes(&self, volume: &str) -> Refreshed {
+        let mut unread = BTreeMap::new();
+        for remote in self.remotes_of(volume).all() {
+            if let Err(e) = self.refresh_remote(remote).await {
+                unread.insert(remote.clone(), e);
             }
         }
-        Ok(())
+        Refreshed { unread }
     }
 
     /// `remote`'s node-state copy brought up to its object, read now: the
@@ -1119,33 +1191,49 @@ impl Supervisor {
     /// copy, as the watch does at a delete, and is
     /// [`remotes::RemoteRefusal::Missing`]; no grant (403) or a refused
     /// object is its refusal and keeps the copy, so a passing 403 never
-    /// wipes live credentials; an API not reached is `UNAVAILABLE`, the
-    /// copy kept. What a refusal does to the start is
-    /// [`Self::refresh_remotes`]'s.
-    async fn refresh_remote(&self, remote: &RemoteName) -> Result<(), Error> {
-        let object = object_name(remote)?;
+    /// wipes live credentials; an API not reached is `UNAVAILABLE`, kind
+    /// `unreached`, the copy kept; a copy not written is `INTERNAL`, kind
+    /// `copy-failed`. What a refusal does to the start is
+    /// [`start_copies`]'s.
+    async fn refresh_remote(&self, remote: &RemoteName) -> Result<(), Unread> {
+        let object = object_name(remote).map_err(Unread::refused)?;
         let name = remote.as_str();
         match self.cfg.remotes.read(&object).await {
             Ok(Some(data)) => {
-                let parsed = RemoteObject::parse(remote, &data)?;
+                let parsed = RemoteObject::parse(remote, &data).map_err(Unread::refused)?;
                 let _copies = lock(&self.copies);
-                remotes::lay_out(&parsed, &self.layout().remote_copy(name))?;
+                remotes::lay_out(&parsed, &self.layout().remote_copy(name)).map_err(
+                    |e| match e {
+                        remotes::LayOutError::Refused(refusal) => Unread::refused(refusal),
+                        remotes::LayOutError::Io(why) => Unread {
+                            kind: KIND_COPY_FAILED,
+                            error: Error::Internal(format!("remote {name}'s copy: {why}")),
+                        },
+                    },
+                )?;
                 Ok(())
             }
             Ok(None) => {
-                self.remove_copy(remote)?;
-                Err(remotes::RemoteRefusal::Missing {
+                let missing = remotes::RemoteRefusal::Missing {
                     remote: name.to_owned(),
-                }
-                .into())
+                };
+                self.remove_copy(remote).map_err(|error| Unread {
+                    kind: missing.kind(),
+                    error,
+                })?;
+                Err(Unread::refused(missing))
             }
-            Err(SourceError::NotGranted(_)) => Err(remotes::RemoteRefusal::NotGranted {
-                remote: name.to_owned(),
+            Err(SourceError::NotGranted(_)) => {
+                Err(Unread::refused(remotes::RemoteRefusal::NotGranted {
+                    remote: name.to_owned(),
+                }))
             }
-            .into()),
-            Err(SourceError::Unreached(why)) => Err(Error::Unavailable(format!(
-                "remote {name}'s object {object} was not read: {why}"
-            ))),
+            Err(SourceError::Unreached(why)) => Err(Unread {
+                kind: KIND_UNREACHED,
+                error: Error::Unavailable(format!(
+                    "remote {name}'s object {object} was not read: {why}"
+                )),
+            }),
         }
     }
 
@@ -1455,31 +1543,54 @@ impl Supervisor {
         })
     }
 
-    /// The node-state copies' configs a start includes, which its refresh
-    /// wrote ([`Self::refresh_remotes`]): the home's, then each mirror's
-    /// that this node holds. A mirror with no copy is left out (the refresh
-    /// logged why); a home with none is `FAILED_PRECONDITION`.
+    /// The node-state copies' configs `volume`'s start includes
+    /// ([`start_copies`], over this node's copies), each remote its
+    /// refresh could not read logged with what the start does about it:
+    /// on the node's copy, or, for a mirror with none, without it.
     fn copies(
         &self,
+        volume: &str,
         home: Option<&RemoteName>,
         mirrors: &[RemoteName],
-    ) -> Result<Vec<PathBuf>, Error> {
-        let config = |name: &RemoteName| self.layout().remote_config(name.as_str());
-        let mut copies = Vec::new();
-        if let Some(home) = home {
-            let at = config(home);
-            if !at.is_file() {
-                return Err(Error::FailedPrecondition(format!(
-                    "remote {name}, the volume's home, has no copy on node {}: its object was \
-                     never read here ({})",
-                    self.cfg.node_id,
-                    remotes::RUNBOOK,
-                    name = home.as_str()
-                )));
-            }
-            copies.push(at);
+        refreshed: &Refreshed,
+    ) -> Result<StartCopies, Error> {
+        let layout = self.layout();
+        let copy = |name: &RemoteName| {
+            let at = layout.remote_config(name.as_str());
+            at.is_file().then_some(at)
+        };
+        let copies = start_copies(home, mirrors, refreshed, copy, &self.cfg.node_id)?;
+        for dropped in &copies.dropped {
+            let name = dropped.remote.as_str();
+            let why = refreshed.unread.get(&dropped.remote).map_or_else(
+                || "its copy was removed since".to_owned(),
+                |u| u.error.to_string(),
+            );
+            eprintln!(
+                "volume {volume}: remote {name} (a mirror) at this start: {why}; this node \
+                 holds no copy of it, so the host starts without it: the volume records, \
+                 pushes nothing to {name} and runs no patch from it, and exports \
+                 agentfs.remote.dropped (reason {}), until the object is fixed and its host \
+                 starts again",
+                dropped.kind
+            );
         }
-        copies.extend(mirrors.iter().map(config).filter(|at| at.is_file()));
+        for (remote, unread) in &refreshed.unread {
+            if copies.dropped.iter().any(|d| &d.remote == remote) {
+                continue;
+            }
+            let role = if home == Some(remote) {
+                RemoteRole::Home
+            } else {
+                RemoteRole::Mirror
+            };
+            eprintln!(
+                "volume {volume}: remote {name} ({role}) at this start: {e}; the host starts \
+                 on this node's copy of it, and the remote's watch reads its object again",
+                name = remote.as_str(),
+                e = unread.error
+            );
+        }
         Ok(copies)
     }
 
@@ -1490,7 +1601,7 @@ impl Supervisor {
     /// settings ([`Self::server_includes`]; a server mirror's only once
     /// NodePublish has brought its login), with [`RemoteIncludes::Copies`]
     /// the home's node-state copy and each mirror's this node holds
-    /// (`copies`), then `volume.config`.
+    /// (`copies`, which names the mirrors left out), then `volume.config`.
     pub fn prepare(
         &self,
         volume: &str,
@@ -1499,11 +1610,17 @@ impl Supervisor {
         remotes: RemoteIncludes,
     ) -> Result<Prepared, Error> {
         let layout = self.layout();
-        let definitions = match remotes {
-            RemoteIncludes::Copies => {
-                self.copies(home.remote.filter(|_| !home.is_server()), &settings.mirrors)?
-            }
-            RemoteIncludes::Without => Vec::new(),
+        let StartCopies {
+            includes: definitions,
+            dropped,
+        } = match &remotes {
+            RemoteIncludes::Copies(refreshed) => self.copies(
+                volume,
+                home.remote.filter(|_| !home.is_server()),
+                &settings.mirrors,
+                refreshed,
+            )?,
+            RemoteIncludes::Without => StartCopies::default(),
         };
         let mut includes = Vec::new();
         if home.is_server() {
@@ -1544,6 +1661,7 @@ impl Supervisor {
             includes,
             exclude,
             attributes,
+            dropped,
         })
     }
 
@@ -1656,8 +1774,8 @@ impl Supervisor {
         replay: bool,
         backoff: Option<Duration>,
     ) -> Result<Started, NotStarted> {
-        self.refresh_remotes(volume).await?;
-        let (spec, name, remote) = self.host_spec_of(volume)?;
+        let refreshed = self.refresh_remotes(volume).await;
+        let (spec, name, remote) = self.host_spec_of(volume, refreshed)?;
         let hold = self.admit(Holder::Host(volume.to_owned()))?;
         // A refused start, or a call cancelled before the keeper answered,
         // drops the hold.
@@ -1901,6 +2019,7 @@ impl Supervisor {
     fn host_spec_of(
         &self,
         volume: &str,
+        refreshed: Refreshed,
     ) -> Result<(HostSpec, VolumeName, Option<VolumeId>), Error> {
         let layout = self.layout();
         if let Some(record) = records::load_claim(layout, volume)?
@@ -1920,7 +2039,7 @@ impl Supervisor {
                     id: Some(id),
                 },
                 &settings,
-                RemoteIncludes::Copies,
+                RemoteIncludes::Copies(refreshed),
             )?;
             let host = HomeHost {
                 home,
@@ -1933,6 +2052,7 @@ impl Supervisor {
                 volume: volume.to_owned(),
                 name: name.clone(),
                 home: Some(host),
+                dropped: prepared.dropped,
             };
             return Ok((spec, name, Some(id)));
         }
@@ -1942,12 +2062,18 @@ impl Supervisor {
                 layout.base.display()
             )));
         };
-        let prepared = self.prepare(volume, HomeOf::NODE, &settings, RemoteIncludes::Copies)?;
+        let prepared = self.prepare(
+            volume,
+            HomeOf::NODE,
+            &settings,
+            RemoteIncludes::Copies(refreshed),
+        )?;
         self.install(volume, &prepared)?;
         let spec = HostSpec {
             volume: volume.to_owned(),
             name: name.clone(),
             home: None,
+            dropped: prepared.dropped,
         };
         Ok((spec, name, None))
     }
@@ -3262,6 +3388,77 @@ fn recording_volumes(layout: &Layout) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a start does with its remotes, on its own: a home with no copy
+    /// refuses it, with its refresh's error or, read and gone since,
+    /// `FAILED_PRECONDITION`; a mirror with no copy is dropped with its
+    /// refresh's kind, or `missing`; a remote refused with a copy starts on
+    /// it.
+    ///
+    /// Mutation: start a home with no copy → the first case is `Ok`.
+    #[test]
+    fn a_start_refuses_a_home_without_a_copy_and_drops_such_a_mirror() {
+        let name = |text: &str| RemoteName::parse(text).unwrap();
+        let held = ["home", "backup"];
+        let copy = |remote: &RemoteName| {
+            held.contains(&remote.as_str())
+                .then(|| PathBuf::from(format!("/r/{}", remote.as_str())))
+        };
+        let refreshed = |unread: &[(&str, Unread)]| Refreshed {
+            unread: unread
+                .iter()
+                .map(|(remote, u)| (name(remote), u.clone()))
+                .collect(),
+        };
+        let unreached = Unread {
+            kind: KIND_UNREACHED,
+            error: Error::Unavailable("not read".into()),
+        };
+
+        // A home read, its copy gone since: refused on its own.
+        let gone = name("gone");
+        let e = start_copies(Some(&gone), &[], &refreshed(&[]), copy, "n1").unwrap_err();
+        assert!(
+            matches!(&e, Error::FailedPrecondition(m)
+                if m.contains("remote gone, the volume's home, has no copy on node n1")),
+            "{e:?}"
+        );
+        // A home not read, no copy: its refresh's error.
+        let e = start_copies(
+            Some(&gone),
+            &[],
+            &refreshed(&[("gone", unreached.clone())]),
+            copy,
+            "n1",
+        )
+        .unwrap_err();
+        assert_eq!(e, Error::Unavailable("not read".into()));
+
+        // A home and a mirror refused with copies start on them; mirrors
+        // with none are dropped.
+        let mirrors = [name("backup"), name("audit"), name("old")];
+        let not_granted = Unread::refused(remotes::RemoteRefusal::NotGranted {
+            remote: "audit".into(),
+        });
+        let copies = start_copies(
+            Some(&name("home")),
+            &mirrors,
+            &refreshed(&[
+                ("home", unreached.clone()),
+                ("backup", unreached),
+                ("audit", not_granted),
+            ]),
+            copy,
+            "n1",
+        )
+        .unwrap();
+        assert_eq!(
+            copies.includes,
+            [PathBuf::from("/r/home"), PathBuf::from("/r/backup")]
+        );
+        let dropped: Vec<String> = copies.dropped.iter().map(ToString::to_string).collect();
+        assert_eq!(dropped, ["audit=not-granted", "old=missing"]);
+    }
 
     /// A hold is released by its drop, once per hold: two holds of one
     /// holder need two drops before the node is free.

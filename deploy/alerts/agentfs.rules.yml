@@ -217,6 +217,20 @@ groups:
             The [remote "{{ $labels.remote }}"] section is invalid, so it is
             left out. The RemoteMisconfigured alarm names the key.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#diagnose-by-kind
+      - alert: AgentfsRemoteDropped
+        expr: agentfs_remote_dropped > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "a volume's host started without mirror {{ $labels.remote }}: {{ $labels.reason }} ({{ $labels.instance }})"
+          description: >-
+            The CSI driver could not read remote {{ $labels.remote }}
+            ({{ $labels.reason }}) when it started the host of volume
+            {{ $labels.agentfs_volume }}, and the node holds no copy of it,
+            so the volume records without that mirror: nothing is pushed
+            to it and no patch is fetched from it. Fix the remote object;
+            the host picks the mirror up only at its next start.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/remote-objects.md#a-mirror-dropped-at-a-start
       - alert: AgentfsPatchQueueBlocked
         expr: agentfs_patch_blocked > 0
         labels:

@@ -38,6 +38,40 @@ fn not_built_settings_are_counted_by_capability() {
     assert_eq!(gauge("other"), None);
 }
 
+/// One point of 1 per dropped mirror, by remote and reason; none when no
+/// mirror was dropped.
+#[test]
+fn each_dropped_remote_is_one_point_by_remote_and_reason() {
+    use agentfs_contracts::name::RemoteName;
+    let metrics = MetricReader::new();
+    let dropped = |remote: &str, kind: &str| {
+        DroppedRemote::new(RemoteName::parse(remote).unwrap(), kind).unwrap()
+    };
+    observe_dropped_remotes(
+        &metrics.meter(scope()),
+        &[dropped("backup", "missing"), dropped("audit", "unreached")],
+    );
+    let gauge = |remote, reason| {
+        metrics.gauge_u64(
+            names::REMOTE_DROPPED,
+            &[("remote", remote), ("reason", reason)],
+        )
+    };
+    assert_eq!(gauge("backup", "missing"), Some(1));
+    assert_eq!(gauge("audit", "unreached"), Some(1));
+    assert_eq!(gauge("backup", "unreached"), None);
+
+    let none = MetricReader::new();
+    observe_dropped_remotes(&none.meter(scope()), &[]);
+    assert_eq!(
+        none.gauge_u64(
+            names::REMOTE_DROPPED,
+            &[("remote", "backup"), ("reason", "missing")]
+        ),
+        None
+    );
+}
+
 /// The latency figures: every kind of hold, gate cause and request op
 /// observed, zeros included, and a hold and a wait through a real
 /// volume counted.

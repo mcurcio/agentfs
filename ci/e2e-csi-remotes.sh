@@ -234,6 +234,15 @@ left_out_missing() {
   agentfs_node_log "$NODE" | grep -F "remote late (a mirror) at this start" | grep -F "(missing," >/dev/null
 }
 copy_gone() { ! in_plugin test -e "$COPIES/late"; }
+hosts_pod() {
+  kd get pod -l app.kubernetes.io/name=agentfs-csi-hosts --field-selector "spec.nodeName=$NODE" -o name |
+    sed -n 1p
+}
+# A host started without the mirror late is told so, and exports
+# agentfs.remote.dropped for it (docs/runbooks/remote-objects.md).
+host_drops_late() {
+  kd exec "$(hosts_pod)" -c agentfs-csi-hosts -- pgrep -af -- '--dropped-remote late=missing' >/dev/null
+}
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
 for namespace in "$APPS" "$OTHER"; do
@@ -323,6 +332,7 @@ ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
   fail "the pod late never became Ready: a removed mirror refused its host's start"
 pass "a host restart on the claim still mounts"
 until_ok 60 "the plugin's line names the mirror left out (missing)" left_out_missing
+until_ok 60 "its host is started with --dropped-remote late=missing, its alarm" host_drops_late
 in_pod late 'printf four >/data/fourth.txt'
 assert_eq three "$(in_pod late 'cat /data/third.txt')" "and reads third.txt"
 remote_object late late-two "$APPS"
@@ -330,6 +340,8 @@ ka delete pod late --wait=true --timeout=180s
 pod_on "$APPS" late late
 ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
   fail "the pod late never became Ready once the object was made again"
+host_drops_late && fail "the host started after the object was made again still drops late"
+pass "the host started after the object was made again includes late"
 until_ok 300 "the runner's git server holds third.txt, recorded while the mirror was gone" \
   remote_has late.git third.txt three
 until_ok 120 "and fourth.txt, written on a host started without the mirror" \

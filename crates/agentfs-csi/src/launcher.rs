@@ -27,6 +27,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
+use agentfs_contracts::host::DroppedRemote;
 use agentfs_contracts::name::{RemoteName, VolumeName};
 use agentfs_contracts::volume::VolumeId;
 use agentfs_os::listening_socket::Listener;
@@ -337,13 +338,15 @@ pub fn init_spec(
 }
 
 /// `agentfs --state <base>/<v>/state host --launcher csi --volume <name>
-/// --namespace .. --pod .. --node ..`, label `host <v>`, its standard input
-/// the listening socket `control`.
+/// [--dropped-remote <remote>=<kind>]... --namespace .. --pod .. --node ..`,
+/// label `host <v>`, its standard input the listening socket `control`:
+/// one `--dropped-remote` for each mirror the start leaves out.
 pub fn host_spec(
     layout: &Layout,
     volume: &str,
     name: &VolumeName,
     plugin: &PluginIdentity,
+    dropped: &[DroppedRemote],
     control: PathBuf,
 ) -> ProcessSpec {
     let mut args = vec![
@@ -355,6 +358,9 @@ pub fn host_spec(
         os("--volume"),
         os(name.as_str()),
     ];
+    for remote in dropped {
+        args.extend([os("--dropped-remote"), os(remote.to_string())]);
+    }
     args.extend(identity_args(plugin));
     ProcessSpec {
         label: format!("host {volume}"),
@@ -412,9 +418,10 @@ pub fn home_host_spec(
     name: &VolumeName,
     plugin: &PluginIdentity,
     home: &HomeHost,
+    dropped: &[DroppedRemote],
     control: PathBuf,
 ) -> ProcessSpec {
-    let mut spec = host_spec(layout, volume, name, plugin, control);
+    let mut spec = host_spec(layout, volume, name, plugin, dropped, control);
     spec.args.extend([
         os("--home"),
         os(home.home.as_str()),
@@ -509,6 +516,7 @@ mod tests {
             "pvc-1",
             &name,
             &plugin(),
+            &[],
             "/n/run/hosts/1.sock".into(),
         );
         assert_eq!(spec.label, "host pvc-1");
@@ -518,6 +526,20 @@ mod tests {
             strings(&spec).join(" "),
             "--state /b/pvc-1/state host --launcher csi --volume apps.data.pvc-1 --namespace \
              agentfs-csi --pod agentfs-csi-node-x --node n1"
+        );
+        // Each mirror the start leaves out, by its refusal's kind.
+        let dropped = [
+            DroppedRemote::new(RemoteName::parse("backup").unwrap(), "missing").unwrap(),
+            DroppedRemote::new(RemoteName::parse("audit").unwrap(), "unreached").unwrap(),
+        ];
+        let spec = host_spec(&layout(), "pvc-1", &name, &plugin(), &dropped, "/s".into());
+        assert!(
+            strings(&spec).join(" ").contains(
+                "--volume apps.data.pvc-1 --dropped-remote backup=missing --dropped-remote \
+                 audit=unreached --namespace"
+            ),
+            "{:?}",
+            strings(&spec)
         );
     }
 
@@ -542,7 +564,15 @@ mod tests {
             exclude: None,
             attributes: Some("/b/pvc-1/rules/attributes".into()),
         };
-        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host, "/s".into());
+        let spec = home_host_spec(
+            &layout(),
+            "pvc-1",
+            &name,
+            &plugin(),
+            &host,
+            &[],
+            "/s".into(),
+        );
         assert!(spec.control.is_some());
         assert!(
             strings(&spec).join(" ").ends_with(
@@ -554,7 +584,15 @@ mod tests {
         );
         // On the chart's git server the volume's own settings come first.
         host.includes.insert(0, "/n/homes/pvc-1.config".into());
-        let spec = home_host_spec(&layout(), "pvc-1", &name, &plugin(), &host, "/s".into());
+        let spec = home_host_spec(
+            &layout(),
+            "pvc-1",
+            &name,
+            &plugin(),
+            &host,
+            &[],
+            "/s".into(),
+        );
         assert!(
             strings(&spec)
                 .join(" ")

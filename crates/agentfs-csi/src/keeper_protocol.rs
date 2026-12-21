@@ -207,9 +207,26 @@ mod tests {
                     volume: "pvc-1".into(),
                     name: VolumeName::parse("apps.data.pvc-1").unwrap(),
                     home: None,
+                    dropped: Vec::new(),
                 }),
             },
             r#"{"id":1,"body":{"op":"start","volume":"pvc-1","name":"apps.data.pvc-1","home":null}}"#,
+        );
+        pinned(
+            &Envelope {
+                id: 2,
+                body: KeeperRequest::Start(HostSpec {
+                    volume: "pvc-1".into(),
+                    name: VolumeName::parse("apps.data.pvc-1").unwrap(),
+                    home: None,
+                    dropped: vec![
+                        "backup=missing"
+                            .parse::<agentfs_contracts::host::DroppedRemote>()
+                            .unwrap(),
+                    ],
+                }),
+            },
+            r#"{"id":2,"body":{"op":"start","volume":"pvc-1","name":"apps.data.pvc-1","home":null,"dropped":[{"remote":"backup","kind":"missing"}]}}"#,
         );
         pinned(
             &FromKeeper::Reply(Envelope {

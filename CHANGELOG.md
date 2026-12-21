@@ -51,7 +51,11 @@ design was reviewed on 2026-10-12.
   push; a deleted object removes the copy. CreateVolume refuses a claim
   whose namespace the remote's `claimNamespaces` leave out
   (`PERMISSION_DENIED`), and every refusal names its kind and
-  `docs/runbooks/remote-objects.md`. The ConfigMap `agentfs-csi-remotes`,
+  `docs/runbooks/remote-objects.md`. A host start is refused only for a
+  remote-backed volume's home with no copy on the node; a mirror refused
+  with none is left out of the start, and the host exports
+  `agentfs.remote.dropped` for it (alert `AgentfsRemoteDropped`) until its
+  next start. The ConfigMap `agentfs-csi-remotes`,
   the Secret `agentfs-csi-credentials`, the chart's `credentials` value and
   the flag `--remotes-dir` are removed, and the chart's `remotes` value
   changes shape (`config`, `claimNamespaces`, `files`), rendering each
