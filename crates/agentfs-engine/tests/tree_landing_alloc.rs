@@ -1,30 +1,40 @@
 //! A patch's landing holds, beyond what it leaves resident, memory that does
 //! not grow with the patch's files (docs/patches.md, "Landing a patch";
-//! docs/trees.md, "Takes" and "The Apply step").
+//! docs/trees.md, "Takes" and "The Apply step"; docs/performance.md,
+//! "Landing a patch").
 //!
-//! One test in its own binary: the counting allocator is process-wide. Each
-//! measured phase has one allocating thread, so its figure does not depend
-//! on scheduling: the builder is held (`tree.build_before_batch`) while the
-//! actor records, and runs alone while the test thread waits in a settle.
+//! One test in its own binary: the counting allocator is process-wide, and
+//! sees only Rust's heap (not libgit2's C allocations, nor the `git`
+//! children a build starts). Each measured phase has one allocating thread,
+//! so its figure does not depend on scheduling: the builder is held
+//! (`tree.build_before_batch`) while the actor records, and runs alone
+//! while the test thread waits in a settle.
 //!
 //! A phase's figure is its transient: the peak of live bytes during it less
 //! the larger of the live bytes before and after it. The values a phase
 //! defers to the drop thread drop at its end, and a build's phase ends once
 //! the compactor is done with it: no other thread's timing moves a figure.
-//! What a landing leaves resident (every new
-//! file's name, value and map in the actor's and the builder's trees) is the
-//! tree's state, not the landing's, and is printed beside it.
+//! The whole landing's figure is the peak of live bytes from its plan to
+//! its last build less the live bytes before it: what the landing holds at
+//! its worst, the tree's new state included. What a landing leaves resident
+//! (every new file's name, value and map in the actor's and the builder's
+//! trees) is the tree's state, not the landing's, and is printed beside it.
 //!
-//! The bars, for a seed of 1,000 and of 10,000 files into a warm volume:
-//! each phase's transient under [`RECORDS`] times the take step's record
-//! (its JSON head), the largest record of the landing; under a fixed slope per file
-//! between the two sizes; and a fixed 100-file re-seed over the 10,000-file
-//! tree under 1.75 times the same re-seed over the 1,000-file tree, which a
-//! transient that grows with the tree (not the change) fails. The re-seed's
-//! bar leaves out the build of its new fork: the fork's first built-log
-//! entry moves every object of its tree, and its checkout lays out every
-//! file, both the size of the tree by their formats (docs/trees.md, "The
-//! Apply step"); the seed's bars include it.
+//! The bars, for a seed of 1,000 and of 10,000 files into a warm volume and
+//! a patch that then edits every one of them:
+//! - each phase's transient under [`RECORDS`] times the take step's record
+//!   (its JSON head), the largest record of the landing, and under a fixed
+//!   slope per file between the two sizes ([`SLOPE`]);
+//! - the whole landing under [`WHOLE`] times the take step's record, and
+//!   under a fixed slope per file ([`WHOLE_SLOPE`]);
+//! - a fixed 100-file re-seed over the 10,000-file tree under 1.75 times
+//!   the same re-seed over the 1,000-file tree, which a transient that grows
+//!   with the tree (not the change) fails, but for one phase: the build of
+//!   the re-seed's new fork, whose first built-log entry moves every object
+//!   of its tree and whose checkout lays out every file, both the size of
+//!   the tree by their formats (docs/trees.md, "The Apply step"). That
+//!   phase has its own bar, a fixed slope per file of the tree
+//!   ([`FORK_BUILD_SLOPE`]).
 #![cfg(feature = "failpoints")]
 #![allow(
     clippy::disallowed_methods,
@@ -66,6 +76,8 @@ struct Counting;
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicI64 = AtomicI64::new(0);
+/// The peak of live bytes since a landing began, never reset by a phase.
+static WHOLE_PEAK: AtomicI64 = AtomicI64::new(0);
 
 fn size(bytes: usize) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
@@ -74,6 +86,7 @@ fn size(bytes: usize) -> i64 {
 fn grew(by: i64) {
     let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
     PEAK.fetch_max(now, Ordering::Relaxed);
+    WHOLE_PEAK.fetch_max(now, Ordering::Relaxed);
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -305,6 +318,8 @@ impl Volume {
         let base = patch.base.unwrap();
         self.rec.settle().unwrap();
         let _ = self.rec.actor().unwrap().take_largest_head();
+        let live_before = LIVE.load(Ordering::Relaxed);
+        WHOLE_PEAK.store(live_before, Ordering::Relaxed);
         let (plan, plan_fig) = phase(&rec, || inbox.plan(&patch, &self.rec).unwrap());
         let mut trees =
             TreesService::restore(TreeStore::new(Arc::clone(&self.rec)), Events).unwrap();
@@ -360,7 +375,13 @@ impl Volume {
         });
         drop(trees);
         drop(plan);
+        let live_after = LIVE.load(Ordering::Relaxed);
+        let whole = Figure {
+            transient: WHOLE_PEAK.load(Ordering::Relaxed).max(live_after) - live_before,
+            resident: live_after - live_before,
+        };
         Landing {
+            whole,
             figures: [
                 ("plan", plan_fig),
                 ("fork start", start_fig),
@@ -378,6 +399,9 @@ impl Volume {
 
 /// One landing's phases and its records' lengths.
 struct Landing {
+    /// The whole landing: its peak less the live bytes before it (in
+    /// `transient`), and what it left resident.
+    whole: Figure,
     figures: [(&'static str, Figure); 7],
     apply_head: u64,
     take_head: u64,
@@ -399,6 +423,15 @@ impl Landing {
             .unwrap_or(0)
     }
 
+    /// One phase's figure.
+    fn phase(&self, name: &str) -> Figure {
+        self.figures
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| *f)
+            .unwrap_or_default()
+    }
+
     fn print(&self, what: &str) {
         eprintln!(
             "{what}: apply record {} B, take record {} B",
@@ -410,24 +443,14 @@ impl Landing {
                 f.transient, f.resident
             );
         }
-        let resident: i64 = self.figures.iter().map(|(_, f)| f.resident).sum();
-        let grown: i64 = self
-            .figures
-            .iter()
-            .scan(0i64, |left, (_, f)| {
-                let peak = *left + f.resident + f.transient;
-                *left += f.resident;
-                Some(peak)
-            })
-            .max()
-            .unwrap_or(0);
         eprintln!(
-            "  largest transient {} B ({:.2} x the take record); peak less live before {} B; \
-             left resident {} B",
+            "  largest phase transient {} B ({:.2} x the take record); whole landing: peak less \
+             live before {} B ({:.2} x the take record), left resident {} B",
             self.transient(),
             self.transient() as f64 / self.take_head.max(1) as f64,
-            grown,
-            resident
+            self.whole.transient,
+            self.whole.transient as f64 / self.take_head.max(1) as f64,
+            self.whole.resident
         );
     }
 }
@@ -463,9 +486,29 @@ fn reseed(n: usize) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// A volume warmed by a small patch landed whole, then a seed of `n` files
-/// and a re-seed of 100 of them: the seed's landing and the re-seed's.
-fn measure(n: usize) -> (Landing, Landing) {
+/// Every one of the seed's `n` files edited.
+fn edit_all(n: usize) -> Vec<(String, Vec<u8>)> {
+    (0..n)
+        .map(|i| {
+            (
+                format!("d{:03}/f{i:05}", i / 100),
+                format!("all {i}\n").into_bytes(),
+            )
+        })
+        .collect()
+}
+
+/// One size's landings: the seed of `n` files, the 100-file re-seed over
+/// it, and the patch that edits all `n`.
+struct Sized {
+    seed: Landing,
+    reseed: Landing,
+    edit_all: Landing,
+}
+
+/// A volume warmed by a small patch landed whole, then a seed of `n` files,
+/// a re-seed of 100 of them and a patch that edits all of them.
+fn measure(n: usize) -> Sized {
     let mut v = Volume::create();
     let (dirs, files) = seed(10);
     let warm: Vec<(String, Vec<u8>)> = files
@@ -477,64 +520,129 @@ fn measure(n: usize) -> (Landing, Landing) {
     v.land(w);
     let (dirs, files) = seed(n);
     let s = v.queue(&dirs, &files);
-    let landed = v.land(s);
+    let seed = v.land(s);
     let last = &files[n - 1];
     assert_eq!(v.read(&last.0).as_deref(), Some(last.1.as_slice()));
     let edits = reseed(n);
     let r = v.queue(&[], &edits);
-    let relanded = v.land(r);
+    let reseed = v.land(r);
     assert_eq!(
         v.read(&edits[99].0).as_deref(),
         Some(edits[99].1.as_slice())
     );
-    (landed, relanded)
+    let all = edit_all(n);
+    let a = v.queue(&[], &all);
+    let edit_all = v.land(a);
+    for (path, bytes) in [&all[0], &all[n / 2], &all[n - 1]] {
+        assert_eq!(v.read(path).as_deref(), Some(bytes.as_slice()));
+    }
+    Sized {
+        seed,
+        reseed,
+        edit_all,
+    }
 }
 
-/// The bytes a landing's largest transient may grow per added file.
+/// The bytes a landing's largest phase transient may grow per added or
+/// edited file.
 const SLOPE: f64 = 2048.0;
 
 /// How many take records a phase's transient may reach. A build's phase
-/// holds the commit's edits and the pack for every file it adds (about
-/// 1.7 KiB a file in all), and the decided take holds its files' paths and
-/// values in memory (about twice its record): the figures a landing of 10,000
-/// files gives, 5.2 times, under the 9.6 times of a landing that read whole
-/// snapshots.
-const RECORDS: i64 = 6;
+/// holds the commit's edits and the pack for every file it adds or edits
+/// (about 1.7 KiB a file in all), and the decided take holds its files'
+/// paths and values in memory (about twice its record): 5.2 records for a
+/// seed of 10,000 files and 5.9 for a patch editing all of them, against
+/// 9.2 to 22.8 when a take read whole snapshots.
+const RECORDS: i64 = 7;
+
+/// How many take records the whole landing may reach: its phases'
+/// transients and what it leaves resident in the actor's and the builder's
+/// trees (about 1.6 KiB an added file): 10.6 records for a seed of 10,000
+/// files and 11.1 for a patch editing all of them, against 14.6 to 28.1
+/// when a take read whole snapshots.
+const WHOLE: i64 = 13;
+
+/// The bytes the whole landing may grow per added or edited file: 3,574 a
+/// seeded file today (of which about 1.6 KiB is left resident) and 3,009 an
+/// edited one, against 4,930 and 7,564 when a take read whole snapshots.
+const WHOLE_SLOPE: f64 = 4608.0;
+
+/// The bytes a new fork's build may grow per file of its tree: its first
+/// built-log entry and its checkout, 105 a file today, against 1,047 when a
+/// fork's start was read from whole snapshots.
+const FORK_BUILD_SLOPE: f64 = 160.0;
+
+/// The phase that builds a new fork, whose cost is its tree's.
+const FORK_BUILD: &str = "apply build";
 
 #[test]
 fn a_patch_landing_holds_no_memory_that_grows_with_its_files() {
     // The oracle's whole readings are memory the landing does not hold.
-    #[cfg(feature = "oracle")]
+    agentfs_engine::tree_actor::oracle::disarm();
     assert!(!agentfs_engine::tree_actor::oracle::armed());
-    let (small, small_re) = measure(1_000);
-    small.print("seed 1,000");
-    small_re.print("re-seed 100 over 1,000");
-    let (large, large_re) = measure(10_000);
-    large.print("seed 10,000");
-    large_re.print("re-seed 100 over 10,000");
-    let slope = (large.transient() - small.transient()) as f64 / 9_000.0;
-    // The new fork's build is the size of the tree by its formats.
-    let fork_build = Some("apply build");
-    let re = large_re.transient_but(fork_build) as f64
-        / small_re.transient_but(fork_build).max(1) as f64;
+    let small = measure(1_000);
+    small.seed.print("seed 1,000");
+    small.reseed.print("re-seed 100 over 1,000");
+    small.edit_all.print("edit all 1,000");
+    let large = measure(10_000);
+    large.seed.print("seed 10,000");
+    large.reseed.print("re-seed 100 over 10,000");
+    large.edit_all.print("edit all 10,000");
+    let per_file = |a: i64, b: i64| (b - a) as f64 / 9_000.0;
+    let slope = per_file(small.seed.transient(), large.seed.transient());
+    let edit_slope = per_file(small.edit_all.transient(), large.edit_all.transient());
+    let whole_slope = per_file(small.seed.whole.transient, large.seed.whole.transient);
+    let edit_whole_slope = per_file(
+        small.edit_all.whole.transient,
+        large.edit_all.whole.transient,
+    );
+    let fork_build_slope = per_file(
+        small.reseed.phase(FORK_BUILD).transient,
+        large.reseed.phase(FORK_BUILD).transient,
+    );
+    let fork_build = Some(FORK_BUILD);
+    let re = large.reseed.transient_but(fork_build) as f64
+        / small.reseed.transient_but(fork_build).max(1) as f64;
     eprintln!(
-        "slope {slope:.0} B a file (bar {SLOPE}); re-seed ratio {re:.2} (bar 1.75): {} B over \
-         10,000 and {} B over 1,000, less its new fork's build",
-        large_re.transient_but(fork_build),
-        small_re.transient_but(fork_build)
+        "phase slope {slope:.0} B a file seeded, {edit_slope:.0} B a file edited (bar {SLOPE}); \
+         whole slope {whole_slope:.0} B a file seeded, {edit_whole_slope:.0} B a file edited \
+         (bar {WHOLE_SLOPE}); re-seed ratio {re:.2} (bar 1.75): {} B over 10,000 and {} B over \
+         1,000, less its new fork's build; the new fork's build {fork_build_slope:.0} B a file of \
+         its tree (bar {FORK_BUILD_SLOPE})",
+        large.reseed.transient_but(fork_build),
+        small.reseed.transient_but(fork_build)
     );
     let mut failed = Vec::new();
-    for (what, landing) in [("1,000", &small), ("10,000", &large)] {
+    for (what, landing) in [
+        ("seed 1,000", &small.seed),
+        ("seed 10,000", &large.seed),
+        ("edit all 1,000", &small.edit_all),
+        ("edit all 10,000", &large.edit_all),
+    ] {
         if landing.transient() >= RECORDS * landing.take_head as i64 {
             failed.push(format!(
-                "seed {what}: transient {} B not under {RECORDS} times the take record {} B",
+                "{what}: phase transient {} B not under {RECORDS} times the take record {} B",
                 landing.transient(),
                 landing.take_head
             ));
         }
+        if landing.whole.transient >= WHOLE * landing.take_head as i64 {
+            failed.push(format!(
+                "{what}: whole landing {} B not under {WHOLE} times the take record {} B",
+                landing.whole.transient, landing.take_head
+            ));
+        }
     }
-    if slope >= SLOPE {
-        failed.push(format!("slope {slope:.0} B a file"));
+    for (what, value, bar) in [
+        ("phase slope, seeded", slope, SLOPE),
+        ("phase slope, edited", edit_slope, SLOPE),
+        ("whole slope, seeded", whole_slope, WHOLE_SLOPE),
+        ("whole slope, edited", edit_whole_slope, WHOLE_SLOPE),
+        ("new fork's build slope", fork_build_slope, FORK_BUILD_SLOPE),
+    ] {
+        if value >= bar {
+            failed.push(format!("{what} {value:.0} B a file, bar {bar}"));
+        }
     }
     if re >= 1.75 {
         failed.push(format!("re-seed ratio {re:.2}"));
