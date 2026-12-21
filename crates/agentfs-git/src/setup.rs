@@ -7,9 +7,14 @@ use std::sync::Once;
 
 use crate::{SERVER_CONNECT_TIMEOUT_MS, SERVER_IO_TIMEOUT_MS};
 
+/// The most of its pack files libgit2 keeps mapped at once.
+const PACK_MAPPED_LIMIT: usize = 256 << 20;
+
 /// Process-wide libgit2 setup, done once before any repository is opened:
 ///
 /// - objects and refs are fsynced (libgit2 does not by default; design);
+/// - libgit2 caches no parsed trees (its object cache keeps commits only)
+///   and keeps at most 256 MiB of pack files mapped;
 /// - the system, XDG, global and ProgramData config search paths are
 ///   cleared, so no config outside the history repository's own file can
 ///   reach a volume: not `url.<base>.insteadOf` redirecting a push, not
@@ -36,6 +41,31 @@ pub fn init() {
             )
         };
         assert_eq!(rc, 0, "libgit2 rejected GIT_OPT_ENABLE_FSYNC_GITDIR");
+        // libgit2 caches parsed trees of up to 4 KiB each, and its cache's
+        // bound counts their raw bytes, not the parsed copies, which are
+        // many times larger: a history of many small trees, walked once as
+        // a whole patch is, left about 90 MB behind at 117,000 files. No
+        // tree is cached; each lookup parses it again (docs/trees.md).
+        // SAFETY: GIT_OPT_SET_CACHE_OBJECT_LIMIT takes an object type and a
+        // size_t; set once, before any repository is opened.
+        #[expect(clippy::disallowed_methods, reason = "the one libgit2 setup")]
+        let cache = unsafe { git2::opts::set_cache_object_limit(git2::ObjectType::Tree, 0) };
+        assert!(
+            cache.is_ok(),
+            "libgit2 rejected the tree cache limit: {cache:?}"
+        );
+        // libgit2 maps pack files in windows, up to 8 GiB of them by default.
+        // Mapped pages count against a container's memory limit until the
+        // kernel reclaims them; a smaller bound has libgit2 unmap the
+        // windows it used least instead (docs/trees.md).
+        // SAFETY: GIT_OPT_SET_MWINDOW_MAPPED_LIMIT takes one size_t; set
+        // once, before any repository is opened.
+        #[expect(clippy::disallowed_methods, reason = "the one libgit2 setup")]
+        let mapped = unsafe { git2::opts::set_mwindow_mapped_limit(PACK_MAPPED_LIMIT) };
+        assert!(
+            mapped.is_ok(),
+            "libgit2 rejected the mapped limit: {mapped:?}"
+        );
         for level in [
             git2::ConfigLevel::System,
             git2::ConfigLevel::XDG,

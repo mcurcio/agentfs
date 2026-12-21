@@ -15,7 +15,7 @@ use crate::paths::TreeName;
 use crate::replication::CommitId;
 
 /// The most paths one patch may change.
-pub const MAX_PATCH_PATHS: usize = 4096;
+pub const MAX_PATCH_PATHS: usize = 1 << 17;
 
 /// A patch's number in the inbox, from 1: ten zero-padded digits in a ref
 /// name (`inbox/0000000001`).

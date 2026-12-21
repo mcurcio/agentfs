@@ -1315,7 +1315,11 @@ it lays the cache out, and its verdicts move with the stage. A producer
 pushes a patch with the producer login from the volume's Secret to
 `https://<server>/inbox/<install>/<id>.git`, the inbox's own location: a
 push there may only add `inbox/<n>`, judged as `serve-git` judges one
-([patches](patches.md)), and is bounded by `server.producerMaxBytes`.
+([patches](patches.md)), and is bounded by `server.producerMaxBytes`. A claim is seeded from data that already exists the same way: a Job
+that mounts the data runs `agentfs patch submit --dir` against that inbox
+with the producer login and the claim's rules, and the volume's next start
+lands it as one change ([a patch from a directory](patches.md#a-patch-from-a-directory));
+`server.producerMaxBytes` must hold the seed's packed size.
 
 **A mirror on the server.** A class with `serverMirror: "true"` (and a home
 that is not the server: a node or a defined remote) gives each claim a

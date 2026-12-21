@@ -29,6 +29,9 @@ agentfs-git = { version = "0.1.0", path = "../agentfs-git" }
 agentfs-os = { version = "0.1.0", path = "../agentfs-os" }
 # The recording engine's push stop at shutdown (`LOCAL_UPDATE_CAP`).
 agentfs-transport = { version = "0.1.0", path = "../agentfs-transport" }
+# The tree views' rules, which `patch submit --dir` applies as the volume
+# does (patch_dir.rs).
+agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 # One volume composed: its domains on one store (launcher/).
 agentfs-service = { version = "0.1.0", path = "../agentfs-service" }
 anyhow = "1.0.104"
@@ -75,9 +78,6 @@ tempfile = "3.27.0"
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine", features = ["test-util"] }
 # The markdown reader of the documentation tests (src/reference_tests.rs).
 agentfs-repo = { version = "0.0.0", path = "../agentfs-repo" }
-# The tree engine's rule set, for the deploy examples' rule files
-# (deploy_examples.rs).
-agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 # Drives the real `agentfs init` and `agentfs host` through the CSI
 # driver's services over a gRPC socket (csi_trees.rs), with its client
 # over a Unix socket.

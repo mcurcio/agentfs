@@ -134,3 +134,28 @@ fn a_fetch_past_its_timeout_fails() {
         "{failed:?}"
     );
 }
+
+/// The timeout bounds the home's answer, not the transfer: a home that
+/// lists its inbox at once and then takes longer than the timeout to send
+/// the patches is fetched whole. Mutation: bound the fetch by the deadline
+/// too → the slow pack is killed past the timeout, red.
+#[test]
+fn a_slow_transfer_after_an_answer_is_fetched_whole() {
+    let home = TestHome::new().unwrap();
+    let front = home.http(None).unwrap();
+    home.slow_packs(Duration::from_secs(2)).unwrap();
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let tip = commit(home.path(), None, "one");
+    let n1 = PatchNumber::FIRST;
+    home.operator_write(prefix().inbox(n1).as_str(), &tip)
+        .unwrap();
+    let mut program = node.open(front.url());
+    let started = Instant::now();
+    let fetched = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(1500))
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(fetched.updated, [(n1, tip.parse::<CommitId>().unwrap())]);
+}

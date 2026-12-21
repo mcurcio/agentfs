@@ -115,7 +115,7 @@ tip. Fix it from the producer:
 | `conflict` | The workload changed the same lines since the patch's parent; the paths are listed. The patch's change is kept in history under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line, or `git for-each-ref refs/collisions/root/` in `history.git`). A fork a kill left before the patch's change was written, which then took the root's later lines, is held `conflict` with no paths | Rebuild it on the current head and `--replace N`, or `--skip N` |
 | `parent_not_in_history` | Its parent is not on the root's line (another volume's head, a rewritten history) | Rebuild it on `refs/agentfs/$VOL/v0/root` and `--replace N` |
 | `merge_commit` | More than one parent | Squash it and `--replace N` |
-| `too_large` | More than 4096 changed paths | Split it: `--replace N` with part, then submit the rest |
+| `too_large` | More than 131,072 changed paths | Split it: `--replace N` with part, then submit the rest |
 | `unsupported` | No parent; a path outside `files/` and `dirs/`, keyed, or misplaced; a mode no file has; a path the operator's rules keep untracked; a database group's member; a file under a path the tree (or the patch) holds as a file, the path named | Fix the paths and `--replace N`, or `--skip N` |
 | `not_judged` | `agentfs.patchAccept` is `approval` or `command`, not built on tree volumes | Set it to `cleanMerge` (or remove it); the next run judges the patch |
 
@@ -159,7 +159,7 @@ In the volume's operator settings, `$STATE/config`
 | Key | Default | Meaning |
 |---|---|---|
 | `agentfs.patchRemote` | the only remote, if exactly one | The remote whose `inbox/*` is fetched; `none` turns the fetch off (patches already fetched still land) |
-| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the fetch; `0` or `off` skips it |
+| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the remote to list its inbox (the patches are then fetched with no time limit, only the stall limits); `0` or `off` skips the fetch |
 | `agentfs.patchAccept` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: every patch is held `not_judged` |
 
 Any other `agentfs.patch*` key is logged at boot as not built (`patches`)

@@ -20,5 +20,7 @@ On the tree views every change enters through a view: a write made beside the mo
 ## What it proposes
 
 A launcher that holds the history service with no view host, so the push loop and the control socket run with no
-mount, and an import that saves a directory's files into the root as one save. Its gate decides whether either is
-needed once every launcher writes through a view.
+mount. Its gate decides whether it is needed once every launcher writes through a view.
+
+Bringing a directory's files into a volume as one change needs no mount: `patch submit --dir` queues them as one
+patch, which the volume's next start lands as one Apply step ([patches](../../patches.md#a-patch-from-a-directory)).

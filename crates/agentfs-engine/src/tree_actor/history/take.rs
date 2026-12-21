@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use git2::Oid;
 
 use std::io;
+use std::sync::Arc;
 
 use super::built::{BuiltSnapshot, Owners};
 use super::format::{self, read_commit_snapshot};
@@ -241,19 +242,87 @@ impl io::Read for PartsReader<'_> {
     }
 }
 
-/// A blob as an image: in memory up to [`STREAMED_BLOB`], else streamed by
-/// `git cat-file` into an unlinked file of the state area.
+/// A blob as an image: up to [`STREAMED_BLOB`] read when first read, through
+/// the bounded cache of read blobs ([`LazyBlob`]), else streamed by
+/// `git cat-file` into an unlinked file of the state area. Naming a blob
+/// costs no memory, so a take or an Apply step of any number of files holds
+/// at most the cache's budget of their bytes.
 pub(in crate::tree_actor) fn blob_image(
     repo: &TreeGit,
     oid: Oid,
 ) -> Result<Box<dyn Image + Send + Sync>> {
-    if repo.blob_size(oid)? <= STREAMED_BLOB {
-        return Ok(Box::new(repo.read_blob(oid)?));
+    let len = repo.blob_size(oid)?;
+    if len <= STREAMED_BLOB {
+        return Ok(Box::new(LazyBlob {
+            repo: repo.clone(),
+            oid,
+            len,
+        }));
     }
     let dir = repo.path().parent().ok_or(Error::Format)?;
     let file = unlinked_file(dir)?;
     repo.blob_to(oid, &file)?;
     Ok(Box::new(FileImage::of(file)?))
+}
+
+/// The most bytes of small blobs held read at once, process-wide: what a
+/// take's or an Apply step's reads cost, whatever their number of files.
+const READ_BLOBS_BUDGET: u64 = 16 << 20;
+
+/// The small blobs read last, oldest first, and their total length. A blob's
+/// id names its bytes in any repository, so one cache serves every volume.
+static READ_BLOBS: std::sync::Mutex<ReadBlobs> =
+    std::sync::Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// The cached blobs, oldest first, and their total length.
+type ReadBlobs = (std::collections::VecDeque<(Oid, Arc<Vec<u8>>)>, u64);
+
+/// A small blob, read from its repository when first read and kept in
+/// [`READ_BLOBS`] while it is among the most recently read.
+struct LazyBlob {
+    repo: TreeGit,
+    oid: Oid,
+    len: u64,
+}
+
+impl LazyBlob {
+    /// The blob's bytes: from the cache, else read and cached.
+    fn bytes(&self) -> io::Result<Arc<Vec<u8>>> {
+        let lock = || {
+            READ_BLOBS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((_, bytes)) = lock().0.iter().rev().find(|(oid, _)| *oid == self.oid) {
+            return Ok(Arc::clone(bytes));
+        }
+        let bytes = Arc::new(self.repo.read_blob(self.oid).map_err(io::Error::other)?);
+        if bytes.len() as u64 != self.len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut cache = lock();
+        cache.1 += self.len;
+        cache.0.push_back((self.oid, Arc::clone(&bytes)));
+        while cache.1 > READ_BLOBS_BUDGET && cache.0.len() > 1 {
+            if let Some((_, old)) = cache.0.pop_front() {
+                cache.1 -= old.len() as u64;
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+impl Image for LazyBlob {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        self.bytes()?.as_slice().read_at(buf, offset)
+    }
 }
 
 /// A new file in `dir` with no name: its space returns when it is dropped.
@@ -409,6 +478,45 @@ pub(in crate::tree_actor) fn decide_landing(
         read_commit_snapshot(repo, base_commit)?,
         read_commit_snapshot(repo, incoming)?,
     );
+    // Made on the tree's current version, and nothing in it the crossing
+    // rules take out: every version replaces the tree's, so the change is
+    // the head as it is, with no line judged (a fast-forward). The full
+    // judgement's memory and time grow with every line of the change; the
+    // debug builds check both agree on every such landing.
+    if base_commit == current && agentfs_referee::crossing::crosses_whole(&base, &theirs)? {
+        let reads = agentfs_referee::consulted(&base, &theirs)?;
+        // Each file the tree holds keeps the tree's object for it, as the
+        // rules keep the upstream's; a file new to it keeps the change's,
+        // numbered when the take lands.
+        let mut landed = theirs.clone();
+        for (id, file) in &mut landed.files {
+            if let Some(held) = mine.files.get(id) {
+                file.object = held.object;
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let prior = prior_decisions(repo, current)?;
+            let judged = agentfs_referee::land(mine, &base, &theirs, &prior)?;
+            assert!(
+                judged.collisions.is_empty()
+                    && judged.snapshot.files == landed.files
+                    && judged.snapshot.names == landed.names
+                    && judged.snapshot.dirs == landed.dirs,
+                "a change on the tree's head landed otherwise than whole"
+            );
+        }
+        return Ok(Decided {
+            head: TakeHead::FastForward {
+                to: incoming.to_string(),
+            },
+            snapshot: Some(landed),
+            collisions: Vec::new(),
+            entry_done: true,
+            sources: vec![incoming],
+            reads,
+        });
+    }
     let prior = prior_decisions(repo, current)?;
     let decision = {
         let _timer = Timer::start(Which::Judge);
