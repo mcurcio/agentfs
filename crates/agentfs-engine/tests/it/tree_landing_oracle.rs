@@ -388,3 +388,55 @@ fn generated_changes_match_the_judge() {
         "only {compared} of 24 seeds compared a landing"
     );
 }
+
+/// After a head moved to a commit the builder did not write, the next
+/// commit's tree is the tree a whole listing gives: after a fast-forward,
+/// after a fork at an older commit, and after forks whose start leaves out
+/// a lock, at the root's head and at a commit.
+#[test]
+fn the_commit_after_a_moved_head_lists_as_a_whole() {
+    oracle::arm();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    repository(&mut v, ROOT);
+    put(&mut v, ROOT, "a", b"a\n");
+    let older = v.head(ROOT).unwrap();
+    let listed = |what: &str, v: &mut TreeActor, change: &mut dyn FnMut(&mut TreeActor)| {
+        let before = oracle::compared();
+        change(v);
+        while v.progress().unwrap() {}
+        v.settle().unwrap();
+        assert!(oracle::compared() > before, "{what}: nothing compared");
+    };
+    // A fast-forward, then a save in the root.
+    listed("a fast-forward", &mut v, &mut |v| {
+        let fork = rowless_fork(v);
+        put(v, fork, "b", b"b\n");
+        while v.progress().unwrap() {}
+        v.settle().unwrap();
+        put(v, ROOT, "c", b"c\n");
+    });
+    // A fork at an older commit, then a save in it.
+    listed("a fork at a commit", &mut v, &mut |v| {
+        let fork = v.fork_at_with(older, |_, _| Ok(Vec::new())).unwrap();
+        v.settle().unwrap();
+        put(v, fork, "d", b"d\n");
+    });
+    put(&mut v, ROOT, "r/index.lock", b"lock\n");
+    let locked = v.head(ROOT).unwrap();
+    put(&mut v, ROOT, "a", b"a2\n");
+    // A fork at the root's head, which holds a lock: its first commit
+    // removes it.
+    listed("a fork at the head with a lock", &mut v, &mut |v| {
+        let fork = rowless_fork(v);
+        v.settle().unwrap();
+        put(v, fork, "e", b"e\n");
+    });
+    // A fork at a commit that holds a lock the root has changed since.
+    put(&mut v, ROOT, "r/index.lock", b"lock2\n");
+    listed("a fork at a commit with a lock", &mut v, &mut |v| {
+        let fork = v.fork_at_with(locked, |_, _| Ok(Vec::new())).unwrap();
+        v.settle().unwrap();
+        put(v, fork, "f", b"f\n");
+    });
+}

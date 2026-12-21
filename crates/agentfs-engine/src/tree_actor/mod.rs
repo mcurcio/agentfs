@@ -1577,7 +1577,8 @@ impl TreeActor {
         let event = EventNumber::new(seq);
         let (start, bytes) = match decided {
             Some(decided) => {
-                let held = history::objects_of(&self.tree(upstream)?.shape)?;
+                // Moved forward from the upstream's last take, O(its moves).
+                let held = self.held_objects(upstream)?;
                 let take = decided
                     .take
                     .numbered(event, &held, &mut || self.mint_member())?;
@@ -1609,13 +1610,9 @@ impl TreeActor {
         for object in tree.shape.anonymous.clone() {
             tree.drop_object(object);
         }
-        let start_take = start.as_ref().map(|start| Change::Take {
-            tree: fork.to_string(),
-            take: Box::new(start.take.clone()),
-        });
         // The start's transition, tried before the record.
-        if let Some(change) = &start_take {
-            tree.shape.clone().apply(change, event, 0)?;
+        if let Some(start) = &start {
+            tree.shape.clone().apply_take(&start.take, event, 0)?;
         }
         let by = self.agentfs();
         self.areas.copy_area(upstream, fork)?;
@@ -1625,16 +1622,11 @@ impl TreeActor {
             Some(chunks) => chunks,
             None => &mut none,
         };
-        let recorded = self.record(
-            by,
-            Change::Fork {
-                upstream: upstream.to_string(),
-                start,
-            },
-            pointers,
-            (chunks, &[]),
-            rows,
-        );
+        let change = Change::Fork {
+            upstream: upstream.to_string(),
+            start,
+        };
+        let recorded = self.record(by, &change, pointers, (chunks, &[]), rows);
         let (recorded, tails) = match recorded {
             Ok((recorded, tails, _)) => (recorded, tails),
             Err(e) => {
@@ -1648,13 +1640,17 @@ impl TreeActor {
             return Err(Error::Format);
         }
         self.upstreams.add(seq, upstream);
-        if let Some(change) = &start_take {
+        if let Change::Fork {
+            start: Some(start), ..
+        } = &change
+        {
             let at_ns = self.last_at_ns;
-            Self::apply_shape(&mut self.stopped, &mut tree, change, seq, at_ns);
-            if let Change::Take { take, .. } = change {
-                for (object, map) in take.maps(&tails, RecordNo::new(seq))? {
-                    tree.bytes.insert(object, map);
-                }
+            if let Err(e) = tree.shape.apply_take(&start.take, event, at_ns) {
+                eprintln!("tree SaveFailed: a recorded step does not apply: {e}");
+                self.stopped = true;
+            }
+            for (object, map) in start.take.maps(&tails, RecordNo::new(seq))? {
+                tree.bytes.insert(object, map);
             }
         }
         self.trees.insert(fork, tree);
@@ -1681,7 +1677,7 @@ impl TreeActor {
         let by = self.agentfs();
         let (recorded, _, _) = self.record(
             by,
-            Change::Rows,
+            &Change::Rows,
             Vec::new(),
             (&mut std::iter::empty(), &[]),
             rows,
@@ -1735,7 +1731,7 @@ impl TreeActor {
         let by = self.agentfs();
         let (recorded, _, _) = self.record(
             by,
-            Change::Drop {
+            &Change::Drop {
                 fork: fork.to_string(),
             },
             pointers,
@@ -1934,7 +1930,7 @@ impl TreeActor {
     fn record_step(
         &mut self,
         by: WriterAt,
-        change: Change,
+        change: &Change,
         pointers: Vec<PointerChange>,
         chunks: Chunks<'_>,
     ) -> Result<(u64, Vec<journal::Tail>)> {
@@ -1949,7 +1945,7 @@ impl TreeActor {
     fn record(
         &mut self,
         by: WriterAt,
-        change: Change,
+        change: &Change,
         pointers: Vec<PointerChange>,
         (chunks, tail): (Chunks<'_>, &[u8]),
         rows: Vec<RowWrite>,
@@ -1963,7 +1959,7 @@ impl TreeActor {
     fn record_with(
         &mut self,
         by: WriterAt,
-        change: Change,
+        change: &Change,
         pointers: Vec<PointerChange>,
         (chunks, tail): (Chunks<'_>, &[u8]),
         rows: Vec<RowWrite>,
@@ -1977,7 +1973,7 @@ impl TreeActor {
         let group = change.group().map(str::to_owned);
         let rows: Vec<RowRecord> = rows.into_iter().map(RowWrite::record).collect();
         // A take's step, and a save's, comes after its chunk records.
-        let ahead = match &change {
+        let ahead = match change {
             Change::Take { take, .. } => take.chunks,
             Change::Apply { chunks, .. } => *chunks,
             Change::Fork { start, .. } => journal::ForkStart::chunks(start.as_deref()),
@@ -2022,12 +2018,12 @@ impl TreeActor {
                     len: chunk.len() as u64,
                 });
             }
-            let (step, pos) = self.append_record(
-                Entry::Step {
-                    by,
+            let (step, pos) = self.append_entry(
+                journal::EntryRef::Step {
+                    by: &by,
                     change,
-                    pointers: pointers.clone(),
-                    rows: rows.clone(),
+                    pointers: &pointers,
+                    rows: &rows,
                 },
                 tail,
             )?;
@@ -2117,7 +2113,9 @@ impl TreeActor {
     /// A built or failed event reached the view's worker (`Recording::progress`):
     /// what the actor does at once, without waiting for its next step. Bounded:
     /// O(1) plus the batch's maps and what changed since the last built point.
-    /// Lock order: the actor, then History.
+    /// Lock order: the actor, then History. Public in test builds: the
+    /// allocator test ends a build's phase caught up.
+    #[cfg_attr(feature = "test-util", visibility::make(pub))]
     pub(in crate::tree_actor) fn on_built(&mut self) {
         self.caught_up();
         self.rebase_built();

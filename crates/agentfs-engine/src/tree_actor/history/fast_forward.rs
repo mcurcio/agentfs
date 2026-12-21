@@ -89,6 +89,18 @@ struct Change {
 /// directory whose record differs. With `bytes`, each changed `files/`
 /// blob of the tip too.
 fn read_change(repo: &TreeGit, base: Oid, tip: Oid, bytes: bool) -> Result<Change> {
+    read_change_with(repo, base, tip, bytes, &[])
+}
+
+/// [`read_change`], with the identities `also` read on both sides whether
+/// or not the walk found them changed.
+fn read_change_with(
+    repo: &TreeGit,
+    base: Oid,
+    tip: Oid,
+    bytes: bool,
+    also: &[MergeFileIdentity],
+) -> Result<Change> {
     let trees = (repo.read_commit(base)?.tree, repo.read_commit(tip)?.tree);
     let mut change = Change {
         trees,
@@ -182,6 +194,9 @@ fn read_change(repo: &TreeGit, base: Oid, tip: Oid, bytes: bool) -> Result<Chang
         }
         Ok(())
     })?;
+    for id in also {
+        change.ids.entry(*id).or_default();
+    }
     for (id, pair) in &mut change.ids {
         if !pair.names_differ {
             let held = format::lookup(repo, trees.1, &format::names_path(*id))?
@@ -352,12 +367,58 @@ pub(in crate::tree_actor) fn fast_forward(
             return Ok(None);
         }
     }
-    Ok(Some(streamed(repo, change, |_| true)?))
+    Ok(Some(streamed(repo, change)?))
 }
 
-/// The change's lists, keys and bytes, the identities `keep` refuses left
-/// out (a fork's start leaves out what never crosses).
-fn streamed(repo: &TreeGit, change: Change, keep: impl Fn(&Pair) -> bool) -> Result<Streamed> {
+/// A new fork's start, decided by the same walk: the take that moves a
+/// copy of its upstream, whose head is `head`, to commit `at` (to `head`
+/// itself without one) with every file at a path that never crosses left
+/// out, and those files' paths, in path order. `held` names the upstream's
+/// files whose paths may never cross (each identity and path): those the
+/// walk does not find changed are judged at `at` too. `None` when the fork
+/// is a plain copy (no `at`, and no such file).
+///
+/// # Errors
+///
+/// A failed read; [`Error::Format`] for a commit no builder wrote.
+pub(in crate::tree_actor) fn fork_start(
+    repo: &TreeGit,
+    head: Oid,
+    at: Option<Oid>,
+    held: &[MergeFileIdentity],
+) -> Result<Option<(Streamed, Vec<String>)>> {
+    let tip = at.unwrap_or(head);
+    let mut change = read_change_with(repo, head, tip, true, held)?;
+    // Whether a path never crosses is read at the commit the fork starts
+    // at, as a fork's start reads that commit's snapshot.
+    let repositories = Repositories {
+        repo,
+        trees: (change.trees.1, change.trees.1),
+        known: RefCell::new(BTreeMap::new()),
+        failed: RefCell::new(None),
+    };
+    let mut locks = Vec::new();
+    for pair in change.ids.values_mut() {
+        let Some(path) = pair.tip.met().live()? else {
+            continue;
+        };
+        let never = agentfs_referee::crossing::crossing(path, |dir| repositories.is_git_dir(dir))
+            == agentfs_referee::crossing::Crossing::Never;
+        repositories.checked()?;
+        if never {
+            locks.push(path.to_owned());
+            pair.tip = Side::default();
+        }
+    }
+    locks.sort();
+    if at.is_none() && locks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((streamed(repo, change)?, locks)))
+}
+
+/// The change's lists, keys and bytes.
+fn streamed(repo: &TreeGit, change: Change) -> Result<Streamed> {
     let Change {
         trees,
         ids,
@@ -374,9 +435,6 @@ fn streamed(repo: &TreeGit, change: Change, keep: impl Fn(&Pair) -> bool) -> Res
     let mut kept = Vec::new();
     let stores = Stores::new();
     for (id, pair) in ids {
-        if !keep(&pair) {
-            continue;
-        }
         agentfs_referee::touches_file(id, pair.base.met(), pair.tip.met(), &mut plan);
         agentfs_referee::consulted_file(pair.base.met(), pair.tip.met(), &mut consulted)?;
         let Pair { base, tip, .. } = pair;

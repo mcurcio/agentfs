@@ -25,7 +25,7 @@ use agentfs_forms::Part;
 use agentfs_forms::keep::{FileValue, Stores};
 use agentfs_lines::{FileImage, Image};
 use agentfs_referee::queue;
-use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, Value};
+use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
 
 /// A record's value in one commit, as [`LandedInto`] caches it: the commit, and the record (a
 /// file's identity, or none and a directory's path).
@@ -873,6 +873,7 @@ pub(in crate::tree_actor) fn never_crosses(
 /// # Errors
 ///
 /// [`Error::Format`] for a name history that does not read.
+#[cfg(feature = "oracle")]
 pub(in crate::tree_actor) fn without_never(
     snapshot: &agentfs_referee::Snapshot,
 ) -> Result<(agentfs_referee::Snapshot, Vec<String>)> {
@@ -881,7 +882,7 @@ pub(in crate::tree_actor) fn without_never(
         if let Some(path) = snapshot
             .names
             .get(id)
-            .map(NameHistory::path)
+            .map(agentfs_referee::NameHistory::path)
             .transpose()?
             .flatten()
         {

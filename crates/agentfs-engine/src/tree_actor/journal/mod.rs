@@ -17,9 +17,14 @@
 //!          original record number kept
 //! ```
 //!
-//! A frame is appended with one `write`, and no fsync: a record is in the
-//! kernel when the call returns, and durable once an fsync, an FSYNCDIR or an
-//! `O_SYNC` write has made it so ([`durable`]); a close does not wait. A frame never spans two segments.
+//! A frame is appended with no fsync: a record is in the kernel when the
+//! call returns, and durable once an fsync, an FSYNCDIR or an `O_SYNC` write
+//! has made it so ([`durable`]); a close does not wait. A frame with a head
+//! of at most 64 KiB is one `write`; a longer head is never held whole, but
+//! encoded once to count it and once more into the frame, and read back
+//! through a reader ([`Journal::append_ref`], [`frame_at`]). A frame cut
+//! short fails its checksum, as a torn one does. A frame never spans two
+//! segments.
 //! The header is the record number's one home. Each write-open and step names
 //! its writer with the pod context it ran in (`WriterAt`), so a recovery close
 //! commits as the writer that opened.
@@ -116,7 +121,185 @@ pub(super) struct Record {
 #[derive(Serialize)]
 struct HeadOut<'a> {
     at_ns: u64,
-    entry: &'a Entry,
+    entry: EntryRef<'a>,
+}
+
+/// A record's entry as a frame encodes it, borrowed: a step is never cloned
+/// or held encoded to be recorded ([`Journal::append_ref`]). A step encodes
+/// to the same bytes as the [`Entry::Step`] it reads back as.
+#[derive(Clone, Copy)]
+pub(super) enum EntryRef<'a> {
+    Entry(&'a Entry),
+    Step {
+        by: &'a WriterAt,
+        change: &'a Change,
+        pointers: &'a [PointerChange],
+        rows: &'a [RowRecord],
+    },
+}
+
+/// [`EntryRef::Step`] as serde writes [`Entry::Step`]: the one variant, the
+/// same name, fields and skip.
+#[derive(Serialize)]
+enum StepOut<'a> {
+    Step {
+        by: &'a WriterAt,
+        change: &'a Change,
+        pointers: &'a [PointerChange],
+        #[serde(skip_serializing_if = "no_rows")]
+        rows: &'a [RowRecord],
+    },
+}
+
+fn no_rows(rows: &&[RowRecord]) -> bool {
+    rows.is_empty()
+}
+
+impl Serialize for EntryRef<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match *self {
+            Self::Entry(entry) => entry.serialize(serializer),
+            Self::Step {
+                by,
+                change,
+                pointers,
+                rows,
+            } => StepOut::Step {
+                by,
+                change,
+                pointers,
+                rows,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+/// The longest head a frame is written and read with in one buffer; a
+/// longer one is encoded twice and streamed ([`Journal::append_ref`]), and
+/// parsed through a reader of this size ([`frame_at`]).
+pub(in crate::tree_actor) const SMALL_HEAD: usize = 64 << 10;
+
+/// A head's first encoding: its length and checksum, and its bytes while
+/// they fit in [`SMALL_HEAD`]. Past `limit` bytes it fails, so a record too
+/// large for a frame is refused before any write and before it is encoded
+/// whole. The built log frames its entries the same way.
+pub(in crate::tree_actor) struct Counted {
+    pub(in crate::tree_actor) len: usize,
+    limit: usize,
+    pub(in crate::tree_actor) crc: crc32fast::Hasher,
+    pub(in crate::tree_actor) small: Option<Vec<u8>>,
+    pub(in crate::tree_actor) too_large: bool,
+}
+
+impl Counted {
+    pub(in crate::tree_actor) fn new(limit: usize) -> Self {
+        Self {
+            len: 0,
+            limit,
+            crc: crc32fast::Hasher::new(),
+            small: Some(Vec::new()),
+            too_large: false,
+        }
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.len += bytes.len();
+        if self.len > self.limit {
+            self.too_large = true;
+            return Err(io::Error::other("a record too large for a frame"));
+        }
+        self.crc.update(bytes);
+        if let Some(small) = &mut self.small {
+            if small.len() + bytes.len() <= SMALL_HEAD {
+                small.extend_from_slice(bytes);
+            } else {
+                self.small = None;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes at a file's offset through a buffer of [`SMALL_HEAD`]: a long
+/// head's second encoding, streamed into its frame.
+pub(in crate::tree_actor) struct AtWriter<'f> {
+    file: &'f File,
+    at: u64,
+    buffer: Vec<u8>,
+    pub(in crate::tree_actor) written: usize,
+}
+
+impl<'f> AtWriter<'f> {
+    pub(in crate::tree_actor) fn new(file: &'f File, at: u64) -> Self {
+        Self {
+            file,
+            at,
+            buffer: Vec::with_capacity(SMALL_HEAD),
+            written: 0,
+        }
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            self.file.write_all_at(&self.buffer, self.at)?;
+            self.at += self.buffer.len() as u64;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Write for AtWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.buffer.len() + bytes.len() > SMALL_HEAD {
+            self.drain()?;
+        }
+        if bytes.len() >= SMALL_HEAD {
+            self.file.write_all_at(bytes, self.at)?;
+            self.at += bytes.len() as u64;
+        } else {
+            self.buffer.extend_from_slice(bytes);
+        }
+        self.written += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.drain()
+    }
+}
+
+/// Reads `left` bytes of a segment from `at`: a long head parsed where it
+/// lies, never read whole into memory.
+struct SegmentReader<'s> {
+    segment: &'s Segment,
+    at: u64,
+    left: u64,
+}
+
+impl Read for SegmentReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if n == 0 {
+            return Ok(0);
+        }
+        self.segment.read_exact_at(&mut buf[..n], self.at)?;
+        self.at += n as u64;
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,7 +312,7 @@ impl Record {
     fn head(&self) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(&HeadOut {
             at_ns: self.at_ns,
-            entry: &self.entry,
+            entry: EntryRef::Entry(&self.entry),
         })
     }
 
@@ -1082,21 +1265,30 @@ pub(super) fn frame_at(
     if header.record > through {
         return Ok(At::Later);
     }
-    let mut head = vec![0; header.head];
-    let tail_at = at + (HEADER + header.head) as u64;
-    match segment.read_exact_at(&mut head, at + HEADER as u64) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(At::End),
-        Err(e) => return Err(e),
-    }
-    // The body's checksum, the tail read in pieces and let go.
+    let head_at = at + HEADER as u64;
+    let tail_at = head_at + header.head as u64;
+    // A short head is read once; a long one is checked in pieces, then
+    // parsed where it lies.
+    let mut head = Vec::new();
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&head);
-    let mut chunk = vec![0; header.tail.min(1 << 20)];
+    let (summed_at, summed) = if header.head <= SMALL_HEAD {
+        head = vec![0; header.head];
+        match segment.read_exact_at(&mut head, head_at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(At::End),
+            Err(e) => return Err(e),
+        }
+        crc.update(&head);
+        (tail_at, header.tail)
+    } else {
+        (head_at, header.head + header.tail)
+    };
+    // The body's checksum, read in pieces and let go.
+    let mut chunk = vec![0; summed.min(1 << 20)];
     let mut done = 0;
-    while done < header.tail {
-        let n = (header.tail - done).min(chunk.len());
-        match segment.read_exact_at(&mut chunk[..n], tail_at + done as u64) {
+    while done < summed {
+        let n = (summed - done).min(chunk.len());
+        match segment.read_exact_at(&mut chunk[..n], summed_at + done as u64) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(At::End),
             Err(e) => return Err(e),
@@ -1104,10 +1296,26 @@ pub(super) fn frame_at(
         crc.update(&chunk[..n]);
         done += n;
     }
+    drop(chunk);
     if crc.finalize() != header.crc {
         return Ok(At::End);
     }
-    let record = Record::parse(header.record, &head)?;
+    let record = if header.head <= SMALL_HEAD {
+        Record::parse(header.record, &head)?
+    } else {
+        let reader = SegmentReader {
+            segment,
+            at: head_at,
+            left: header.head as u64,
+        };
+        let HeadIn { at_ns, entry } =
+            serde_json::from_reader(io::BufReader::with_capacity(SMALL_HEAD, reader))?;
+        Record {
+            seq: header.record,
+            at_ns,
+            entry,
+        }
+    };
     let tail = Tail {
         pos: FramePos::new(Arc::clone(segment), header.record, tail_at),
         len: header.tail as u64,
@@ -1392,34 +1600,113 @@ impl Journal {
         Ok(true)
     }
 
-    /// Appends one frame: one buffer, one `write`, no fsync. When this returns
-    /// Ok the record is in the kernel and stands against a crash of agentfs;
-    /// [`Durability`] makes it stand against a power cut. Returns where its
-    /// tail is.
+    /// Appends one frame, no fsync: [`Journal::append_ref`] of the record.
     ///
     /// # Errors
     ///
-    /// A failed write whose rollback worked: the error, file as before. A
-    /// failed rollback: the error, and [`Journal::unknown`] turns true.
+    /// As [`Journal::append_ref`].
+    #[cfg(test)]
     pub fn append(
         &mut self,
         record: &Record,
+        tail: &[u8],
+    ) -> std::result::Result<FramePos, RecordError> {
+        self.append_ref(
+            record.seq,
+            record.at_ns,
+            EntryRef::Entry(&record.entry),
+            tail,
+        )
+    }
+
+    /// Appends one frame, no fsync. When this returns Ok the record is in
+    /// the kernel and stands against a crash of agentfs; [`Durability`]
+    /// makes it stand against a power cut. Returns where its tail is.
+    ///
+    /// The head is never held whole: it is encoded once into a counter (its
+    /// length and checksum, a frame too large refused before any write, the
+    /// segment roll decided), and a head of at most [`SMALL_HEAD`] bytes is
+    /// kept from that encoding and written with its header and tail in one
+    /// `write`. A longer one is encoded a second time, through a buffer of
+    /// that size, after its header, and its tail written after it.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::TooLarge`] before any write. A failed write, or a
+    /// second encoding of another length, whose rollback worked: the error,
+    /// file as before. A failed rollback: the error, and
+    /// [`Journal::unknown`] turns true.
+    pub fn append_ref(
+        &mut self,
+        seq: RecordNo,
+        at_ns: u64,
+        entry: EntryRef<'_>,
         tail: &[u8],
     ) -> std::result::Result<FramePos, RecordError> {
         if self.unknown {
             return Err(RecordError::Stopped);
         }
         let _timer = Timer::start(Which::JournalAppend);
-        let head = record.head().map_err(io::Error::from)?;
-        let bytes = frame_bytes(self.salt, record.seq, self.durability.mark(), &head, tail)
+        let head = HeadOut { at_ns, entry };
+        let limit = MAX_FRAME
+            .checked_sub(tail.len())
             .ok_or(RecordError::TooLarge)?;
+        let mut counted = Counted::new(limit);
+        if let Err(e) = serde_json::to_writer(&mut counted, &head) {
+            if counted.too_large {
+                return Err(RecordError::TooLarge);
+            }
+            return Err(io::Error::from(e).into());
+        }
+        let head_len = counted.len;
+        let mut crc = counted.crc;
+        crc.update(tail);
+        let header = header_bytes(
+            self.salt,
+            seq,
+            self.durability.mark(),
+            0,
+            u32::try_from(head_len).map_err(|_| RecordError::TooLarge)?,
+            u32::try_from(tail.len()).map_err(|_| RecordError::TooLarge)?,
+            crc.finalize(),
+        );
+        let frame_len = HEADER + head_len + tail.len();
         stages::copied(tail.len() as u64);
-        self.roll(record.seq, bytes.len() as u64)?;
+        self.roll(seq, frame_len as u64)?;
         let segment = Arc::clone(&self.current);
         let at = segment.len();
+        let small = counted.small;
         let written = (|| -> io::Result<()> {
             agentfs_failpoints::hit("tree.wal_before_header")?;
-            segment.file().write_all_at(&bytes, at)?;
+            let file = segment.file();
+            match small {
+                Some(small) if frame_len <= 2 * SMALL_HEAD => {
+                    let mut bytes = Vec::with_capacity(frame_len);
+                    bytes.extend_from_slice(&header);
+                    bytes.extend_from_slice(&small);
+                    bytes.extend_from_slice(tail);
+                    file.write_all_at(&bytes, at)?;
+                }
+                Some(small) => {
+                    let mut bytes = Vec::with_capacity(HEADER + small.len());
+                    bytes.extend_from_slice(&header);
+                    bytes.extend_from_slice(&small);
+                    file.write_all_at(&bytes, at)?;
+                    file.write_all_at(tail, at + bytes.len() as u64)?;
+                }
+                None => {
+                    file.write_all_at(&header, at)?;
+                    let mut writer = AtWriter::new(file, at + HEADER as u64);
+                    serde_json::to_writer(&mut writer, &head).map_err(io::Error::from)?;
+                    writer.flush()?;
+                    if writer.written != head_len {
+                        return Err(io::Error::other(
+                            "a record's head encoded to another length the second time",
+                        ));
+                    }
+                    file.write_all_at(tail, at + (HEADER + head_len) as u64)?;
+                }
+            }
             agentfs_failpoints::hit("tree.wal_after_payload")
         })();
         if let Err(e) = written {
@@ -1428,17 +1715,13 @@ impl Journal {
             }
             return Err(e.into());
         }
-        segment.set_len(at + bytes.len() as u64);
+        segment.set_len(at + frame_len as u64);
         #[cfg(any(test, feature = "test-util"))]
         {
-            self.largest_head = self.largest_head.max(head.len() as u64);
+            self.largest_head = self.largest_head.max(head_len as u64);
         }
-        self.durability.appended_to(record.seq);
-        Ok(FramePos::new(
-            segment,
-            record.seq,
-            at + (HEADER + head.len()) as u64,
-        ))
+        self.durability.appended_to(seq);
+        Ok(FramePos::new(segment, seq, at + (HEADER + head_len) as u64))
     }
 
     /// True once this file cannot be trusted: reopen to recover.
@@ -1541,6 +1824,230 @@ mod tests {
         assert_eq!(numbered.files[2].1.as_ref().unwrap().meta.uid, 3);
         let json = serde_json::to_string(&numbered).unwrap();
         assert_eq!(serde_json::from_str::<TakeRecord>(&json).unwrap(), numbered);
+    }
+
+    /// A numbered take of `n` files, each with a long name, as a step's
+    /// change: its head passes [`SMALL_HEAD`] from a few hundred files.
+    fn take_of(n: u64) -> Change {
+        use agentfs_contracts::meta::{Kind, Perm};
+        let file = |i: u64| DecidedFile {
+            value: serde_json::from_str(r#"{"lines":{"lines":[],"ancestors":[]}}"#).unwrap(),
+            meta: Meta {
+                kind: Kind::File,
+                mode: Perm::from_mode(0o644),
+                uid: u32::try_from(i).unwrap(),
+                gid: 1,
+            },
+        };
+        let decided = TakeRecord {
+            entry: "refs/queue".to_owned(),
+            whole: true,
+            decided_at: RecordNo::new(3),
+            head: TakeHead::Stay,
+            files: (0..n)
+                .map(|i| (MergeFileIdentity(i + 1), Some(file(i))))
+                .collect(),
+            names: (0..n)
+                .map(|i| {
+                    let name = NameHistory::created(
+                        agentfs_referee::EventNumber::new(2),
+                        format!("dir{:04}/a-long-file-name-{i:06}", i / 100),
+                    );
+                    (MergeFileIdentity(i + 1), Some(name))
+                })
+                .collect(),
+            collisions: Vec::new(),
+            dirs: Vec::new(),
+            lens: vec![0; usize::try_from(n).unwrap()],
+            chunks: 0,
+            forms: Vec::new(),
+            kept: Vec::new(),
+        };
+        let step = agentfs_referee::EventNumber::new(40);
+        let take = decided
+            .numbered(step, &Objects::default(), &mut || unreachable!("no member"))
+            .unwrap();
+        Change::Take {
+            tree: "root".into(),
+            take: Box::new(take),
+        }
+    }
+
+    fn by() -> WriterAt {
+        WriterAt {
+            writer: agentfs_contracts::name::WriterLabel::agentfs(),
+            at: agentfs_contracts::pod::PodContext::default(),
+        }
+    }
+
+    fn row() -> RowRecord {
+        RowRecord {
+            chain: "refs/agentfs/rows/patch".into(),
+            row: "{}".into(),
+            kind: "landed".into(),
+            detail: String::new(),
+            by: "agentfs".into(),
+            at: agentfs_contracts::pod::PodContext::default(),
+        }
+    }
+
+    /// A step recorded by reference is the bytes of the entry it reads back
+    /// as, for each kind of change, with rows and without.
+    #[test]
+    fn a_step_by_reference_encodes_as_its_entry() {
+        let changes = [
+            take_of(3),
+            Change::Rows,
+            Change::Drop { fork: "f".into() },
+            Change::Fork {
+                upstream: "root".into(),
+                start: None,
+            },
+        ];
+        let pointers = vec![PointerChange {
+            name: "refs/heads/root".into(),
+            old: None,
+            new: Some(Target::Step(RecordNo::new(9))),
+        }];
+        for change in &changes {
+            for rows in [Vec::new(), vec![row()]] {
+                let owned = Record {
+                    seq: RecordNo::new(9),
+                    at_ns: 5,
+                    entry: Entry::Step {
+                        by: by(),
+                        change: change.clone(),
+                        pointers: pointers.clone(),
+                        rows: rows.clone(),
+                    },
+                };
+                let by = by();
+                let borrowed = serde_json::to_vec(&HeadOut {
+                    at_ns: 5,
+                    entry: EntryRef::Step {
+                        by: &by,
+                        change,
+                        pointers: &pointers,
+                        rows: &rows,
+                    },
+                })
+                .unwrap();
+                assert_eq!(borrowed, owned.head().unwrap());
+            }
+        }
+    }
+
+    /// A head longer than [`SMALL_HEAD`] is streamed into its frame and
+    /// back out of it: the builder's read and recovery's read give the
+    /// record recorded.
+    #[test]
+    fn a_long_head_is_streamed_and_reads_back() {
+        let (_tmp, dir, mut journal) = journal();
+        let change = take_of(3_000);
+        let (by, pointers) = (by(), Vec::new());
+        let entry = EntryRef::Step {
+            by: &by,
+            change: &change,
+            pointers: &pointers,
+            rows: &[],
+        };
+        let pos = journal
+            .append_ref(RecordNo::new(1), 7, entry, b"tail")
+            .unwrap();
+        assert_eq!(pos.bytes(0, 4).unwrap(), b"tail");
+        let head = journal.take_largest_head();
+        assert!(head > 4 * SMALL_HEAD as u64, "{head}");
+        let small = call(2, 7, b"after");
+        journal.append(&small.0, &small.1).unwrap();
+        let wanted = Record {
+            seq: RecordNo::new(1),
+            at_ns: 7,
+            entry: Entry::Step {
+                by: by.clone(),
+                change: change.clone(),
+                pointers: Vec::new(),
+                rows: Vec::new(),
+            },
+        };
+        let At::Frame(frame, len) =
+            frame_at(&journal.current, 0, journal.salt, RecordNo::new(9)).unwrap()
+        else {
+            panic!("no frame")
+        };
+        assert_eq!(frame.0, wanted);
+        assert_eq!(frame.1.pos.bytes(0, 4).unwrap(), b"tail");
+        let At::Frame(next, _) =
+            frame_at(&journal.current, len, journal.salt, RecordNo::new(9)).unwrap()
+        else {
+            panic!("no second frame")
+        };
+        assert_eq!(next.0, small.0);
+        drop(journal);
+        let (_, frames) = Journal::open(&dir, RecordNo::ZERO).unwrap();
+        let read: Vec<&Record> = frames.iter().map(|(r, _)| r).skip(1).collect();
+        assert_eq!(read, [&wanted, &small.0]);
+    }
+
+    /// A record too large for a frame is refused before any write, however
+    /// its bytes split between head and tail.
+    #[test]
+    fn a_record_too_large_is_refused_before_any_write() {
+        let (_tmp, _dir, mut journal) = journal();
+        let before = journal.current.len();
+        let change = take_of(1_000);
+        let (by, pointers) = (by(), Vec::new());
+        let entry = EntryRef::Step {
+            by: &by,
+            change: &change,
+            pointers: &pointers,
+            rows: &[],
+        };
+        let tail = vec![0; MAX_FRAME - SMALL_HEAD];
+        assert!(matches!(
+            journal.append_ref(RecordNo::new(1), 7, entry, &tail),
+            Err(RecordError::TooLarge)
+        ));
+        let tail = vec![0; MAX_FRAME + 1];
+        assert!(matches!(
+            journal.append_ref(RecordNo::new(1), 7, entry, &tail),
+            Err(RecordError::TooLarge)
+        ));
+        assert_eq!(journal.current.len(), before);
+        let small = call(1, 7, b"x");
+        journal.append(&small.0, &small.1).unwrap();
+    }
+
+    /// A streamed frame whose write fails after its head is cut back off:
+    /// the next frame takes its place and the journal reads back whole.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_streamed_frame_cut_short_is_rolled_back() {
+        let (_tmp, dir, mut journal) = journal();
+        let before = journal.current.len();
+        let change = take_of(3_000);
+        let (by, pointers) = (by(), Vec::new());
+        let entry = EntryRef::Step {
+            by: &by,
+            change: &change,
+            pointers: &pointers,
+            rows: &[],
+        };
+        {
+            let _cut = agentfs_failpoints::configure("tree.wal_after_payload=error").unwrap();
+            assert!(
+                journal
+                    .append_ref(RecordNo::new(1), 7, entry, b"tail")
+                    .is_err()
+            );
+        }
+        assert!(!journal.unknown());
+        assert_eq!(journal.current.len(), before);
+        assert_eq!(journal.current.file().metadata().unwrap().len(), before);
+        let small = call(1, 7, b"x");
+        journal.append(&small.0, &small.1).unwrap();
+        drop(journal);
+        let (_, frames) = Journal::open(&dir, RecordNo::ZERO).unwrap();
+        assert_eq!(frames.last().unwrap().0, small.0);
     }
 
     fn checkpoint(built: u64) -> Checkpoint {

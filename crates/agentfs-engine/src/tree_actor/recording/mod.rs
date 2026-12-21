@@ -1896,7 +1896,7 @@ impl TreeActor {
         let pointers = self.publish(tree, seq);
         let (recorded, _, _) = self.record_with(
             by.clone(),
-            change.clone(),
+            &change,
             pointers,
             (&mut std::iter::empty(), &[]),
             Vec::new(),
@@ -2008,12 +2008,7 @@ impl TreeActor {
         let seq = self.next;
         let pointers = self.publish(tree, seq);
         let started = std::time::Instant::now();
-        self.record_step(
-            by.clone(),
-            change.clone(),
-            pointers,
-            &mut std::iter::empty(),
-        )?;
+        self.record_step(by.clone(), &change, pointers, &mut std::iter::empty())?;
         let at_ns = self.last_at_ns;
         let t = self.trees.get_mut(&tree).ok_or(Error::NotFound)?;
         let keys = Self::apply_shape(&mut self.stopped, t, &change, seq, at_ns);
@@ -2052,7 +2047,7 @@ impl TreeActor {
         let started = std::time::Instant::now();
         let (recorded, _, pos) = self.record(
             by.clone(),
-            change.clone(),
+            &change,
             pointers,
             (&mut std::iter::empty(), tail),
             Vec::new(),
@@ -2187,7 +2182,7 @@ impl TreeActor {
         // Every close lets its open's held keys go, a changed file's or not.
         let keys = self.tree(tree)?.shape.keys(object);
         let (recorded, _) =
-            self.record_step(by, change, pointers, &mut chunks.into_iter().map(Ok))?;
+            self.record_step(by, &change, pointers, &mut chunks.into_iter().map(Ok))?;
         debug_assert_eq!(
             recorded, seq,
             "the layout's chunks come just before the step"

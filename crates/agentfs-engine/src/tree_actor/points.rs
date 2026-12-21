@@ -370,16 +370,15 @@ impl TreeActor {
         let started = std::time::Instant::now();
         let seq = self.next;
         let pointers = self.publish(tree, seq);
-        let (recorded, _) =
-            match self.record_step(by, change.clone(), pointers, &mut std::iter::empty()) {
-                Ok(recorded) => recorded,
-                Err(e) => {
-                    if let Change::Point { dropped, .. } = change {
-                        self.asking.lost_at_open(dropped);
-                    }
-                    return Err(e);
+        let (recorded, _) = match self.record_step(by, &change, pointers, &mut std::iter::empty()) {
+            Ok(recorded) => recorded,
+            Err(e) => {
+                if let Change::Point { dropped, .. } = change {
+                    self.asking.lost_at_open(dropped);
                 }
-            };
+                return Err(e);
+            }
+        };
         let at_ns = self.last_at_ns;
         let t = self.trees.get_mut(&tree).ok_or(Error::NotFound)?;
         let keys = Self::apply_shape(&mut self.stopped, t, &change, recorded, at_ns);

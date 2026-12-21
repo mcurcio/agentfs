@@ -156,25 +156,24 @@ const UNSEALED: EventNumber = EventNumber::new(u64::MAX);
 /// The overlay's changed layer of one index: each key this actor's steps
 /// changed since the built point the index rests on, with the last step that
 /// changed it. `None` for the builder's own shapes, which rest on nothing.
+/// Persistent, as the indexes are: a tree's copy (a fork's) is O(1).
 #[derive(Clone, Debug)]
-struct Changed<K>(Option<BTreeMap<K, EventNumber>>);
+struct Changed<K: Clone + Ord>(Option<imbl::OrdMap<K, EventNumber>>);
 
-impl<K> Default for Changed<K> {
+impl<K: Clone + Ord> Default for Changed<K> {
     fn default() -> Self {
         Self(None)
     }
 }
 
-impl<K> Changed<K> {
+impl<K: Ord + Clone> Changed<K> {
     /// How many keys are noted: O(1).
     fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, BTreeMap::len)
+        self.0.as_ref().map_or(0, imbl::OrdMap::len)
     }
-}
 
-impl<K: Ord + Clone> Changed<K> {
     fn tracking() -> Self {
-        Self(Some(BTreeMap::new()))
+        Self(Some(imbl::OrdMap::new()))
     }
 
     /// `key` changed at `step`: steps come in order, so the last noted is
@@ -187,10 +186,14 @@ impl<K: Ord + Clone> Changed<K> {
 
     /// Every entry noted at no known step is noted at `last`.
     fn seal(&mut self, last: EventNumber) {
-        for step in self.0.iter_mut().flat_map(BTreeMap::values_mut) {
-            if *step == UNSEALED {
-                *step = last;
-            }
+        let Some(changed) = &mut self.0 else { return };
+        let unsealed: Vec<K> = changed
+            .iter()
+            .filter(|(_, step)| **step == UNSEALED)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in unsealed {
+            changed.insert(key, last);
         }
     }
 
@@ -530,7 +533,8 @@ type LetGo = (imbl::OrdMap<u64, Arc<TreeFile>>, Vec<Option<FileMap>>);
 #[derive(Clone, Default)]
 pub(super) struct Files {
     built: imbl::OrdMap<u64, Arc<TreeFile>>,
-    changed: BTreeMap<u64, (EventNumber, Option<FileMap>)>,
+    /// Persistent, as `built` is: a tree's copy (a fork's) is O(1).
+    changed: imbl::OrdMap<u64, (EventNumber, Option<FileMap>)>,
 }
 
 impl Files {
@@ -591,11 +595,20 @@ impl Files {
         old
     }
 
-    /// The changed layer's maps: the built layer's are the builder's to move.
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut FileMap> {
-        self.changed
-            .values_mut()
-            .filter_map(|(_, map)| map.as_mut())
+    /// Runs `f` on each of the changed layer's maps: the built layer's are
+    /// the builder's to move.
+    pub(super) fn for_each_changed(&mut self, mut f: impl FnMut(&mut FileMap)) {
+        let objects: Vec<u64> = self
+            .changed
+            .iter()
+            .filter(|(_, (_, map))| map.is_some())
+            .map(|(object, _)| *object)
+            .collect();
+        for object in objects {
+            if let Some((_, Some(map))) = self.changed.get_mut(&object) {
+                f(map);
+            }
+        }
     }
 
     /// Every object's map, in object order.
@@ -607,7 +620,7 @@ impl Files {
         let mut built = self
             .built
             .iter()
-            .filter(|(object, _)| !self.changed.contains_key(object))
+            .filter(|(object, _)| !self.changed.contains_key(*object))
             .map(|(object, file)| (object, &*file.bytes))
             .peekable();
         let mut changed = self
@@ -624,8 +637,14 @@ impl Files {
     }
 
     fn seal(&mut self, last: EventNumber) {
-        for (step, _) in self.changed.values_mut() {
-            if *step == UNSEALED {
+        let unsealed: Vec<u64> = self
+            .changed
+            .iter()
+            .filter(|(_, (step, _))| *step == UNSEALED)
+            .map(|(object, _)| *object)
+            .collect();
+        for object in unsealed {
+            if let Some((step, _)) = self.changed.get_mut(&object) {
                 *step = last;
             }
         }
@@ -1429,7 +1448,7 @@ impl Shape {
                 }
                 times.changed(at_ns);
             }
-            Change::Take { take, .. } => self.take(take, step, at_ns, &mut keys)?,
+            Change::Take { take, .. } => keys = self.apply_take(take, step, at_ns)?,
             // A save of the file there, with its new metadata; for a new
             // path, a create and then a save.
             Change::Replace {
@@ -1462,6 +1481,23 @@ impl Shape {
             }
             Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
         }
+        Ok(keys)
+    }
+
+    /// [`Shape::apply`] of a take, borrowed where it lies: a fork's start
+    /// is applied without being cloned into a [`Change::Take`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Shape::apply`] for a take.
+    pub(super) fn apply_take(
+        &mut self,
+        take: &TakeRecord,
+        step: EventNumber,
+        at_ns: u64,
+    ) -> Result<BTreeSet<queue::Key>> {
+        let mut keys = BTreeSet::new();
+        self.take(take, step, at_ns, &mut keys)?;
         Ok(keys)
     }
 
@@ -1707,10 +1743,279 @@ impl Shape {
     }
 
     /// A take: the files, names and directories it changed laid over this
-    /// tree's, as installing its whole snapshot would leave them; then D1:
-    /// every entry's directory is a directory of the tree, and a path names
-    /// one entry at most.
+    /// tree's, as installing its whole snapshot would leave them, in time and
+    /// memory of the take's lists (docs/trees.md, "Takes"); then D1 at the
+    /// paths it touched: every entry's directory is a directory of the tree,
+    /// and a path names one entry at most. A take that would name a path an
+    /// identity it does not move still names, or put two of its files on one
+    /// object, is [`Error::Format`]. `keys` gets the take's own keys: each
+    /// identity it moves, the paths it had and has, its directories.
     fn take(
+        &mut self,
+        take: &TakeRecord,
+        step: EventNumber,
+        at_ns: u64,
+        keys: &mut BTreeSet<queue::Key>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let whole = {
+            let mut whole = self.clone();
+            whole
+                .take_whole(take, step, at_ns, &mut BTreeSet::new())
+                .map(|()| whole)
+        };
+        let taken = self.take_lists(take, step, at_ns, keys);
+        #[cfg(test)]
+        match (&taken, whole) {
+            (Ok(()), Ok(whole)) => assert!(
+                *self.names == *whole.names
+                    && *self.dirs == *whole.dirs
+                    && self.objects.map == whole.objects.map
+                    && self.anonymous == whole.anonymous,
+                "a take by its lists left another shape than the whole take"
+            ),
+            (Err(_), Err(_)) => {}
+            (taken, whole) => panic!(
+                "a take by its lists ({taken:?}) and the whole take ({:?}) disagree",
+                whole.err()
+            ),
+        }
+        taken
+    }
+
+    /// [`Shape::take`]'s transition.
+    fn take_lists(
+        &mut self,
+        take: &TakeRecord,
+        step: EventNumber,
+        at_ns: u64,
+        keys: &mut BTreeSet<queue::Key>,
+    ) -> Result<()> {
+        /// One identity the take moves: its object and path before, and
+        /// after.
+        #[derive(Default)]
+        struct Moved {
+            before: Option<(u64, PathName)>,
+            object: Option<u64>,
+            path: Option<String>,
+            fresh: bool,
+            gone: bool,
+        }
+        let mut moved: BTreeMap<MergeFileIdentity, Moved> = take
+            .files
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(take.names.iter().map(|(id, _)| *id))
+            .map(|id| (id, Moved::default()))
+            .collect();
+        // Each identity's named object: its own number, or found by one
+        // pass over the objects for those another's number carries.
+        let mut unfound = 0;
+        for (id, m) in &mut moved {
+            m.before = self.named(id.0, *id);
+            unfound += usize::from(m.before.is_none());
+        }
+        if unfound > 0 {
+            for (object, state) in self.objects.map.iter() {
+                let Some(id) = state.identity.of_object(*object) else {
+                    continue;
+                };
+                if let Some(m) = moved.get_mut(&id)
+                    && let Some(path) = self.names.of(*object).next()
+                    && m.before.as_ref().is_none_or(|(_, p)| **p > *path)
+                {
+                    m.before = Some((*object, path.into()));
+                }
+            }
+        }
+        for m in moved.values_mut() {
+            if let Some((object, _)) = &m.before {
+                m.object = Some(*object);
+                m.fresh = self.is_fresh(*object);
+            }
+        }
+        let forms: BTreeMap<MergeFileIdentity, Form> = take.forms.iter().copied().collect();
+        for (id, file) in &take.files {
+            keys.insert(queue::Key::File(*id));
+            let m = moved.get_mut(id).ok_or(Error::Format)?;
+            if let Some((object, path)) = &m.before {
+                self.name_keys(*object, path, keys);
+            }
+            match file {
+                Some(file) => {
+                    m.object = Some(file.object);
+                    let mut state = self.object(file.object).cloned().unwrap_or(ObjectState {
+                        meta: file.meta,
+                        times: Times::at(at_ns),
+                        fresh: false,
+                        identity: Identity::None,
+                        form: Form::LINES,
+                    });
+                    state.meta = file.meta;
+                    if let Some(form) = forms.get(id) {
+                        state.form = *form;
+                    }
+                    state.times.modified(at_ns);
+                    self.objects.insert(file.object, state, step);
+                }
+                None => m.gone = true,
+            }
+        }
+        for (id, history) in &take.names {
+            keys.insert(queue::Key::File(*id));
+            let m = moved.get_mut(id).ok_or(Error::Format)?;
+            let Some(object) = m.object.filter(|_| !m.gone) else {
+                continue;
+            };
+            let history = history.as_ref().ok_or(Error::Format)?;
+            if let Some((_, path)) = &m.before {
+                self.name_keys(object, path, keys);
+            }
+            m.path = Some(history.path()?.ok_or(Error::Format)?.to_owned());
+            m.fresh = history.head_version()?.over.is_none();
+        }
+        // Whether each path the take names was named before it.
+        let mut placed: Vec<(MergeFileIdentity, u64, String, bool, bool)> = Vec::new();
+        for (id, m) in &moved {
+            if m.gone {
+                continue;
+            }
+            let Some(object) = m.object else { continue };
+            let path = match (&m.path, &m.before) {
+                (Some(path), _) => path.clone(),
+                (None, Some((_, path))) => path.to_string(),
+                (None, None) => return Err(Error::Format),
+            };
+            let was = self.names.contains_key(path.as_str());
+            placed.push((*id, object, path, m.fresh, was));
+        }
+        // The paths it had go, then the paths it has come.
+        let mut gone = Vec::new();
+        for m in moved.values() {
+            if let Some((object, path)) = &m.before
+                && self.names.get(&**path) == Some(object)
+            {
+                self.names.remove(path, step);
+                gone.push(path.clone());
+            }
+        }
+        let mut objects = BTreeSet::new();
+        for (id, object, path, fresh, _) in &placed {
+            if !objects.insert(*object)
+                || self.names.contains_key(path.as_str())
+                || self.names.of(*object).next().is_some()
+            {
+                return Err(Error::Format);
+            }
+            self.name_keys(*object, path, keys);
+            self.names.insert(path.as_str().into(), *object, step);
+            let state = self.objects.get_mut(*object, step).ok_or(Error::Format)?;
+            state.identity = Identity::of(*object, *id);
+            state.fresh = *fresh;
+        }
+        // No name is fresh but those the tree names.
+        let unnamed: Vec<u64> = self
+            .fresh_objects()
+            .filter(|object| self.names.of(*object).next().is_none())
+            .collect();
+        for object in unnamed {
+            if let Some(state) = self.objects.get_mut(object, step) {
+                state.fresh = false;
+            }
+        }
+        // Directories: parents before children when adding, children
+        // before parents when removing.
+        let mut dirs: Vec<&(String, Option<Meta>)> = take.dirs.iter().collect();
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut added = 0;
+        for (path, meta) in &dirs {
+            let Some(meta) = meta else { continue };
+            keys.insert(queue::Key::Name(path.clone()));
+            match self.dirs.get_mut(path, step) {
+                Some(state) => {
+                    state.meta = *meta;
+                    state.times.changed(at_ns);
+                }
+                None => {
+                    self.add_dir(
+                        path,
+                        taken_number(Taken::Dir, step, added)?,
+                        *meta,
+                        at_ns,
+                        step,
+                    );
+                    added += 1;
+                }
+            }
+        }
+        for (path, meta) in dirs.iter().rev() {
+            if meta.is_none() {
+                keys.insert(queue::Key::Name(path.clone()));
+                self.remove_dir(path, at_ns, step).ok_or(Error::Format)?;
+            }
+        }
+        // Entries added or removed: their directories' mtimes move.
+        for path in &gone {
+            if !self.names.contains_key(&**path) {
+                self.dir_modified(parent_of(path), at_ns, step);
+            }
+        }
+        for (_, _, path, _, was) in &placed {
+            if !was {
+                self.dir_modified(parent_of(path), at_ns, step);
+            }
+        }
+        // D1 at what the take touched, on a tree that held it before.
+        let files_ok = placed.iter().all(|(_, _, path, _, _)| {
+            self.dirs.contains_key(parent_of(path)) && !self.dirs.contains_key(path.as_str())
+        });
+        let dirs_ok = dirs.iter().all(|(path, meta)| match meta {
+            Some(_) => {
+                (path.is_empty() || self.dirs.contains_key(parent_of(path)))
+                    && !self.names.contains_key(path.as_str())
+            }
+            None => !self.holds_under(path),
+        });
+        if self.dirs.contains_key("") && files_ok && dirs_ok {
+            Ok(())
+        } else {
+            Err(Error::Format)
+        }
+    }
+
+    /// `object` and its first path, when the tree names it and its identity
+    /// is `id`.
+    fn named(&self, object: u64, id: MergeFileIdentity) -> Option<(u64, PathName)> {
+        if self.identity_of(object) != Some(id) {
+            return None;
+        }
+        let path = self.names.of(object).next()?;
+        Some((object, path.into()))
+    }
+
+    /// Whether any entry or directory is under directory `dir`.
+    fn holds_under(&self, dir: &str) -> bool {
+        let below = format!("{dir}/");
+        let bounds = (
+            std::ops::Bound::Included(below.as_str()),
+            std::ops::Bound::Unbounded,
+        );
+        self.names
+            .range::<_, str>(bounds)
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(&below))
+            || self
+                .dirs
+                .range::<_, str>(bounds)
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(&below))
+    }
+
+    /// The take as it was before it went by the take's lists: every name
+    /// of the tree read and laid again. Unit tests run it beside
+    /// [`Shape::take`] after every take and compare the shapes.
+    #[cfg(test)]
+    fn take_whole(
         &mut self,
         take: &TakeRecord,
         step: EventNumber,
@@ -1968,7 +2273,7 @@ impl SavedTree {
             shape: tree.shape.tracked(),
             bytes: Files {
                 built: tree.files.clone(),
-                changed: BTreeMap::new(),
+                changed: imbl::OrdMap::new(),
             },
         }
     }
@@ -2167,39 +2472,6 @@ impl Tree {
         }
         self.namespace = snapshot.names.into_iter().collect();
         self.shape.check_d1()
-    }
-
-    /// The tree as the referee reads it: each named file's object, lines and
-    /// metadata, every name history and each directory's metadata.
-    pub(super) fn snapshot(&self) -> agentfs_referee::Snapshot {
-        let files = self
-            .names
-            .values()
-            .filter_map(|object| {
-                let state = self.object(*object)?;
-                Some((
-                    state.identity.of_object(*object)?,
-                    agentfs_referee::File {
-                        object: *object,
-                        value: self.files.get(object)?.value.landing().clone(),
-                        meta: state.meta,
-                    },
-                ))
-            })
-            .collect();
-        agentfs_referee::Snapshot {
-            files,
-            names: self
-                .namespace
-                .iter()
-                .map(|(id, history)| (*id, history.clone()))
-                .collect(),
-            dirs: self
-                .dirs
-                .iter()
-                .map(|(path, state)| (path.to_string(), state.meta))
-                .collect(),
-        }
     }
 }
 

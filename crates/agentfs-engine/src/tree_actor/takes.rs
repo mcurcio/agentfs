@@ -851,6 +851,9 @@ impl TreeActor {
             Change::Take { take, .. } => self.placement(tree, (&before, &held), take, &trial),
             _ => Placement::default(),
         };
+        // Tried: what it added is let go of before the take is applied
+        // again, so the two never stand together.
+        drop(trial);
         if !placement.groups.is_empty() {
             self.areas.note_placing(
                 tree,
@@ -860,8 +863,7 @@ impl TreeActor {
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
-        let (recorded, chunks) =
-            self.record_step(by, change.clone(), pointers, &mut bytes.chunks())?;
+        let (recorded, chunks) = self.record_step(by, &change, pointers, &mut bytes.chunks())?;
         if recorded != seq {
             return Err(Error::Format);
         }
@@ -1123,7 +1125,7 @@ impl TreeActor {
     /// classified against since, so a take costs what its tree changed since,
     /// never every name; a tree no batch has moved since open visits its
     /// names once.
-    fn held_objects(&mut self, tree: TreeId) -> Result<history::Objects> {
+    pub(super) fn held_objects(&mut self, tree: TreeId) -> Result<history::Objects> {
         let shape = self.tree(tree)?.shape.clone();
         let objects = match self.take_objects.get(&tree) {
             Some((before, objects)) => history::objects_after(before, objects, &shape)?,

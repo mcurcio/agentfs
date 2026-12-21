@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::TreeMoved;
 use crate::tree_actor::journal::durable::RecordNo;
+use crate::tree_actor::journal::{AtWriter, Counted};
 
 const MAGIC: &[u8; 4] = b"AFB1";
 const HEADER: usize = 12;
@@ -76,13 +77,18 @@ pub(in crate::tree_actor) struct BuiltLog {
 
 fn frame(entry: &BuiltEntry) -> io::Result<Vec<u8>> {
     let body = serde_json::to_vec(entry)?;
-    let len = u32::try_from(body.len()).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    u32::try_from(body.len()).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    Ok(header_and(&body))
+}
+
+/// `body`'s frame: its header, then `body`, of at most `u32::MAX` bytes.
+fn header_and(body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER + body.len());
     bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&len.to_le_bytes());
-    bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
-    bytes.extend_from_slice(&body);
-    Ok(bytes)
+    bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+    bytes.extend_from_slice(body);
+    bytes
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -153,19 +159,53 @@ impl BuiltLog {
 
     /// Appends one entry and fsyncs it: when this returns Ok, the entry stands
     /// against a power cut.
+    ///
+    /// A fork's first entry moves every object of its tree: a body past
+    /// [`SMALL_HEAD`](crate::tree_actor::journal::SMALL_HEAD) is encoded twice, once for its length and checksum
+    /// and once streamed into its frame, so the append holds a buffer, never
+    /// the body (the journal's long heads are written the same way).
     pub(in crate::tree_actor) fn append(&mut self, entry: &BuiltEntry) -> io::Result<()> {
-        let bytes = frame(entry)?;
-        let written = self
-            .file
-            .write_all_at(&bytes, self.length)
-            .and_then(|()| self.file.sync_data());
+        let mut counted = Counted::new(u32::MAX as usize);
+        if let Err(e) = serde_json::to_writer(&mut counted, entry) {
+            return Err(if counted.too_large {
+                io::Error::from_raw_os_error(libc::EFBIG)
+            } else {
+                io::Error::other(e)
+            });
+        }
+        let len = counted.len;
+        let written = match counted.small.take() {
+            Some(body) => {
+                let bytes = header_and(&body);
+                self.file.write_all_at(&bytes, self.length)
+            }
+            None => self.stream(entry, len, counted.crc.finalize()),
+        }
+        .and_then(|()| self.file.sync_data());
         if let Err(e) = written {
             // A cut-short frame fails its check at the next open.
             let _ = self.file.set_len(self.length);
             return Err(e);
         }
-        self.length += bytes.len() as u64;
+        self.length += (HEADER + len) as u64;
         self.first.get_or_insert(entry.through);
+        Ok(())
+    }
+
+    /// Writes `entry`'s frame at the log's end, its body encoded again
+    /// straight into the file: `len` bytes summing to `crc`.
+    fn stream(&self, entry: &BuiltEntry, len: usize, crc: u32) -> io::Result<()> {
+        let mut header = [0; HEADER];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&u32::try_from(len).map_err(io::Error::other)?.to_le_bytes());
+        header[8..].copy_from_slice(&crc.to_le_bytes());
+        self.file.write_all_at(&header, self.length)?;
+        let mut body = AtWriter::new(&self.file, self.length + HEADER as u64);
+        serde_json::to_writer(&mut body, entry).map_err(io::Error::other)?;
+        body.flush()?;
+        if body.written != len {
+            return Err(io::Error::other("a built entry encoded to another length"));
+        }
         Ok(())
     }
 
@@ -295,6 +335,32 @@ mod tests {
         drop(log);
         let (_, entries) = BuiltLog::open(&path).unwrap();
         assert_eq!(entries, vec![moving]);
+    }
+
+    /// A fork's first entry, past the one-buffer size, is streamed into its
+    /// frame and comes back as written, after an entry framed whole.
+    #[test]
+    fn a_long_entry_is_streamed_and_reads_back() {
+        let mut long = entry(8);
+        long.moved = vec![TreeMoved {
+            tree: "fork/8".into(),
+            objects: (0..20_000).map(|i| (i, i + 1)).collect(),
+            ..TreeMoved::default()
+        }];
+        assert!(serde_json::to_vec(&long).unwrap().len() > crate::tree_actor::journal::SMALL_HEAD);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("built.log");
+        let (mut log, _) = BuiltLog::open(&path).unwrap();
+        log.append(&entry(3)).unwrap();
+        log.append(&long).unwrap();
+        log.append(&entry(9)).unwrap();
+        assert_eq!(
+            log.entries_after(RecordNo::ZERO).unwrap(),
+            vec![entry(3), long.clone(), entry(9)]
+        );
+        drop(log);
+        let (_, entries) = BuiltLog::open(&path).unwrap();
+        assert_eq!(entries, vec![entry(3), long, entry(9)]);
     }
 
     #[test]
