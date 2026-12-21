@@ -278,9 +278,11 @@ pub(in crate::tree_actor) struct BuildState {
     owners: Owners,
     /// Each step's head, for a later record naming it (`Target::Step`).
     heads: imbl::OrdMap<RecordNo, Parent>,
-    /// Trees whose head's tree is not known to match the built tree (after a
-    /// fast-forward): the next commit lists the whole tree.
-    whole: imbl::OrdSet<TreeId>,
+    /// Test builds with the oracle armed: trees whose head moved to a commit
+    /// the builder did not write (a fast-forward, a fork's start), whose
+    /// next commit the oracle checks against a whole listing.
+    #[cfg(feature = "oracle")]
+    listed: imbl::OrdSet<TreeId>,
     /// Each tree's object numbers as built, as History publishes them.
     objects: BuiltObjects,
     /// Chunk records no take has taken yet.
@@ -614,7 +616,8 @@ impl BuildState {
                 .into_iter()
                 .map(|(step, oid)| (step, Parent::Built(oid)))
                 .collect(),
-            whole: imbl::OrdSet::new(),
+            #[cfg(feature = "oracle")]
+            listed: imbl::OrdSet::new(),
             objects,
             bytes: bytes.into_iter().collect(),
             points: points
@@ -807,8 +810,9 @@ impl BuildState {
     }
 
     /// A commit of the tree as it now is over `parents`: the edits of the
-    /// paths and identities in `changed`, or the whole tree after a move the
-    /// built tree is not known to match.
+    /// paths and identities in `changed`. The built tree is its head's tree
+    /// whatever moved the head (a fast-forward's tip, a fork's start), so
+    /// no commit lists the whole tree.
     #[allow(
         clippy::too_many_arguments,
         reason = "the commit's parts, passed through"
@@ -822,13 +826,21 @@ impl BuildState {
         at_ns: u64,
         batch: &mut Batch<'_>,
     ) -> Result<Parent> {
-        let whole = self.whole.remove(&tree).is_some();
         let after = self.trees.get(&tree).ok_or(Error::Format)?;
-        let edits = format::edits(after, (!whole).then_some(changed), |of| match of {
+        #[cfg(feature = "oracle")]
+        if self.listed.contains(&tree) {
+            self.listed.remove(&tree);
+            let parent = match parents.first() {
+                Some(Parent::Built(oid)) => Some(*oid),
+                _ => None,
+            };
+            crate::tree_actor::oracle::whole_listing(batch.repo, after, parent, changed)?;
+        }
+        let edits = format::edits(after, Some(changed), |of| match of {
             BlobOf::File(file) => batch.blob(file),
             BlobOf::Bytes(bytes) => batch.blob_bytes(bytes),
         })?;
-        let edits = carried(batch.repo, edits, parents.first(), whole)?;
+        let edits = carried(batch.repo, edits, parents.first(), false)?;
         // A tree that holds a keyed entry is `envelope-4`'s, one that holds
         // a member's pieces `envelope-3`'s.
         let message = &message::with_envelope(message, after.envelope());
@@ -1336,8 +1348,9 @@ impl BuildState {
                 }
                 self.trees.insert(fork, t);
                 self.upstreams.add(seq, upstream);
-                if self.whole.contains(&upstream) {
-                    self.whole.insert(fork);
+                #[cfg(feature = "oracle")]
+                if self.listed.contains(&upstream) {
+                    self.listed.insert(fork);
                 }
                 // The fork's maps are the upstream's: so are those that read
                 // frames, noted or replaced earlier in this batch.
@@ -1465,7 +1478,7 @@ impl BuildState {
             }
             Change::Take { tree, take } => {
                 let id = tree.parse::<TreeId>()?;
-                head = self.take(id, seq, take, change, ctx, record.at_ns, batch)?;
+                head = self.take(id, seq, take, ctx, record.at_ns, batch)?;
                 batch.moved.insert(id);
             }
             // A save of the file there, or a create and a save: built as both.
@@ -1554,7 +1567,8 @@ impl BuildState {
                 self.trees.remove(&fork).ok_or_else(|| disagrees(seq))?;
                 self.upstreams.remove(fork);
                 self.objects.remove(&fork);
-                self.whole.remove(&fork);
+                #[cfg(feature = "oracle")]
+                self.listed.remove(&fork);
                 let held: Vec<(TreeId, u64)> = self
                     .pages
                     .range((fork, 0)..=(fork, u64::MAX))
@@ -1806,7 +1820,8 @@ impl BuildState {
     /// A fork's start ([`ForkStart`]): the copy of its upstream moved by
     /// the start's take, as a take moves a tree, and its branch: the start's
     /// commit (or the upstream's head), or one agentfs commit on it that
-    /// removes the files that never cross.
+    /// removes the files that never cross, its edits those files' paths and
+    /// identities.
     #[allow(
         clippy::too_many_arguments,
         reason = "the record's parts, passed through"
@@ -1821,34 +1836,53 @@ impl BuildState {
         at_ns: u64,
         batch: &mut Batch<'_>,
     ) -> Result<Parent> {
-        let change = Change::Take {
-            tree: fork.to_string(),
-            take: Box::new(start.take.clone()),
-        };
-        self.take(fork, seq, &start.take, &change, ctx, at_ns, batch)?;
+        self.take(fork, seq, &start.take, ctx, at_ns, batch)?;
         let base = match &start.at {
             Some(at) => Parent::Built(Oid::from_str(at).map_err(|_| Error::Format)?),
             None => self.head(upstream)?,
         };
-        // The fork's tree is the start's commit's whole, not edits of the
-        // upstream's head: its first commit writes it whole.
-        if start.at.is_some() {
-            self.whole.insert(fork);
+        #[cfg(feature = "oracle")]
+        if start.at.is_some() || !start.locks.is_empty() {
+            self.listed.insert(fork);
         }
         if start.locks.is_empty() {
             return Ok(base);
         }
-        self.whole.insert(fork);
+        // Each lock's identity, as the commit the branch starts at holds it:
+        // `at`'s leaf, or the upstream's built tree, which is its head's.
+        let mut changed = BTreeSet::new();
+        for lock in &start.locks {
+            let id = match &base {
+                Parent::Built(at) if start.at.is_some() => {
+                    let tree = ctx.repo.read_commit(*at)?.tree;
+                    format::leaf_at(ctx.repo, tree, lock)?
+                        .ok_or(Error::Format)?
+                        .0
+                        .identity
+                }
+                _ => {
+                    let t = self.tree(upstream)?;
+                    let object = t.names.get(lock.as_str()).ok_or(Error::Format)?;
+                    t.identity_of(*object).ok_or(Error::Format)?
+                }
+            };
+            changed.insert(Key::Name(lock.clone()));
+            changed.insert(Key::File(id));
+        }
         let message = Message::Sync {
             service: ctx.service,
             tree: fork,
             event: EventNumber::new(seq),
         }
         .render(ctx.identity)?;
-        self.commit(fork, &[base], &BTreeSet::new(), &message, at_ns, batch)
+        self.commit(fork, &[base], &changed, &message, at_ns, batch)
     }
 
-    /// A take: its decided files and names laid over the tree, and its head.
+    /// A take: its decided files and names laid over the tree by the take's
+    /// lists, and its head. The shape moves by its own transition, the one
+    /// the actor ran; each file the take leaves takes its bytes from the
+    /// record's tail and its value from the record; every other file, name
+    /// history and directory is left as it is.
     #[allow(
         clippy::too_many_arguments,
         reason = "the step's parts, passed through"
@@ -1858,7 +1892,6 @@ impl BuildState {
         id: TreeId,
         seq: u64,
         take: &TakeRecord,
-        change: &Change,
         ctx: &Context<'_>,
         at_ns: u64,
         batch: &mut Batch<'_>,
@@ -1866,61 +1899,58 @@ impl BuildState {
         let event = EventNumber::new(seq);
         let chunks = self.take_chunks(seq, take.chunks)?;
         let current = self.tree(id)?;
-        let mut snapshot = current.snapshot();
-        for (identity, file) in &take.files {
-            match file {
-                Some(file) => snapshot.files.insert(*identity, file.clone()),
-                None => snapshot.files.remove(identity),
-            };
-        }
-        for (identity, history) in &take.names {
-            match history {
-                Some(history) => snapshot.names.insert(*identity, history.clone()),
-                None => snapshot.names.remove(identity),
-            };
-        }
-        for (path, meta) in &take.dirs {
-            match meta {
-                Some(meta) => snapshot.dirs.insert(path.clone(), *meta),
-                None => snapshot.dirs.remove(path),
-            };
-        }
         let mut t = current.clone();
-        // A file the take leaves reads its bytes from the record's tail; every
-        // other file keeps its map.
+        // What the commit rewrites: each identity the take changed, the
+        // paths it had and has, and its directories.
+        let changed = t.shape.apply_take(take, event, at_ns)?;
+        // A file the take leaves reads its bytes from the record's tail.
         let mut maps: BTreeMap<u64, FileMap> = take
             .maps(&chunks, RecordNo::new(seq))?
             .into_iter()
             .collect();
         let mut taken = Vec::new();
         // A member the take leaves keeps the record the take carries (its
-        // length), or its own when the take left it as it was: the record
-        // is not in the snapshot.
+        // length), or its own when the take left it as it was.
         let records: BTreeMap<MergeFileIdentity, &agentfs_forms::keep::Kept> =
             take.kept.iter().map(|(id, kept)| (*id, kept)).collect();
-        let decided: BTreeMap<MergeFileIdentity, &agentfs_referee::Value> = take
-            .files
-            .iter()
-            .filter_map(|(id, file)| Some((*id, &file.as_ref()?.value)))
-            .collect();
-        let kept = |id, object| match (records.get(&id), decided.get(&id)) {
-            (Some(kept), Some(value)) => {
-                FileValue::taken_kept((*value).clone(), (*kept).clone()).ok()
+        for (identity, file) in &take.files {
+            let Some(file) = file else { continue };
+            let kept = match records.get(identity) {
+                Some(kept) => FileValue::taken_kept(file.value.clone(), (*kept).clone()).ok(),
+                None => current
+                    .files
+                    .get(&file.object)
+                    .map(|file| file.value.clone()),
             }
-            _ => current.files.get(&object).map(|file| file.value.clone()),
-        };
-        t.install(snapshot, kept, |_, object, _| match maps.remove(&object) {
-            Some(map) => {
-                taken.push(object);
-                Ok(map.into())
-            }
-            None => current
-                .bytes_of(object)
-                .map(|bytes| bytes.with_map((**bytes).clone()))
-                .ok_or_else(|| disagrees(seq)),
-        })?;
+            .filter(|value| *value.landing() == file.value);
+            let mut map = || match maps.remove(&file.object) {
+                Some(map) => {
+                    taken.push(file.object);
+                    Ok::<FileBytes, Error>(map.into())
+                }
+                None => current
+                    .bytes_of(file.object)
+                    .map(|bytes| bytes.with_map((**bytes).clone()))
+                    .ok_or_else(|| disagrees(seq)),
+            };
+            let (bytes, value) = match kept {
+                Some(value) => match value.length() {
+                    Some(len) => (FileMap::as_before(len).into(), value),
+                    None => (map()?, value),
+                },
+                None => (map()?, FileValue::taken(file.value.clone())?),
+            };
+            t.files
+                .insert(file.object, Arc::new(TreeFile { bytes, value }));
+        }
+        for (identity, history) in &take.names {
+            match history {
+                Some(history) => t.namespace.insert(*identity, history.clone()),
+                None => t.namespace.remove(identity),
+            };
+        }
         // A member the take leaves is laid out from the take's bytes, whole:
-        // install kept its length alone.
+        // its value kept its length alone.
         for (id, file) in &take.files {
             if let (Some(file), true) = (file, records.contains_key(id))
                 && let Some(map) = maps.remove(&file.object)
@@ -1940,44 +1970,12 @@ impl BuildState {
         batch
             .files
             .extend(taken.into_iter().map(|object| (id, object)));
-        // The actor ran the shape's own transition: the two must agree. The
-        // tree takes the transition's shape, with its directories' numbers
-        // and its times.
-        let mut shape = current.shape.clone();
-        shape.apply(change, event, at_ns)?;
-        if *shape.names != *t.shape.names
-            || shape.fresh_objects().ne(t.shape.fresh_objects())
-            || shape.dirs.keys().ne(t.shape.dirs.keys())
-        {
-            return Err(disagrees(seq));
-        }
-        t.shape = shape;
-        // What the commit rewrites: each identity the take changed, and the
-        // paths it had and has.
-        let identities: BTreeSet<MergeFileIdentity> = take
-            .files
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(take.names.iter().map(|(id, _)| *id))
-            .collect();
-        let mut changed = BTreeSet::new();
-        for tree in [current, &t] {
-            for (path, object) in tree.names.iter() {
-                if tree
-                    .identity_of(*object)
-                    .is_some_and(|i| identities.contains(&i))
-                {
-                    changed.insert(Key::Name(path.to_string()));
-                }
-            }
-        }
-        changed.extend(identities.into_iter().map(Key::File));
-        changed.extend(take.dirs.iter().map(|(path, _)| Key::Name(path.clone())));
         self.trees.insert(id, t);
         let head = match &take.head {
             TakeHead::Stay => None,
             TakeHead::FastForward { to } => {
-                self.whole.insert(id);
+                #[cfg(feature = "oracle")]
+                self.listed.insert(id);
                 Some(Parent::Built(Oid::from_str(to).map_err(|_| Error::Format)?))
             }
             TakeHead::Landing { incoming } => {

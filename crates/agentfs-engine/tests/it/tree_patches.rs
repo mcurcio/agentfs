@@ -391,7 +391,15 @@ fn an_inbox_patch_plans_only_what_differs_from_its_parent() {
     };
     assert_eq!(patch.base, Some(base));
     assert_eq!(patch.unfit, None);
+    // The plan reads its base at its paths alone; the oracle, armed in every
+    // test build, compares each read with the base's whole layout.
+    let layouts = agentfs_engine::tree_actor::oracle::compared().layouts;
     let plan = inbox.plan(patch, &v.rec).unwrap();
+    assert_eq!(
+        agentfs_engine::tree_actor::oracle::compared().layouts,
+        layouts + 1,
+        "the plan's reads were compared with the whole layout"
+    );
     let paths: Vec<(&str, &str)> = plan
         .entries()
         .iter()

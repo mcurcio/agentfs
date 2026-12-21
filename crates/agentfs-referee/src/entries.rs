@@ -213,18 +213,61 @@ pub(super) fn land<L>(
 /// The keys rule 14 reads of the upstream for a change from `base` to `tip`: each directory it
 /// removes or moves, each path an entry arrives at, and that path's directory. A step that
 /// touches one after the decision refuses the take; an entry made or moved under a directory
-/// touches the directory's key too ([`with_directories`]).
+/// touches the directory's key too ([`with_directories`]). [`consulted_entry`] over every
+/// identity and [`consulted_dir`] over every directory.
 pub(super) fn consulted<L>(base: &Snapshot<L>, tip: &Snapshot<L>) -> Result<BTreeSet<queue::Key>> {
-    let (base, tip) = (Entries::of(base)?, Entries::of(tip)?);
     let mut keys = BTreeSet::new();
-    for dir in base.dirs.keys().filter(|dir| !tip.is_dir(dir)) {
-        keys.insert(queue::Key::Name(dir.clone()));
+    let ids: BTreeSet<MergeFileIdentity> =
+        base.files.keys().chain(tip.files.keys()).copied().collect();
+    for id in ids {
+        let (was, now) = (live(base, id)?, live(tip, id)?);
+        consulted_entry(
+            was.map(|(path, _)| path),
+            now.map(|(path, _)| path),
+            &mut keys,
+        );
     }
-    for (path, _) in tip.all.difference(&base.all) {
-        keys.insert(queue::Key::Name(path.clone()));
-        keys.insert(queue::Key::Name(parent_of(path).to_owned()));
+    for path in base.dirs.keys().chain(tip.dirs.keys()) {
+        consulted_dir(
+            path,
+            base.dirs.contains_key(path),
+            tip.dirs.contains_key(path),
+            &mut keys,
+        );
     }
     Ok(keys)
+}
+
+/// Rule 14's keys for one file, live at `base` before and at `tip` after: the path it arrives
+/// at, where it was not before, and that path's directory.
+pub(super) fn consulted_entry(
+    base: Option<&str>,
+    tip: Option<&str>,
+    keys: &mut BTreeSet<queue::Key>,
+) {
+    if let Some(path) = tip
+        && base != Some(path)
+    {
+        keys.insert(queue::Key::Name(path.to_owned()));
+        keys.insert(queue::Key::Name(parent_of(path).to_owned()));
+    }
+}
+
+/// Rule 14's keys for one directory: removed (the root never is), its path; made, its path
+/// and its directory's.
+pub(super) fn consulted_dir(
+    path: &str,
+    in_base: bool,
+    in_tip: bool,
+    keys: &mut BTreeSet<queue::Key>,
+) {
+    if in_base && !in_tip && !path.is_empty() {
+        keys.insert(queue::Key::Name(path.to_owned()));
+    }
+    if in_tip && !in_base {
+        keys.insert(queue::Key::Name(path.to_owned()));
+        keys.insert(queue::Key::Name(parent_of(path).to_owned()));
+    }
 }
 
 /// `keys` with the key of every directory above each name: a step that makes, moves or

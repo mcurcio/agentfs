@@ -20,18 +20,17 @@ use agentfs_contracts::pod::WriterAt;
 use agentfs_contracts::replication::CommitId;
 use agentfs_forms::ports::Folder;
 use agentfs_forms::when::GroupKey;
-use agentfs_referee::EventNumber;
+use agentfs_referee::{EventNumber, MergeFileIdentity};
 use git2::Oid;
 
 use super::history::built::BuiltSnapshot;
 use super::history::take::{self as plan, TakeBytes};
-use super::history::{format, message, refs};
+use super::history::{fast_forward, format, message, refs};
 use super::journal::durable::RecordNo;
 use super::journal::{
     ApplyRecord, Change, DecidedFile, PointGroup, PointMember, TAKE_CHUNK, TakeHead, TakeRecord,
     chunk_maps,
 };
-use super::takes::take_diff;
 use super::{Error, Recording, TreeActor};
 use crate::tree_git::TreeGit;
 
@@ -384,17 +383,16 @@ impl Recording {
         }
         let snapshot = self.history().snapshot();
         let repo = snapshot.repo();
-        let before = layout(repo, oid(base))?;
-        let root = format::read_commit_snapshot(repo, oid(base))?
-            .dirs
-            .get("")
-            .copied();
+        // `base` read at the paths the patch names and the directories above
+        // them, never whole.
+        let before = CommitLayout::new(repo, oid(base))?;
+        let root = before.root()?;
         let mut held = BTreeMap::new();
         let mut wanted = BTreeMap::new();
         for change in changes {
             let path = change.path().as_str();
-            if let Some(entry) = before.get(path) {
-                held.insert(path.to_owned(), entry.clone());
+            if let Some(entry) = before.get(path)? {
+                held.insert(path.to_owned(), entry);
             }
             if let PatchChange::Dir { to: Some(meta), .. } = change {
                 wanted.insert(path.to_owned(), Held::Dir(*meta));
@@ -418,21 +416,23 @@ impl Recording {
                 Kind::File
             };
             let executable = *mode == 0o100755;
-            let meta = match before.get(path.as_str()) {
+            let meta = match before.get(path.as_str())? {
                 Some(Held::File { meta, .. } | Held::Opaque { meta, .. }) if meta.kind == kind => {
-                    with_execute(*meta, executable)
+                    with_execute(meta, executable)
                 }
                 _ => {
                     let perm = if executable { 0o755 } else { 0o644 };
                     new_meta(
                         kind,
                         perm,
-                        owner_above(path.as_str(), &before, &wanted, root),
+                        owner_above(path.as_str(), &before, &wanted, root)?,
                     )
                 }
             };
             wanted.insert(path.as_str().to_owned(), Held::File { blob: *blob, meta });
         }
+        #[cfg(feature = "oracle")]
+        before.matches_layout(oid(base))?;
         let entries = self.plan(&held, &wanted)?;
         Ok(ApplyPlan {
             entries,
@@ -669,7 +669,7 @@ impl Recording {
 /// directory it removes, stands where one of `path`'s directories goes.
 fn parents(
     path: &TreeName,
-    before: &BTreeMap<String, Held>,
+    before: &CommitLayout<'_>,
     held: &BTreeMap<String, Held>,
     wanted: &mut BTreeMap<String, Held>,
     root: Option<Meta>,
@@ -682,7 +682,7 @@ fn parents(
     }
     for dir in above.into_iter().rev() {
         let removed = held.contains_key(dir) && !wanted.contains_key(dir);
-        let free = match (wanted.get(dir), before.get(dir)) {
+        let free = match (wanted.get(dir), before.get(dir)?) {
             (Some(Held::Dir(_)), _) => continue,
             (Some(_), _) => false,
             (None, Some(Held::Dir(_))) if !removed => continue,
@@ -693,7 +693,7 @@ fn parents(
         if !free {
             return Err(PlanRefusal::NotADirectory(tree_name(dir)?).into());
         }
-        let meta = new_meta(Kind::Dir, 0o755, owner_above(dir, before, wanted, root));
+        let meta = new_meta(Kind::Dir, 0o755, owner_above(dir, before, wanted, root)?);
         wanted.insert(dir.to_owned(), Held::Dir(meta));
     }
     Ok(())
@@ -703,22 +703,26 @@ fn parents(
 /// `before` holds, else the root's (`root`), else root's own.
 fn owner_above(
     path: &str,
-    before: &BTreeMap<String, Held>,
+    before: &CommitLayout<'_>,
     wanted: &BTreeMap<String, Held>,
     root: Option<Meta>,
-) -> agentfs_contracts::clients::FileOwner {
+) -> Result<agentfs_contracts::clients::FileOwner> {
     let mut dir = agentfs_contracts::paths::parent_of(path);
     let owner = loop {
-        match wanted.get(dir).or_else(|| before.get(dir)) {
-            Some(Held::Dir(meta)) => break Some(*meta),
+        let entry = match wanted.get(dir) {
+            Some(entry) => Some(entry.clone()),
+            None => before.get(dir)?,
+        };
+        match entry {
+            Some(Held::Dir(meta)) => break Some(meta),
             _ if dir.is_empty() => break root,
             _ => dir = agentfs_contracts::paths::parent_of(dir),
         }
     };
-    owner.map_or(
+    Ok(owner.map_or(
         agentfs_contracts::clients::FileOwner { uid: 0, gid: 0 },
         |meta| meta.attrs().owner,
-    )
+    ))
 }
 
 /// A new entry's metadata: `kind`, `perm`, `owner`.
@@ -793,25 +797,121 @@ fn layout(repo: &TreeGit, commit: Oid) -> Result<BTreeMap<String, Held>> {
         else {
             continue;
         };
-        let blob = format::lookup(repo, tree, &format::entry_path(Folder::Files.name(), path))?;
-        let held = match blob {
-            Some(blob) => Held::File {
-                blob,
-                meta: file.meta,
-            },
-            None => Held::Opaque {
-                pieces: format::lookup(
-                    repo,
-                    tree,
-                    &format::entry_path(Folder::Pieces.name(), path),
-                )?,
-                length: format::file_of(repo, commit, *id)?.and_then(|(value, _)| value.length()),
-                meta: file.meta,
-            },
-        };
+        let held = held_file(repo, tree, path, file.meta, || {
+            Ok(format::file_of(repo, commit, *id)?.and_then(|(value, _)| value.length()))
+        })?;
         out.insert(path.to_owned(), held);
     }
     Ok(out)
+}
+
+/// The file at `path` of commit tree `tree`, with metadata `meta`: its
+/// `files/` blob, or, kept by pieces, its pieces and its length
+/// (`length`). The one decoding of a file for [`layout`] and
+/// [`CommitLayout`].
+fn held_file(
+    repo: &TreeGit,
+    tree: Oid,
+    path: &str,
+    meta: Meta,
+    length: impl FnOnce() -> Result<Option<u64>>,
+) -> Result<Held> {
+    let blob = format::lookup_leaf(repo, tree, &format::entry_path(Folder::Files.name(), path))?;
+    Ok(match blob {
+        Some(blob) => Held::File { blob, meta },
+        None => Held::Opaque {
+            pieces: format::lookup(repo, tree, &format::entry_path(Folder::Pieces.name(), path))?,
+            length: length()?,
+            meta,
+        },
+    })
+}
+
+/// A commit's layout read where a plan asks for it: each path looked up
+/// once, by its directory record or its file's leaf, never the commit's
+/// whole snapshot.
+struct CommitLayout<'r> {
+    repo: &'r TreeGit,
+    tree: Oid,
+    read: std::cell::RefCell<BTreeMap<String, Option<Held>>>,
+}
+
+impl<'r> CommitLayout<'r> {
+    fn new(repo: &'r TreeGit, commit: Oid) -> Result<Self> {
+        Ok(Self {
+            repo,
+            tree: repo.read_commit(commit)?.tree,
+            read: std::cell::RefCell::default(),
+        })
+    }
+
+    /// The entry at `path` (never the root directory), as [`layout`] holds
+    /// it.
+    fn get(&self, path: &str) -> Result<Option<Held>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if let Some(read) = self.read.borrow().get(path) {
+            return Ok(read.clone());
+        }
+        let held = match format::lookup_leaf(self.repo, self.tree, &format::dir_path(path))? {
+            Some(blob) => {
+                let (at, meta) = format::read_dir_at(self.repo, &format::key_of(path), blob)?;
+                if at != path {
+                    return Err(Error::Format);
+                }
+                Some(Held::Dir(meta))
+            }
+            None => match format::leaf_at(self.repo, self.tree, path)? {
+                Some((leaf, _)) => Some(held_file(self.repo, self.tree, path, leaf.meta, || {
+                    Ok(leaf.value.length())
+                })?),
+                None => None,
+            },
+        };
+        self.read.borrow_mut().insert(path.to_owned(), held.clone());
+        Ok(held)
+    }
+
+    /// The root directory's metadata.
+    fn root(&self) -> Result<Option<Meta>> {
+        format::lookup_leaf(self.repo, self.tree, &format::dir_path(""))?
+            .map(|blob| Ok(format::read_dir_at(self.repo, format::ROOT_DIR, blob)?.1))
+            .transpose()
+    }
+
+    /// Test builds with the oracle armed: every path read so far, and the
+    /// root, as the whole layout of `commit` (this layout's) holds them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OracleDisagrees`] naming the first path that differs; a
+    /// failed read.
+    #[cfg(feature = "oracle")]
+    fn matches_layout(&self, commit: Oid) -> Result<()> {
+        use super::oracle;
+        if !oracle::armed() {
+            return Ok(());
+        }
+        let whole = layout(self.repo, commit)?;
+        for (path, read) in self.read.borrow().iter() {
+            if whole.get(path) != read.as_ref() {
+                return Err(oracle::disagrees(format!(
+                    "a plan read {path:?} as {read:?}, the whole layout holds {:?}",
+                    whole.get(path)
+                )));
+            }
+        }
+        let root = format::read_commit_snapshot(self.repo, commit)?
+            .dirs
+            .get("")
+            .copied();
+        if self.root()? != root {
+            return Err(oracle::disagrees("a plan read the root otherwise"));
+        }
+        oracle::counted(oracle::Check::Layout);
+        Ok(())
+    }
 }
 
 /// How the file at `path` crosses in a layout (its bare repositories read
@@ -965,21 +1065,34 @@ impl TreeActor {
         let built = self.settle()?;
         let snapshot = self.history.snapshot();
         let repo = snapshot.repo();
-        let mine = format::read_tree(repo, snapshot.tree_at(upstream)?)?;
-        let target = match at {
-            Some(at) => {
-                repo.read_commit(at).map_err(|_| Error::NotFound)?;
-                format::read_commit_snapshot(repo, at)?
-            }
-            None => mine.clone(),
-        };
-        let (decided, locks) = plan::without_never(&target)?;
-        if at.is_none() && locks.is_empty() {
-            return Ok(None);
+        let head = snapshot.head(upstream).ok_or(Error::NotFound)?;
+        if let Some(at) = at {
+            repo.read_commit(at).map_err(|_| Error::NotFound)?;
         }
-        let (files, names, dirs) = take_diff(&mine, &decided);
-        let sources: Vec<Oid> = at.into_iter().collect();
-        let bytes = plan::take_bytes(&snapshot, upstream, &files, &sources)?;
+        // The upstream's files at paths that may never cross: the walk
+        // reads them whether or not they changed. A named object always has
+        // an identity (only a take's new object lacks one, until the same
+        // step names it); one without is no tree a step left, as the
+        // builder's start of the fork says too.
+        let t = self.tree(upstream)?;
+        let held: Vec<MergeFileIdentity> = t
+            .names
+            .iter()
+            .filter(|(path, _)| agentfs_referee::crossing::may_never_cross(path))
+            .map(|(_, object)| t.identity_of(*object).ok_or(Error::Format))
+            .collect::<Result<_>>()?;
+        let Some((streamed, locks)) = fast_forward::fork_start(repo, head, at, &held)? else {
+            return Ok(None);
+        };
+        #[cfg(feature = "oracle")]
+        super::oracle::fork_start(&snapshot, upstream, at, &streamed, &locks)?;
+        let fast_forward::Streamed {
+            files,
+            names,
+            dirs,
+            bytes,
+            ..
+        } = streamed;
         let lens = bytes.lens();
         let take = TakeRecord {
             entry: String::new(),
@@ -1008,7 +1121,7 @@ impl TreeActor {
         let t = self.tree(tree)?;
         Ok(t.names.iter().any(|(path, _)| {
             let path: &str = path;
-            (path.contains(".lock") || path.contains("tmp_") || path.contains(".tmp-"))
+            agentfs_referee::crossing::may_never_cross(path)
                 && plan::never_crosses(
                     path,
                     |p| t.names.get(p).is_some(),
@@ -1201,13 +1314,8 @@ impl TreeActor {
         }
         let pointers = self.publish(tree, seq);
         let mut iter = StreamedBytes::new(store, &sources);
-        let (recorded, tails, _) = self.record(
-            by.clone(),
-            change.clone(),
-            pointers,
-            (&mut iter, &[]),
-            Vec::new(),
-        )?;
+        let (recorded, tails, _) =
+            self.record(by.clone(), &change, pointers, (&mut iter, &[]), Vec::new())?;
         if recorded != seq {
             return Err(Error::Format);
         }
@@ -1600,5 +1708,55 @@ fn source_trailer(source: &Source) -> String {
         }
         Source::Revert { commit } => format!("revert {commit}"),
         Source::Patch { number, tip, .. } => format!("patch {number} {tip}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree_actor::test_support::{ATTRS, new_actor, writer};
+
+    /// A commit read at its paths gives what its whole layout gives at each
+    /// of them: directories, files, a link, a keyed path, the root's
+    /// metadata, and nothing where it holds nothing.
+    #[test]
+    fn a_commit_read_at_its_paths_is_its_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        let w = writer("w");
+        for dir in ["d", "d/e", "k", "k/.git"] {
+            v.mkdir(TreeId::Root, dir, ATTRS, &w).unwrap();
+        }
+        for (path, bytes) in [
+            ("a", b"a\n".as_slice()),
+            ("d/b", b"b\n"),
+            ("d/e/c", b"c\n"),
+            ("k/.git/HEAD", b"ref: refs/heads/main\n"),
+        ] {
+            let h = v.write_open(TreeId::Root, path, &w, Some(ATTRS)).unwrap();
+            v.write(h, 0, bytes, false).unwrap();
+            v.close(h).unwrap();
+        }
+        v.symlink(TreeId::Root, "l", "d/b", ATTRS.owner, &w)
+            .unwrap();
+        let head = v.head(TreeId::Root).unwrap();
+        let snapshot = v.history.snapshot();
+        let repo = snapshot.repo();
+        let whole = layout(repo, head).unwrap();
+        assert_eq!(whole.len(), 9, "{whole:?}");
+        let point = CommitLayout::new(repo, head).unwrap();
+        for (path, held) in &whole {
+            assert_eq!(point.get(path).unwrap().as_ref(), Some(held), "{path}");
+        }
+        for nothing in ["", "missing", "d/missing", "d/b/under"] {
+            assert_eq!(point.get(nothing).unwrap(), None, "{nothing}");
+        }
+        let root = format::read_commit_snapshot(repo, head)
+            .unwrap()
+            .dirs
+            .get("")
+            .copied();
+        assert!(root.is_some());
+        assert_eq!(point.root().unwrap(), root);
     }
 }

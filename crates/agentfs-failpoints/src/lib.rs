@@ -47,6 +47,9 @@ pub const POINTS: &[&str] = &[
     "tree.ref_rebuild_after_remove",
     "tree.after_ref_rebuild",
     "tree.wal_before_header",
+    // A head longer than one write streamed into its frame, its tail not
+    // yet written.
+    "tree.wal_before_tail",
     "tree.wal_after_payload",
     "tree.wal_before_fsync",
     "tree.segment_after_create",

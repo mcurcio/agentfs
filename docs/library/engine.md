@@ -864,6 +864,32 @@ its build would (`ok   library features`). With it:
   | `History::wait_compactor(through)` | Once the compactor is done with a built event at or past `through` (`History::compactor_through`) |
   | `stages::holds_on_this_thread()` | How many holds of the actor's lock the calling thread has begun |
 
+A second test feature, `oracle`, compiles in `tree_actor::oracle`, which
+checks the streamed landing against the judge. It is armed from the start in
+every process it is compiled into, and a workspace build turns a feature on
+for every crate that links the engine, so every test that lands a change
+checks it:
+
+| Call | Does |
+|---|---|
+| `oracle::disarm()` | Turns the checks off in this process: the landing's allocator test, whose figures the checks' whole readings would add to |
+| `oracle::armed()` | Whether the checks run in this process |
+| `oracle::compared()` | The comparisons made so far, by kind (`Compared`: `fast_forwards`, `refusals`, `starts`, `listings`, `layouts`), so a test shows which check ran |
+
+The checks: every fast-forward the walk decides is compared with
+`agentfs_referee::land`, `touches` and `consulted` over whole snapshots and
+with the bytes the judge's take assembles; every landing on a tree's head
+that the walk leaves to the judge must not be one the judge takes whole; a
+fork's start is compared with the start read from whole snapshots; a
+patch's plan's reads of its base with the base's whole layout; and the
+commit after a head moved to a commit the builder did not write with a
+whole listing of the tree. A disagreement fails the step with
+`Error::OracleDisagrees`.
+
+The engine's own tests, `agentfs-conformance`, and the tests of
+`agentfs-service` and `agentfs-cli` turn `oracle` on. `ci/check-deps.sh`
+fails when the library crate's build would turn it on.
+
 `TreeActor::record_rows` and `close_writer` are crate-private in every build.
 The engine's own tests reach these items through a dev-dependency on itself
 with the feature; the FUSE layer's and the binary's tests, the binary's

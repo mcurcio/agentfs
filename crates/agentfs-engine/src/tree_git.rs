@@ -749,6 +749,22 @@ impl TreeGit {
         })())
     }
 
+    /// The entry at `path` (slash-separated) under tree `tree`, its id and
+    /// git mode: one walk down the path inside libgit2, no listing copied.
+    pub fn entry_at(&self, tree: Oid, path: &str) -> Result<Option<(Oid, u32)>> {
+        self.with_repo(|repo| {
+            let tree = repo.find_tree(tree)?;
+            match tree.get_path(std::path::Path::new(path)) {
+                Ok(entry) => Ok(Some((
+                    entry.id(),
+                    u32::try_from(entry.filemode_raw()).unwrap_or(0),
+                ))),
+                Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     /// Read immediate tree entries with raw names, in the tree's order.
     pub fn list_tree(&self, oid: Oid) -> Result<Vec<TreeEntry>> {
         self.with_repo(|repo| {

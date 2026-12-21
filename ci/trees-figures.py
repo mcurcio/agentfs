@@ -17,6 +17,10 @@ runs it as its step 4, and again after it restarts the view (step 5) with
     trees-figures.py --view DIR ... --baseline REPORT --restart-mount-s S
                      --restart-peak PATH --output PATH
     trees-figures.py --sample-peak PID --stop-file PATH --peak-output PATH
+    trees-figures.py --sample-cgroup DIR --stop-file PATH --peak-output PATH
+                     [--release FIFO]
+    trees-figures.py --landing --filesystem FS --budget PATH --output REPORT
+                     --landing-files N --landing-peak PATH
     trees-figures.py --self-test --budget PATH
     trees-figures.py --self-test-warn --budget PATH
 
@@ -39,6 +43,17 @@ window); a spike shorter than the interval can fall between two samples.
 Each memory bar warns and never fails: it is a mark for regressions, not a
 target (owner, 2026-11-20: "I dont have a number in mind. Im just looking to
 cut waste").
+
+`--landing` adds the `landing` figure to a report step 4 wrote: the tracer's
+step 6 applies a patch of 20,000 new files to the stopped volume with
+`agentfs patch apply --no-fetch` in a container of its own, whose cgroup
+(the process and its `git` children) --sample-cgroup samples, and passes
+that output: its peak and its seconds (docs/performance.md, "Landing a
+patch"). `--sample-cgroup` samples a cgroup's `anon` from its memory.stat
+every 50 ms, the kind job's figure too (ci/e2e-csi-seed-memory.sh). With
+`--release FIFO` it writes a line to FIFO once its first sample is read: the
+measured process waits on that FIFO, so it cannot start, nor end, before
+the sampling does; the seconds are then counted from the release.
 
 `--sample-peak` samples one process the same way until the stop file exists,
 then writes `{"peak_anon_kib": N, "samples": M}` to --peak-output (exit 1
@@ -743,20 +758,45 @@ def mib(kib):
     return None if kib is None else round(kib / 1024, 1)
 
 
+def cgroup_anon_kib(directory):
+    """A cgroup's `anon` (its processes' anonymous memory together) from its
+    memory.stat, in KiB, or None."""
+    try:
+        with open(os.path.join(directory, "memory.stat")) as stat:
+            for line in stat:
+                key, _, value = line.partition(" ")
+                if key == "anon":
+                    return int(value) // 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def cgroup_events(directory):
+    """A cgroup's memory.events as a dict of counts, or {}."""
+    try:
+        with open(os.path.join(directory, "memory.events")) as events:
+            return {k: int(v) for k, v in (line.split() for line in events)}
+    except (OSError, ValueError):
+        return {}
+
+
 class PeakSampler:
     """The peak of a process's RssAnon (anonymous resident memory, in KiB),
     read from /proc/PID/status every `interval_s` on a daemon thread between
-    start and stop. Measurement only: nothing waits on a sample, and a spike
-    shorter than the interval can fall between two."""
+    start and stop, or of another reading (`read`: a cgroup's `anon`).
+    Measurement only: nothing waits on a sample, and a spike shorter than
+    the interval can fall between two."""
 
-    def __init__(self, pid: int, interval_s: float = 0.02):
+    def __init__(self, pid: int, interval_s: float = 0.02, read=None):
         self.pid, self.interval_s = pid, interval_s
+        self.read = read or (lambda: proc_kib(self.pid, "RssAnon"))
         self.peak, self.samples = None, 0
         self._stopped = threading.Event()
         self._thread = None
 
     def _sample(self):
-        value = proc_kib(self.pid, "RssAnon")
+        value = self.read()
         if value is not None:
             self.samples += 1
             self.peak = value if self.peak is None else max(self.peak, value)
@@ -800,6 +840,76 @@ def sample_peak(pid, stop_file, output):
         json.dump({"peak_anon_kib": peak, "samples": sampler.samples}, out)
         out.write("\n")
     os.replace(temporary, output)
+    return 0
+
+
+def sample_cgroup(directory, stop_file, output, release=None):
+    """--sample-cgroup: samples a cgroup's `anon` every 50 ms until
+    `stop_file` exists (or the cgroup is gone), then writes its peak, its
+    first read and the out-of-memory kills meanwhile
+    (`{"peak_anon_kib", "before_anon_kib", "samples", "oom_kill"}`, and
+    `seconds` from the release with `release`); 1 when no sample was read.
+    With `release`, a line is written to that FIFO once the first sample is
+    read, which the measured process waits on. The kind job's figure
+    (ci/e2e-csi-seed-memory.sh): every volume's `agentfs host` of a node and
+    their `git` children are in the host keeper's container; the tracer's
+    `landing`: `agentfs patch apply` and its `git` children in theirs."""
+    events = cgroup_events(directory)
+    sampler = PeakSampler(0, interval_s=0.05, read=lambda: cgroup_anon_kib(directory))
+    before = sampler.start()
+    released = None
+    if release is not None:
+        with open(release, "w") as fifo:
+            fifo.write("go\n")
+        released = time.monotonic()
+    while not os.path.exists(stop_file) and os.path.isdir(directory):
+        time.sleep(sampler.interval_s)
+    seconds = None if released is None else round(time.monotonic() - released, 3)
+    peak = sampler.stop()
+    if peak is None:
+        print(f"::warning title=landing memory::cgroup {directory} was gone before any sample",
+              flush=True)
+        return 1
+    killed = cgroup_events(directory).get("oom_kill", 0) - events.get("oom_kill", 0)
+    temporary = output + ".tmp"
+    with open(temporary, "w") as out:
+        json.dump({"peak_anon_kib": peak, "before_anon_kib": before,
+                   "samples": sampler.samples, "oom_kill": killed, "seconds": seconds}, out)
+        out.write("\n")
+    os.replace(temporary, output)
+    return 0
+
+
+def landing(args, budgets):
+    """--landing: the `landing` figure added to --output, the report step 4
+    wrote: a patch of --landing-files files applied by `agentfs patch apply`
+    on the stopped volume, with its container's sampled `anon` peak (the
+    process and its `git` children) and its seconds from --landing-peak,
+    --sample-cgroup's output. Its bar warns and never fails (owner,
+    2026-11-20)."""
+    sampled = {}
+    try:
+        with open(args.landing_peak) as file:
+            sampled = json.load(file)
+    except (OSError, ValueError) as error:
+        print(f"::warning title=tree views::could not read the landing's peak: {error}", flush=True)
+    peak, seconds = sampled.get("peak_anon_kib"), sampled.get("seconds")
+    value = {"finished": seconds is not None and peak is not None,
+             "files": args.landing_files, "seconds": seconds, "peak_anon_mib": mib(peak),
+             "samples": sampled.get("samples"), "oom_kill": sampled.get("oom_kill")}
+    held = budgets["landing"]
+    warn = missed(value, held, args.filesystem)
+    print(f"landing on {args.filesystem}: {json.dumps(value)}", flush=True)
+    if warn:
+        report_miss("landing", held, value, args.filesystem)
+    with open(args.output) as file:
+        report = json.load(file)
+    report["workloads"].append({"name": "landing", "budget": held["text"], **value, "warn": warn})
+    temporary = args.output + ".tmp"
+    with open(temporary, "w") as out:
+        json.dump(report, out, indent=2)
+        out.write("\n")
+    os.replace(temporary, args.output)
     return 0
 
 
@@ -1406,8 +1516,22 @@ def main():
     parser.add_argument("--sample-peak", type=int, metavar="PID",
                         help="sample PID's RssAnon until --stop-file exists, then write its peak")
     parser.add_argument("--stop-file", help="with --sample-peak: stop once this file exists")
-    parser.add_argument("--peak-output", help="with --sample-peak: where the peak is written")
+    parser.add_argument("--peak-output",
+                        help="with --sample-peak or --sample-cgroup: where the peak is written")
+    parser.add_argument("--sample-cgroup", metavar="DIR",
+                        help="sample cgroup DIR's anon until --stop-file exists, then write its peak")
+    parser.add_argument("--landing", action="store_true",
+                        help="add the landing figure (--landing-files, --landing-peak) "
+                             "to the report --output names")
+    parser.add_argument("--release", metavar="FIFO",
+                        help="with --sample-cgroup: write a line to FIFO once the first sample is read")
+    parser.add_argument("--landing-files", type=int, help="with --landing: the patch's files")
+    parser.add_argument("--landing-peak", help="with --landing: --sample-cgroup's output for the run")
     args = parser.parse_args()
+    if args.sample_cgroup is not None:
+        if args.stop_file is None or args.peak_output is None:
+            parser.error("--sample-cgroup needs --stop-file and --peak-output")
+        sys.exit(sample_cgroup(args.sample_cgroup, args.stop_file, args.peak_output, args.release))
     if args.sample_peak is not None:
         if args.stop_file is None or args.peak_output is None:
             parser.error("--sample-peak needs --stop-file and --peak-output")
@@ -1421,6 +1545,11 @@ def main():
         sys.exit(self_test(budgets))
     if args.self_test_warn:
         sys.exit(self_test_warn(budgets))
+    if args.landing:
+        for needed in ("filesystem", "output", "landing_files", "landing_peak"):
+            if getattr(args, needed) is None:
+                parser.error(f"--landing needs --{needed.replace('_', '-')}")
+        sys.exit(landing(args, budgets))
     for needed in ("view", "filesystem", "image", "output"):
         if getattr(args, needed) is None:
             parser.error(f"--{needed} is required")

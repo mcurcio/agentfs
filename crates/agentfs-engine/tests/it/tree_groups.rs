@@ -1608,7 +1608,9 @@ fn area_bytes(run: &Run, name: &str) -> Vec<u8> {
 /// `-wal` among them, and the root's area is written from its pieces.
 #[test]
 fn a_forks_point_lands_whole_over_an_unchanged_group() {
-    use agentfs_engine::tree_actor::Took;
+    use agentfs_engine::tree_actor::{Took, oracle};
+    // The streamed fast-forward of a database group is checked against the
+    // judge (tree_landing_oracle).
     let tmp = tempfile::tempdir().unwrap();
     let (root, fork, fork_id) = root_and_fork(tmp.path());
     let db = fork.open_member("s.db");
@@ -1619,6 +1621,11 @@ fn a_forks_point_lands_whole_over_an_unchanged_group() {
     fork.close("s.db", db);
     fork.settle();
     assert_eq!(root.recording.take_next(ROOT).unwrap(), Took::Taken);
+    assert_eq!(
+        oracle::compared().fast_forwards,
+        1,
+        "the group's landing was compared"
+    );
     root.settle();
     let head = head_of(tmp.path(), "refs/heads/root");
     assert_eq!(
@@ -1643,6 +1650,124 @@ fn a_forks_point_lands_whole_over_an_unchanged_group() {
     );
     assert_eq!(member_at(tmp.path(), point, "s.db-wal").unwrap(), page(8));
     let _ = fork_id;
+}
+
+/// R16.2: each change a fork makes to a group over an unchanged one lands
+/// as a fast-forward the walk decides, compared with the judge's whole
+/// reading by the oracle (armed in every test build): a member edited,
+/// removed, renamed into a group of its own, and re-placed by a new file
+/// of the same name. The root's head then holds the fork's members.
+#[test]
+fn a_forks_member_changes_land_as_the_judge_lands_them() {
+    use agentfs_engine::tree_actor::{Took, oracle};
+    type Change = fn(&Run);
+    /// Each member's bytes at the root's head after the landing; `None`
+    /// where it holds no member of that name.
+    type Wanted = Vec<(&'static str, Option<Vec<u8>>)>;
+    let cases: [(&str, Change, Wanted); 4] = [
+        (
+            "a member edited",
+            |fork| {
+                let db = fork.open_member("s.db");
+                fork.write("s.db", db, PIECE as u64, &page(7));
+                fork.close("s.db", db);
+            },
+            vec![("s.db", Some([page(1), page(7)].concat()))],
+        ),
+        (
+            "a member removed",
+            |fork| fork.unlink("s.db"),
+            vec![("s.db", None)],
+        ),
+        (
+            "a member renamed",
+            |fork| fork.rename("s.db", "t.db"),
+            vec![("s.db", None), ("t.db", Some([page(1), page(2)].concat()))],
+        ),
+        (
+            "a member re-placed",
+            |fork| {
+                fork.unlink("s.db");
+                let db = fork.open_member("s.db");
+                fork.write("s.db", db, 0, &page(9));
+                fork.close("s.db", db);
+            },
+            vec![("s.db", Some(page(9)))],
+        ),
+    ];
+    for (name, change, wanted) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, fork, _) = root_and_fork(tmp.path());
+        let before = oracle::compared();
+        change(&fork);
+        fork.settle();
+        let mut took = 0;
+        while root.recording.take_next(ROOT).unwrap() == Took::Taken {
+            took += 1;
+        }
+        let after = oracle::compared();
+        assert!(took > 0, "{name}: nothing landed");
+        assert_eq!(
+            after.fast_forwards - before.fast_forwards,
+            took,
+            "{name}: every landing a compared fast-forward"
+        );
+        assert_eq!(after.refusals, before.refusals, "{name}: no refusal");
+        root.settle();
+        let head = head_of(tmp.path(), "refs/heads/root");
+        for (member, bytes) in wanted {
+            assert_eq!(
+                member_at(tmp.path(), &head, member),
+                bytes,
+                "{name}: {member}"
+            );
+        }
+    }
+}
+
+/// A fork made at a commit whose group the root has changed since starts
+/// from that commit's point, by the walk, compared with the whole start.
+#[test]
+fn a_fork_at_a_commit_with_a_group_starts_from_its_point() {
+    use agentfs_contracts::ports::ForkStore;
+    use agentfs_contracts::replication::CommitId;
+    use agentfs_engine::tree_actor::oracle;
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let root = open(tmp.path());
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &[page(1), page(2)].concat());
+    root.close("s.db", db);
+    root.settle();
+    let at = head_of(tmp.path(), "refs/heads/root");
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &page(3));
+    root.close("s.db", db);
+    root.settle();
+    let before = oracle::compared();
+    let mut store = root.store.clone();
+    let fork = store
+        .create_at(
+            agentfs_contracts::name::ForkKey::parse("at-a-point").unwrap(),
+            at.parse::<CommitId>().unwrap(),
+            &agentfs_contracts::name::LauncherId::parse("cli").unwrap(),
+            &PodContext::default(),
+        )
+        .unwrap()
+        .value
+        .fork;
+    root.settle();
+    assert_eq!(
+        oracle::compared().starts - before.starts,
+        1,
+        "the start was compared"
+    );
+    let branch = format!("refs/heads/{}", TreeId::from(fork));
+    let fork_head = head_of(tmp.path(), &branch);
+    assert_eq!(
+        member_at(tmp.path(), &fork_head, "s.db").unwrap(),
+        [page(1), page(2)].concat()
+    );
 }
 
 /// R16.2: both changed the group without seeing each other: the upstream's

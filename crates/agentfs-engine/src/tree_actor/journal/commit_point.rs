@@ -6,7 +6,7 @@
 
 use super::durable::{RecordNo, Recorded};
 use super::segment::FramePos;
-use super::{Entry, PointerChange, Record, Switched};
+use super::{Entry, EntryRef, PointerChange, Switched};
 use crate::tree_actor::stages::{Hold, section};
 use crate::tree_actor::{RecordError, TreeActor, now_ns};
 
@@ -93,11 +93,11 @@ impl TreeActor {
         }
         crate::tree_actor::recording::pages::relocate(&mut self.pages, &moved);
         for tree in self.trees.values_mut() {
-            for map in tree.bytes.values_mut() {
+            tree.bytes.for_each_changed(|map| {
                 if map.on_frames() {
                     map.relocate(&moved);
                 }
-            }
+            });
         }
         self.relocated = generation;
     }
@@ -125,17 +125,26 @@ impl TreeActor {
         entry: Entry,
         tail: &[u8],
     ) -> Result<(Recorded, FramePos), RecordError> {
+        self.append_entry(EntryRef::Entry(&entry), tail)
+    }
+
+    /// [`TreeActor::append_record`] of a borrowed entry: a step's change is
+    /// encoded into its frame where it lies, never cloned.
+    pub(in crate::tree_actor) fn append_entry(
+        &mut self,
+        entry: EntryRef<'_>,
+        tail: &[u8],
+    ) -> Result<(Recorded, FramePos), RecordError> {
         if self.is_stopped() {
             return Err(RecordError::Stopped);
         }
         let seq = self.next;
-        let record = Record {
-            seq: RecordNo::new(seq),
-            at_ns: now_ns(),
-            entry,
-        };
-        self.last_at_ns = record.at_ns;
-        let pos = match self.journal.append(&record, tail) {
+        let at_ns = now_ns();
+        self.last_at_ns = at_ns;
+        let pos = match self
+            .journal
+            .append_ref(RecordNo::new(seq), at_ns, entry, tail)
+        {
             Ok(pos) => pos,
             Err(e) => {
                 self.stopped = self.journal.unknown();

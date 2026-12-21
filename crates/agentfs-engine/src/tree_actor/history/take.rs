@@ -25,7 +25,7 @@ use agentfs_forms::Part;
 use agentfs_forms::keep::{FileValue, Stores};
 use agentfs_lines::{FileImage, Image};
 use agentfs_referee::queue;
-use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, Value};
+use agentfs_referee::{EventNumber, MergeFileIdentity, Value};
 
 /// A record's value in one commit, as [`LandedInto`] caches it: the commit, and the record (a
 /// file's identity, or none and a directory's path).
@@ -125,89 +125,196 @@ pub(in crate::tree_actor) struct Decided {
     pub reads: BTreeSet<queue::Key>,
 }
 
-/// Where a take's files' bytes are: the blobs of the files whose lines it
-/// keeps, and each file's pieces of them, in its record's `files` order. A
-/// version's bytes are the same in every file that holds it, so a take's file
-/// is written from them without a line's bytes in any map.
-pub(in crate::tree_actor) struct TakeBytes {
-    images: Vec<Box<dyn Image + Send + Sync>>,
-    files: Vec<Vec<Part>>,
-    /// Each member's record (its length), by identity.
-    kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
+/// Where a take's files' bytes are, in its record's `files` order.
+///
+/// - `Assembled`: the blobs of the files whose lines it keeps, and each
+///   file's pieces of them. A version's bytes are the same in every file
+///   that holds it, so a judged take's file is written from them without a
+///   line's bytes in any map.
+/// - `Stored`: each file whole on one commit (a fast-forward's tip, a fork's
+///   start commit), read from its store's reader when its bytes are read,
+///   one file at a time: naming a file costs its path and two blob ids.
+pub(in crate::tree_actor) enum TakeBytes {
+    Assembled {
+        images: Vec<Box<dyn Image + Send + Sync>>,
+        files: Vec<Vec<Part>>,
+        /// Each member's record (its length), by identity.
+        kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
+    },
+    Stored {
+        repo: TreeGit,
+        /// The commit's tree.
+        tree: Oid,
+        files: Vec<StoredFile>,
+        kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
+    },
+}
+
+/// One file of [`TakeBytes::Stored`]: its path on the commit, its length,
+/// its leaf's blob (its value, read again when its bytes are read) and its
+/// `files/` blob where the walk saw it.
+pub(in crate::tree_actor) struct StoredFile {
+    pub path: Box<str>,
+    pub len: u64,
+    pub leaf: Oid,
+    pub blob: Option<Oid>,
 }
 
 impl std::fmt::Debug for TakeBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TakeBytes")
-            .field("images", &self.images.len())
-            .field("files", &self.files)
-            .finish()
+        match self {
+            Self::Assembled { images, files, .. } => f
+                .debug_struct("TakeBytes::Assembled")
+                .field("images", &images.len())
+                .field("files", files)
+                .finish(),
+            Self::Stored { files, .. } => f
+                .debug_struct("TakeBytes::Stored")
+                .field("files", &files.len())
+                .finish(),
+        }
     }
 }
 
 impl TakeBytes {
+    /// Bytes read from each file's store on the commit whose tree is `tree`.
+    pub(in crate::tree_actor) fn stored(
+        repo: TreeGit,
+        tree: Oid,
+        files: Vec<StoredFile>,
+        kept: Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)>,
+    ) -> Self {
+        Self::Stored {
+            repo,
+            tree,
+            files,
+            kept,
+        }
+    }
+
     /// Each member's record (its length), by identity: `TakeRecord.kept`.
     pub(in crate::tree_actor) fn kept(
         &self,
     ) -> Vec<(MergeFileIdentity, agentfs_forms::keep::Kept)> {
-        self.kept.clone()
+        match self {
+            Self::Assembled { kept, .. } | Self::Stored { kept, .. } => kept.clone(),
+        }
     }
 
     /// The `index`th file's bytes, in order: what a take places in the
     /// untracked area for a member.
-    pub(in crate::tree_actor) fn reader(&self, index: usize) -> impl io::Read + '_ {
-        PartsReader {
-            images: &self.images,
-            parts: self.files.get(index).map_or(&[][..], Vec::as_slice),
-            at: 0,
-            done: 0,
+    pub(in crate::tree_actor) fn reader(&self, index: usize) -> Box<dyn io::Read + '_> {
+        match self {
+            Self::Assembled { images, files, .. } => Box::new(PartsReader {
+                images,
+                parts: files.get(index).map_or(&[][..], Vec::as_slice),
+                at: 0,
+                done: 0,
+            }),
+            Self::Stored {
+                repo, tree, files, ..
+            } => Box::new(StoredReader {
+                repo,
+                tree: *tree,
+                file: files.get(index),
+                image: None,
+                at: 0,
+            }),
         }
     }
 
     /// Each file's length, in order.
     pub(in crate::tree_actor) fn lens(&self) -> Vec<u64> {
-        self.files
-            .iter()
-            .map(|pieces| pieces.iter().map(|p| p.len).sum())
-            .collect()
+        match self {
+            Self::Assembled { files, .. } => files
+                .iter()
+                .map(|pieces| pieces.iter().map(|p| p.len).sum())
+                .collect(),
+            Self::Stored { files, .. } => files.iter().map(|f| f.len).collect(),
+        }
     }
 
     /// The files' bytes in order, in chunks of at most [`TAKE_CHUNK`]: one
-    /// chunk in memory at a time.
+    /// chunk in memory at a time, each file read through its reader for
+    /// exactly its length.
     pub(in crate::tree_actor) fn chunks(&self) -> impl Iterator<Item = io::Result<Vec<u8>>> + '_ {
-        let mut pieces = self.files.iter().flatten().copied();
-        let mut current: Option<Part> = None;
+        let lens = self.lens();
+        let mut index = 0;
+        let mut current: Option<(Box<dyn io::Read + '_>, u64)> = None;
         std::iter::from_fn(move || {
             let mut buf = Vec::new();
             while (buf.len() as u64) < TAKE_CHUNK {
-                let piece = match current.take() {
-                    Some(piece) if piece.len > 0 => piece,
-                    _ => match pieces.next() {
-                        Some(piece) => piece,
-                        None => break,
-                    },
+                let (reader, left) = match &mut current {
+                    Some((reader, left)) if *left > 0 => (reader, left),
+                    _ => {
+                        let Some(len) = lens.get(index).copied() else {
+                            break;
+                        };
+                        current = Some((self.reader(index), len));
+                        index += 1;
+                        continue;
+                    }
                 };
-                let n = piece.len.min(TAKE_CHUNK - buf.len() as u64);
+                let n = (*left).min(TAKE_CHUNK - buf.len() as u64);
                 let start = buf.len();
                 buf.resize(start + n as usize, 0);
                 let mut done = 0;
-                while done < buf.len() - start {
-                    match self.images[piece.source]
-                        .read_at(&mut buf[start + done..], piece.offset + done as u64)
-                    {
+                while done < n as usize {
+                    match reader.read(&mut buf[start + done..]) {
                         Ok(0) => return Some(Err(io::ErrorKind::UnexpectedEof.into())),
                         Ok(got) => done += got,
                         Err(e) => return Some(Err(e)),
                     }
                 }
-                current = Some(Part {
-                    offset: piece.offset + n,
-                    len: piece.len - n,
-                    ..piece
-                });
+                *left -= n;
             }
             (!buf.is_empty()).then_some(Ok(buf))
         })
+    }
+}
+
+/// One stored file's bytes read in order: its image opened from its store
+/// at the first read.
+struct StoredReader<'a> {
+    repo: &'a TreeGit,
+    tree: Oid,
+    file: Option<&'a StoredFile>,
+    image: Option<Box<dyn Image + Send + Sync>>,
+    at: u64,
+}
+
+impl StoredReader<'_> {
+    /// The file's image: its leaf read again for its value, its store asked.
+    fn open(&self, file: &StoredFile) -> Result<Box<dyn Image + Send + Sync>> {
+        let value = format::leaf_in(self.repo, &file.path, file.leaf)?.value;
+        let images = Blobs::default();
+        let at = super::ports::KnownFile::new(self.repo, self.tree, &images, &file.path, file.blob);
+        Ok(Stores::new()
+            .store(value.keep())
+            .bytes(&value, &file.path, &at)?)
+    }
+}
+
+impl io::Read for StoredReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(file) = self.file else {
+            return Ok(0);
+        };
+        if self.image.is_none() {
+            self.image = Some(self.open(file).map_err(io::Error::other)?);
+        }
+        let Some(image) = &self.image else {
+            return Ok(0);
+        };
+        let n = usize::try_from(file.len.saturating_sub(self.at))
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        let got = image.read_at(&mut buf[..n], self.at)?;
+        self.at += got as u64;
+        Ok(got)
     }
 }
 
@@ -259,10 +366,58 @@ pub(in crate::tree_actor) fn blob_image(
             len,
         }));
     }
-    let dir = repo.path().parent().ok_or(Error::Format)?;
-    let file = unlinked_file(dir)?;
-    repo.blob_to(oid, &file)?;
-    Ok(Box::new(FileImage::of(file)?))
+    Ok(Box::new(LazyFile {
+        repo: repo.clone(),
+        oid,
+        len,
+        file: std::sync::Mutex::new(None),
+    }))
+}
+
+/// A large blob, streamed by `git cat-file` into an unlinked file of the
+/// state area at its first read: its length costs a header read only.
+struct LazyFile {
+    repo: TreeGit,
+    oid: Oid,
+    len: u64,
+    file: std::sync::Mutex<Option<Arc<FileImage>>>,
+}
+
+impl LazyFile {
+    fn file(&self) -> io::Result<Arc<FileImage>> {
+        let mut slot = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = &*slot {
+            return Ok(Arc::clone(file));
+        }
+        let dir = self
+            .repo
+            .path()
+            .parent()
+            .ok_or_else(|| io::Error::other(Error::Format))?;
+        let file = unlinked_file(dir)?;
+        self.repo
+            .blob_to(self.oid, &file)
+            .map_err(io::Error::other)?;
+        let image = Arc::new(FileImage::of(file)?);
+        *slot = Some(Arc::clone(&image));
+        Ok(image)
+    }
+}
+
+impl Image for LazyFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        self.file()?.read_at(buf, offset)
+    }
 }
 
 /// The most bytes of small blobs held read at once, process-wide: what a
@@ -402,7 +557,7 @@ pub(in crate::tree_actor) fn take_bytes(
                 .collect(),
         );
     }
-    Ok(TakeBytes {
+    Ok(TakeBytes::Assembled {
         images,
         files: out,
         kept,
@@ -429,7 +584,10 @@ fn shows_the_same(a: &agentfs_referee::Snapshot, b: &agentfs_referee::Snapshot) 
         })
 }
 
-fn prior_decisions(repo: &TreeGit, mut head: Oid) -> Result<agentfs_referee::PriorDecisions> {
+pub(in crate::tree_actor) fn prior_decisions(
+    repo: &TreeGit,
+    mut head: Oid,
+) -> Result<agentfs_referee::PriorDecisions> {
     let _timer = Timer::start(Which::PriorDecisions);
     let mut result = BTreeMap::new();
     loop {
@@ -445,7 +603,8 @@ fn prior_decisions(repo: &TreeGit, mut head: Oid) -> Result<agentfs_referee::Pri
     Ok(result)
 }
 
-/// The plan of one root queue entry: the fork it lands, and the keys it touches.
+/// The plan of one root queue entry: the fork it lands, and the keys it
+/// touches, read by walking the entry's commit against its first parent.
 pub(in crate::tree_actor) fn plan_landing(
     snapshot: &BuiltSnapshot,
     incoming: Oid,
@@ -454,14 +613,13 @@ pub(in crate::tree_actor) fn plan_landing(
     let commit = repo.read_commit(incoming)?;
     let base = *commit.parents.first().ok_or(Error::Format)?;
     let source = message::tree_of(&commit.message)?.ok_or(Error::Format)?;
-    let files = agentfs_referee::touches(
-        &read_commit_snapshot(repo, base)?,
-        &read_commit_snapshot(repo, incoming)?,
-    );
+    let files = super::fast_forward::plan_keys(repo, base, incoming)?;
     Ok(queue::Plan { source, files })
 }
 
-/// A landing of `incoming` into `tree`, whose built snapshot is `mine`.
+/// A landing of `incoming` into `tree`, whose built snapshot is `mine`, judged
+/// whole by `agentfs_referee::land`: what a landing that is no fast-forward
+/// (`super::fast_forward`) takes.
 pub(in crate::tree_actor) fn decide_landing(
     snapshot: &BuiltSnapshot,
     tree: TreeId,
@@ -478,45 +636,6 @@ pub(in crate::tree_actor) fn decide_landing(
         read_commit_snapshot(repo, base_commit)?,
         read_commit_snapshot(repo, incoming)?,
     );
-    // Made on the tree's current version, and nothing in it the crossing
-    // rules take out: every version replaces the tree's, so the change is
-    // the head as it is, with no line judged (a fast-forward). The full
-    // judgement's memory and time grow with every line of the change; the
-    // debug builds check both agree on every such landing.
-    if base_commit == current && agentfs_referee::crossing::crosses_whole(&base, &theirs)? {
-        let reads = agentfs_referee::consulted(&base, &theirs)?;
-        // Each file the tree holds keeps the tree's object for it, as the
-        // rules keep the upstream's; a file new to it keeps the change's,
-        // numbered when the take lands.
-        let mut landed = theirs.clone();
-        for (id, file) in &mut landed.files {
-            if let Some(held) = mine.files.get(id) {
-                file.object = held.object;
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            let prior = prior_decisions(repo, current)?;
-            let judged = agentfs_referee::land(mine, &base, &theirs, &prior)?;
-            assert!(
-                judged.collisions.is_empty()
-                    && judged.snapshot.files == landed.files
-                    && judged.snapshot.names == landed.names
-                    && judged.snapshot.dirs == landed.dirs,
-                "a change on the tree's head landed otherwise than whole"
-            );
-        }
-        return Ok(Decided {
-            head: TakeHead::FastForward {
-                to: incoming.to_string(),
-            },
-            snapshot: Some(landed),
-            collisions: Vec::new(),
-            entry_done: true,
-            sources: vec![incoming],
-            reads,
-        });
-    }
     let prior = prior_decisions(repo, current)?;
     let decision = {
         let _timer = Timer::start(Which::Judge);
@@ -754,6 +873,7 @@ pub(in crate::tree_actor) fn never_crosses(
 /// # Errors
 ///
 /// [`Error::Format`] for a name history that does not read.
+#[cfg(feature = "oracle")]
 pub(in crate::tree_actor) fn without_never(
     snapshot: &agentfs_referee::Snapshot,
 ) -> Result<(agentfs_referee::Snapshot, Vec<String>)> {
@@ -762,7 +882,7 @@ pub(in crate::tree_actor) fn without_never(
         if let Some(path) = snapshot
             .names
             .get(id)
-            .map(NameHistory::path)
+            .map(agentfs_referee::NameHistory::path)
             .transpose()?
             .flatten()
         {

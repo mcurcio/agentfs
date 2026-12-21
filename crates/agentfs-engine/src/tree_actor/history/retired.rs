@@ -71,6 +71,27 @@ struct Pending {
     /// Set by [`DeferredDrops::finish`]: the thread drops what is queued and
     /// ends.
     finishing: bool,
+    /// Test builds: the thread waits while set, so a measured phase's
+    /// deferred values drop at its end, not at a time the scheduler picks
+    /// ([`DeferredDrops::hold`]).
+    #[cfg(any(test, feature = "test-util"))]
+    held: bool,
+    /// Test builds: the batches handed over, and those dropped.
+    #[cfg(any(test, feature = "test-util"))]
+    deferred: u64,
+    #[cfg(any(test, feature = "test-util"))]
+    dropped: u64,
+}
+
+impl Pending {
+    /// Whether the thread may take the queue now.
+    fn may_take(&self) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.held && !self.finishing {
+            return false;
+        }
+        !self.values.is_empty() || self.finishing
+    }
 }
 
 impl Queue {
@@ -87,7 +108,7 @@ impl Queue {
         loop {
             let batch = {
                 let mut pending = self.lock();
-                while pending.values.is_empty() && !pending.finishing {
+                while !pending.may_take() {
                     pending = self
                         .wake
                         .wait(pending)
@@ -100,7 +121,14 @@ impl Queue {
             if batch.is_empty() {
                 return;
             }
+            #[cfg(any(test, feature = "test-util"))]
+            let count = batch.len() as u64;
             drop(batch);
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                self.lock().dropped += count;
+                self.wake.notify_all();
+            }
         }
     }
 }
@@ -132,8 +160,38 @@ impl DeferredDrops {
         if values.is_empty() {
             return;
         }
-        self.queue.lock().values.push(values);
-        self.queue.wake.notify_one();
+        let mut pending = self.queue.lock();
+        pending.values.push(values);
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            pending.deferred += 1;
+        }
+        drop(pending);
+        self.queue.wake.notify_all();
+    }
+
+    /// Test builds: holds the drop thread while `held` (values deferred
+    /// meanwhile wait); released, it drops them. A measured phase holds it
+    /// and waits for its drops at its end ([`DeferredDrops::wait_dropped`]).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(in crate::tree_actor) fn hold(&self, held: bool) {
+        self.queue.lock().held = held;
+        self.queue.wake.notify_all();
+    }
+
+    /// Test builds: returns once every value deferred before the call is
+    /// dropped. Waits forever while held with values queued.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(in crate::tree_actor) fn wait_dropped(&self) {
+        let mut pending = self.queue.lock();
+        let target = pending.deferred;
+        while pending.dropped < target && !pending.finishing {
+            pending = self
+                .queue
+                .wake
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Returns once every value deferred so far is dropped and the drop
@@ -146,7 +204,7 @@ impl DeferredDrops {
             return;
         };
         self.queue.lock().finishing = true;
-        self.queue.wake.notify_one();
+        self.queue.wake.notify_all();
         if let Err(panic) = handle.join() {
             let why = panic
                 .downcast_ref::<&str>()

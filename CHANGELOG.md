@@ -40,6 +40,20 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A patch lands in memory that does not grow with its files beyond the
+  tree's own.** A landing on the tree's head walks the two commits and reads
+  only the folders that differ, with no whole snapshot of either side; a
+  fork's start and a patch's plan read their commit the same way; the take's
+  step and its build apply the take's own lists and touch only its keys; a
+  long record is streamed into its frame. Measured on Rust's heap (not
+  libgit2's or the `git` children's): a take of 10,000 new files held
+  31.6 MB beyond the tree's state and now holds 7.7 MB; a landing's builds
+  hold about 1.7 KiB for each file the patch adds or edits; the whole landing
+  of 10,000 new files peaks 35.5 MB above what was live before it, against
+  49.2 MB. The build of the patch's new fork still grows with the tree,
+  about 105 bytes a file of it (1,047 before); every other phase of a re-seed
+  of 100 files no longer does (docs/performance.md, "Landing a patch").
+
 - **Landing a large patch holds one piece of it in memory, not all of it.**
   The Apply step streams its files' bytes one blob at a time; a landing on
   the tree's unmoved head that the crossing rules leave whole fast-forwards

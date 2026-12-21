@@ -32,6 +32,10 @@ agentfs-volume = { version = "0.1.0", path = "../agentfs-volume" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+# The engine's oracle, armed in every test of this crate: each landing a
+# test makes is checked against the judge's whole reading
+# (docs/library/engine.md, "Test builds").
+agentfs-engine = { version = "0.1.0", path = "../agentfs-engine", features = ["oracle"] }
 # A home on real git for the host of a cache's tests (tests/home_host.rs).
 agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 tempfile = "3.27.0"

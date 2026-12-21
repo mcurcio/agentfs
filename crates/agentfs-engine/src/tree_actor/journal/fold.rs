@@ -423,11 +423,7 @@ impl Replay {
                 // A start moves the copy as a take moves a tree.
                 if let Some(start) = start {
                     let chunks = take_chunks(&mut self.bytes, seq, start.take.chunks)?;
-                    let take = Change::Take {
-                        tree: TreeId::Fork(seq).to_string(),
-                        take: Box::new(start.take.clone()),
-                    };
-                    fork.shape.apply(&take, event, at_ns)?;
+                    fork.shape.apply_take(&start.take, event, at_ns)?;
                     if self.maps {
                         for (object, map) in start.take.maps(&chunks, RecordNo::new(seq))? {
                             fork.bytes.insert(object, map);

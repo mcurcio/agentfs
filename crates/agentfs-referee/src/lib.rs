@@ -581,9 +581,50 @@ pub struct Synced {
     pub unruled: Option<String>,
 }
 
+/// One identity as one side of a change holds it: its file and its name history, each absent
+/// where that side has none. What the per-identity rules ([`touches_file`], [`consulted_file`])
+/// read, so a whole snapshot and a walk of two commits ask them the same question.
+#[derive(Debug)]
+pub struct Met<'a, L = Lines> {
+    pub file: Option<&'a File<L>>,
+    pub name: Option<&'a NameHistory>,
+}
+
+impl<L> Clone for Met<'_, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L> Copy for Met<'_, L> {}
+
+impl<'a, L> Met<'a, L> {
+    /// Identity `id` as `snapshot` holds it.
+    pub fn of(snapshot: &'a Snapshot<L>, id: MergeFileIdentity) -> Self {
+        Self {
+            file: snapshot.files.get(&id),
+            name: snapshot.names.get(&id),
+        }
+    }
+
+    /// Its path where this side holds it live: a file, and a name whose head has a path.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Format`] for a name history with no head version.
+    pub fn live(&self) -> Result<Option<&'a str>> {
+        match (self.file, self.name) {
+            (Some(_), Some(name)) => name.path(),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// A step's lock keys (R9, R9.1): every file whose name head, lines or metadata differ, and each
 /// path it had or has; every directory added, removed or changed. A member's change is its
 /// group's key alone, for each path it had or has ([`queue::group`], R16.3): a group is one lock.
+/// The same as [`touches_file`] over every identity either side holds and [`touches_dir`] over
+/// every directory.
 pub fn touches(before: &Snapshot, after: &Snapshot) -> BTreeSet<queue::Key> {
     let ids: BTreeSet<_> = before
         .names
@@ -595,41 +636,78 @@ pub fn touches(before: &Snapshot, after: &Snapshot) -> BTreeSet<queue::Key> {
         .collect();
     let mut keys = BTreeSet::new();
     for id in ids {
-        let old = before.names.get(&id);
-        let new = after.names.get(&id);
-        if old.map(|h| h.head) == new.map(|h| h.head)
-            && before.files.get(&id).map(|file| (&file.value, file.meta))
-                == after.files.get(&id).map(|file| (&file.value, file.meta))
-        {
-            continue;
-        }
-        let member = before
-            .files
-            .get(&id)
-            .or_else(|| after.files.get(&id))
-            .is_some_and(|file| matches!(file.value, Value::Opaque(_)));
-        if member {
-            for history in [old, new].into_iter().flatten() {
-                if let Ok(Some(path)) = history.path() {
-                    keys.insert(queue::group(path));
-                }
-            }
-            continue;
-        }
-        keys.insert(queue::Key::File(id));
-        for history in [old, new].into_iter().flatten() {
-            // A history with no head version names no path.
-            if let Ok(Some(path)) = history.path() {
-                keys.insert(queue::Key::Name(path.to_owned()));
-            }
-        }
+        touches_file(id, Met::of(before, id), Met::of(after, id), &mut keys);
     }
     for path in before.dirs.keys().chain(after.dirs.keys()) {
-        if before.dirs.get(path) != after.dirs.get(path) {
-            keys.insert(queue::Key::Name(path.clone()));
-        }
+        touches_dir(path, before.dirs.get(path), after.dirs.get(path), &mut keys);
     }
     keys
+}
+
+/// The keys one identity's change touches ([`touches`]): none where its name head, value and
+/// metadata are the same on both sides; else its identity and each path it had or has, or a
+/// member's group at each of those paths alone.
+pub fn touches_file(
+    id: MergeFileIdentity,
+    before: Met<'_>,
+    after: Met<'_>,
+    keys: &mut BTreeSet<queue::Key>,
+) {
+    let (old, new) = (before.name, after.name);
+    if old.map(|h| h.head) == new.map(|h| h.head)
+        && before.file.map(|file| (&file.value, file.meta))
+            == after.file.map(|file| (&file.value, file.meta))
+    {
+        return;
+    }
+    let member = before
+        .file
+        .or(after.file)
+        .is_some_and(|file| matches!(file.value, Value::Opaque(_)));
+    if member {
+        for history in [old, new].into_iter().flatten() {
+            if let Ok(Some(path)) = history.path() {
+                keys.insert(queue::group(path));
+            }
+        }
+        return;
+    }
+    keys.insert(queue::Key::File(id));
+    for history in [old, new].into_iter().flatten() {
+        // A history with no head version names no path.
+        if let Ok(Some(path)) = history.path() {
+            keys.insert(queue::Key::Name(path.to_owned()));
+        }
+    }
+}
+
+/// The key a directory's change touches ([`touches`]): its path, where its record differs.
+pub fn touches_dir(
+    path: &str,
+    before: Option<&Meta>,
+    after: Option<&Meta>,
+    keys: &mut BTreeSet<queue::Key>,
+) {
+    if before != after {
+        keys.insert(queue::Key::Name(path.to_owned()));
+    }
+}
+
+/// Rule 14's keys for one identity ([`consulted`]): where the change puts it live at a path
+/// where `base` did not hold it, that path and its directory.
+///
+/// # Errors
+///
+/// As [`Met::live`].
+pub fn consulted_file(base: Met<'_>, tip: Met<'_>, keys: &mut BTreeSet<queue::Key>) -> Result<()> {
+    entries::consulted_entry(base.live()?, tip.live()?, keys);
+    Ok(())
+}
+
+/// Rule 14's keys for one directory ([`consulted`]): a directory the change removes, or one it
+/// makes, with the directory it is made in. The root is never removed.
+pub fn consulted_dir(path: &str, in_base: bool, in_tip: bool, keys: &mut BTreeSet<queue::Key>) {
+    entries::consulted_dir(path, in_base, in_tip, keys);
 }
 
 /// A plain file's metadata, for unit tests.

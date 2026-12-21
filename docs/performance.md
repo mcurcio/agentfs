@@ -305,6 +305,100 @@ are read once at open and the sync plan asks git once per commit, not
 once per line. About a third of the run is inside `queue_plan` but in none
 of its measured parts.
 
+### Landing a patch
+
+A patch lands as a fork's Apply step and a take ([patches](patches.md#landing-a-patch)).
+What the landing holds beyond the tree's own state is measured three ways.
+
+**The allocator test** (`crates/agentfs-engine/tests/tree_landing_alloc.rs`,
+a debug build, locally): a counting allocator over each phase of a patch's
+landing into a warm volume, with the builder held while the actor works so
+each phase has one allocating thread; the values a phase defers to the drop
+thread drop at its end, and a build's phase ends once the compactor is done
+with it, so the figures repeat run to run within a fraction of a percent. A
+phase's transient is its peak
+of live bytes less the larger of what was live before and after it. The
+whole landing's figure is its peak of live bytes, from its plan to its last
+build, less what was live before it: the tree's new state is inside it, and
+what the landing leaves resident is stated beside it. The allocator counts
+Rust's heap only: libgit2's C allocations and the `git` children a build
+starts are not in these figures (the kind job below measures them). Bytes:
+
+| Landing | Take record | Largest phase transient | Its phase | Whole landing | Left resident |
+|---|---|---|---|---|---|
+| 1,000 new files | 334,327 | 1,597,632 (4.8 records) | the Apply step's build | 3,386,770 (10.1 records) | 1,471,501 |
+| 10,000 new files | 3,345,727 | 17,470,715 (5.2 records) | the Apply step's build | 35,549,166 (10.6 records) | 14,963,897 |
+| 1,000 files all edited | 274,030 | 1,457,108 (5.3 records) | the Apply step's build | 2,723,223 (9.9 records) | 296,533 |
+| 10,000 files all edited | 2,695,030 | 15,797,144 (5.9 records) | the Apply step's build | 29,801,029 (11.1 records) | 4,531,615 |
+| 100 edited, over 1,000 | 27,729 | 450,530 | the take's build | 683,936 | -11,225 |
+| 100 edited, over 10,000 | 27,729 | 1,248,899 | the Apply step's build (a new fork's) | 76,620 | -2,700,634 |
+
+A re-seed's whole landing over 10,000 files peaks below its largest phase:
+its new fork's start lets go of 3.5 MB before its build.
+
+What grows with the patch's files: a build's phase holds the commit's edits
+and pack for every file the patch adds or edits, about 1.7 KiB a file
+(1,764 bytes a new file and 1,593 an edited one between the two sizes), and
+the decided take holds its files' paths and values, about twice its record
+(7.7 MB at 10,000 new files). The whole landing grows about 3.5 KiB a new
+file, of which about 1.6 KiB stays resident in the actor's and the
+builder's trees, and 3.0 KiB an edited one.
+
+What grows with the tree: the build of a new fork. Its first built-log
+entry moves every object of its tree, and its checkout lays out every file,
+both the size of the tree by their formats: about 105 bytes a file of the
+tree (1,248,899 bytes over 10,000 files against 305,259 over 1,000). It is a
+known cost of today's formats. Every other
+phase of a 100-file re-seed over 10,000 files is within 1.45 times the same
+re-seed over 1,000 (651,234 bytes against 450,530, both the take's build).
+
+The test's bars: each phase under 7 take records and 2,048 bytes a file
+between the two sizes, new or edited; the whole landing under 13 take
+records and 4,608 bytes a file; a new fork's build under 160 bytes a file of
+its tree; the re-seed's other phases within 1.75 times. The same test on
+the release before takes walked two commits fails every bar: a phase held
+9.2 to 22.8 take records (the take of 10,000 new files 31.6 MB, of 10,000
+edited files 61.3 MB), the whole landing 14.6 to 28.1 records (4,930 bytes a
+new file, 7,564 an edited one), a re-seed of 100 over 10,000 files 56.9 MB,
+9.8 times the same re-seed over 1,000, and a new fork's build 1,047 bytes a
+file of its tree.
+
+**The release figure** (`landing` in the `image` workflow's tree views
+figures, [below](#tree-views-release-build)): a patch of 20,000 new files
+applied by `agentfs patch apply` to the stopped volume the figures left
+(about 50,000 files), in a container of its own. Its figure is that
+container's cgroup `anon` (the process and its `git` children together),
+sampled every 50 ms from before the process starts, and its seconds; the
+peak includes the volume's own state, which the process loads at its start
+(bar 256 MiB and 120 s). Its bar warns and never fails. The process's own
+RssAnon, sampled from after it started, was 198.9 MiB in 43.2 s on XFS and
+197.5 MiB in 51.2 s on ext4; the cgroup's figure is in each `image` run's
+report.
+
+**The kind job** (`landing-memory.yml`, `ci/e2e-csi-seed-memory.sh`): a
+producer's patch of 120,000 files, then a re-seed of 1,200 of them, landed
+on the CSI driver beside a second idle host, with the host keeper's
+container under a 1 GiB limit. Its figure is that container's `anon`
+(memory.stat) sampled every 50 ms from the pod's start until the home
+holds the landing. The kernel has no high-water mark of anonymous memory
+alone (`memory.peak` counts page cache), so a spike under 50 ms can fall
+between samples; no out-of-memory kill is the hard bound. The job gates
+on the re-seed's bar and on no out-of-memory kill or restart of the
+container; the seed's figure is printed and only warns, because most of it
+is the tree's resident state. The figures, one run each on GitHub's
+`ubuntu-24.04` runner:
+
+| Landing | Before takes walked two commits | With walked takes | Bar |
+|---|---|---|---|
+| 120,000 new files | 940 MiB, 254 s | 830 MiB, 258 s | 896 MiB (warns) |
+| 1,200 of them edited | 960 MiB, 198 s | 397 MiB, 257 s | 512 MiB |
+
+Neither run was killed. The seed's peak stays near the limit: most of it
+is the tree's resident state (every file's name, value and line map in the
+actor's and the builder's trees), which walked takes do not change. The
+re-seed no longer holds the whole tree twice. The job takes 16 to 22
+minutes, about 25 with `image_ref`.
+
 ## Tree views, release build
 
 The `image` workflow runs seven flat workloads through a tree view of the
