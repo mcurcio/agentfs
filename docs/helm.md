@@ -658,16 +658,28 @@ does not wait on image.yml's conclusion, which can be a failure of a job
 the images do not depend on; a cancelled run, superseded by a newer push,
 publishes nothing. Each chart is published on its own: a chart whose
 version is already in the registry is kept, not pushed again, and the
-others are pushed, so a later run for the same version completes a run
-that failed part way. GHCR can answer "not found" for a manifest it has
-just accepted, which fails helm's push when it tags the chart
-(`failed to perform "Tag" on destination`), so a failed push is tried
-again up to five times in all, 2, 4, 8 and 16 seconds apart; before each
-try the chart is looked up, and one that landed is not pushed again. The
-run's summary lists each chart with its digest, or says it was already
-published or that its digest was not reported. A push that fails all
-five tries fails the run with helm's own error and exit status in its
-log, and the charts after it are not pushed. A tag
+others are pushed, so a re-run of a run that failed part way completes it.
+A re-run uses the workflow file of the original run, not main's current
+one. The charts go in the order `agentfs-sidecar`, `agentfs-remote`,
+`agentfs-csi`: `agentfs-csi` and `agentfs-remote` are installed at one
+version (§2), so once `agentfs-csi` is visible at a version, the other two
+are already there. A chart is packaged once, and every attempt pushes that
+same file, so every attempt has the same digest. GHCR can answer "not
+found" for a manifest it has just accepted. helm's push tags the chart by
+reading the manifest back by digest and then writing the tag; when the read
+fails (`failed to perform "Tag" on destination`), the tag is never written
+and the manifest stays untagged, so the push is tried again: six attempts
+in all, 2, 4, 8, 16 and 32 seconds apart. Only that failure is retried; any
+other, such as `denied`, fails the run at once. Before each retry the chart
+is looked up, which catches a tag that was written although its reply was
+lost; that chart is not pushed again. The lookup counts a chart as missing
+only when helm says it is not found; any other error is asked again, and
+if it persists the run fails without pushing, since a push on an unknown
+answer could move a published version to a new digest. The run's summary
+lists each chart with its digest, or says it was already published or was
+found in the registry after a failed push. A failed push fails the run
+with helm's own error and exit status in its log, and the charts after it
+are not pushed. A tag
 push is told from a branch named like a tag by the tag existing at the
 commit. GitHub runs a `workflow_run` workflow from the default branch's copy of its file, so a change to it takes effect once it
 is on `main`, and no pull request runs it. A digest (`image.digest`,

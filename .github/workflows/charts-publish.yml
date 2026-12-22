@@ -143,8 +143,32 @@ jobs:
           APP: ${{ steps.gate.outputs.app }}
         run: |
           echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+          # Whether $1 is in the registry at $VERSION: 0 if it is, with
+          # found_digest set from helm's `Digest:` line; 1 only when helm
+          # says it is not there (`failed to perform "FetchReference" on
+          # source: ...: not found`). Any other error (a 5xx, a rate limit,
+          # sign-in, the network) is no answer: it is asked again after 2, 4
+          # and 8 s, then the step fails. Pushing on no answer could move a
+          # published tag to a new digest.
           published() {
-            helm show chart "oci://ghcr.io/mcurcio/charts/$1" --version "$VERSION" >/dev/null 2>&1
+            local try=1 wait=2 out
+            found_digest=
+            while :; do
+              if out=$(helm show chart "oci://ghcr.io/mcurcio/charts/$1" --version "$VERSION" 2>&1); then
+                found_digest=$(sed -n 's/^Digest: //p' <<<"$out")
+                return 0
+              fi
+              if grep -q ': not found' <<<"$out"; then
+                return 1
+              fi
+              if [ "$try" -ge 4 ]; then
+                echo "::error::looking up $1 $VERSION failed $try times; nothing pushed: ${out//$'\n'/ }"
+                exit 1
+              fi
+              echo "::warning::looking up $1 $VERSION failed (attempt $try of 4); asking again in ${wait}s: ${out//$'\n'/ }"
+              sleep "$wait"
+              try=$((try + 1)) wait=$((wait * 2))
+            done
           }
           mkdir dist
           {
@@ -154,8 +178,11 @@ jobs:
           # Each chart on its own: both workflows ending together start two
           # runs that both pass the gate, and a run that failed part way
           # leaves some charts pushed; a chart whose version is in the
-          # registry is kept, and the rest are pushed.
-          for name in agentfs-csi agentfs-sidecar agentfs-remote; do
+          # registry is kept, and the rest are pushed. agentfs-csi goes
+          # last: it and agentfs-remote are installed at one version
+          # (docs/helm.md), so once agentfs-csi is visible at a version the
+          # other two are already there.
+          for name in agentfs-sidecar agentfs-remote agentfs-csi; do
             if published "$name"; then
               echo "::notice::$name $VERSION is already published"
               echo "- \`$name-$VERSION\`, already published" >>"$GITHUB_STEP_SUMMARY"
@@ -164,6 +191,9 @@ jobs:
             # agentfs-csi and agentfs-remote bundle charts/agentfs-common,
             # the library linked at their charts/agentfs-common: it is not
             # published on its own.
+            # Packaged once, outside the retries, and that same file pushed
+            # on every attempt: the manifest's `created` comes from the
+            # tgz's mtime, so every attempt pushes the same digest.
             if [ "$name" = agentfs-csi ]; then
               helm package "charts/$name" --version "$VERSION" --app-version "$APP" -d dist
             else
@@ -171,16 +201,19 @@ jobs:
             fi
             chart=dist/$name-$VERSION.tgz
             # GHCR can answer a manifest read with "not found" just after
-            # accepting it, and helm's push (ORAS) reads the manifest back to
-            # tag it: `failed to perform "Tag" on destination: ...: not
-            # found`. Others retry the push too (NVIDIA/OpenShell#4578,
-            # appscode/charts#3439). It is tried again after 2, 4, 8 and
-            # 16 s; a push that failed only at its tag may have landed, so
-            # before each try the chart is looked up first.
+            # accepting it. helm's push (ORAS) tags the chart by reading the
+            # manifest back by digest, then writing it by tag; when that read
+            # fails (`failed to perform "Tag" on destination: ...: not
+            # found`), the tag is never written and the manifest stays
+            # untagged, so the push is tried again. Others retry the push too
+            # (NVIDIA/OpenShell#4578, appscode/charts#3439). Only that race is
+            # retried, 6 attempts in all, after 2, 4, 8, 16 and 32 s; any
+            # other failure (`denied`, say) fails at once. The lookup before
+            # each retry only catches a tag write whose reply was lost.
             # A refused push prints helm's own error and status: under -e a
             # failing assignment would end the shell before its output is
             # shown.
-            attempt=1 delay=2 digest=
+            attempt=1 delay=2 digest='' landed=''
             while :; do
               status=0
               out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1) || status=$?
@@ -189,21 +222,26 @@ jobs:
                 digest=$(sed -n 's/^Digest: //p' <<<"$out")
                 break
               fi
-              if [ "$attempt" -ge 5 ]; then
+              if ! grep -qE 'failed to perform "Tag"|not found' <<<"$out"; then
+                echo "::error::helm push of $(basename "$chart") exited $status: ${out//$'\n'/ }"
+                exit "$status"
+              fi
+              if [ "$attempt" -ge 6 ]; then
                 echo "::error::helm push of $(basename "$chart") exited $status after $attempt attempts: ${out//$'\n'/ }"
                 exit "$status"
               fi
-              echo "::warning::helm push of $(basename "$chart") exited $status (attempt $attempt of 5); trying again in ${delay}s"
+              echo "::warning::helm push of $(basename "$chart") exited $status (attempt $attempt of 6); trying again in ${delay}s"
               sleep "$delay"
               attempt=$((attempt + 1)) delay=$((delay * 2))
               if published "$name"; then
-                echo "::notice::$name $VERSION landed in the registry despite the failed push"
+                echo "::notice::$name $VERSION is in the registry: its tag was written though helm's push failed"
+                landed=1 digest=$found_digest
                 break
               fi
             done
-            if [ -n "$digest" ]; then
-              echo "- \`$name-$VERSION\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+            if [ -n "$landed" ]; then
+              echo "- \`$name-$VERSION\`, digest \`${digest:-not reported}\`, found in the registry after a failed push" >>"$GITHUB_STEP_SUMMARY"
             else
-              echo "- \`$name-$VERSION\`, pushed (its push failed at the tag; digest not reported)" >>"$GITHUB_STEP_SUMMARY"
+              echo "- \`$name-$VERSION\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
             fi
           done
