@@ -53,7 +53,10 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The publish step gives itself 20 minutes (its deadline below); the
+    # steps before it take well under a minute, so 25 leaves a slow GHCR
+    # to end the run in an ::error::, not a cancel.
+    timeout-minutes: 25
     permissions:
       actions: read
       contents: read
@@ -171,7 +174,26 @@ jobs:
           charts=(agentfs-sidecar agentfs-remote agentfs-csi)
           stage=127.0.0.1:5000/charts
           errors=$(mktemp)
-          crane registry serve --address 127.0.0.1:5000 2>"$RUNNER_TEMP/stage.log" &
+          # Every crane call is bounded: 60 s each (timeout's exit 124), and
+          # none runs past this step's 20-minute deadline. Without the
+          # deadline the retries below, each call taking nearly its 60 s,
+          # add up to about 73 minutes: per chart a lookup's 4 tries of a
+          # digest and a tag list (494 s), a copy's 4 tries (268 s) and its
+          # wait to resolve (122 s), three times, then the three lookups
+          # that verify (1,482 s). With it a retry starts only if its wait
+          # ends before the deadline, and the last call is cut at it, so the
+          # step ends in an ::error:: by 20 minutes and a second.
+          deadline=$((SECONDS + 1200))
+          crane_bin=$(command -v crane)
+          crane() {
+            local left=$((deadline - SECONDS))
+            [ "$left" -gt 0 ] || left=1
+            timeout "$((left < 60 ? left : 60))" "$crane_bin" "$@"
+          }
+          # Whether a retry after $1 s would start past the deadline.
+          late() { [ $((SECONDS + $1)) -ge "$deadline" ]; }
+          # The staging registry runs for the whole step: not bounded.
+          "$crane_bin" registry serve --address 127.0.0.1:5000 2>"$RUNNER_TEMP/stage.log" &
           stage_pid=$!
           trap 'kill "$stage_pid" 2>/dev/null || true' EXIT
           # Up when /v2/ answers; a server that died (its port taken, say)
@@ -198,31 +220,43 @@ jobs:
           # it does, 1 only when the registry says the tag is not there
           # (MANIFEST_UNKNOWN, or a bare 404), or that the repository is new:
           # NAME_UNKNOWN for the tag and for the repository's tag list both.
-          # Any other answer (a 5xx, a rate limit, sign-in, the network, a
-          # NAME_UNKNOWN the tag list contradicts) is no answer: it is asked
-          # again after 2, 4 and 8 s, then the step fails. Copying on no
-          # answer could move a published tag to a new digest.
+          # Any other answer (a 5xx with or without a registry error body,
+          # a timeout, a rate limit, sign-in, the network, a NAME_UNKNOWN
+          # the tag list contradicts) is no answer: it is asked again after
+          # 2, 4 and 8 s, then the step fails. Copying on no answer could
+          # move a published tag to a new digest.
           lookup() {
-            local ref=$REGISTRY/$1:$VERSION try=1 wait=2 err
+            local ref=$REGISTRY/$1:$VERSION try=1 wait=2 err rc
             found_digest=
             while :; do
               if found_digest=$(crane digest "$ref" 2>"$errors"); then
                 [[ $found_digest =~ ^sha256:[0-9a-f]{64}$ ]] && return 0
                 err="crane digest printed '$found_digest'"
               else
+                rc=$?
                 err=$(crane_error)
-                case "$err" in
+                [ "$rc" -ne 124 ] || err="crane digest timed out${err:+: $err}"
+                case "$rc:$err" in
+                124:*) ;;
                 *MANIFEST_UNKNOWN* | *"status code 404"*) return 1 ;;
                 *NAME_UNKNOWN*)
-                  if ! crane ls "$REGISTRY/$1" >/dev/null 2>"$errors" &&
-                    [[ $(crane_error) == *NAME_UNKNOWN* ]]; then
-                    return 1
+                  if crane ls "$REGISTRY/$1" >/dev/null 2>"$errors"; then
+                    err="$err, but the repository lists tags"
+                  else
+                    rc=$?
+                    [ "$rc" -ne 124 ] && [[ $(crane_error) == *NAME_UNKNOWN* ]] && return 1
+                    if [ "$rc" -eq 124 ]; then
+                      err="$err, and its tag list timed out"
+                    else
+                      err="$err, but its tag list answered: $(crane_error)"
+                    fi
                   fi
-                  err="$err, but its tag list answered: $(crane_error)"
                   ;;
                 esac
               fi
-              if [ "$try" -ge 4 ]; then
+              if [ "$try" -ge 4 ] || late "$wait"; then
+                cat "$errors" >&2
+                late "$wait" && err="$err; the step's deadline is near"
                 echo "::error::looking up $ref failed $try times; nothing copied: $err"
                 exit 1
               fi
@@ -235,22 +269,32 @@ jobs:
           # Copies the staged chart $1 to $REGISTRY: one manifest PUT by tag.
           # crane retries a 5xx or a 429 itself (go-containerregistry's
           # transport); what still fails is tried again only when it is
-          # transient (a 5xx, BLOB_UNKNOWN, a rate limit), after 4, 8 and
-          # 16 s. Copying the same bytes again cannot move the tag to
-          # another digest. Any other failure (DENIED, UNAUTHORIZED, a
-          # manifest refused) fails the step at once.
+          # transient, after 4, 8 and 16 s: a timeout, a 5xx (a bare one
+          # reads "status code 5xx"; one with a registry error body reads
+          # only its code, UNKNOWN or UNAVAILABLE, matched as a whole code
+          # so MANIFEST_UNKNOWN and NAME_UNKNOWN are not), BLOB_UNKNOWN,
+          # BLOB_UPLOAD_INVALID, a rate limit. Copying the same bytes again
+          # cannot move the tag to another digest. Any other failure
+          # (DENIED, UNAUTHORIZED, a manifest refused) fails the step at once.
           copy() {
-            local from=$stage/$1:$VERSION to=$REGISTRY/$1:$VERSION try=1 wait=4 err
-            until crane copy "$from" "$to" 2>"$errors"; do
+            local from=$stage/$1:$VERSION to=$REGISTRY/$1:$VERSION try=1 wait=4 err rc
+            while :; do
+              crane copy "$from" "$to" 2>"$errors" && return 0
+              rc=$?
               err=$(crane_error)
-              case "$err" in
-              *"status code 5"[0-9][0-9]* | *UNAVAILABLE* | *BLOB_UNKNOWN* | *TOOMANYREQUESTS* | *"status code 429"*) ;;
+              [ "$rc" -ne 124 ] || err="crane copy timed out${err:+: $err}"
+              case "$rc:$err" in
+              124:* | *"status code 5"[0-9][0-9]* | *": UNKNOWN: "* | *": UNAVAILABLE: "* | *BLOB_UNKNOWN* | \
+                *BLOB_UPLOAD_INVALID* | *TOOMANYREQUESTS* | *"status code 429"*) ;;
               *)
+                cat "$errors" >&2
                 echo "::error::copying $1 $VERSION to $REGISTRY failed: $err"
                 exit 1
                 ;;
               esac
-              if [ "$try" -ge 4 ]; then
+              if [ "$try" -ge 4 ] || late "$wait"; then
+                cat "$errors" >&2
+                late "$wait" && err="$err; the step's deadline is near"
                 echo "::error::copying $1 $VERSION to $REGISTRY failed $try times: $err"
                 exit 1
               fi
@@ -268,10 +312,12 @@ jobs:
             while :; do
               if got=$(crane digest "$ref" 2>"$errors"); then
                 [ "$got" = "$2" ] && return 0
+                cat "$errors" >&2
                 echo "::error::$ref resolves to $got, not the $2 copied"
                 exit 1
               fi
-              if [ "$SECONDS" -ge "$end" ]; then
+              if [ "$SECONDS" -ge "$end" ] || late 2; then
+                cat "$errors" >&2
                 echo "::error::$ref did not resolve to $2 within 60s: $(crane_error)"
                 exit 1
               fi

@@ -665,22 +665,29 @@ The run packages each chart once and `helm push`es it to a registry it
 starts on the runner (`crane registry serve`), then copies each chart from
 there to GHCR with `crane copy`, in the order `agentfs-sidecar`,
 `agentfs-remote`, `agentfs-csi`. `agentfs-csi` and `agentfs-remote` are
-installed at one version (§2), so once `agentfs-csi` is there, the other
-two are already there. Before each copy the chart is looked up: a chart
-already at the version is kept, with its digest, and not copied again, so
-re-running a run that failed part way finishes it. A re-run uses the
-workflow file of the original run, not main's current one. The lookup
+installed at one version (§2), so for a version this workflow publishes,
+once `agentfs-csi` is there, the other two are already there. That holds
+only for versions published in this order: `0.1.0-main.1958`, published by
+an earlier copy of the workflow, stays partial. Before each copy the chart
+is looked up: a chart already at the version is kept, with its digest, and
+not copied again, so re-running a run that failed part way finishes it. A
+re-run uses the workflow file of the original run, not main's current one,
+which is why a re-run cannot heal `0.1.0-main.1958`. The lookup
 counts a chart as missing only when GHCR says the tag is unknown
 (`MANIFEST_UNKNOWN`, or a 404 without a code), or that the repository is
 new (`NAME_UNKNOWN` for the tag and for the repository's tag list alike).
-Any other answer is asked again after 2, 4 and 8 seconds, and if it
-persists the run fails without copying, since a copy on an unknown answer
-could move a published version to a new digest. A copy that fails with a
-5xx, `BLOB_UNKNOWN` or a rate limit is tried again, four attempts in all,
-4, 8 and 16 seconds apart (crane also retries a 5xx or a 429 itself);
-copying the same bytes again cannot move the tag. Any other failure, such
-as `DENIED`, fails the run at once with crane's error in its log, and the
-charts after it are not copied. Each copy must then resolve, by its tag,
+Any other answer, a timeout among them, is asked again after 2, 4 and 8
+seconds, and if it persists the run fails without copying, since a copy on
+an unknown answer could move a published version to a new digest. A copy
+that fails with a 5xx (with or without a registry error body, which names
+`UNKNOWN` or `UNAVAILABLE`), `BLOB_UNKNOWN`, `BLOB_UPLOAD_INVALID`, a rate
+limit or a timeout is tried again, four attempts in all, 4, 8 and 16
+seconds apart (crane also retries a 5xx or a 429 itself); copying the same
+bytes again cannot move the tag. Any other failure, such as `DENIED`,
+fails the run at once with crane's error in its log, and the charts after
+it are not copied. Each crane call is cut off after 60 seconds, and the
+step stops retrying at a 20-minute deadline, so a slow GHCR fails the run
+with an error inside the job's 25 minutes rather than having it cancelled. Each copy must then resolve, by its tag,
 to the digest copied within 60 seconds before the next chart starts; once
 all three are in place, each is looked up again at the digest the run
 copied or kept, and only then is the summary written.
