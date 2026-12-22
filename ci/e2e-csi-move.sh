@@ -172,29 +172,21 @@ kubectl get nodes -o wide
 for node in "$NODE_A" "$NODE_B"; do
   kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
 done
-# The chart's values for this job: the image it built, the remote
-# `origin` (as ci/k8s-csi/driver/remote-origin-patch.yaml) as a remote
-# object, and the ordinary class, mirroring it.
+# The chart's values for this job: the image it built and the ordinary
+# class, mirroring the remote `origin` (as
+# ci/k8s-csi/driver/remote-origin-patch.yaml), whose remote object
+# charts/agentfs-remote makes below. No server runs here.
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
-remotes:
-  origin:
-    config:
-      url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-    claimNamespaces: ["*"]
-    files:
-      # A CI-only password; no server runs here.
-      agentfsCredentials: |
-        username=agentfs
-        password=ci-csi-password
 storageClasses:
   - name: agentfs-move
     parameters:
       mirrors: origin
 EOF
 kubectl apply -f deploy/csi/namespace.yaml
+helm_remote origin https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
   --wait --timeout 5m

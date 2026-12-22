@@ -1052,6 +1052,7 @@ fn node_params(name: &str) -> agentfs_csi::params::VolumeParams {
             home: VolumeHome::Node,
             server_mirror: None,
         },
+        namespace_remote: None,
     }
 }
 
@@ -2931,6 +2932,63 @@ async fn a_mirror_refused_at_a_start_never_stops_recording() {
     n.sup.publish(n.view("r", "r", &target)).await.unwrap();
     assert!(includes_of(&n, "r").contains(&copy));
     assert!(dropped_of(&n).is_empty());
+}
+
+/// A start judges each remote by the namespace of the pod it serves, as
+/// CreateVolume judged the claim's, so a static or rebound PV naming a
+/// remote reaches it only from a namespace its `claimNamespaces` admits,
+/// and narrowing them revokes it at the volume's next start: a mirror that
+/// does not admit the pod's namespace is left out (`claim-namespace`,
+/// its alarm), though the node holds its copy; a home refuses the start
+/// (`PERMISSION_DENIED`) and no host runs. A pod of an admitted namespace
+/// starts with both.
+///
+/// Mutation: judge no namespace at a start → the mirror is included and
+/// the home's host starts.
+#[tokio::test(start_paused = true)]
+async fn a_start_judges_its_remotes_by_the_pods_namespace() {
+    let n = Node::new();
+    let in_ns = |handle: &str, target: &Path, namespace: &str| {
+        let mut view = n.view(handle, handle, target);
+        view.pod.namespace = Some(Label::parse(namespace).unwrap());
+        view
+    };
+    let admitting = |namespaces: &str| {
+        n.remotes.set(
+            "server",
+            &[("config", SERVER_CONFIG), ("claimNamespaces", namespaces)],
+        );
+    };
+    admitting("apps");
+    // A mirror: admitted, then narrowed away; the copy stays on the node.
+    mirrored_volume(&n, "v");
+    let a = n.target("a");
+    n.sup.publish(in_ns("v", &a, "apps")).await.unwrap();
+    assert!(includes_of(&n, "v").contains(&n.layout.remote_config("server")));
+    assert!(dropped_of(&n).is_empty());
+    n.sup.unpublish("v", &a).await.unwrap();
+    admitting("team-a");
+    n.sup.publish(in_ns("v", &a, "apps")).await.unwrap();
+    assert!(n.layout.remote_config("server").is_file(), "the copy kept");
+    assert_eq!(includes_of(&n, "v"), vec![n.layout.volume_settings("v")]);
+    assert_eq!(dropped_of(&n), ["server=claim-namespace"]);
+    n.sup.unpublish("v", &a).await.unwrap();
+
+    // A home: refused, though the node holds its copy.
+    n.remote("w");
+    let b = n.target("b");
+    let specs = n.fake.world.lock().unwrap().specs.len();
+    let e = n.sup.publish(in_ns("w", &b, "apps")).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::PermissionDenied(m)
+            if m.contains("claim namespace apps may not use remote server")
+                && m.contains("claim-namespace")),
+        "{e:?}"
+    );
+    assert_eq!(n.fake.world.lock().unwrap().specs.len(), specs, "no host");
+    admitting("apps,team-a");
+    n.sup.publish(in_ns("w", &b, "apps")).await.unwrap();
+    assert_eq!(n.fake.world.lock().unwrap().specs.len(), specs + 1);
 }
 
 /// The `--dropped-remote` values of the last host started.

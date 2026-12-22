@@ -8,7 +8,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-claim-settings
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -38,7 +38,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-claim-settings
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-claim-settings
   validationActions: [Deny]

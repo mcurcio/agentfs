@@ -1,0 +1,15 @@
+The remote {{ .Values.name }} of the agentfs CSI driver is installed in {{ .Release.Namespace }}:
+its remote object, Secret {{ include "agentfs-remote.objectName" . }}, and its grant, the Role and
+RoleBinding of the same name (docs/csi.md "Remotes and credentials").
+{{- if .Values.githubAppToken.enabled }}
+
+The External Secrets Operator writes the Secret, its credential a GitHub App
+installation token minted every {{ .Values.githubAppToken.refreshInterval }}. Until ESO has written it, the
+driver refuses the remote (missing). Check it:
+  kubectl -n {{ .Release.Namespace }} get externalsecret {{ include "agentfs-remote.objectName" . }}
+{{- end }}
+
+A class names the remote with homeRemote or mirrors (docs/csi.md "Parameters"),
+or, named after a namespace, the CSI chart's shared class (remoteClass) picks it
+for that namespace's claims.
+Claims from {{ include "agentfs-remote.claimNamespaces" . | replace "," ", " }} may use it.

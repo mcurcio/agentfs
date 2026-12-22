@@ -21,7 +21,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentfs-csi-controller
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.controller.replicas }}
   selector:
@@ -138,7 +138,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentfs-csi-controller
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   maxUnavailable: 1
   selector:

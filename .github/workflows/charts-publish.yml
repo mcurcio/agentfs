@@ -1,6 +1,6 @@
 name: charts-publish
 
-# Publishes both Helm charts (charts/, docs/helm.md) to
+# Publishes the Helm charts (charts/, docs/helm.md) to
 # oci://ghcr.io/mcurcio/charts for a push of main or of a v* tag, once
 # both workflows of that push have ended: helm.yml, which tests the charts,
 # and image.yml, which publishes the images the CSI chart names. Each
@@ -150,8 +150,12 @@ jobs:
             exit 0
           fi
           mkdir dist
+          # agentfs-csi and agentfs-remote bundle charts/agentfs-common, the
+          # library linked at their charts/agentfs-common: it is not
+          # published on its own.
           helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
           helm package charts/agentfs-sidecar --version "$VERSION" -d dist
+          helm package charts/agentfs-remote --version "$VERSION" -d dist
           {
             echo "### Published"
             echo

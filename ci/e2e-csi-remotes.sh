@@ -4,32 +4,52 @@
 # kind cluster: each remote a Secret `agentfs-remote-<remote>` in the
 # driver's namespace, which the node plugin reads by name only when a class
 # names the remote, as far as a Role and RoleBinding of its own (the grant)
-# let it. It deploys ci/k8s-csi/forks/driver (the e2e-csi overlay, its
-# provisioner retrying within 20 seconds) and checks, in order:
+# let it. Each remote the test adds is a release of charts/agentfs-remote
+# (docs/helm.md "Remotes"), which renders both. It deploys
+# ci/k8s-csi/forks/driver (the e2e-csi overlay, its provisioner retrying
+# within 20 seconds) and checks, in order:
 #
-#   1. a remote added after the install serves a new claim: its object and
-#      grant made, a class mirroring it, a claim's pod writes, and the
+#   1. a remote added after the install serves a new claim: the chart
+#      installed, a class mirroring it, a claim's pod writes, and the
 #      runner's git server holds the write; the node's copy of the remote
 #      is 0700, its files 0600;
 #   2. a rotated credential reaches the next push: the server's password
-#      changed, a write's push is refused (`auth`), the object's
-#      credential changed, and the write's push lands, with no restart;
+#      changed, a write's push is refused (`auth`), the chart upgraded with
+#      the new credential, and the write's push lands, with no restart;
 #   3. a removed mirror never stops recording: its object deleted, the
 #      node's copy goes, the running pod keeps writing and its push to the
 #      mirror fails (a new `PushFailed: late:` line); a new pod on the claim
 #      still mounts, its host started without the mirror (the plugin's line
-#      names `missing`), and writes; once the object is made again, the next
-#      host start pushes what was recorded meanwhile;
+#      names `missing`), and writes; once the chart's upgrade makes the
+#      object again, the next host start pushes what was recorded meanwhile;
 #   4. a reserved or invalid remote name is refused at CreateVolume:
 #      `agentfs-server`, and a name no Secret can carry (`Bad_Name`);
 #   5. a claim from a namespace the remote's claimNamespaces leave out is
 #      refused at CreateVolume (`claim-namespace`);
-#   6. a remote whose grant is missing is refused at CreateVolume
-#      (`not-granted`), and its claim binds once the grant is made.
+#   6. a remote whose grant is missing (deleted after the chart made it) is
+#      refused at CreateVolume (`not-granted`), and its claim binds once the
+#      chart's upgrade makes the grant again;
+#   7. a remote switched to a GitHub App token: the External Secrets
+#      Operator (ESO 3.0.0, its pinned chart and image) installed with the
+#      runner's CA, a fake GitHub API on the runner's git server minting the
+#      git login's password; the release `app` installed as a plain Secret
+#      serves a claim, then `helm upgrade` with githubAppToken.enabled makes
+#      ESO the Secret's writer (its owner the ExternalSecret, its token
+#      asked of the API with a JWT signed by a throwaway RSA key), and the
+#      next write reaches the repository;
+#   8. a rotated App token reaches the next push: the API's token and the
+#      login changed together, ESO's next refresh writes it, and a write
+#      lands, with no restart;
+#   9. an uninstalled remote leaves no copy in use: the claim's pod gone,
+#      `helm uninstall` (ESO's Secret garbage-collected, the grant kept), a
+#      new pod's host start reads the deletion (404), removes the copy and
+#      leaves the mirror out as `missing`, never `not-granted` on the stale
+#      copy; the kept grant is then deleted by hand.
 #
-# Needs kind, kubectl, the image agentfs:ci loaded into the cluster
-# $KIND_CLUSTER (default agentfs-remotes), and the git server from
-# ci/git-http-server.sh with GIT_SERVER_EXTRA_LISTEN=$(this script gateway).
+# Needs kind, kubectl, helm, jq, the image agentfs:ci loaded into the
+# cluster $KIND_CLUSTER (default agentfs-remotes), the git server from
+# ci/git-http-server.sh with GIT_SERVER_EXTRA_LISTEN=$(this script gateway)
+# and GIT_SERVER_GITHUB_API=1, and the internet (ESO's chart and image).
 #
 #   ci/e2e-csi-remotes.sh            # ci/e2e-csi-remotes.sh diagnose after a failure
 
@@ -45,6 +65,9 @@ DRIVER=agentfs.mcurcio.github.io
 COPIES=/var/lib/agentfs-csi/node/remotes
 PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
 URL=https://git-server.agentfs-csi.svc.cluster.local:8443/git
+# The runner's git server's fake GitHub API, as ESO's generator reaches it.
+API=https://git-server.agentfs-csi.svc.cluster.local:8443/api
+ESO_NS=external-secrets
 
 kd() { kubectl -n "$DNS" "$@"; }
 ka() { kubectl -n "$APPS" "$@"; }
@@ -61,6 +84,11 @@ diagnose() {
   kubectl get pv,storageclass -o wide
   kubectl get pvc -A -o wide
   kd get secrets,roles,rolebindings
+  helm list -n "$DNS"
+  kd get externalsecrets,githubaccesstokens -o wide
+  kd describe externalsecret agentfs-remote-app
+  kubectl -n "$ESO_NS" get pods -o wide
+  kubectl -n "$ESO_NS" logs deploy/external-secrets --tail=60
   for ns in "$APPS" "$OTHER"; do
     kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -n 40
   done
@@ -69,7 +97,7 @@ diagnose() {
   echo "---- remote copies on the node"
   docker exec "$NODE" sh -c "ls -laR $COPIES"
   echo "---- git server"
-  for repo in late.git ungranted.git; do
+  for repo in late.git ungranted.git app.git; do
     git --git-dir "${GIT_SERVER_REPOS:-/nonexistent}/$repo" for-each-ref 2>/dev/null
   done
   tail -n 40 "${GIT_SERVER_DIR:-/nonexistent}"/logs/*.log 2>/dev/null
@@ -84,6 +112,8 @@ diagnose) diagnose; exit 0 ;;
 esac
 
 : "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
+W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-remotes.XXXXXX")
+on_exit 'rm -rf "$W"'
 
 plugin_pod() {
   kd get pod -l "$PLUGIN_LABEL" -o go-template \
@@ -122,33 +152,29 @@ wait_event() { # namespace object-name reason text seconds
   pass "$1/$2: $3 names '$4'"
 }
 
-# The users of the runner's git server: agentfs (the overlay's `origin`) and
-# late, with <password>.
+# The users of the runner's git server: agentfs (the overlay's `origin`),
+# late with <password>, and x-access-token, a GitHub App token's login,
+# with $APP_TOKEN.
+APP_TOKEN=none-yet
 server_logins() { # late's password
   {
     echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"
     echo "late:$(openssl passwd -apr1 "$1")"
+    echo "x-access-token:$(openssl passwd -apr1 "$APP_TOKEN")"
   } >"$GIT_SERVER_HTPASSWD"
 }
 
-# The remote object of <remote>: its repository <remote>.git on the runner's
-# git server, the login late with <password>, claims of <namespaces>.
-remote_object() { # remote password namespaces
-  kd create secret generic "agentfs-remote-$1" \
-    --from-literal=config="$(printf '[remote "%s"]\n\turl = %s/%s.git\n' "$1" "$URL" "$1")" \
-    --from-literal=claimNamespaces="$3" \
-    --from-literal=agentfsCredentials="$(printf 'username=late\npassword=%s\n' "$2")" \
-    --from-file=agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
-    --dry-run=client -o yaml | kubectl apply -f -
-}
-
-# The grant of <remote>: a Role and RoleBinding letting the node plugin's
-# account get, list and watch its object alone.
-remote_grant() { # remote
-  kd create role "agentfs-remote-$1" --verb=get,list,watch \
-    --resource=secrets --resource-name="agentfs-remote-$1"
-  kd create rolebinding "agentfs-remote-$1" --role="agentfs-remote-$1" \
-    --serviceaccount="$DNS:agentfs-csi-node"
+# The remote <remote>, charts/agentfs-remote's release installed or
+# upgraded (helm_remote): its object, with its repository <remote>.git on
+# the runner's git server, the login late with <password> and claims of
+# <namespaces>, and its grant. A Secret or grant deleted since is made
+# again.
+remote_chart() { # remote password namespaces
+  printf 'username=late\npassword=%s\n' "$2" >"$W/$1-credentials"
+  helm_remote "$1" "$URL/$1.git" \
+    --set "claimNamespaces={$3}" \
+    --set-file files.agentfsCredentials="$W/$1-credentials" \
+    --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt"
 }
 
 # A class <name> mirroring <remote>.
@@ -227,27 +253,67 @@ remote_has() { # repo path content
   [ -n "$ref" ] && [ "$("${git[@]}" show "$ref:files/$(tree_git_fanned "$2")" 2>/dev/null)" = "$3" ]
 }
 push_refused() { agentfs_node_log "$NODE" | grep -F "PushFailed: late: auth" >/dev/null; }
+# The release `app` (docs/helm.md "Remotes"): its remote object at app.git
+# for claims of $APPS, with the runner's CA, and either the login
+# x-access-token with $APP_TOKEN as a file (plain) or, with `app`, the
+# GitHub App token minted by ESO from the fake API, refreshed every 20s.
+app_release() { # plain|app
+  local values="$W/app-values.yaml"
+  cat >"$values" <<EOF
+name: app
+config:
+  url: $URL/app.git
+claimNamespaces: [$APPS]
+EOF
+  if [ "$1" = app ]; then
+    cat >>"$values" <<EOF
+githubAppToken:
+  enabled: true
+  appID: "12345"
+  installID: "67890"
+  url: $API
+  privateKey:
+    secretName: agentfs-ci-app-key
+    key: private-key.pem
+  refreshInterval: 20s
+EOF
+    set -- --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt"
+  else
+    printf 'username=x-access-token\npassword=%s\n' "$APP_TOKEN" >"$W/app-credentials"
+    set -- --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
+      --set-file files.agentfsCredentials="$W/app-credentials"
+  fi
+  helm upgrade --install agentfs-remote-app charts/agentfs-remote --namespace "$DNS" -f "$values" "$@"
+}
+# How many installation tokens the fake GitHub API has minted.
+tokens_minted() { grep -c '"POST /api/app/installations/67890/access_tokens HTTP/1.1" 201' "$GIT_SERVER_ACCESS_LOG" || true; }
+tokens_minted_since() { [ "$(tokens_minted)" -gt "$1" ]; }
+copy_holds_token() { in_plugin cat "$COPIES/app/agentfsCredentials" | grep -xF "password=$1" >/dev/null; }
+secret_owned_by_eso() {
+  [ "$(kd get secret agentfs-remote-app -o jsonpath='{.metadata.ownerReferences[0].kind}')" = ExternalSecret ]
+}
 # How many PushFailed lines of late the node's logs hold.
 push_failures() { agentfs_node_log "$NODE" | grep -cF "PushFailed: late:" || true; }
 push_failed_since() { [ "$(push_failures)" -gt "$1" ]; }
-left_out_missing() {
-  agentfs_node_log "$NODE" | grep -F "remote late (a mirror) at this start" | grep -F "(missing," >/dev/null
+left_out_missing() { # [remote]
+  agentfs_node_log "$NODE" | grep -F "remote ${1:-late} (a mirror) at this start" | grep -F "(missing," >/dev/null
 }
-copy_gone() { ! in_plugin test -e "$COPIES/late"; }
+copy_gone() { ! in_plugin test -e "$COPIES/${1:-late}"; }
 # A host started without the mirror late is told so, and exports
 # agentfs.remote.dropped for it (docs/runbooks/remote-objects.md). Read
 # from the node's /proc: the node image has no pgrep.
-host_drops_late() {
+host_drops() { # remote=kind
   docker exec "$NODE" sh -c '
     for d in /proc/[0-9]*; do
       [ "${d#/proc/}" = $$ ] && continue
       c=$(tr "\\0" " " <"$d/cmdline" 2>/dev/null) || continue
       case "$c" in
-        *" host --launcher csi "*"--dropped-remote late=missing "*) exit 0 ;;
+        *" host --launcher csi "*"--dropped-remote $0 "*) exit 0 ;;
       esac
     done
-    exit 1'
+    exit 1' "$1"
 }
+host_drops_late() { host_drops late=missing; }
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
 for namespace in "$APPS" "$OTHER"; do
@@ -262,7 +328,7 @@ EOF
 done
 
 step "git server and driver"
-for repo in history.git late.git ungranted.git; do
+for repo in history.git late.git ungranted.git app.git; do
   rm -rf "${GIT_SERVER_REPOS:?}/$repo"
   git init -q --bare "$GIT_SERVER_REPOS/$repo"
 done
@@ -300,8 +366,7 @@ until_ok 120 "the CSINode lists $DRIVER" csinode_lists_driver "$NODE_NAME"
 PLUGIN=$(plugin_pod)
 
 step "(1) a remote added after the install serves a new claim"
-remote_object late late-one "$APPS"
-remote_grant late
+remote_chart late late-one "$APPS"
 mirror_class agentfs-late late
 claim "$APPS" late agentfs-late
 pod_on "$APPS" late late
@@ -318,13 +383,14 @@ step "(2) a rotated credential reaches the next push"
 server_logins late-two
 in_pod late 'printf two >/data/second.txt'
 until_ok 180 "the push of second.txt is refused with the old credential (auth)" push_refused
-remote_object late late-two "$APPS"
+remote_chart late late-two "$APPS"
 until_ok 300 "the runner's git server holds second.txt, pushed with the new credential" \
   remote_has late.git second.txt two
 assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
 
 step "(3) a removed mirror never stops recording"
 FAILED_BEFORE=$(push_failures)
+# The object alone deleted (a 404: the copy goes), its grant kept.
 kd delete secret agentfs-remote-late
 until_ok 120 "the node's copy of late is removed" copy_gone
 in_pod late 'printf three >/data/third.txt'
@@ -340,7 +406,7 @@ until_ok 60 "the plugin's line names the mirror left out (missing)" left_out_mis
 until_ok 60 "its host is started with --dropped-remote late=missing, its alarm" host_drops_late
 in_pod late 'printf four >/data/fourth.txt'
 assert_eq three "$(in_pod late 'cat /data/third.txt')" "and reads third.txt"
-remote_object late late-two "$APPS"
+remote_chart late late-two "$APPS"
 ka delete pod late --wait=true --timeout=180s
 pod_on "$APPS" late late
 ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
@@ -374,18 +440,89 @@ assert_eq Pending "$(kubectl -n "$OTHER" get pvc elsewhere -o jsonpath='{.status
   "the claim elsewhere stays Pending"
 kubectl -n "$OTHER" delete pod elsewhere --wait=false
 
-step "(6) a remote without its grant is refused, and serves once granted"
-remote_object ungranted late-two "$APPS"
+step "(6) a remote without its grant is refused, and serves once the chart grants it again"
+remote_chart ungranted late-two "$APPS"
+kd delete role,rolebinding agentfs-remote-ungranted
 mirror_class agentfs-ungranted ungranted
 claim "$APPS" ungranted agentfs-ungranted
 pod_on "$APPS" ungranted ungranted
 wait_event "$APPS" ungranted ProvisioningFailed "(not-granted, docs/runbooks/remote-objects.md)" 180
-remote_grant ungranted
+remote_chart ungranted late-two "$APPS"
 ka wait --for=condition=Ready pod/ungranted --timeout=300s >/dev/null ||
   fail "the pod ungranted never became Ready once its remote was granted"
 pass "the claim ungranted binds once its grant is made"
 in_pod ungranted 'printf granted >/data/granted.txt'
 until_ok 180 "the runner's git server holds granted.txt in ungranted.git" \
   remote_has ungranted.git granted.txt granted
+
+step "(7) a remote switched to a GitHub App token"
+APP_TOKEN=app-plain
+server_logins late-two
+kubectl create namespace "$ESO_NS"
+kubectl -n "$ESO_NS" create configmap runner-ca --from-file=ca.crt="$GIT_SERVER_DIR/tls/ca.crt"
+# ESO trusts the runner's CA alone (SSL_CERT_FILE): its generator's one
+# HTTPS peer is the fake API. No webhook: nothing here needs it.
+helm install external-secrets "$(eso_chart "$W")" --namespace "$ESO_NS" --wait --timeout 5m \
+  --set image.repository="$ESO_IMAGE" --set image.tag="v$ESO_CHART_VERSION@$ESO_IMAGE_DIGEST" \
+  --set webhook.create=false --set certController.create=false \
+  --set-json 'extraEnv=[{"name":"SSL_CERT_FILE","value":"/etc/runner-ca/ca.crt"}]' \
+  --set-json 'extraVolumes=[{"name":"runner-ca","configMap":{"name":"runner-ca"}}]' \
+  --set-json 'extraVolumeMounts=[{"name":"runner-ca","mountPath":"/etc/runner-ca","readOnly":true}]' ||
+  fail "ESO did not install"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$W/app-key.pem" 2>/dev/null
+kd create secret generic agentfs-ci-app-key --from-file=private-key.pem="$W/app-key.pem"
+app_release plain
+mirror_class agentfs-app app
+claim "$APPS" app agentfs-app
+pod_on "$APPS" app app
+ka wait --for=condition=Ready pod/app --timeout=300s >/dev/null || fail "the pod app never became Ready"
+in_pod app 'printf plain >/data/plain.txt'
+until_ok 180 "app.git holds plain.txt, pushed with the plain Secret's login" remote_has app.git plain.txt plain
+# The App's token, which the login now takes instead of the plain one.
+MINTED=$(tokens_minted)
+APP_TOKEN=app-token-one
+server_logins late-two
+github_api_token "$APP_TOKEN"
+app_release app
+kd wait --for=condition=Ready externalsecret/agentfs-remote-app --timeout=120s >/dev/null ||
+  fail "the ExternalSecret agentfs-remote-app never became Ready"
+until_ok 60 "the remote object's writer is ESO: its owner the ExternalSecret" secret_owned_by_eso
+tokens_minted_since "$MINTED" || fail "the fake GitHub API minted no token"
+pass "ESO asked the fake GitHub API for the token, with a JWT"
+until_ok 120 "the node's copy holds the minted token" copy_holds_token "$APP_TOKEN"
+in_pod app 'printf minted >/data/minted.txt'
+until_ok 180 "app.git holds minted.txt, pushed with the App token" remote_has app.git minted.txt minted
+assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
+
+step "(8) a rotated App token reaches the next push"
+MINTED=$(tokens_minted)
+APP_TOKEN=app-token-two
+server_logins late-two
+github_api_token "$APP_TOKEN"
+until_ok 120 "ESO mints again within its refresh interval" tokens_minted_since "$MINTED"
+until_ok 120 "the node's copy holds the rotated token" copy_holds_token "$APP_TOKEN"
+in_pod app 'printf rotated >/data/rotated.txt'
+until_ok 180 "app.git holds rotated.txt, pushed with the rotated token" remote_has app.git rotated.txt rotated
+assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
+
+step "(9) an uninstalled remote leaves no copy in use"
+ka delete pod app --wait=true --timeout=180s
+helm uninstall agentfs-remote-app --namespace "$DNS" --wait --timeout 2m
+kd wait --for=delete secret/agentfs-remote-app --timeout=120s >/dev/null ||
+  fail "the remote object outlived its ExternalSecret"
+pass "ESO's Secret is garbage-collected with its ExternalSecret"
+kd get role,rolebinding agentfs-remote-app >/dev/null || fail "the uninstall deleted the grant"
+pass "the grant is kept (helm.sh/resource-policy: keep)"
+pod_on "$APPS" app app
+ka wait --for=condition=Ready pod/app --timeout=300s >/dev/null ||
+  fail "the pod app never became Ready once its mirror was uninstalled"
+until_ok 60 "the plugin's line names the mirror app left out (missing), not refused on a stale copy" \
+  left_out_missing app
+until_ok 60 "its host is started with --dropped-remote app=missing" host_drops app=missing
+until_ok 60 "the node's copy of app is removed" copy_gone app
+in_pod app 'printf after >/data/after.txt'
+assert_eq after "$(in_pod app 'cat /data/after.txt')" "the volume records without the mirror"
+kd delete role,rolebinding agentfs-remote-app
+pass "the kept grant is deleted by hand, as the runbook says"
 
 step "e2e-csi-remotes passed"

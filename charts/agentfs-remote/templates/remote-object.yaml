@@ -1,0 +1,18 @@
+{{- /*
+The remote object: the Secret agentfs-remote-<name> in the driver's
+namespace, with `config`, `claimNamespaces` and each file's contents
+(docs/csi.md "Remotes and credentials"). With githubAppToken.enabled,
+ESO writes it instead (github-token.yaml), so it has one writer.
+*/}}
+{{- if not .Values.githubAppToken.enabled }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "agentfs-remote.objectName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  {{- include "agentfs-remote.data" . | nindent 2 }}
+{{- end }}

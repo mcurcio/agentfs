@@ -9,8 +9,10 @@
 # (agentfsCredentials, agentfsCAInfo, agentfsSshKey, agentfsSshKeyPassphrase,
 # agentfsKnownHosts, agentfsLfsCredentials) is a key of its own holding the
 # file's contents. `claimNamespaces` names the namespaces whose claims may
-# use the remote ("*" for any). Create the real Secret out of band rather
-# than committing it:
+# use the remote ("*" for any). With Helm, charts/agentfs-remote renders
+# the same three objects for one remote (docs/helm.md "Remotes";
+# ci/helm-equivalence.sh checks it does). Create the real Secret out of
+# band rather than committing it:
 #
 #   kubectl -n agentfs-csi create secret generic agentfs-remote-origin \
 #     --from-literal=config=$'[remote "origin"]\n\turl = "https://git.example.com/acme/agent-history.git"\n' \

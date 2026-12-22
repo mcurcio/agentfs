@@ -4,6 +4,10 @@ __pycache__/
 .DS_Store
 /deploy/examples/helm-sidecar/charts/
 /deploy/examples/helm-sidecar/Chart.lock
+# What `helm dependency build` (ct lint runs it) adds beside the linked
+# charts/<chart>/charts/agentfs-common.
+/charts/*/charts/*.tgz
+/charts/*/Chart.lock
 
 # Beads / Dolt files (added by bd init)
 .dolt/

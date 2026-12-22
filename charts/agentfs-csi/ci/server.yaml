@@ -9,6 +9,12 @@
 image:
   repository: agentfs
   tag: ci
+sidecars:
+  provisioner:
+    # A refused claim is retried within 20 s, not csi-provisioner's 5
+    # minutes: ci/e2e-chart-server.sh's claims bind soon after what refused
+    # them is fixed.
+    extraArgs: [--retry-interval-max=20s]
 server:
   enabled: true
   image:
@@ -30,3 +36,7 @@ storageClasses:
   - name: agentfs-server-mirror
     parameters:
       serverMirror: "true"
+# The shared class (ci/e2e-chart-server.sh step c3): homed on the chart's
+# server, each claim mirrored to the remote named after its namespace.
+remoteClass:
+  enabled: true

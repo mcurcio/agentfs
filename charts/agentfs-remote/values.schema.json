@@ -1,0 +1,205 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agentfs-remote values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "config"
+  ],
+  "properties": {
+    "global": {
+      "type": "object"
+    },
+    "agentfs-common": {
+      "description": "charts/agentfs-common, a library chart: it takes no values",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": "object"
+        }
+      }
+    },
+    "name": {
+      "description": "agentfs-remote-<name> must be a Kubernetes object name (the template refuses agentfs-server and none, naming why)",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 238,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "config": {
+      "type": "object",
+      "required": [
+        "url"
+      ],
+      "propertyNames": {
+        "pattern": "^[A-Za-z][-A-Za-z0-9]*$"
+      },
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "claimNamespaces": {
+      "description": "empty: the namespace named `name` alone (the template refuses a name that is no namespace's)",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+      },
+      "anyOf": [
+        {
+          "maxItems": 1
+        },
+        {
+          "not": {
+            "contains": {
+              "const": "*"
+            }
+          }
+        }
+      ]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agentfsCredentials": {
+          "type": "string"
+        },
+        "agentfsCAInfo": {
+          "type": "string"
+        },
+        "agentfsSshKey": {
+          "type": "string"
+        },
+        "agentfsSshKeyPassphrase": {
+          "type": "string"
+        },
+        "agentfsKnownHosts": {
+          "type": "string"
+        },
+        "agentfsLfsCredentials": {
+          "type": "string"
+        }
+      }
+    },
+    "githubAppToken": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "permissions"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "appID": {
+          "type": "string",
+          "pattern": "^([0-9]+)?$"
+        },
+        "installID": {
+          "type": "string",
+          "pattern": "^([0-9]+)?$"
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+$"
+          },
+          "uniqueItems": true
+        },
+        "permissions": {
+          "description": "never null, which would give the token every permission the App has; empty is contents: write",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z_]*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ]
+          }
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^(https://.+)?$"
+        },
+        "privateKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretName": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
+              "maxLength": 253
+            },
+            "key": {
+              "type": "string",
+              "pattern": "^([-._a-zA-Z0-9]+)?$",
+              "maxLength": 253
+            }
+          }
+        },
+        "refreshInterval": {
+          "description": "more than 0 and under an hour (an installation token's life), in minutes and seconds",
+          "type": "string",
+          "pattern": "^(([1-9]|[1-5][0-9])m(([1-9]|[1-5][0-9])s)?|([1-9][0-9]{0,2}|[1-2][0-9]{3}|3[0-5][0-9]{2})s)$"
+        }
+      },
+      "if": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        },
+        "required": [
+          "enabled"
+        ]
+      },
+      "then": {
+        "required": [
+          "appID",
+          "installID",
+          "privateKey"
+        ],
+        "properties": {
+          "appID": {
+            "minLength": 1
+          },
+          "installID": {
+            "minLength": 1
+          },
+          "privateKey": {
+            "required": [
+              "secretName",
+              "key"
+            ],
+            "properties": {
+              "secretName": {
+                "minLength": 1
+              },
+              "key": {
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

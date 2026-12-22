@@ -53,7 +53,7 @@ are under [Future designs](#future-designs).
 | [Docker](docker.md) | The agentfs container and workload containers, with `docker run` and Compose |
 | [Kubernetes sidecar](deployment.md) | The container image and the privileged native sidecar on tree views, with the alert rules and Hermes |
 | [CSI driver](csi.md) | Tree volumes as claims for unprivileged pods: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes |
-| [Helm charts](helm.md) | The CSI driver chart and the sidecar library chart |
+| [Helm charts](helm.md) | The CSI driver chart, the remote chart (one remote of the driver) and the sidecar library chart |
 
 ## Runbooks
 

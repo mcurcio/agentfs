@@ -1,4 +1,4 @@
-The agentfs CSI driver ({{ include "agentfs-csi.driverName" . }}) is installed in {{ .Release.Namespace }}.
+The agentfs CSI driver ({{ include "agentfs-common.driverName" . }}) is installed in {{ .Release.Namespace }}.
 
 Check it (one node plugin per node, each keeping its own node's volumes):
   kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod -l app.kubernetes.io/name=agentfs-csi-node
@@ -13,18 +13,11 @@ standard; the node plugin needs "privileged" (docs/helm.md):
   kubectl label --overwrite namespace {{ $.Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
 {{- end }}
 {{- end }}
-{{- if .Values.remotes }}
 
-Remotes: {{ range $i, $n := keys .Values.remotes | sortAlpha }}{{ if $i }}, {{ end }}{{ $n }}{{ end }}, each the Secret
-agentfs-remote-<name> with its grant. A remote made out of band is its owner's
-Secret, Role and RoleBinding (docs/csi.md "Remotes and credentials").
-{{- else }}
-
-No remotes are in this release: a remote is the Secret agentfs-remote-<name>
-in {{ .Release.Namespace }} and its grant, made by its owner, or set in
-remotes.<name> (docs/csi.md "Remotes and credentials"). A class names one with
-mirrors or homeRemote.
-{{- end }}
+A remote is the Secret agentfs-remote-<name> in {{ .Release.Namespace }} and its grant:
+install charts/agentfs-remote once per remote, or make both out of band
+(docs/csi.md "Remotes and credentials"). A class names one with mirrors or
+homeRemote.
 {{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 {{- if .Values.server.enabled }}
 
@@ -45,10 +38,17 @@ ConfigMap {{ .Values.homeServer.caConfigMap }} (key ca.crt) in {{ .Release.Names
 Node plugins started before the server was configured reach it only once their
 pod is deleted (updateStrategy OnDelete, docs/helm.md).
 {{- end }}
+{{- if .Values.remoteClass.enabled }}
+
+StorageClass {{ .Values.remoteClass.name }}, the shared class: each claim's volume on the git
+server, mirrored to the remote named after the claim's namespace, which
+charts/agentfs-remote installs (name: <namespace>). A claim from a namespace
+without one is refused (docs/runbooks/remote-objects.md).
+{{- end }}
 {{- if .Values.storageClasses }}
 
 StorageClasses: {{ range $i, $c := .Values.storageClasses }}{{ if $i }}, {{ end }}{{ $c.name }}{{ end }}
-{{- else }}
+{{- else if not .Values.remoteClass.enabled }}
 
 No StorageClasses are set (storageClasses): create one, then claims on it
 (docs/csi.md).
