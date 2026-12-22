@@ -143,34 +143,67 @@ jobs:
           APP: ${{ steps.gate.outputs.app }}
         run: |
           echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          # Both workflows ending together start two runs that both pass
-          # the gate; the second finds the version published and keeps it.
-          if helm show chart oci://ghcr.io/mcurcio/charts/agentfs-csi --version "$VERSION" >/dev/null 2>&1; then
-            echo "::notice::agentfs-csi $VERSION is already published"
-            exit 0
-          fi
+          published() {
+            helm show chart "oci://ghcr.io/mcurcio/charts/$1" --version "$VERSION" >/dev/null 2>&1
+          }
           mkdir dist
-          # agentfs-csi and agentfs-remote bundle charts/agentfs-common, the
-          # library linked at their charts/agentfs-common: it is not
-          # published on its own.
-          helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
-          helm package charts/agentfs-sidecar --version "$VERSION" -d dist
-          helm package charts/agentfs-remote --version "$VERSION" -d dist
           {
             echo "### Published"
             echo
           } >>"$GITHUB_STEP_SUMMARY"
-          for chart in dist/*.tgz; do
-            # A refused push prints helm's own error and status before the
-            # step fails: under -e a failing assignment would end the shell
-            # before its output is shown.
-            status=0
-            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1) || status=$?
-            echo "$out"
-            if [ "$status" -ne 0 ]; then
-              echo "::error::helm push of $(basename "$chart") exited $status: ${out//$'\n'/ }"
-              exit "$status"
+          # Each chart on its own: both workflows ending together start two
+          # runs that both pass the gate, and a run that failed part way
+          # leaves some charts pushed; a chart whose version is in the
+          # registry is kept, and the rest are pushed.
+          for name in agentfs-csi agentfs-sidecar agentfs-remote; do
+            if published "$name"; then
+              echo "::notice::$name $VERSION is already published"
+              echo "- \`$name-$VERSION\`, already published" >>"$GITHUB_STEP_SUMMARY"
+              continue
             fi
-            digest=$(sed -n 's/^Digest: //p' <<<"$out")
-            echo "- \`$(basename "$chart" .tgz)\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+            # agentfs-csi and agentfs-remote bundle charts/agentfs-common,
+            # the library linked at their charts/agentfs-common: it is not
+            # published on its own.
+            if [ "$name" = agentfs-csi ]; then
+              helm package "charts/$name" --version "$VERSION" --app-version "$APP" -d dist
+            else
+              helm package "charts/$name" --version "$VERSION" -d dist
+            fi
+            chart=dist/$name-$VERSION.tgz
+            # GHCR can answer a manifest read with "not found" just after
+            # accepting it, and helm's push (ORAS) reads the manifest back to
+            # tag it: `failed to perform "Tag" on destination: ...: not
+            # found`. Others retry the push too (NVIDIA/OpenShell#4578,
+            # appscode/charts#3439). It is tried again after 2, 4, 8 and
+            # 16 s; a push that failed only at its tag may have landed, so
+            # before each try the chart is looked up first.
+            # A refused push prints helm's own error and status: under -e a
+            # failing assignment would end the shell before its output is
+            # shown.
+            attempt=1 delay=2 digest=
+            while :; do
+              status=0
+              out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1) || status=$?
+              echo "$out"
+              if [ "$status" -eq 0 ]; then
+                digest=$(sed -n 's/^Digest: //p' <<<"$out")
+                break
+              fi
+              if [ "$attempt" -ge 5 ]; then
+                echo "::error::helm push of $(basename "$chart") exited $status after $attempt attempts: ${out//$'\n'/ }"
+                exit "$status"
+              fi
+              echo "::warning::helm push of $(basename "$chart") exited $status (attempt $attempt of 5); trying again in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1)) delay=$((delay * 2))
+              if published "$name"; then
+                echo "::notice::$name $VERSION landed in the registry despite the failed push"
+                break
+              fi
+            done
+            if [ -n "$digest" ]; then
+              echo "- \`$name-$VERSION\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "- \`$name-$VERSION\`, pushed (its push failed at the tag; digest not reported)" >>"$GITHUB_STEP_SUMMARY"
+            fi
           done

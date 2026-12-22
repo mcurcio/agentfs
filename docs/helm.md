@@ -656,9 +656,18 @@ by the second publishes if the helm workflow (lint and e2e, §6) passed and
 both images exist under the appVersion; otherwise it publishes nothing. It
 does not wait on image.yml's conclusion, which can be a failure of a job
 the images do not depend on; a cancelled run, superseded by a newer push,
-publishes nothing. A version already in the registry is kept, not pushed
-again. A push the registry refuses fails the run with helm's own error
-and exit status in its log, and the charts after it are not pushed. A tag
+publishes nothing. Each chart is published on its own: a chart whose
+version is already in the registry is kept, not pushed again, and the
+others are pushed, so a later run for the same version completes a run
+that failed part way. GHCR can answer "not found" for a manifest it has
+just accepted, which fails helm's push when it tags the chart
+(`failed to perform "Tag" on destination`), so a failed push is tried
+again up to five times in all, 2, 4, 8 and 16 seconds apart; before each
+try the chart is looked up, and one that landed is not pushed again. The
+run's summary lists each chart with its digest, or says it was already
+published or that its digest was not reported. A push that fails all
+five tries fails the run with helm's own error and exit status in its
+log, and the charts after it are not pushed. A tag
 push is told from a branch named like a tag by the tag existing at the
 commit. GitHub runs a `workflow_run` workflow from the default branch's copy of its file, so a change to it takes effect once it
 is on `main`, and no pull request runs it. A digest (`image.digest`,
