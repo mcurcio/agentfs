@@ -15,7 +15,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-home-class
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -27,25 +27,22 @@ spec:
   matchConditions:
     - name: a-class-on-the-chart-git-server
       expression: >-
-        object.provisioner == '{{ include "agentfs-csi.driverName" . }}' &&
+        object.provisioner == '{{ include "agentfs-common.driverName" . }}' &&
         has(object.parameters) && 'homeRemote' in object.parameters &&
-        object.parameters['homeRemote'] == 'agentfs-server'
+        object.parameters['homeRemote'] == '{{ include "agentfs-common.serverRemote" . }}'
   variables:
     - name: wanted
       expression: >-
-        {'csi.storage.k8s.io/provisioner-secret-name': 'agentfs-git-server-install',
-        'csi.storage.k8s.io/provisioner-secret-namespace': '{{ .Release.Namespace }}',
-        'csi.storage.k8s.io/node-publish-secret-name': 'agentfs-home-${pv.name}',
-        'csi.storage.k8s.io/node-publish-secret-namespace': '{{ .Release.Namespace }}'}
+        {{ include "agentfs-common.homeSecretParametersCel" . }}
   validations:
     - expression: >-
         variables.wanted.all(k, k in object.parameters &&
         object.parameters[k] == variables.wanted[k])
       message: >-
-        a class with homeRemote agentfs-server must name the install login and
+        a class with homeRemote {{ include "agentfs-common.serverRemote" . }} must name the install login and
         each volume's login exactly:
-        csi.storage.k8s.io/provisioner-secret-name agentfs-git-server-install,
-        csi.storage.k8s.io/node-publish-secret-name agentfs-home-${pv.name},
+        csi.storage.k8s.io/provisioner-secret-name {{ include "agentfs-common.installSecret" . }},
+        csi.storage.k8s.io/node-publish-secret-name {{ include "agentfs-common.volumeSecret" . }},
         both in namespace {{ .Release.Namespace }} (docs/csi.md)
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -53,7 +50,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-home-class
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-home-class
   validationActions: [Deny]
@@ -63,7 +60,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-home-secrets
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -74,7 +71,7 @@ spec:
         resources: ["secrets"]
   matchConditions:
     - name: the-node-plugins-account
-      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-csi-node'
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ include "agentfs-common.nodeServiceAccount" . }}'
   validations:
     - expression: >-
         (!has(object.type) || object.type == 'Opaque') &&
@@ -91,7 +88,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-home-secrets
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-home-secrets
   validationActions: [Deny]
@@ -101,7 +98,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-git-server-writes
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -115,18 +112,18 @@ spec:
       expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-git-server'
   validations:
     - expression: >-
-        request.resource.resource == 'secrets' && object.metadata.name == 'agentfs-git-server-install' ||
+        request.resource.resource == 'secrets' && object.metadata.name == '{{ include "agentfs-common.installSecret" . }}' ||
         request.resource.resource == 'configmaps' && object.metadata.name == 'agentfs-git-server-ca'
       message: >-
         the git server's setup may only create the Secret
-        agentfs-git-server-install and the ConfigMap agentfs-git-server-ca
+        {{ include "agentfs-common.installSecret" . }} and the ConfigMap agentfs-git-server-ca
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-git-server-writes
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-git-server-writes
   validationActions: [Deny]

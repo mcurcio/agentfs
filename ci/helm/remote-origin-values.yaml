@@ -1,0 +1,10 @@
+# The values under which charts/agentfs-remote renders exactly
+# deploy/csi/remote-origin.yaml, the remote `origin` (ci/helm-equivalence.sh).
+name: origin
+config:
+  url: https://git.example.com/acme/agent-history.git
+claimNamespaces: [agentfs-example]
+files:
+  agentfsCredentials: |
+    username=agentfs
+    password=REPLACE_ME

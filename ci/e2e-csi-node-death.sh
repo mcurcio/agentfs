@@ -186,19 +186,13 @@ EOF
 # The remote `origin`: the home of every volume of the agentfs-home-ci
 # class, the runner's git server (git's receive-pack advertises atomic),
 # over https: a home never sends a login over http:// (docs/remotes.md).
+# Its remote object and grant are charts/agentfs-remote's.
+helm_remote origin https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git \
+  --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt"
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
-remotes:
-  origin:
-    config:
-      url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-    claimNamespaces: ["*"]
-    files:
-      agentfsCredentials: |
-        username=agentfs
-        password=ci-csi-password
 storageClasses:
   - name: agentfs-home-ci
     parameters:
@@ -206,7 +200,6 @@ storageClasses:
 EOF
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" \
   -f "$W/values.yaml" \
-  --set-file remotes.origin.files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
   --wait --timeout 5m
 for node in "$NODE_A" "$NODE_B"; do
   until_ok 180 "the node plugin on $node is Ready" plugin_ready "$node"

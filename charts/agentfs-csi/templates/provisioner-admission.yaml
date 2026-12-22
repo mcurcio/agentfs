@@ -13,7 +13,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-provisioner
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -28,7 +28,7 @@ spec:
         resources: ["persistentvolumeclaims"]
   matchConditions:
     - name: the-node-plugins-account
-      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-csi-node'
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ include "agentfs-common.nodeServiceAccount" . }}'
   variables:
     - name: node
       expression: >-
@@ -43,7 +43,7 @@ spec:
   validations:
     - expression: >-
         variables.pvs.all(pv, has(pv.spec.csi) &&
-        pv.spec.csi.driver == '{{ include "agentfs-csi.driverName" . }}')
+        pv.spec.csi.driver == '{{ include "agentfs-common.driverName" . }}')
       message: the node plugin's account may only create, change or delete PVs of the agentfs driver
     - expression: >-
         variables.pvs.size() == 0 || variables.node != '' && variables.pvs.all(pv,
@@ -95,7 +95,7 @@ spec:
         (has(oldObject.metadata.annotations) &&
         ['volume.kubernetes.io/storage-provisioner', 'volume.beta.kubernetes.io/storage-provisioner'].exists(k,
         k in oldObject.metadata.annotations &&
-        oldObject.metadata.annotations[k] == '{{ include "agentfs-csi.driverName" . }}'))
+        oldObject.metadata.annotations[k] == '{{ include "agentfs-common.driverName" . }}'))
       message: the node plugin's account may only update claims the agentfs driver provisions
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -103,7 +103,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-provisioner
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-provisioner
   validationActions: [Deny]

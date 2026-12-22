@@ -1,0 +1,14 @@
+# chart-testing's lint values (ci/ct.yaml): the remote of the namespace
+# team-a, for the CSI chart's shared class, its credential the GitHub App
+# token minted by ESO.
+name: team-a
+config:
+  url: https://github.com/example/history.git
+githubAppToken:
+  enabled: true
+  appID: "12345"
+  installID: "67890"
+  repositories: [history]
+  privateKey:
+    secretName: example-app-key
+    key: private-key.pem

@@ -478,8 +478,9 @@ Four more workflows test what ships beside the binary:
   sidecar pod, its read-only fence alternative and on a CSI volume, one
   job each ([deployment.md](deployment.md#how-it-is-tested)).
 - [`.github/workflows/helm.yml`](../.github/workflows/helm.yml), on every
-  push: the charts linted and checked against `deploy/`, the CSI chart
-  installed on kind and put through `ci/e2e-csi.sh`
+  push: the charts linted and checked against `deploy/`, the remote
+  chart's renders checked against the Kubernetes and ESO schemas, the CSI
+  chart installed on kind and put through `ci/e2e-csi.sh`
   ([helm.md](helm.md#6-how-it-is-tested)).
 - [`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml),
   when the helm or the image workflow of a push to `main` or a `v*` tag
@@ -692,10 +693,13 @@ evidence. CI scripts judge the build:
   lines after it. Other outside hosts can still fail a job when they
   refuse, with no cache or fallback yet: dl.k8s.io for kubectl on a cache
   miss; get.helm.sh through `azure/setup-helm`; GitHub releases for
-  Prometheus, helm-docs, resvg and the tools
+  Prometheus, helm-docs, kubeconform and ESO's chart (the remote chart's
+  schemas, and ESO installed by `ci/e2e-csi-remotes.sh`), resvg and the tools
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
   the pinned-git action; raw.githubusercontent.com in
-  `ci/install-replay-log.sh`; proxy.golang.org and sum.golang.org for
+  `ci/install-replay-log.sh` and for the Kubernetes API's schemas in
+  `ci/install-kubeconform.sh`; ghcr.io for ESO's image, pulled by
+  digest in `ci/e2e-csi-remotes.sh`; proxy.golang.org and sum.golang.org for
   csi-sanity on a cache miss and for kind's fallback itself; crates.io for mdBook's
   fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal

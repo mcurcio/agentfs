@@ -23,7 +23,8 @@ The CSI driver is explained in [docs/csi.md](../docs/csi.md). In order:
 
 1. make each remote's object, the Secret `agentfs-remote-<name>`, and its
    grant, as `csi/remote-origin.yaml` shows (create the Secret out of band
-   rather than committing its login);
+   rather than committing its login), or install
+   [`charts/agentfs-remote`](../charts/agentfs-remote) once per remote;
 2. `kubectl apply -k deploy/csi`, and wait for the `agentfs-csi-node`
    pods and the controller;
 3. create StorageClasses naming your remotes (`homeRemote`, `mirrors`,

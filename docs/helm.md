@@ -1,6 +1,6 @@
 # Helm charts
 
-Two charts install what [`deploy/`](../deploy) holds, for clusters run
+Three charts install what [`deploy/`](../deploy) holds, for clusters run
 with Helm. They render the same objects as the kustomize bases, and CI
 checks that they do (§5).
 
@@ -17,11 +17,13 @@ checks that they do (§5).
 
 | Chart | Type | What |
 |---|---|---|
-| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, remote objects with their grants, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
+| [`charts/agentfs-remote`](../charts/agentfs-remote) | application | One remote of the driver, installed once per remote: its remote object and grant; optionally a StorageClass on the git server mirroring it, and a GitHub App token minted into it by the External Secrets Operator ([Remotes](#remotes)) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
+| [`charts/agentfs-common`](../charts/agentfs-common) | library, not published | The one home of what the CSI and remote charts share: the driver's name, the node plugin's account, the git server's remote name and secret parameters, the labels. Each of the two links it at `charts/agentfs-common` (a symbolic link, so every render from the tree has it without `helm dependency build`) and `helm package` bundles it |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
-Both published charts are at `oci://ghcr.io/mcurcio/charts` (§7).
+The three published charts are at `oci://ghcr.io/mcurcio/charts` (§7).
 
 ## 2. Install the CSI driver
 
@@ -37,19 +39,25 @@ first (the same as [`deploy/csi/namespace.yaml`](../deploy/csi/namespace.yaml)):
 kubectl apply -f deploy/csi/namespace.yaml        # or create and label agentfs-csi
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  -f values.yaml \
-  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
+  -f values.yaml
+helm install agentfs-remote-origin oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --version <version> \
+  -f origin.yaml \
+  --set-file files.agentfsCredentials=origin-credentials
 ```
 
-where `values.yaml` defines the remotes and names the classes and their
-parameters:
+where `origin.yaml` is the remote `origin` ([Remotes](#remotes)):
 
 ```yaml
-remotes:
-  origin:
-    config:
-      url: https://git.example.com/acme/agent-history.git
-    claimNamespaces: [team-a, team-b]   # or ["*"] alone for any
+name: origin
+config:
+  url: https://git.example.com/example/agent-history.git
+claimNamespaces: [team-a, team-b]   # or ["*"] alone for any
+```
+
+and `values.yaml` names the classes and their parameters:
+
+```yaml
 storageClasses:
   - name: agentfs
     parameters:
@@ -64,19 +72,6 @@ storageClasses:
     parameters:
       fork: "true"
 ```
-
-Each entry of `remotes` renders the remote's object, the Secret
-`agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting the
-node plugin read that one Secret ([csi.md](csi.md#4-install), "Remotes and
-credentials"). `config` is the remote's `[remote "<name>"]` section, its
-keys as `values.schema.json`, so an unknown key, a file key or a wrong
-type fails the install; `files` holds each file's contents (the
-credentials, CA, SSH key and passphrase, known hosts, LFS credentials).
-A remote whose owner keeps its login out of the release record is not
-listed: its owner makes the Secret and the grant out of band, as
-[`deploy/csi/remote-origin.yaml`](../deploy/csi/remote-origin.yaml) shows,
-and a remote added that way serves new claims with no upgrade of the
-chart.
 
 What a volume records is its claim's, from the
 claim's `agentfs.mcurcio.github.io/` annotations (csi.md §4, "Claim
@@ -115,8 +110,8 @@ on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
 to such a release's successor. Deleting the CSIDriver unmounts nothing. A
 release with named profiles (`profiles` in its values) made PVs that this
-release refuses, naming `profile`: move each profile's remotes into
-`remotes`, then rebind each volume to a static PV as the
+release refuses, naming `profile`: make each profile's remotes remote
+objects ([Remotes](#remotes)), then rebind each volume to a static PV as the
 [runbook](runbooks/upgrading-the-csi-driver.md#from-a-release-with-named-profiles)
 says (CI runs it from that release, `ci/e2e-csi-upgrade-from-main.sh`).
 The node plugin and the hosts pod must
@@ -133,9 +128,123 @@ Remote objects reach the running pods without a restart: CreateVolume and each h
 
 **Breaking change from earlier releases.** The ConfigMap
 `agentfs-csi-remotes`, the Secret `agentfs-csi-credentials`, the
-`credentials` value and the driver's `--remotes-dir` flag are gone: each
-remote is a remote object. Move each remote before upgrading
+`credentials` and `remotes` values and the driver's `--remotes-dir` flag
+are gone: each remote is a remote object, installed by
+`charts/agentfs-remote` ([Remotes](#remotes)) or made out of band. Move
+each remote before upgrading
 ([upgrading](runbooks/upgrading-the-csi-driver.md#to-remote-objects)).
+
+### Remotes
+
+Each remote of the driver is a remote object, the Secret
+`agentfs-remote-<name>` in the driver's namespace, and its grant, a Role
+and RoleBinding letting the node plugin's account read that one Secret
+([csi.md](csi.md#4-install), "Remotes and credentials").
+[`charts/agentfs-remote`](../charts/agentfs-remote/README.md) renders both
+for one remote: install it once per remote, into the driver's namespace,
+each release with its own values. The CSI chart renders no remote. A remote
+serves new claims as soon as its release is installed, with no upgrade of
+the CSI chart, and its release can be upgraded (a rotated credential reaches
+the next push) or uninstalled on its own.
+
+- `name` is the remote's name, which a class names in `homeRemote` or
+  `mirrors`; `config` its `[remote "<name>"]` section, its keys as
+  `values.schema.json`, so an unknown key or a wrong type fails the install;
+  `claimNamespaces` the namespaces whose claims may use it (empty, the
+  default: the namespace named `name` alone, which the chart refuses when
+  `name` is no namespace's name); `files` each
+  file's contents (the credentials, CA, SSH key and passphrase, known hosts,
+  LFS credentials), which end up in the release record. The chart refuses
+  what the driver refuses ([runbook](runbooks/remote-objects.md)): a file
+  key, `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
+  case, `*` beside other namespaces, the name `agentfs-server`, a name no
+  Secret can carry, each naming why.
+- `githubAppToken.enabled` makes the External Secrets Operator (ESO 3.x)
+  the remote object's one writer: a `GithubAccessToken` generator mints an
+  installation token of a GitHub App (`appID`, `installID`, `repositories`,
+  `permissions`; empty, the default, is `contents: write`, and a null is
+  refused, since a token asked with no permissions gets every one the App
+  has) with the App's private key, a Secret in the driver's namespace (ESO
+  reads it from the ExternalSecret's own), and an `ExternalSecret` writes
+  the whole Secret from its template, `config`, `claimNamespaces` and
+  `files` as the plain Secret holds them and `agentfsCredentials` as
+  `username=x-access-token`, `password=<token>`, every `refreshInterval`
+  (30 minutes by default; more than 0 and under an hour, a token's life,
+  or the chart refuses it). `url` is the API's base, for GitHub Enterprise
+  Server `https://<host>/api/v3`. The chart then renders no Secret, and
+  refuses a `files.agentfsCredentials`. ESO and its CRDs must be installed;
+  until ESO first writes the Secret, the driver refuses the remote as
+  `missing`. Only GitHub Apps: the chart has no other ESO source.
+
+**A workload's remote.** The CSI chart's shared class (`remoteClass`,
+below) mirrors each claim to the remote named after the claim's namespace.
+A workload's remote is then one release named after its namespace, with no
+`claimNamespaces`, so that namespace's claims alone may use it:
+
+```sh
+helm install agentfs-remote-team-a oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --set name=team-a \
+  --set config.url=https://git.example.com/team-a/history.git \
+  --set-file files.agentfsCredentials=team-a.credentials
+```
+
+The workload adds no class and nothing else cluster-wide. A class that
+names a remote (`homeRemote` or `mirrors` in the CSI chart's
+`storageClasses`) serves remotes shared by several namespaces, each
+admitted by `claimNamespaces`.
+
+A remote whose owner keeps its login out of any release record is made out
+of band instead, the Secret and the grant as
+[`deploy/csi/remote-origin.yaml`](../deploy/csi/remote-origin.yaml) shows.
+
+**Who installs it.** Whoever administers the driver's namespace, for
+example the cluster's infrastructure code on a workload's behalf. Installing
+a release needs rights over every Secret in that namespace: Kubernetes cannot
+limit a Secret `create` to one name, Helm keeps each release's record as a
+Secret there, and ESO reads the App's key from there. So whoever installs a
+remote can read every remote's credential and the git server's logins
+([csi.md](csi.md#10-security)); the chart is not a workload owner's
+self-service. With the shared class, the same rights decide every
+namespace's remote: whoever can write Secrets, Roles and RoleBindings in
+the driver's namespace chooses where each namespace's history goes, by
+installing a remote under that namespace's name. Keep that namespace with
+the operator. An admission policy limiting who may create
+`agentfs-remote-*` Secrets there is an option; the charts ship none.
+
+Never give `claimNamespaces: ["*"]` to a remote whose name is, or could
+become, a namespace's name: that namespace's claims on the shared class
+would reach it. With `claimNamespaces` left empty, a remote admits the
+namespace of its `name`, so a namespace of that name created later has
+its claims mirrored there. `none` and `agentfs-server` are refused as
+names: `none` is `patchRemote`'s value for no patch remote, and
+`agentfs-server` the git server's name.
+
+**Switching and uninstalling.** A remote moves from a plain Secret to a
+GitHub App token with one `helm upgrade`; the way back deletes the
+ExternalSecret first, since Helm cannot take over a Secret ESO owns. Each
+switch leaves the remote `missing` for a moment, from the Secret's deletion
+until its new writer's. `helm uninstall` deletes the remote object (in ESO
+mode, Kubernetes collects it with its ExternalSecret) and keeps the grant
+(`helm.sh/resource-policy: keep`): a node plugin removes its copy of a remote
+only when it reads the object gone (a 404), and with the grant deleted first
+it would read a 403, which it takes for a passing refusal and keeps the copy,
+so a host would go on starting on the uninstalled remote's credential. The
+grant is deleted by hand once no volume names the remote. The steps and what
+each window does to the volumes are the runbook's
+([switching](runbooks/remote-objects.md#switching-to-a-github-app-token-and-back),
+[uninstalling](runbooks/remote-objects.md#uninstalling-a-remote)).
+
+**Why a chart of its own.** A remote belongs to its workload, not to the
+driver: one release per remote lets the namespace's administrator install,
+rotate and remove each with its own values, without an upgrade of the
+driver's release, and the one shared class serves it with no class of its
+own. The remote object and grant templates have one home, this chart:
+the CSI chart's `remotes` value, which rendered the same objects, is gone,
+not kept beside it. A subchart of the CSI chart could not do this: a Helm
+dependency is rendered once per alias, so a list of remotes would need a
+template of its own again. What this costs: an install with several remotes
+runs several `helm install`s, and a remote and the driver are upgraded
+apart.
 
 ### The git server
 
@@ -246,7 +355,8 @@ the class's `mirrors`.
 ## 3. Values
 
 Every value is in the charts' READMEs, generated from `values.yaml` by
-helm-docs: [agentfs-csi](../charts/agentfs-csi/README.md) and
+helm-docs: [agentfs-csi](../charts/agentfs-csi/README.md),
+[agentfs-remote](../charts/agentfs-remote/README.md) and
 [agentfs-sidecar](../charts/agentfs-sidecar/README.md). Each chart has a
 `values.schema.json`, so an unknown key or a wrong type fails the install.
 
@@ -256,7 +366,6 @@ The defaults are those of `deploy/`, with these differences:
 |---|---|---|
 | `image.tag` (CSI) | the chart's appVersion | a release's chart pins the images of its own version, a main preview's those of its commit (§7); in the repository it is the version, `0.1.0`, never a moving tag (a repository test checks it) |
 | `image.tag` (sidecar) | none, required | the library cannot know its consumer's release, so it refuses to render without a tag or digest |
-| `remotes` | none | `deploy/csi`'s `origin` is a placeholder remote object, which each host of its example class pushes to (failing, logged on stderr) and logs `(alarms)` at each start |
 | `storageClasses` | none | they belong to the workloads' operator; `deploy/csi/example` has two |
 
 StorageClass `parameters` are passed to the driver as written
@@ -269,6 +378,25 @@ driver): DeleteVolume must run, to drain and keep a volume and to end a
 fork claim's fork. `classAdmission.enabled` (on by default) installs that
 policy, `agentfs-class`; with it off a class with `Retain` loses nothing,
 but its PVs stay `Released` for ever and fork claims never end.
+
+`remoteClass.enabled=true` adds the shared class, `remoteClass.name`
+(`agentfs-remote` by default): every namespace's claims are remote-backed
+on the git server (`homeRemote: agentfs-server`, with its four secret
+parameters, so the `agentfs-home-class` policy admits it), and each is
+mirrored to the remote named after its claim's namespace
+(`mirrors: "{pvcNamespace}"`, csi.md §5), the remote object
+`agentfs-remote-<namespace>` ([Remotes](#remotes)). `remoteClass.patchRemote`
+reads the patch queue from the home (the default), from that remote
+(`mirror`) or nowhere (`none`); `remoteClass.volumeName` is the class's
+`volumeName`. The chart refuses the class without a git server
+(`server.enabled` or `homeServer.url`) and under the name of a class of
+`storageClasses`. A claim from a namespace with no remote of its own is
+refused at CreateVolume, and nothing is made. A class's parameters cannot
+change: an upgrade that changes `remoteClass.patchRemote` or
+`remoteClass.volumeName` fails (`updates to parameters are forbidden`);
+delete the class and upgrade, as the runbook's
+[Changing the shared class](runbooks/remote-objects.md#changing-the-shared-class)
+says.
 
 `alerts.enabled=true` installs the example alert rules of
 [`deploy/alerts`](../deploy/alerts) as a Prometheus Operator
@@ -351,9 +479,12 @@ the alias's key.
 [`ci/helm-equivalence.sh`](../ci/helm-equivalence.sh) checks that the
 charts render the same objects:
 
-- `charts/agentfs-csi` with [`ci/helm/deploy-csi-values.yaml`](../ci/helm/deploy-csi-values.yaml)
+- `charts/agentfs-csi` with [`ci/helm/deploy-csi-values.yaml`](../ci/helm/deploy-csi-values.yaml),
+  beside `charts/agentfs-remote` with
+  [`ci/helm/remote-origin-values.yaml`](../ci/helm/remote-origin-values.yaml)
+  (the remote `origin` of `deploy/csi/remote-origin.yaml`),
   equals `kubectl kustomize deploy/csi`
-  plus the two StorageClasses of `deploy/csi/example`;
+  plus the StorageClasses of `deploy/csi/example`;
 - `deploy/examples/helm-sidecar` equals `kubectl kustomize deploy/sidecar`;
 - `charts/agentfs-csi` with `alerts.enabled=true` renders
   `deploy/alerts/prometheusrule.yaml` (in the release namespace).
@@ -370,7 +501,7 @@ of the release their agentfs image is, or one built with
 
 The comparison ([`ci/helm-equivalence.py`](../ci/helm-equivalence.py))
 is object by object and field by field. It ignores only what Helm adds on its own: the release's Namespace object, Helm's standard labels, `checksum/`
-annotations, and kustomize's hash suffix on the sidecar's ConfigMap. A
+annotations, Helm's own `helm.sh/resource-policy` (the remote chart keeps its grant on uninstall; kubectl ignores the annotation), and kustomize's hash suffix on the sidecar's ConfigMap. A
 change to either side without the other fails the lint job with a diff.
 
 Run it locally with helm, kubectl and python3 with PyYAML:
@@ -385,15 +516,40 @@ helm-docs --chart-search-root charts   # after changing values.yaml
 The `helm` workflow ([`.github/workflows/helm.yml`](../.github/workflows/helm.yml)),
 on every push and pull request:
 
-- **lint:** `helm lint --strict` of both charts and the example, `ct lint`
+- **lint:** `helm lint --strict` of the charts and the example (the
+  remote chart with each of its `ci/*-values.yaml`), `ct lint`
   (chart-testing, [`ci/ct.yaml`](../ci/ct.yaml): Chart.yaml schema,
-  yamllint, the values in `charts/agentfs-csi/ci/`), the READMEs current
+  yamllint, the values in each chart's `ci/`), the READMEs current
   with helm-docs ([`ci/install-helm-docs.sh`](../ci/install-helm-docs.sh)),
-  §5's equivalence, and [`ci/helm-refusals.sh`](../ci/helm-refusals.sh):
-  the CSI chart refuses to render a remote the driver refuses (a
-  `claimNamespaces` with `*` beside other names, a file key,
-  `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter case,
-  the name `agentfs-server`), naming why.
+  §5's equivalence, and:
+  - [`ci/helm-refusals.sh`](../ci/helm-refusals.sh): the remote chart
+    refuses to render a remote the driver refuses (a `claimNamespaces`
+    with `*` beside other names, or empty beside a `name` that is no
+    namespace's, no `url`, a file key,
+    `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
+    case, the name `agentfs-server`, a name no Secret can carry), a
+    credential file beside the GitHub App token, an App without its ids
+    or key, null `permissions`, a `refreshInterval` of 0 or of an hour or
+    more, naming why, and admits the namespace named `name` alone when
+    `claimNamespaces` is empty; the CSI chart refuses its shared class
+    without a git server, under a name of `storageClasses`, or with a
+    `volumeName` lacking `{pvName}` or an unknown `patchRemote`;
+  - [`ci/helm-remote-chart.sh`](../ci/helm-remote-chart.sh): every mode of
+    the remote chart rendered and checked object by object
+    ([`ci/helm-remote-chart.py`](../ci/helm-remote-chart.py)): the plain
+    Secret's data and its grant alone, kept on uninstall; a namespace's
+    remote admitting that namespace alone; the CSI chart's shared class
+    with each patch remote and the server's four secret parameters; with the
+    App token, no Secret of the chart's, the generator's fields (empty
+    `permissions` giving contents write, the user's own alone), the
+    ExternalSecret's target the remote object, its template's data the
+    plain Secret's plus the token's line, a `{{` of the remote's own text
+    escaped. Then kubeconform validates every render strictly against the
+    Kubernetes API's schemas (yannh/kubernetes-json-schema at a fixed
+    commit, for ci/install-kind.sh's Kubernetes) and ESO's CRDs, each
+    pinned with its SHA-256 in
+    [`ci/install-kubeconform.sh`](../ci/install-kubeconform.sh); a kind
+    with no pinned schema fails.
 - **e2e (CSI chart on kind):** the image built as image.yml builds it,
   a kind cluster, then `ct install` of `charts/agentfs-csi`
   ([`ci/helm-csi-install.sh`](../ci/helm-csi-install.sh)) with the image
@@ -404,6 +560,25 @@ on every push and pull request:
   refused, crashes and recovery, refusals, teardown keeping the
   volume). The sidecar example then passes
   server-side validation (`kubectl apply --dry-run=server`).
+- **e2e (the remote chart)**, in the f8 workflow:
+  [`ci/e2e-csi-remotes.sh`](../ci/e2e-csi-remotes.sh) installs each remote
+  it adds as a release of `charts/agentfs-remote` and proves a volume
+  through it: a claim's writes reach the remote's repository, a
+  credential rotated by `helm upgrade` reaches the next push, and an
+  object or grant deleted out of band is made again by the next upgrade
+  ([csi.md](csi.md#13-how-it-is-tested)). Then the GitHub App token on a
+  running ESO 3.0.0 (its chart by SHA-256, its image by digest, both in
+  `ci/lib.sh`), trusting the runner's CA, its generator's `url` a fake
+  GitHub API on the runner's git server that answers
+  `POST /app/installations/<id>/access_tokens` with the git login's
+  password: a plain release upgraded to the App token serves the next
+  write, the Secret's owner the ExternalSecret; a token rotated at the API
+  (and the login with it) reaches the next push through ESO's refresh,
+  with no restart; and `helm uninstall` keeps the grant, so a new host
+  start reads the Secret gone, removes the node's copy and leaves the
+  mirror out as `missing`. The remote chart also installs
+  the remotes of `ci/e2e-csi-move.sh`, `ci/e2e-csi-home.sh`,
+  `ci/e2e-csi-node-death.sh` and `ci/e2e-chart-server.sh`.
 - **e2e (CSI move between nodes)**, in the f8 workflow: `helm install` of
   `charts/agentfs-csi` from this tree on a two-worker kind cluster, with
   values the script writes, and
@@ -424,8 +599,13 @@ on every push and pull request:
   non-fast-forward root, a deletion, an inbox ref and other prefixes; a pod
   moves; a deleted claim's volume is attached again by
   [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
-  login and a new certificate are taken; admission refuses a class without
-  its secret parameters and any other Secret from the node plugin; a
+  login and a new certificate are taken; the shared class (`remoteClass`)
+  mirrors a claim to its namespace's remote, a release of the remote chart
+  on the runner's git server, refuses a claim of a namespace with no remote
+  until one is installed, and keeps each namespace's volume out of the
+  other's repository; admission refuses a class without its secret
+  parameters, admits the shared class, and refuses any other Secret from
+  the node plugin; a
   second install (`install add`) reaches nothing of the first's; and, under
   the NetworkPolicy kindnet enforces, a pod outside the chart cannot
   connect to the server until its namespace is in
@@ -441,13 +621,19 @@ workflow's checks of the rules), the sidecar chart on a cluster
 (only its equivalence with `deploy/sidecar`, which image.yml's e2e-kind
 runs), installing from the published OCI artifacts, the git server's
 cert-manager and `existingSecret` certificates on a cluster (rendered only),
-and an install in another cluster reaching the server.
+an install in another cluster reaching the server, the remote chart's
+GitHub App token against GitHub itself (a fake API mints it in CI; ESO's
+signature of its JWT is not checked), switching a remote from the App
+token back to a plain Secret (the runbook's steps), and a claim of the
+remote chart's StorageClass (the class is admitted on a cluster, but no
+volume is made on it).
 
 ## 7. Publishing
 
 The `charts-publish` workflow
 ([`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml))
-packages both charts and pushes them with the workflow's `GITHUB_TOKEN`
+packages the three charts and pushes them (`agentfs-csi` and
+`agentfs-remote` each with `charts/agentfs-common` bundled inside) with the workflow's `GITHUB_TOKEN`
 (`packages: write`) to `oci://ghcr.io/mcurcio/charts`, for a push to `main`
 or a `v*` tag:
 

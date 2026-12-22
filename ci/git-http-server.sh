@@ -44,6 +44,13 @@
 # locations that throttle or fail chosen requests (`lfs_faults` in
 # ci/lib.sh).
 #
+# GIT_SERVER_GITHUB_API=1 adds a fake GitHub API on the https listeners,
+# for the External Secrets Operator's GithubAccessToken generator (whose
+# `url` is https://<host>:8443/api): `POST /api/app/installations/<id>/access_tokens`
+# with a bearer JWT answers 201 with the body `github_api_token` (ci/lib.sh)
+# last wrote to $GIT_SERVER_DIR/github-token.conf; anything else is refused.
+# The JWT's signature is not checked.
+#
 # Needs nginx, fcgiwrap, git and openssl. Everything runs as the calling
 # user except --trust-ca.
 
@@ -132,6 +139,20 @@ if [ "${GIT_SERVER_LFS:-}" = 1 ]; then
   }"
 fi
 
+github_api=""
+if [ "${GIT_SERVER_GITHUB_API:-}" = 1 ]; then
+  echo "return 404 '{\"message\":\"no installation token yet\"}';" >"$dir/github-token.conf"
+  github_api="
+    location ~ ^/api/app/installations/[0-9]+/access_tokens\$ {
+      default_type application/json;
+      if (\$request_method != POST) { return 405 '{\"message\":\"POST only\"}'; }
+      if (\$http_authorization !~ \"^Bearer [-_A-Za-z0-9]+\\.[-_A-Za-z0-9]+\\.[-_A-Za-z0-9]+\$\") {
+        return 401 '{\"message\":\"no App JWT\"}';
+      }
+      include $dir/github-token.conf;
+    }"
+fi
+
 fcgiwrap -s "unix:$dir/fcgiwrap.sock" &
 echo $! >"$dir/fcgiwrap.pid"
 for _ in $(seq 50); do [ -S "$dir/fcgiwrap.sock" ] && break; sleep 0.1; done
@@ -161,6 +182,7 @@ http {
     ssl_certificate $dir/tls/server.crt;
     ssl_certificate_key $dir/tls/server.key;
 $lfs_locations
+$github_api
 
     location ~ ^/git(/.*)\$ {
       auth_basic "git";

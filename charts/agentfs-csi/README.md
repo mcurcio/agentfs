@@ -11,21 +11,30 @@ itself in [docs/csi.md](../../docs/csi.md).
 kubectl create namespace agentfs-csi
 kubectl label namespace agentfs-csi pod-security.kubernetes.io/enforce=privileged
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
+  --namespace agentfs-csi --version <version>
+# Each remote, once: its remote object and grant (charts/agentfs-remote).
+helm install agentfs-remote-origin oci://ghcr.io/mcurcio/charts/agentfs-remote \
   --namespace agentfs-csi --version <version> \
-  --set remotes.origin.config.url=https://git.example.com/acme/agent-history.git \
-  --set 'remotes.origin.claimNamespaces={agents}' \
-  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
+  --set name=origin \
+  --set config.url=https://git.example.com/example/agent-history.git \
+  --set 'claimNamespaces={agents}' \
+  --set-file files.agentfsCredentials=origin-credentials
 ```
 
 **Breaking in this release:** a remote is its own Secret,
-`agentfs-remote-<name>`, with a grant for the node plugin; the values
-`credentials.*` and the flat `remotes.<name>.<key>` are gone, and so are the
+`agentfs-remote-<name>`, with a grant for the node plugin, installed by
+[`agentfs-remote`](../agentfs-remote/README.md) once per remote or made out of
+band; the values `credentials.*` and `remotes` are gone, and so are the
 ConfigMap `agentfs-csi-remotes`, the Secret `agentfs-csi-credentials` and the
 flag `--remotes-dir` ([upgrading](../../docs/runbooks/upgrading-the-csi-driver.md#to-remote-objects)).
 
 ## Requirements
 
 Kubernetes: `>=1.30.0-0`
+
+| Repository | Name | Version |
+|------------|------|---------|
+| file://../agentfs-common | agentfs-common | 0.1.0 |
 
 ## Values
 
@@ -66,7 +75,11 @@ Kubernetes: `>=1.30.0-0`
 | node.stateDir | string | `"/var/lib/agentfs-csi/node"` | Where the node keeps its published records (`--node-state`); must survive plugin restarts. |
 | node.terminationGracePeriodSeconds | int | `30` | A stopping plugin stops no host: it ends its connections to them. |
 | node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin and the hosts pod run on every node by default. |
-| remotes | object | `{}` | Remotes this release makes, by name (docs/csi.md "Remotes and credentials"): for each, its remote object, the Secret `agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting the node plugin read that one Secret. Each is `{config: {<variable>: <value>}, claimNamespaces: [<namespace>...], files: {<file key>: <contents>}}`: `config` is rendered as one `[remote "<name>"]` git-config section (`url`, `pushurl`, `proxy`, ...; every key is in docs/configuration.md), with no file key, no `agentfsSshAgent` and no `agentfsRootBranch`, in any letter case; `claimNamespaces` (required) names the namespaces whose claims may use it, or is `["*"]` alone for any; `files` holds the contents of `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts` or `agentfsLfsCredentials`, which end up in the release record. A remote whose owner makes its Secret and grant out of band is not listed here. A StorageClass names a remote with `homeRemote` and `mirrors`. |
+| remoteClass.annotations | object | `{}` | Annotations on the class. |
+| remoteClass.enabled | bool | `false` | Make the shared class. It needs the chart's git server (`server.enabled`) or another one (`homeServer.url`); the chart adds the four secret parameters the server needs. |
+| remoteClass.name | string | `"agentfs-remote"` | The class's name. |
+| remoteClass.patchRemote | string | `"home"` | Where each volume's patch queue is read from: `home` (the git server), `mirror` (the namespace's remote) or `none`. |
+| remoteClass.volumeName | string | `""` | The agentfs volume name's template over `{pvcNamespace}`, `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's default. |
 | server.affinity | object | `{}` | The server's affinity. |
 | server.cgiWorkers | int | `16` | How many git requests the server runs at once, of every volume together (fcgiwrap's processes); more wait for a free one. Each running request is one git process: its memory counts against `server.resources`. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |
@@ -107,4 +120,4 @@ Kubernetes: `>=1.30.0-0`
 | sidecars.provisioner.image.repository | string | `"registry.k8s.io/sig-storage/csi-provisioner"` | csi-provisioner's image: in the node plugin pod of every node (`--node-deployment`), provisioning that node's volumes. |
 | sidecars.provisioner.image.tag | string | `"v6.4.0"` | csi-provisioner's tag. |
 | sidecars.provisioner.resources | object | `{}` | csi-provisioner's resources. |
-| storageClasses | list | `[]` | StorageClasses of the driver: `[{name, parameters, reclaimPolicy, volumeBindingMode, annotations}]`. `parameters` go to the driver as written (docs/configuration.md "The CSI driver"). `reclaimPolicy` defaults to Delete (the class admission policy refuses any other; a claim's volume is kept on its node by `onDelete: retain`, the default and the only choice built); `volumeBindingMode` to WaitForFirstConsumer, which picks the node first. A fork class (`fork: "true"`) takes only `landing: automatic` (the default): its fork claims are forks of their source's volume whose changes land in it. `link: unlinked`, `landing: approval` and `startFrom` are refused as not built (docs/csi.md). A remote-backed class (`homeRemote: <a remote of remotes>`) keeps each volume on that remote, its home, and its claims (ReadWriteOncePod) on any node; `homeRemote: agentfs-server` keeps it on the chart's git server (homeServer), and the chart adds the class's four secret parameters. `serverMirror: "true"` on a class with any other home adds a plain repository for each claim on the chart's git server, with its own logins, and the same four secret parameters. |
+| storageClasses | list | `[]` | StorageClasses of the driver: `[{name, parameters, reclaimPolicy, volumeBindingMode, annotations}]`. `parameters` go to the driver as written (docs/configuration.md "The CSI driver"). `reclaimPolicy` defaults to Delete (the class admission policy refuses any other; a claim's volume is kept on its node by `onDelete: retain`, the default and the only choice built); `volumeBindingMode` to WaitForFirstConsumer, which picks the node first. A fork class (`fork: "true"`) takes only `landing: automatic` (the default): its fork claims are forks of their source's volume whose changes land in it. `link: unlinked`, `landing: approval` and `startFrom` are refused as not built (docs/csi.md). A remote-backed class (`homeRemote: <a remote>`, its remote object made by charts/agentfs-remote or out of band) keeps each volume on that remote, its home, and its claims (ReadWriteOncePod) on any node; `homeRemote: agentfs-server` keeps it on the chart's git server (homeServer), and the chart adds the class's four secret parameters. `serverMirror: "true"` on a class with any other home adds a plain repository for each claim on the chart's git server, with its own logins, and the same four secret parameters. |

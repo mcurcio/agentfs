@@ -24,6 +24,15 @@
 #   c2. a server mirror (serverMirror: "true", class agentfs-server-mirror):
 #      a node-homed claim's pod's write reaches its plain repository
 #      <install>/<id>.git with the writer login of its Secret;
+#   c3. the shared class (remoteClass, agentfs-remote): a claim of $APPS
+#      is homed on the server and mirrored to $APPS's remote (a release of
+#      charts/agentfs-remote named after the namespace, no claimNamespaces:
+#      its object admits $APPS alone), and the pod's write reaches that
+#      remote's repository on the runner's git server; a claim of $OTHER,
+#      which has no remote, is refused (`no-namespace-remote`, naming the
+#      remote chart to install) and stays Pending, and nothing
+#      reaches $APPS's repository from it; once $OTHER's remote is
+#      installed, the claim binds and writes to its own repository alone;
 #   d. two claims: volume 1's login is refused on volume 2's repository;
 #   e. the install login: refused by git on a repository; the admin's
 #      ensure answers an existing repository 200 with no login, refuses a
@@ -44,8 +53,10 @@
 #   i. a new default certificate is published and a new claim is made
 #      with it; ref locks planted in a repository are gone after the
 #      server's restart, and its setup names each;
-#   j. admission: a class without its secret parameters is refused, and
-#      the node plugin's account may create no Secret but a home's;
+#   j. admission: a class without its secret parameters is refused (the
+#      shared class, its parameters from charts/agentfs-common, was
+#      admitted at the install), and the node plugin's account may create
+#      no Secret but a home's;
 #   k. a second install (`install add`): its login creates only under its
 #      own name, with the hash of a login made here, and that login
 #      reaches nothing of the first's; `install rotate` refuses its old
@@ -70,14 +81,16 @@
 #      fcgiwrap), the pod is Ready again and a writer's login reads its
 #      repository.
 #
-# Needs docker, kind, kubectl, helm, curl, git and jq, a kind cluster
-# $KIND_CLUSTER (default agentfs-server) made from ci/kind/cluster.yaml
-# with the images agentfs:ci and agentfs-git-server:ci loaded, and FUSE on
-# the host. Locally:
+# Needs docker, kind, kubectl, helm, curl, git, jq and openssl, a kind
+# cluster $KIND_CLUSTER (default agentfs-server) made from
+# ci/kind/cluster.yaml with the images agentfs:ci and agentfs-git-server:ci
+# loaded, FUSE on the host, and the git server from ci/git-http-server.sh
+# with GIT_SERVER_EXTRA_LISTEN=$(this script gateway). Locally:
 #
 #   docker build -t agentfs:ci . && docker build -t agentfs-git-server:ci --build-arg AGENTFS_IMAGE=agentfs:ci examples/docker/git-server
 #   kind create cluster --name agentfs-server --config ci/kind/cluster.yaml --image "$KIND_NODE_IMAGE"
 #   kind load docker-image agentfs:ci agentfs-git-server:ci --name agentfs-server
+#   eval "$(GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-chart-server.sh gateway) ci/git-http-server.sh start /tmp/git-server | sed 's/^/export /')"
 #   ci/e2e-chart-server.sh        # ci/e2e-chart-server.sh diagnose after a failure
 
 . "$(dirname "$0")/lib.sh"
@@ -85,6 +98,10 @@
 
 DNS=agentfs-csi
 APPS=agentfs-csi-e2e-server
+# A namespace that has no remote of its own until (c3) installs one.
+OTHER=agentfs-csi-e2e-server-other
+# The runner's git server, as the node plugins reach it (ci/git-http-server.sh).
+RUNNER_URL=https://git-server.agentfs-csi.svc.cluster.local:8443/git
 CHART=charts/agentfs-csi
 VALUES=$CHART/ci/server.yaml
 PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
@@ -100,7 +117,13 @@ PF=
 export GIT_TERMINAL_PROMPT=0
 
 kd() { kubectl -n "$DNS" "$@"; }
-ka() { kubectl -n "$APPS" "$@"; }
+# In $APPS, or in $IN when it is set (`IN=$OTHER claim ...`).
+ka() { kubectl -n "${IN:-$APPS}" "$@"; }
+
+gateway() {
+  docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+    tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p
+}
 
 diagnose() {
   set +e
@@ -110,6 +133,7 @@ diagnose() {
   kubectl get pv,storageclass -o wide
   kd get statefulset,pvc,secret,configmap -o wide
   ka get pvc,pods -o wide
+  kubectl -n "$OTHER" get pvc,pods,events -o wide
   ka describe pvc
   ka describe pods
   kd describe pod "$SERVER-0"
@@ -125,10 +149,13 @@ diagnose() {
 }
 
 case "${1:-}" in
+gateway) gateway; exit 0 ;;
 diagnose) diagnose; exit 0 ;;
 "") ;;
-*) echo "usage: $0 [diagnose]" >&2; exit 2 ;;
+*) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
 esac
+
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
 
 cleanup() {
   [ -z "$PF" ] || kill "$PF" 2>/dev/null || true
@@ -226,6 +253,14 @@ port_forward() {
     curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -o /dev/null "https://$HOST:$PORT/"
 }
 fetch_ca() { kd get configmap agentfs-git-server-ca -o jsonpath='{.data.ca\.crt}' >"$CA"; }
+
+# Whether <namespace>/<claim> has a ProvisioningFailed event naming <text>.
+provisioning_failed() { # namespace claim text
+  local said # captured first: grep closing a pipe would fail it (pipefail)
+  said=$(kubectl -n "$1" get events --field-selector "involvedObject.name=$2,reason=ProvisioningFailed" \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}') || return 1
+  grep -qF -- "$3" <<<"$said"
+}
 
 # A claim on <class> and a pod `<claim>-writer` using it.
 claim_and_pod() { # claim class
@@ -465,6 +500,92 @@ mirrored_on_server() {
 until_ok 180 "the server mirror holds the pod's write" mirrored_on_server
 ka delete pod mirrored-writer --wait=true
 
+step "(c3) the shared class: each namespace's claims reach its own remote alone"
+# The runner's git server, reached by name through the kind network's
+# gateway, with the login every namespace's remote here uses.
+kubectl apply -f ci/k8s-csi/driver/git-server.yaml
+kubectl apply -f - <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: git-server-runner
+  namespace: $DNS
+  labels:
+    kubernetes.io/service-name: git-server
+    endpointslice.kubernetes.io/managed-by: ci.agentfs
+addressType: IPv4
+ports:
+  - name: https
+    port: 8443
+    protocol: TCP
+endpoints:
+  - addresses: ["$(gateway)"]
+EOF
+echo "agentfs:$(openssl passwd -apr1 ci-csi-password)" >"$GIT_SERVER_HTPASSWD"
+for repo in "$APPS" "$OTHER"; do
+  rm -rf "${GIT_SERVER_REPOS:?}/$repo.git"
+  git init -q --bare "$GIT_SERVER_REPOS/$repo.git"
+done
+# <namespace>'s remote: charts/agentfs-remote named after it, with no
+# claimNamespaces, its repository <namespace>.git on the runner's server.
+namespace_remote() { # namespace
+  helm_remote "$1" "$RUNNER_URL/$1.git" --set-json 'claimNamespaces=[]' \
+    --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" >/dev/null
+}
+# Whether <namespace>'s repository on the runner's git server holds a
+# volume's root whose <path> is <content> (docs/trees.md, "What a commit
+# holds").
+runner_has() { # namespace path content
+  local git=(git --git-dir "$GIT_SERVER_REPOS/$1.git") ref
+  ref=$("${git[@]}" for-each-ref --format='%(refname)' refs/agentfs/ | grep '/v0/root$' | sed -n 1p)
+  [ -n "$ref" ] && [ "$("${git[@]}" show "$ref:files/$(tree_git_fanned "$2")" 2>/dev/null)" = "$3" ]
+}
+# Fails when <namespace>'s repository holds a ref outside <volume>'s prefix.
+only_volume() { # namespace volume message
+  if git --git-dir "$GIT_SERVER_REPOS/$1.git" for-each-ref --format='%(refname)' refs/agentfs/ |
+    grep -v "^refs/agentfs/$2/"; then
+    fail "$3: it holds another volume's refs"
+  fi
+  pass "$3"
+}
+namespace_remote "$APPS"
+assert_eq "$APPS" "$(kd get secret "agentfs-remote-$APPS" -o jsonpath='{.data.claimNamespaces}' | base64 -d)" \
+  "the remote of $APPS, with no claimNamespaces, admits $APPS alone"
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $OTHER
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+EOF
+claim_and_pod shared agentfs-remote
+PVS=$(pv_of shared)
+VOLS=$(pv_identity "$PVS" .volume.name)
+assert_eq server "$(pv_identity "$PVS" .home.kind)" "the shared class's claim is homed on the server"
+assert_eq "$APPS" "$(kubectl get pv "$PVS" -o jsonpath='{.spec.csi.volumeAttributes.mirrors}')" \
+  "its PV names the remote of its namespace, resolved at CreateVolume"
+ka exec shared-writer -- sh -c 'printf shared > /data/shared.txt'
+until_ok 180 "the runner's git server holds the write in $APPS.git, the remote of the claim's namespace" \
+  runner_has "$APPS" shared.txt shared
+IN=$OTHER claim elsewhere agentfs-remote
+IN=$OTHER pod_apply elsewhere
+until_ok 180 "a claim of $OTHER, which has no remote, is refused, told to install its namespace's remote" \
+  provisioning_failed "$OTHER" elsewhere "install charts/agentfs-remote with name: $OTHER in the driver's namespace (no-namespace-remote, docs/runbooks/remote-objects.md)"
+assert_eq Pending "$(IN=$OTHER ka get pvc elsewhere -o jsonpath='{.status.phase}')" "and stays Pending"
+only_volume "$APPS" "$VOLS" "$APPS.git holds only its own claim's volume"
+namespace_remote "$OTHER"
+IN=$OTHER ka wait --for=condition=Ready pod/elsewhere-writer --timeout=300s >/dev/null ||
+  fail "the claim of $OTHER never bound once its namespace's remote was installed"
+pass "once $OTHER's remote is installed, its claim binds"
+VOLO=$(pv_identity "$(IN=$OTHER pv_of elsewhere)" .volume.name)
+IN=$OTHER ka exec elsewhere-writer -- sh -c 'printf elsewhere > /data/elsewhere.txt'
+until_ok 180 "the runner's git server holds $OTHER's write in $OTHER.git" runner_has "$OTHER" elsewhere.txt elsewhere
+only_volume "$OTHER" "$VOLO" "$OTHER.git holds only $OTHER's volume"
+only_volume "$APPS" "$VOLS" "and nothing of $OTHER's volume reaches $APPS.git"
+IN=$OTHER ka delete pod elsewhere-writer --wait=true
+ka delete pod shared-writer --wait=true
+
 step "(d) two claims: one volume's login reaches only its repository"
 claim_and_pod two agentfs-server-home
 PV2=$(pv_of two)
@@ -625,6 +746,8 @@ parameters:
   homeRemote: agentfs-server
 EOF
 grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"
+assert_eq agentfs-server "$(kubectl get storageclass agentfs-remote -o jsonpath='{.parameters.homeRemote}')" \
+  "the shared class on the server, made by the install, was admitted through the same policy"
 AS_NODE=(--as "system:serviceaccount:$DNS:agentfs-csi-node")
 assert_eq no "$(kd auth can-i get secrets "${AS_NODE[@]}" || true)" \
   "the node plugin's account may not read a Secret: a create never reads a volume's login back"
@@ -818,7 +941,8 @@ pass "volume 2's login reads its repository after the restart"
 
 step "clean up"
 ka delete pod probe two-writer down-writer --wait=true
-ka delete pvc two again three down --wait=true
+ka delete pvc two again three down shared --wait=true
+kubectl -n "$OTHER" delete pvc elsewhere --wait=true
 kubectl delete pv "$PV1-again" --wait=true
 echo "kept: $PV2 $PV3 $PV4 on the server"
 pass "the chart's git server as a home works"

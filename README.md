@@ -190,20 +190,24 @@ Each remote is a Secret of its own in the driver's namespace, with a grant
 letting the driver read it and the namespaces whose claims may use it; a
 class names its volumes' home and mirrors, and each volume's host pushes
 there. A claim's annotations say what its volume records, once, when it is
-made. Create the namespace, then install the chart (the full steps and the
-values: [docs/helm.md](docs/helm.md)):
+made. Create the namespace, then install the driver's chart, and the
+remote chart once per remote (the full steps and the values:
+[docs/helm.md](docs/helm.md)):
 
 ```sh
 kubectl apply -f deploy/csi/namespace.yaml
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  -f values.yaml \
-  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
+  -f values.yaml
+helm install agentfs-remote-origin oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --version <version> \
+  -f origin.yaml \
+  --set-file files.agentfsCredentials=origin-credentials
 ```
 
-where `values.yaml` defines the remotes and names the StorageClasses and
-their parameters ([docs/helm.md](docs/helm.md#2-install-the-csi-driver) has
-one). Workloads then mount a claim of such a class. Without Helm,
+where `values.yaml` names the StorageClasses and their parameters and
+`origin.yaml` the remote `origin` ([docs/helm.md](docs/helm.md#2-install-the-csi-driver)
+has both). Workloads then mount a claim of such a class. Without Helm,
 `kubectl apply -k deploy/csi` installs the same driver once its image is
 pinned to one that exists ([docs/csi.md](docs/csi.md#4-install)). How it works,
 parameters, recovery and security: [docs/csi.md](docs/csi.md).

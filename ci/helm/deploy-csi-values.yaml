@@ -1,14 +1,6 @@
-# The values under which charts/agentfs-csi renders exactly deploy/csi
-# plus the StorageClasses of deploy/csi/example (ci/helm-equivalence.sh).
-remotes:
-  origin:
-    config:
-      url: https://git.example.com/acme/agent-history.git
-    claimNamespaces: [agentfs-example]
-    files:
-      agentfsCredentials: |
-        username=agentfs
-        password=REPLACE_ME
+# The values under which charts/agentfs-csi, with charts/agentfs-remote
+# under ci/helm/remote-origin-values.yaml, renders exactly deploy/csi plus
+# the StorageClasses of deploy/csi/example (ci/helm-equivalence.sh).
 storageClasses:
   - name: agentfs
     parameters:

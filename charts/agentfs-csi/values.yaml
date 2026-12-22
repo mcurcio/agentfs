@@ -163,24 +163,6 @@ controller:
               matchLabels:
                 app.kubernetes.io/name: agentfs-csi-controller
 
-# -- Remotes this release makes, by name (docs/csi.md "Remotes and
-# credentials"): for each, its remote object, the Secret
-# `agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting
-# the node plugin read that one Secret. Each is
-# `{config: {<variable>: <value>}, claimNamespaces: [<namespace>...],
-# files: {<file key>: <contents>}}`: `config` is rendered as one
-# `[remote "<name>"]` git-config section (`url`, `pushurl`, `proxy`, ...;
-# every key is in docs/configuration.md), with no file key, no
-# `agentfsSshAgent` and no `agentfsRootBranch`, in any letter case;
-# `claimNamespaces` (required) names the namespaces whose claims may use
-# it, or is `["*"]` alone for any; `files` holds the contents of
-# `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`,
-# `agentfsSshKeyPassphrase`, `agentfsKnownHosts` or
-# `agentfsLfsCredentials`, which end up in the release record. A remote
-# whose owner makes its Secret and grant out of band is not listed here.
-# A StorageClass names a remote with `homeRemote` and `mirrors`.
-remotes: {}
-
 claimAdmission:
   # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`,
   # which refuses an edit, addition or removal of a claim's
@@ -314,7 +296,8 @@ server:
 # `landing: automatic` (the default): its fork claims are forks of their
 # source's volume whose changes land in it. `link: unlinked`, `landing:
 # approval` and `startFrom` are refused as not built (docs/csi.md). A
-# remote-backed class (`homeRemote: <a remote of remotes>`) keeps each
+# remote-backed class (`homeRemote: <a remote>`, its remote object made by
+# charts/agentfs-remote or out of band) keeps each
 # volume on that remote, its home, and its claims (ReadWriteOncePod) on any
 # node; `homeRemote: agentfs-server` keeps it on the chart's git server
 # (homeServer), and the chart adds the class's four secret parameters.
@@ -322,3 +305,26 @@ server:
 # repository for each claim on the chart's git server, with its own logins,
 # and the same four secret parameters.
 storageClasses: []
+
+# The shared class of remote-backed volumes (docs/csi.md "Remotes and
+# credentials"): one class for every namespace, each claim's volume homed
+# on the chart's git server (`homeRemote: agentfs-server`) and mirrored to
+# the remote named after the claim's namespace (`mirrors: "{pvcNamespace}"`),
+# the remote object `agentfs-remote-<namespace>` that charts/agentfs-remote
+# installs. A claim from a namespace without its remote object is refused.
+remoteClass:
+  # -- Make the shared class. It needs the chart's git server
+  # (`server.enabled`) or another one (`homeServer.url`); the chart adds the
+  # four secret parameters the server needs.
+  enabled: false
+  # -- The class's name.
+  name: agentfs-remote
+  # -- Where each volume's patch queue is read from: `home` (the git
+  # server), `mirror` (the namespace's remote) or `none`.
+  patchRemote: home
+  # -- The agentfs volume name's template over `{pvcNamespace}`,
+  # `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's
+  # default.
+  volumeName: ""
+  # -- Annotations on the class.
+  annotations: {}

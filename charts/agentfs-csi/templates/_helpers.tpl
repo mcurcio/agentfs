@@ -1,23 +1,10 @@
 {{/*
-The driver is one per cluster: its name (agentfs.mcurcio.github.io) and
-cluster-wide objects are fixed, so object names do not carry the release
-name.
+The driver is one per cluster: its name, its node plugin's account and the
+labels are charts/agentfs-common's (agentfs-common.driverName,
+agentfs-common.nodeServiceAccount, agentfs-common.labels), shared with
+charts/agentfs-remote; cluster-wide objects are fixed, so object names do
+not carry the release name.
 */}}
-
-{{- define "agentfs-csi.driverName" -}}
-agentfs.mcurcio.github.io
-{{- end }}
-
-{{/* The labels of every object; pod templates carry only the selector. */}}
-{{- define "agentfs-csi.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/part-of: agentfs
-app.kubernetes.io/instance: {{ .Release.Name }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-{{- with .Chart.AppVersion }}
-app.kubernetes.io/version: {{ . | trunc 63 | quote }}
-{{- end }}
-{{- end }}
 
 {{/* An image reference: (dict "image" <values> "tag" <default tag>). */}}
 {{- define "agentfs-csi.image" -}}
@@ -65,19 +52,6 @@ and agentfs-repo's chart tests.
 {{- else if .Values.server.tls.certManager.issuerRef -}}
 agentfs-git-server-tls
 {{- end -}}
-{{- end }}
-
-{{/*
-A server-homed class's four secret parameters: the install login for
-CreateVolume and DeleteVolume, and each volume's own login for NodePublish
-(`agentfs-home-${pv.name}`, agentfs-csi's server_home::secret_name). The
-admission policy agentfs-home-class requires them exactly.
-*/}}
-{{- define "agentfs-csi.homeSecretParameters" -}}
-csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install
-csi.storage.k8s.io/provisioner-secret-namespace: {{ .Release.Namespace }}
-csi.storage.k8s.io/node-publish-secret-name: agentfs-home-${pv.name}
-csi.storage.k8s.io/node-publish-secret-namespace: {{ .Release.Namespace }}
 {{- end }}
 
 {{- define "agentfs-csi.serverImage" -}}

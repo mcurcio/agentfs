@@ -140,7 +140,7 @@ in [Upgrade](#upgrade).
 ## To remote objects
 
 A release before remote objects kept every remote in the ConfigMap
-`agentfs-csi-remotes` (the chart's `remotes`, one file per remote, read
+`agentfs-csi-remotes` (the CSI chart's `remotes`, one file per remote, read
 through the flag `--remotes-dir`) and their files in a Secret mounted
 into the driver's pods: the chart's own `agentfs-csi-credentials`
 (`credentials.stringData`), or your `credentials.existingSecret`, which
@@ -168,8 +168,9 @@ are untouched: nothing is rebound.
    `agentfsSshAgent` key has no remote-object form: use `agentfsSshKey`.
    Then its grant, a Role and RoleBinding as in
    [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml).
-   With the chart, give each remote as `remotes.<remote>.config`,
-   `claimNamespaces` and `files` instead, and the upgrade renders both.
+   With Helm, install [`charts/agentfs-remote`](../helm.md#remotes) once
+   per remote instead (`name`, `config`, `claimNamespaces`, `files`): it
+   renders both.
 2. **Keep the old objects for the nodes that have not switched.** Each
    node switches only once its volumes are idle (both DaemonSets are
    `OnDelete`), and until then its node plugin and hosts pod are the
@@ -249,7 +250,20 @@ refused. Then rebind each volume:
 
 3. **Delete the claim and the PV.** `kubectl -n <ns> delete pvc <claim>`,
    then `kubectl delete pv <pv>`. With `Retain`, the volume stays on its
-   node (or on its home).
+   node (or on its home). First check that no VolumeAttachment names the
+   PV: a PV deleted while one does stays `Terminating` behind it.
+
+   ```sh
+   kubectl get volumeattachment -o jsonpath='{range .items[*]}{.metadata.name} {.spec.source.persistentVolumeName} attached={.status.attached}{"\n"}{end}' | grep <pv>
+   ```
+
+   A pod refused on the old PV leaves one with `attached: false`. The
+   attach/detach controller removes it once the node's `volumesInUse`
+   stops naming the volume; when the refused pod was gone before the
+   kubelet reported the volume in use, that waits for the node's next
+   full status report, within about 5 minutes. Wait for it, or delete the
+   attachment (`kubectl delete volumeattachment <name>`): it attached
+   nothing.
 4. **Replace the class.** A StorageClass's parameters are immutable:
    delete it and create it again without `profile`, naming the profile's
    remotes as `mirrors` (or `homeRemote`) and its patch remote as
@@ -318,7 +332,8 @@ topology key instead of a node and, on the chart's git server, its Secret
 [home-server.md](home-server.md#attaching-a-kept-volume). CI runs this path
 from the last release with named profiles on one node
 (`ci/e2e-csi-upgrade-from-main.sh`): the idle node switches by itself, a
-pod on the old PV is refused naming `profile`, and after the rebind a new
+pod on the old PV is refused naming `profile` and its attachment is gone
+before the PV is deleted, and after the rebind a new
 pod reads what the old one wrote, the claim record is version 2 and the
 history holds both writes.
 

@@ -7,7 +7,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-class
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -18,7 +18,7 @@ spec:
         resources: ["storageclasses"]
   matchConditions:
     - name: an-agentfs-class
-      expression: object.provisioner == '{{ include "agentfs-csi.driverName" . }}'
+      expression: object.provisioner == '{{ include "agentfs-common.driverName" . }}'
   validations:
     - expression: "!has(object.reclaimPolicy) || object.reclaimPolicy == 'Delete'"
       message: >-
@@ -31,7 +31,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-class
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-class
   validationActions: [Deny]

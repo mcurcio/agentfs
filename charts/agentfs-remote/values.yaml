@@ -1,0 +1,73 @@
+# One remote of the agentfs CSI driver (docs/csi.md "Remotes and
+# credentials"), installed once per remote into the driver's namespace:
+#
+#   helm install agentfs-remote-<name> oci://ghcr.io/mcurcio/charts/agentfs-remote \
+#     --namespace agentfs-csi -f <name>.yaml
+
+# -- The remote's name, required: its remote object is the Secret
+# `agentfs-remote-<name>` and a class names it in `homeRemote` or
+# `mirrors`; named after a namespace, it is the remote the CSI chart's
+# shared class (`remoteClass`) mirrors that namespace's claims to.
+# Lowercase letters, digits, `-` and `.`, at most 238 characters; never
+# `agentfs-server`, the driver's git server's name, or `none`,
+# `patchRemote`'s value for no patch remote.
+name: ""
+
+# -- The remote's `[remote "<name>"]` git-config section, required, its
+# keys those of docs/configuration.md: `url` (required), `pushurl`,
+# `proxy`, ... Never a file key (`agentfsCredentials`, `agentfsCAInfo`,
+# `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`,
+# `agentfsLfsCredentials`: give their contents in `files`),
+# `agentfsSshAgent` or `agentfsRootBranch`, in any letter case.
+config: {}
+
+# -- The namespaces whose claims may use the remote: names, or `["*"]`
+# alone for any; empty: the namespace named `name` alone, as the shared
+# class's remote of that namespace wants, a namespace of that name created
+# later included. Never `["*"]` when `name` is, or could become, a
+# namespace's name: that namespace's claims on the shared class would
+# reach it.
+claimNamespaces: []
+
+# -- Each file's contents, by its key: `agentfsCredentials`,
+# `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,
+# `agentfsKnownHosts`, `agentfsLfsCredentials`. They end up in the release
+# record. With `githubAppToken.enabled`, `agentfsCredentials` is the
+# minted token's and may not be given.
+files: {}
+
+githubAppToken:
+  # -- Mint the remote's credential as a GitHub App installation token with
+  # the External Secrets Operator (ESO, `external-secrets.io/v1` and
+  # `generators.external-secrets.io/v1alpha1`, as in ESO 3.x): a
+  # `GithubAccessToken` generator and an `ExternalSecret` that writes the
+  # whole remote object (`config`, `claimNamespaces`, `files` and
+  # `agentfsCredentials` as `username=x-access-token`, `password=<token>`).
+  # ESO is then the object's one writer: the chart renders no Secret.
+  enabled: false
+  # -- The GitHub App's id, a string of digits (quote it).
+  appID: ""
+  # -- The App's installation id, a string of digits (quote it).
+  installID: ""
+  # -- The repositories the token reaches, by name; empty: every repository
+  # the installation reaches.
+  repositories: []
+  # -- The token's permissions, by name (`contents: write`, ...); empty:
+  # `contents: write`, what a push needs. Never null: a token without
+  # permissions has every one the App has, so the schema refuses it.
+  permissions: {}
+  # -- The GitHub API's base URL, for GitHub Enterprise Server
+  # (`https://<host>/api/v3`): ESO posts to
+  # `<url>/app/installations/<installID>/access_tokens`. Empty: ESO's
+  # default, `https://api.github.com`.
+  url: ""
+  privateKey:
+    # -- The Secret holding the App's private key (PEM), in the release's
+    # namespace: ESO reads it from the ExternalSecret's own namespace.
+    secretName: ""
+    # -- Its key in that Secret.
+    key: ""
+  # -- How often ESO mints a new token: minutes and seconds (`30m`, `90s`,
+  # `5m30s`), more than 0 and under an hour, which is how long an
+  # installation token lasts.
+  refreshInterval: 30m

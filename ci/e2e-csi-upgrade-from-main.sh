@@ -57,6 +57,10 @@ diagnose() {
   kubectl get pods -A -o wide
   kubectl get csidriver,volumeattachment,pv -o wide
   kubectl get volumeattachment -o yaml | tail -n 60
+  echo "---- volume attachments by PV, each node's volumesInUse, each PV's finalizers"
+  kubectl get volumeattachment -o jsonpath='{range .items[*]}{.metadata.name} pv={.spec.source.persistentVolumeName} node={.spec.nodeName} attached={.status.attached}{"\n"}{end}'
+  kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}: {.status.volumesInUse}{"\n"}{end}'
+  kubectl get pv -o jsonpath='{range .items[*]}{.metadata.name}: {.metadata.finalizers} deletion={.metadata.deletionTimestamp}{"\n"}{end}'
   kd get daemonsets,deployments -o wide
   ka describe pods
   ka get events --sort-by=.lastTimestamp | tail -n 60
@@ -284,7 +288,27 @@ named_profile() {
 }
 wait_for 180 named_profile || fail "no event on the pod refused names the deleted profile: $(ka describe pod refused | tail -n 20)"
 pass "a pod on main's PV is refused: the volume attribute \`profile\` is deleted"
+# The refused attach leaves a VolumeAttachment (attached: false) that the
+# attach/detach controller holds while it takes the volume for mounted on
+# the node. It lets go only when the node's status.volumesInUse changes:
+# delete the pod before the kubelet has reported the volume in use, and no
+# change comes until the node's next full status report (about 5 minutes),
+# so the PV stays Terminating behind the attachment. Wait for the report,
+# delete the pod, then wait for the attachment to go.
+REFUSED_NODE=$(ka get pod refused -o jsonpath='{.spec.nodeName}')
+IN_USE="kubernetes.io/csi/$DRIVER^$HANDLE"
+in_use() {
+  kubectl get node "$REFUSED_NODE" -o jsonpath='{range .status.volumesInUse[*]}{@}{"\n"}{end}' | grep -Fx "$IN_USE"
+}
+wait_for 120 in_use || fail "node $REFUSED_NODE never reported $IN_USE in its volumesInUse"
+pass "node $REFUSED_NODE reports the refused pod's volume in use"
 ka delete pod refused --wait=true --timeout=180s
+attachment_of_pv() {
+  kubectl get volumeattachment -o jsonpath='{range .items[*]}{.spec.source.persistentVolumeName}{"\n"}{end}' | grep -Fx "$PV"
+}
+no_attachment() { ! attachment_of_pv; }
+wait_for 180 no_attachment || fail "a VolumeAttachment still names $PV: $(kubectl get volumeattachment -o wide)"
+pass "no VolumeAttachment names $PV once the refused pod is gone"
 
 step "(2) the rebind, as the runbook says; a new pod on the claim"
 # Keep the volume: the PV retained, then the claim and the PV deleted (no

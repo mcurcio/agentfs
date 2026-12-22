@@ -907,7 +907,7 @@ impl ControllerService {
                 })
             })
             .transpose()?;
-        let objects = self.supervisor.read_remotes(&names).await?;
+        let objects = self.supervisor.read_remotes(params).await?;
         for object in &objects {
             object.admits(namespace.as_ref())?;
         }

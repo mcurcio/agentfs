@@ -7,6 +7,16 @@
     "global": {
       "type": "object"
     },
+    "agentfs-common": {
+      "description": "charts/agentfs-common, a library chart: it takes no values",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": "object"
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
@@ -337,83 +347,6 @@
         }
       }
     },
-    "remotes": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
-        "maxLength": 238
-      },
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "config",
-          "claimNamespaces"
-        ],
-        "properties": {
-          "config": {
-            "type": "object",
-            "required": [
-              "url"
-            ],
-            "propertyNames": {
-              "pattern": "^[A-Za-z][-A-Za-z0-9]*$"
-            },
-            "additionalProperties": {
-              "type": [
-                "string",
-                "number",
-                "boolean"
-              ]
-            }
-          },
-          "claimNamespaces": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "type": "string",
-              "pattern": "^(\\*|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
-            },
-            "anyOf": [
-              {
-                "maxItems": 1
-              },
-              {
-                "not": {
-                  "contains": {
-                    "const": "*"
-                  }
-                }
-              }
-            ]
-          },
-          "files": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "agentfsCredentials": {
-                "type": "string"
-              },
-              "agentfsCAInfo": {
-                "type": "string"
-              },
-              "agentfsSshKey": {
-                "type": "string"
-              },
-              "agentfsSshKeyPassphrase": {
-                "type": "string"
-              },
-              "agentfsKnownHosts": {
-                "type": "string"
-              },
-              "agentfsLfsCredentials": {
-                "type": "string"
-              }
-            }
-          }
-        }
-      }
-    },
     "claimAdmission": {
       "type": "object",
       "additionalProperties": false,
@@ -675,6 +608,50 @@
             "additionalProperties": {
               "type": "string"
             }
+          }
+        }
+      }
+    },
+    "remoteClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "name",
+        "patchRemote"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+          "maxLength": 253
+        },
+        "patchRemote": {
+          "type": "string",
+          "enum": [
+            "home",
+            "mirror",
+            "none"
+          ]
+        },
+        "volumeName": {
+          "type": "string",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "\\{pvName\\}"
+            }
+          ]
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
           }
         }
       }
