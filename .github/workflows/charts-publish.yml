@@ -161,8 +161,16 @@ jobs:
             echo
           } >>"$GITHUB_STEP_SUMMARY"
           for chart in dist/*.tgz; do
-            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1)
+            # A refused push prints helm's own error and status before the
+            # step fails: under -e a failing assignment would end the shell
+            # before its output is shown.
+            status=0
+            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1) || status=$?
             echo "$out"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::helm push of $(basename "$chart") exited $status: ${out//$'\n'/ }"
+              exit "$status"
+            fi
             digest=$(sed -n 's/^Digest: //p' <<<"$out")
             echo "- \`$(basename "$chart" .tgz)\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
           done
