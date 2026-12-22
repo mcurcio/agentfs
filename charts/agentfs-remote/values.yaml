@@ -6,8 +6,10 @@
 
 # -- The remote's name, required: its remote object is the Secret
 # `agentfs-remote-<name>` and a class names it in `homeRemote` or
-# `mirrors`. Lowercase letters, digits, `-` and `.`, at most 238
-# characters; never `agentfs-server`, the driver's git server's name.
+# `mirrors`; named after a namespace, it is the remote the CSI chart's
+# shared class (`remoteClass`) mirrors that namespace's claims to.
+# Lowercase letters, digits, `-` and `.`, at most 238 characters; never
+# `agentfs-server`, the driver's git server's name.
 name: ""
 
 # -- The remote's `[remote "<name>"]` git-config section, required, its
@@ -18,8 +20,9 @@ name: ""
 # `agentfsSshAgent` or `agentfsRootBranch`, in any letter case.
 config: {}
 
-# -- The namespaces whose claims may use the remote, required: names, or
-# `["*"]` alone for any.
+# -- The namespaces whose claims may use the remote: names, or `["*"]`
+# alone for any; empty: the namespace named `name` alone, as the shared
+# class's remote of that namespace wants.
 claimNamespaces: []
 
 # -- Each file's contents, by its key: `agentfsCredentials`,
@@ -65,21 +68,3 @@ githubAppToken:
   # installation token lasts.
   refreshInterval: 30m
 
-storageClass:
-  # -- Make a StorageClass whose volumes are remote-backed, homed on the
-  # driver's git server (`homeRemote: agentfs-server`, docs/csi.md
-  # "Remote-backed volumes"), each mirrored to this remote. The chart adds
-  # the four secret parameters the server needs; the CSI chart must run
-  # the server (`server.enabled`) or name one (`homeServer.url`).
-  enabled: false
-  # -- The class's name; empty: `agentfs-<name>`.
-  name: ""
-  # -- Where the volumes' patch queue is read from: `home` (the git
-  # server), `mirror` (this remote) or `none`.
-  patchRemote: home
-  # -- The agentfs volume name's template over `{pvcNamespace}`,
-  # `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's
-  # default.
-  volumeName: ""
-  # -- Annotations on the class.
-  annotations: {}

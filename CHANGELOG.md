@@ -56,11 +56,13 @@ design was reviewed on 2026-10-12.
   with none is left out of the start, and the host exports
   `agentfs.remote.dropped` for it (alert `AgentfsRemoteDropped`) until its
   next start. The ConfigMap `agentfs-csi-remotes`,
-  the Secret `agentfs-csi-credentials`, the chart's `credentials` value and
-  the flag `--remotes-dir` are removed, and the chart's `remotes` value
-  changes shape (`config`, `claimNamespaces`, `files`), rendering each
-  remote's Secret and grant. Move each remote before upgrading
-  (`docs/runbooks/upgrading-the-csi-driver.md`, "To remote objects").
+  the Secret `agentfs-csi-credentials`, the CSI chart's `credentials` and
+  `remotes` values and the flag `--remotes-dir` are removed: each remote is
+  a release of the chart `charts/agentfs-remote`, which renders its Secret
+  and grant and can mint a GitHub App's token into it with the External
+  Secrets Operator, or is made out of band. Move each remote before
+  upgrading (`docs/runbooks/upgrading-the-csi-driver.md`, "To remote
+  objects").
 
 - **A patch lands in memory that does not grow with its files beyond the
   tree's own.** A landing on the tree's head walks the two commits and reads
@@ -283,6 +285,16 @@ design was reviewed on 2026-10-12.
   workflows. The recording engine is covered by its Rust tests.
 
 ### Added
+
+- **One CSI class for every namespace.** A class's `mirrors` and
+  `patchRemote` may name `{pvcNamespace}`, the remote named after the
+  claim's namespace (`agentfs-remote-<namespace>`), resolved at CreateVolume
+  and written by name into the PV's volume context. The CSI chart's
+  `remoteClass` makes such a class, homed on the git server, so a workload
+  adds nothing cluster-wide: its remote, a release of `charts/agentfs-remote`
+  named after its namespace, whose `claimNamespaces` left empty admits that
+  namespace alone. A claim from a namespace with no remote is refused
+  (docs/csi.md, "One class for every namespace").
 
 - **A patch from a directory.** `agentfs patch submit --dir DIR` builds one
   patch from a directory, as the volume's rules record it, and queues it: a

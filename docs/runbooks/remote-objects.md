@@ -7,13 +7,20 @@ RoleBinding letting the node plugin's account `agentfs-csi-node` get,
 list and watch that one Secret ([csi.md](../csi.md#4-install), "Remotes
 and credentials"), both made by `charts/agentfs-remote`
 ([helm.md](../helm.md#remotes)) or out of band. The driver reads a remote's object when a class names
-the remote (`homeRemote`, `mirrors`), at CreateVolume and before each
-start of a volume's host. It refuses a claim the remote cannot serve, and
+the remote (`homeRemote`, `mirrors`), or names `{pvcNamespace}`, the
+remote named after the claim's namespace, as the CSI chart's shared class
+does, at CreateVolume and before each start of a volume's host. It refuses a claim the remote cannot serve, and
 a start only when the remote is the volume's home and the node holds no
 copy of it. Each refusal names its kind, one section below, and says
 what to change.
 
 ## How it shows
+
+A claim on the shared class (`{pvcNamespace}`) whose namespace has no
+remote shows as `not-granted` for the remote named after that namespace
+([not-granted](#not-granted)): install the namespace's remote
+([helm.md](../helm.md#remotes), "A workload's remote"), and the claim
+binds.
 
 - **At CreateVolume:** the claim stays `Pending`, with a
   `ProvisioningFailed` event naming the refusal and its kind, for example
@@ -159,7 +166,9 @@ Remove the key.
 The claim's namespace is not in the remote's `claimNamespaces`
 (`PERMISSION_DENIED`). Either the claim belongs elsewhere, or the remote's
 owner adds the namespace to `claimNamespaces` (comma-separated; `*` admits
-any, and is given alone). Only CreateVolume judges it: a volume made
+any, and is given alone). On the shared class, the remote named after the
+claim's namespace admits it only if its `claimNamespaces` names it: the
+chart's default, with no `claimNamespaces`, does. Only CreateVolume judges it: a volume made
 before keeps its remote, and a static PV, which never goes through
 CreateVolume, uses the remotes its attributes name whatever its claim's
 namespace. Only who may create PersistentVolumes can make one.
@@ -252,9 +261,10 @@ passing refusal ([not-granted](#not-granted)): it would keep its copy, and
 each later host start would start on it and push with the uninstalled
 remote's credential.
 
-Replace or delete the classes that name the remote first (its own class,
-`storageClass.enabled`, goes with the release). Once no volume names the
-remote, delete the grant:
+Replace or delete the classes that name the remote first; a namespace's
+remote on the shared class is named by no class, and that namespace's
+new claims are refused once it is gone. Once no volume names the remote,
+delete the grant:
 
 ```sh
 kubectl -n agentfs-csi delete role,rolebinding agentfs-remote-<remote>
@@ -264,25 +274,23 @@ A release installed again under the same name takes the kept grant back;
 under another release name, delete the grant first, since Helm refuses an
 object another release made.
 
-## Changing a remote's class
+## Changing the shared class
 
-A StorageClass's parameters cannot change, so a `helm upgrade` that changes
-the class of `storageClass.enabled` fails (`updates to parameters are
-forbidden`) when it changes `storageClass.patchRemote` or
-`storageClass.volumeName`, or the remote's `name` while `storageClass.name`
-keeps the class's name. Delete the class, then upgrade: Helm makes it
-again with the new parameters.
+A StorageClass's parameters cannot change, so a `helm upgrade` of the CSI
+chart that changes `remoteClass.patchRemote` or `remoteClass.volumeName`
+fails (`updates to parameters are forbidden`). Delete the class, then
+upgrade: Helm makes it again with the new parameters.
 
 ```sh
-kubectl delete storageclass <class>
-helm upgrade agentfs-remote-<remote> oci://ghcr.io/mcurcio/charts/agentfs-remote \
-  --namespace agentfs-csi --version <version> -f <remote>.yaml
+kubectl delete storageclass agentfs-remote
+helm upgrade agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
+  --namespace agentfs-csi --version <version> -f values.yaml
 ```
 
-Volumes made before keep the settings they were made with; a claim made
-while the class is gone stays `Pending` until it is back. A new `name` is
-another remote (another Secret, grant and mirror): install it as a release
-of its own, move the classes to it, and uninstall the old one
+Volumes made before keep the settings they were made with, their remote's
+name among them; a claim made while the class is gone stays `Pending`
+until it is back. A remote is renamed by installing it as a release of
+its own under the new name and uninstalling the old one
 ([above](#uninstalling-a-remote)).
 
 ## Related

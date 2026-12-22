@@ -8,11 +8,8 @@ installation token minted every {{ .Values.githubAppToken.refreshInterval }}. Un
 driver refuses the remote (missing). Check it:
   kubectl -n {{ .Release.Namespace }} get externalsecret {{ include "agentfs-remote.objectName" . }}
 {{- end }}
-{{- if .Values.storageClass.enabled }}
 
-StorageClass {{ .Values.storageClass.name | default (printf "agentfs-%s" .Values.name) }}: volumes on the driver's git server, mirrored to {{ .Values.name }}.
-{{- else }}
-
-A class names the remote with homeRemote or mirrors (docs/csi.md "Parameters").
-{{- end }}
-Claims from {{ join ", " .Values.claimNamespaces }} may use it.
+A class names the remote with homeRemote or mirrors (docs/csi.md "Parameters"),
+or, named after a namespace, the CSI chart's shared class (remoteClass) picks it
+for that namespace's claims.
+Claims from {{ include "agentfs-remote.claimNamespaces" . | replace "," ", " }} may use it.

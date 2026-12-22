@@ -38,6 +38,8 @@ It renders the remote object, the Secret `agentfs-remote-<name>` (`config`,
 `claimNamespaces` and each file's contents), and its grant, a Role and
 RoleBinding letting the node plugin's account `agentfs-csi-node` get, list and
 watch that one Secret. A class names the remote in `homeRemote` or `mirrors`.
+With no `claimNamespaces`, the remote admits the claims of the namespace named
+`name` alone.
 `helm uninstall` keeps the grant (`helm.sh/resource-policy: keep`), so each
 node reads the Secret's deletion and removes its copy; delete the grant by
 hand once no volume names the remote
@@ -90,17 +92,22 @@ installed remote to the token is one `helm upgrade`; switching back deletes
 the ExternalSecret first
 ([runbook](../../docs/runbooks/remote-objects.md#switching-to-a-github-app-token-and-back)).
 
-**A class on the driver's git server.** With `storageClass.enabled`, the chart
-adds a StorageClass (`agentfs-<name>` unless `storageClass.name`) whose
-volumes are remote-backed, homed on the CSI chart's git server
-(`homeRemote: agentfs-server`, with the four secret parameters its admission
-policy requires) and mirrored to this remote; their patch queue is read from
-the home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
-chart must run the server (`server.enabled`) or name one (`homeServer.url`).
-A class's parameters cannot change: an upgrade that changes
-`storageClass.patchRemote` or `storageClass.volumeName` fails; delete the
-class first
-([runbook](../../docs/runbooks/remote-objects.md#changing-a-remotes-class)).
+**A workload's remote.** The CSI chart's shared class (its `remoteClass`)
+mirrors each claim to the remote named after the claim's namespace. Name the
+release's remote after the workload's namespace and give no
+`claimNamespaces`: that namespace's claims alone use it, and the workload adds
+no class.
+
+```yaml
+# team-a.yaml: the remote of the namespace team-a
+name: team-a
+config:
+  url: https://git.example.com/team-a/agent-history.git
+files:
+  agentfsCredentials: |
+    username=agentfs
+    password=<token>
+```
 
 {{ template "chart.requirementsSection" . }}
 

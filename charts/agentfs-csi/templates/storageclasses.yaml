@@ -33,3 +33,53 @@ reclaimPolicy: {{ .reclaimPolicy | default "Delete" }}
 volumeBindingMode: {{ .volumeBindingMode | default "WaitForFirstConsumer" }}
 allowVolumeExpansion: false
 {{- end }}
+{{- /*
+The shared class (remoteClass, docs/csi.md "Remotes and credentials"): every
+namespace's claims homed on the git server, each mirrored to the remote
+named after its namespace (`{pvcNamespace}`, which the driver resolves at
+CreateVolume), with the four secret parameters the agentfs-home-class
+policy requires, all from charts/agentfs-common.
+*/}}
+{{- with .Values.remoteClass }}
+{{- if .enabled }}
+{{- if not (include "agentfs-csi.homeServerUrl" $) }}
+{{- fail "remoteClass.enabled: the shared class homes its volumes on the git server: set server.enabled, or homeServer.url for another install's (docs/helm.md)" }}
+{{- end }}
+{{- range $.Values.storageClasses }}
+{{- if eq .name $.Values.remoteClass.name }}
+{{- fail (printf "remoteClass.name: %s is also a class of storageClasses: give one of them another name" .name) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .name }}
+  labels:
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+provisioner: {{ include "agentfs-common.driverName" $ }}
+parameters:
+  {{- with .volumeName }}
+  volumeName: {{ . | quote }}
+  {{- end }}
+  homeRemote: {{ include "agentfs-common.serverRemote" $ }}
+  # The remote named after the claim's namespace: agentfs-remote-<namespace>.
+  mirrors: "{pvcNamespace}"
+  {{- if eq .patchRemote "mirror" }}
+  patchRemote: "{pvcNamespace}"
+  {{- else if eq .patchRemote "none" }}
+  patchRemote: none
+  {{- end }}
+  # On the chart's git server: the install login and each volume's own.
+  {{- include "agentfs-common.homeSecretParameters" $ | nindent 2 }}
+# Always Delete (the class admission policy refuses any other):
+# DeleteVolume keeps a claim's volume.
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+{{- end }}
+{{- end }}

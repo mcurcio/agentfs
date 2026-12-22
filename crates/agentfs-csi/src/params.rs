@@ -12,9 +12,18 @@
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
 //! | `homeRemote` | a remote-backed volume: the remote (its remote object) that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
-//! | `mirrors` | remotes the volume also pushes to, comma-separated; never the home, never `agentfs-server` |
-//! | `patchRemote` | where the patch queue reads: `none`, the home, a mirror, or `agentfs-server` beside `serverMirror`; default the home, else `none` |
+//! | `mirrors` | remotes the volume also pushes to, comma-separated; never the home, never `agentfs-server`; [`CLAIM_NAMESPACE`] for the remote named after the claim's namespace |
+//! | `patchRemote` | where the patch queue reads: `none`, the home, a mirror ([`CLAIM_NAMESPACE`] included), or `agentfs-server` beside `serverMirror`; default the home, else `none` |
 //! | `serverMirror` | `"true"`: a plain repository for the claim on the chart's git server, `<install>/<id>.git`, beside any home but the server, with its own logins; `"false"` or absent: none |
+//!
+//! [`CLAIM_NAMESPACE`], `{pvcNamespace}`, stands for the remote named after
+//! the claim's namespace wherever `mirrors` or `patchRemote` names a remote,
+//! so one class serves every namespace that has a remote object of its own.
+//! CreateVolume resolves it from the provisioner's metadata and writes the
+//! resolved name into the volume context: every later call reads a named
+//! remote and never the namespace. The remote is then judged as any other
+//! (`claimNamespaces` included), so a claim of namespace B never reaches
+//! namespace A's remote through such a class.
 //!
 //! `profile` is refused, naming the deleted key. `startFrom`,
 //! `workloadMounts` and `onDelete: delete` are refused: they
@@ -71,6 +80,9 @@ pub const HOME_REMOTE: &str = "homeRemote";
 pub const MIRRORS_PARAM: &str = "mirrors";
 /// The class parameter naming the patch remote.
 pub const PATCH_REMOTE_PARAM: &str = "patchRemote";
+/// The remote named after the claim's namespace, in `mirrors` or
+/// `patchRemote`: an element of exactly this text.
+pub const CLAIM_NAMESPACE: &str = "{pvcNamespace}";
 /// The deleted key: named profiles are gone.
 pub const PROFILE: &str = "profile";
 /// The value of `patchRemote` for none.
@@ -146,6 +158,13 @@ pub enum ParamError {
          agentfs-server already makes its home there"
     )]
     MirrorOfServerHome,
+    /// `{pvcNamespace}` in `mirrors` or `patchRemote` with no claim
+    /// namespace to resolve it.
+    #[error(
+        "{key} names {{pvcNamespace}}, the remote named after the claim's namespace, and the CO \
+         did not provide the namespace (run csi-provisioner with --extra-create-metadata)"
+    )]
+    NoClaimNamespace { key: &'static str },
     /// The volume context's identity record.
     #[error("{0}")]
     Identity(#[from] IdentityError),
@@ -268,6 +287,32 @@ fn parse_mirrors(value: &str, home: &VolumeHome) -> Result<Vec<RemoteName>, Para
     Ok(mirrors)
 }
 
+/// A class's `mirrors` or `patchRemote` (`key`) with each element that is
+/// exactly [`CLAIM_NAMESPACE`] replaced by the claim's `namespace`, the
+/// provisioner's metadata; refused when it names it and there is none.
+/// Everything else is left for the remote names' own checks.
+fn with_namespace(
+    value: &str,
+    key: &'static str,
+    namespace: Option<&str>,
+) -> Result<String, ParamError> {
+    if !value.split(',').any(|part| part == CLAIM_NAMESPACE) {
+        return Ok(value.to_owned());
+    }
+    let namespace = namespace.ok_or(ParamError::NoClaimNamespace { key })?;
+    Ok(value
+        .split(',')
+        .map(|part| {
+            if part == CLAIM_NAMESPACE {
+                namespace
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
 /// A `patchRemote` value: `none`, the home's remote, a mirror, or
 /// `agentfs-server` beside a server mirror (`server_mirror`). Absent: the
 /// home's remote (`agentfs-server` included), else none.
@@ -375,9 +420,18 @@ impl VolumeParams {
                 ))
             }
         };
-        let mirrors = parse_mirrors(mirrors.unwrap_or(""), &home)?;
-        let patch_remote =
-            parse_patch_remote(patch_remote, &home, &mirrors, server_mirror.is_some())?;
+        let namespace = parameters.get(PVC_NAMESPACE).map(String::as_str);
+        let mirrors = with_namespace(mirrors.unwrap_or(""), MIRRORS_PARAM, namespace)?;
+        let mirrors = parse_mirrors(&mirrors, &home)?;
+        let patch_remote = patch_remote
+            .map(|value| with_namespace(value, PATCH_REMOTE_PARAM, namespace))
+            .transpose()?;
+        let patch_remote = parse_patch_remote(
+            patch_remote.as_deref(),
+            &home,
+            &mirrors,
+            server_mirror.is_some(),
+        )?;
         Ok(Self {
             identity: ClaimIdentity {
                 version: IDENTITY_VERSION,
@@ -1252,6 +1306,82 @@ mod tests {
         assert!(matches!(e, ParamError::BadPatchRemote(_)), "{e}");
         let e = refused(&[(PATCH_REMOTE_PARAM, "agentfs-server")]);
         assert!(matches!(e, ParamError::BadPatchRemote(_)), "{e}");
+    }
+
+    /// `{pvcNamespace}` names the remote of the claim's namespace, resolved
+    /// once at CreateVolume: the context holds the name, so every later
+    /// read is a named remote's.
+    #[test]
+    fn the_claims_namespace_names_its_remote() {
+        let shared = [
+            (HOME_REMOTE, "home"),
+            (MIRRORS_PARAM, CLAIM_NAMESPACE),
+            (PATCH_REMOTE_PARAM, CLAIM_NAMESPACE),
+        ];
+        let p = create("pvc-1", &with_meta(&shared)).unwrap();
+        assert_eq!(p.mirrors, [remote("apps")]);
+        assert_eq!(p.patch_remote, Some(remote("apps")));
+        assert_eq!(p.definitions(), [remote("home"), remote("apps")]);
+        assert_eq!(p.to_context()[MIRRORS], "apps");
+        assert_eq!(p.to_context()[PATCH_REMOTE], "apps");
+        assert_eq!(
+            VolumeParams::from_context(&p.handle(), &p.to_context()),
+            Ok(p)
+        );
+        // Another namespace, another remote, through the same class.
+        let mut other = with_meta(&shared);
+        other.insert(PVC_NAMESPACE.to_owned(), "team-b".to_owned());
+        let p = create("pvc-1", &other).unwrap();
+        assert_eq!(p.mirrors, [remote("team-b")]);
+        assert_eq!(p.patch_remote, Some(remote("team-b")));
+        // Beside named remotes, sorted with them.
+        let p = create(
+            "pvc-1",
+            &with_meta(&[(MIRRORS_PARAM, "zeta,{pvcNamespace}")]),
+        )
+        .unwrap();
+        assert_eq!(p.mirrors, [remote("apps"), remote("zeta")]);
+        assert_eq!(p.patch_remote, None);
+        // Without the provisioner's metadata there is no namespace.
+        for key in [MIRRORS_PARAM, PATCH_REMOTE_PARAM] {
+            let mut bare = map(&[(MIRRORS_PARAM, "origin")]);
+            bare.insert(key.to_owned(), CLAIM_NAMESPACE.to_owned());
+            assert_eq!(
+                create("pvc-1", &bare),
+                Err(ParamError::NoClaimNamespace { key })
+            );
+        }
+        // Resolved, it is judged as any remote name: the home, twice, the
+        // chart's git server, not a mirror.
+        let refused = |extra: &[(&str, &str)], ns: &str| {
+            let mut m = with_meta(extra);
+            m.insert(PVC_NAMESPACE.to_owned(), ns.to_owned());
+            create("pvc-1", &m).unwrap_err().to_string()
+        };
+        let e = refused(
+            &[(HOME_REMOTE, "apps"), (MIRRORS_PARAM, CLAIM_NAMESPACE)],
+            "apps",
+        );
+        assert!(e.contains("home"), "{e}");
+        let e = refused(&[(MIRRORS_PARAM, "apps,{pvcNamespace}")], "apps");
+        assert!(e.contains("named twice"), "{e}");
+        let e = refused(&[(MIRRORS_PARAM, CLAIM_NAMESPACE)], SERVER_REMOTE);
+        assert!(e.contains("serverMirror"), "{e}");
+        let e = refused(&[(PATCH_REMOTE_PARAM, CLAIM_NAMESPACE)], "apps");
+        assert!(e.contains("neither the volume's home"), "{e}");
+        // Only a whole element: a placeholder inside a name, or as the
+        // home, is no remote name.
+        let e = refused(&[(MIRRORS_PARAM, "x-{pvcNamespace}")], "apps");
+        assert!(e.contains("not a valid remote name"), "{e}");
+        let e = refused(&[(HOME_REMOTE, CLAIM_NAMESPACE)], "apps");
+        assert!(e.contains("not a valid remote name"), "{e}");
+        // A context names remotes only by name: a static PV's
+        // `{pvcNamespace}` is refused.
+        let p = create("pvc-1", &with_meta(&[(MIRRORS_PARAM, "origin")])).unwrap();
+        let mut context = p.to_context();
+        context.insert(MIRRORS.to_owned(), CLAIM_NAMESPACE.to_owned());
+        let e = VolumeParams::from_context(&p.handle(), &context).unwrap_err();
+        assert!(e.to_string().contains("not a valid remote name"), "{e}");
     }
 
     #[test]

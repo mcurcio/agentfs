@@ -39,6 +39,23 @@ refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 {{- end }}
 
 {{/*
+The namespaces whose claims may use the remote, comma-separated:
+`claimNamespaces`, or, empty, the namespace named `name` alone, the remote
+the CSI chart's shared class (remoteClass) picks for that namespace's
+claims. Such a name must be a namespace's: a DNS label.
+*/}}
+{{- define "agentfs-remote.claimNamespaces" -}}
+{{- if .Values.claimNamespaces }}
+{{- join "," .Values.claimNamespaces }}
+{{- else }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.name) }}
+{{- fail (printf "claimNamespaces: empty admits the namespace named %s, which is no namespace's name (lowercase letters, digits and '-', at most 63): name the namespaces (docs/runbooks/remote-objects.md)" .Values.name) }}
+{{- end }}
+{{- .Values.name }}
+{{- end }}
+{{- end }}
+
+{{/*
 The remote object's data, as a dict: `config`, the one [remote "<name>"]
 section, its keys sorted and each value quoted; `claimNamespaces`,
 comma-separated; and each file's contents under its key.
@@ -50,7 +67,7 @@ comma-separated; and each file's contents under its key.
 {{- $value := index $.Values.config $key | toString | replace "\\" "\\\\" | replace "\"" "\\\"" }}
 {{- $text = printf "%s\t%s = \"%s\"\n" $text $key $value }}
 {{- end }}
-{{- $data := dict "config" $text "claimNamespaces" (join "," .Values.claimNamespaces) }}
+{{- $data := dict "config" $text "claimNamespaces" (include "agentfs-remote.claimNamespaces" .) }}
 {{- range $key, $value := .Values.files }}
 {{- $_ := set $data $key $value }}
 {{- end }}

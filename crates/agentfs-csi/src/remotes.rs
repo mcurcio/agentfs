@@ -85,9 +85,9 @@ pub enum RemoteRefusal {
     )]
     Missing { remote: String },
     #[error(
-        "the node plugin may not read the remote object {OBJECT_PREFIX}{remote}: make its grant, \
-         a Role and RoleBinding letting the node plugin's account get, list and watch that one \
-         Secret (not-granted, {RUNBOOK})"
+        "the node plugin may not read the remote object {OBJECT_PREFIX}{remote}, which may not \
+         exist either: make the object and its grant, a Role and RoleBinding letting the node \
+         plugin's account get, list and watch that one Secret (not-granted, {RUNBOOK})"
     )]
     NotGranted { remote: String },
     #[error("remote {remote}'s object: {why} (bad-definition, {RUNBOOK})")]

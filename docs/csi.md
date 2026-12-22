@@ -307,6 +307,25 @@ both and can have the External Secrets Operator mint a GitHub App's token
 into the object ([helm.md](helm.md#remotes)); the example is
 `deploy/csi/remote-origin.yaml`.
 
+**One class for every namespace.** A class may name, in `mirrors` and
+`patchRemote`, `{pvcNamespace}`: the remote named after the claim's
+namespace, the object `agentfs-remote-<namespace>`. One such class serves
+every namespace that has a remote of its own, and a workload adds nothing
+cluster-wide: its remote, named after its namespace, is all it brings. The
+CSI chart's shared class (`remoteClass`, [helm.md](helm.md#3-values)) is
+one, homed on the chart's git server. CreateVolume resolves the name from
+the claim's namespace (the provisioner's `--extra-create-metadata`;
+without it the class is refused, `INVALID_ARGUMENT`) and writes the name
+itself into the PV's volume context, so every later call, the node's copy,
+its watch and each host start read a named remote, as for any class. The
+resolved remote is then judged as any other: a namespace with no remote of
+its own is refused (`not-granted`, or `missing` when only its grant is
+there), and its `claimNamespaces` must admit the claim's namespace, which
+the remote chart's default, `claimNamespaces` left empty, does for that
+namespace alone. A claim of one namespace can never reach another
+namespace's remote through such a class: the class names no remote but
+the claim's own namespace's.
+
 CreateVolume reads each remote the class names afresh and refuses the
 claim, with a `ProvisioningFailed` event, when the remote cannot serve it:
 its name is `agentfs-server` (reserved for the chart's git server) or no
@@ -454,8 +473,8 @@ the remote objects (§4). A claim never does.
 | `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because no remote is sure to hold all of its history` | `retain` |
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
 | `homeRemote` | a remote (its remote object, §4), the volume's home: a remote-backed class (§15); `agentfs-server` is the chart's git server (§15, "The chart's git server") | none: a node-homed volume |
-| `mirrors` | a comma-separated list of remotes (their remote objects, §4), each a mirror of every volume of the class; not the home, not `agentfs-server`, none twice | none |
-| `patchRemote` | the remote the volume's patch queue is read from ([patches](patches.md)): the home or one of the mirrors (`agentfs-server` when it is the home or with `serverMirror: "true"`), or `none` | the home; `none` for a node-homed volume |
+| `mirrors` | a comma-separated list of remotes (their remote objects, §4), each a mirror of every volume of the class; not the home, not `agentfs-server`, none twice; `{pvcNamespace}` is the remote named after the claim's namespace (§4, "One class for every namespace") | none |
+| `patchRemote` | the remote the volume's patch queue is read from ([patches](patches.md)): the home or one of the mirrors (`agentfs-server` when it is the home or with `serverMirror: "true"`; `{pvcNamespace}` when it is a mirror), or `none` | the home; `none` for a node-homed volume |
 | `serverMirror` | `"true"`: a plain repository for each claim on the chart's git server, beside a home that is not the server (§15, "A mirror on the server") | `"false"` |
 
 A class with `homeRemote: agentfs-server` or `serverMirror: "true"` also
@@ -499,7 +518,7 @@ CreateVolume writes, every one, an empty one included:
 | Attribute | Meaning |
 |---|---|
 | `identity` | the claim's identity record, JSON in its one fixed form ([configuration](configuration.md#the-csi-driver-agentfs-csi)): the volume's name and id, and its home (`{"kind":"node"}` here). Its id must be the handle |
-| `mirrors` | the remotes it mirrors, comma-separated, as the class parameter; empty for none |
+| `mirrors` | the remotes it mirrors, comma-separated, by name (never `{pvcNamespace}`); empty for none |
 | `patchRemote` | its patch remote, or `none` |
 | `exclude`, `attributes` | its rules, as the claim annotations; empty for none |
 | `sqlite` | `"true"` or `"false"`, as the claim annotation |
@@ -1177,7 +1196,10 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   ref locks cleared at the server's restart, a writer's rotation finishing
   only once the restarted pod serves with the new generation, a producer's
   patch landing through `/inbox`, many blobs past the producer's bound in
-  one writer's stage, and the NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
+  one writer's stage, the shared class mirroring a claim to its namespace's
+  remote and refusing a namespace with no remote until one is installed,
+  each namespace's volume kept out of the other's repository, and the
+  NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source); `ci/e2e-csi-remotes.sh`
   (remote objects, each a release of `charts/agentfs-remote`: one added

@@ -150,7 +150,9 @@ the next push) or uninstalled on its own.
 - `name` is the remote's name, which a class names in `homeRemote` or
   `mirrors`; `config` its `[remote "<name>"]` section, its keys as
   `values.schema.json`, so an unknown key or a wrong type fails the install;
-  `claimNamespaces` the namespaces whose claims may use it; `files` each
+  `claimNamespaces` the namespaces whose claims may use it (empty, the
+  default: the namespace named `name` alone, which the chart refuses when
+  `name` is no namespace's name); `files` each
   file's contents (the credentials, CA, SSH key and passphrase, known hosts,
   LFS credentials), which end up in the release record. The chart refuses
   what the driver refuses ([runbook](runbooks/remote-objects.md)): a file
@@ -173,16 +175,23 @@ the next push) or uninstalled on its own.
   refuses a `files.agentfsCredentials`. ESO and its CRDs must be installed;
   until ESO first writes the Secret, the driver refuses the remote as
   `missing`. Only GitHub Apps: the chart has no other ESO source.
-- `storageClass.enabled` adds a class whose volumes are remote-backed on the
-  CSI chart's git server (`homeRemote: agentfs-server`, with its four secret
-  parameters) and mirrored to this remote, their patch queue read from the
-  home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
-  chart must run the server or name one (below). A class's parameters
-  cannot change: an upgrade that changes `storageClass.patchRemote` or
-  `storageClass.volumeName`, or `name` while `storageClass.name` keeps the
-  class's name, fails (`updates to parameters are forbidden`). Delete the
-  class and upgrade: the runbook's
-  [Changing a remote's class](runbooks/remote-objects.md#changing-a-remotes-class).
+
+**A workload's remote.** The CSI chart's shared class (`remoteClass`,
+below) mirrors each claim to the remote named after the claim's namespace.
+A workload's remote is then one release named after its namespace, with no
+`claimNamespaces`, so that namespace's claims alone may use it:
+
+```sh
+helm install agentfs-remote-team-a oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --set name=team-a \
+  --set config.url=https://git.example.com/team-a/history.git \
+  --set-file files.agentfsCredentials=team-a.credentials
+```
+
+The workload adds no class and nothing else cluster-wide. A class that
+names a remote (`homeRemote` or `mirrors` in the CSI chart's
+`storageClasses`) serves remotes shared by several namespaces, each
+admitted by `claimNamespaces`.
 
 A remote whose owner keeps its login out of any release record is made out
 of band instead, the Secret and the grant as
@@ -215,7 +224,8 @@ each window does to the volumes are the runbook's
 **Why a chart of its own.** A remote belongs to its workload, not to the
 driver: one release per remote lets the namespace's administrator install,
 rotate and remove each with its own values, without an upgrade of the
-driver's release. The remote object and grant templates have one home, this chart:
+driver's release, and the one shared class serves it with no class of its
+own. The remote object and grant templates have one home, this chart:
 the CSI chart's `remotes` value, which rendered the same objects, is gone,
 not kept beside it. A subchart of the CSI chart could not do this: a Helm
 dependency is rendered once per alias, so a list of remotes would need a
@@ -356,6 +366,25 @@ fork claim's fork. `classAdmission.enabled` (on by default) installs that
 policy, `agentfs-class`; with it off a class with `Retain` loses nothing,
 but its PVs stay `Released` for ever and fork claims never end.
 
+`remoteClass.enabled=true` adds the shared class, `remoteClass.name`
+(`agentfs-remote` by default): every namespace's claims are remote-backed
+on the git server (`homeRemote: agentfs-server`, with its four secret
+parameters, so the `agentfs-home-class` policy admits it), and each is
+mirrored to the remote named after its claim's namespace
+(`mirrors: "{pvcNamespace}"`, csi.md §5), the remote object
+`agentfs-remote-<namespace>` ([Remotes](#remotes)). `remoteClass.patchRemote`
+reads the patch queue from the home (the default), from that remote
+(`mirror`) or nowhere (`none`); `remoteClass.volumeName` is the class's
+`volumeName`. The chart refuses the class without a git server
+(`server.enabled` or `homeServer.url`) and under the name of a class of
+`storageClasses`. A claim from a namespace with no remote of its own is
+refused at CreateVolume, and nothing is made. A class's parameters cannot
+change: an upgrade that changes `remoteClass.patchRemote` or
+`remoteClass.volumeName` fails (`updates to parameters are forbidden`);
+delete the class and upgrade, as the runbook's
+[Changing the shared class](runbooks/remote-objects.md#changing-the-shared-class)
+says.
+
 `alerts.enabled=true` installs the example alert rules of
 [`deploy/alerts`](../deploy/alerts) as a Prometheus Operator
 `PrometheusRule` in the release namespace, with `alerts.labels` for your
@@ -482,17 +511,22 @@ on every push and pull request:
   §5's equivalence, and:
   - [`ci/helm-refusals.sh`](../ci/helm-refusals.sh): the remote chart
     refuses to render a remote the driver refuses (a `claimNamespaces`
-    empty or with `*` beside other names, no `url`, a file key,
+    with `*` beside other names, or empty beside a `name` that is no
+    namespace's, no `url`, a file key,
     `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
     case, the name `agentfs-server`, a name no Secret can carry), a
     credential file beside the GitHub App token, an App without its ids
     or key, null `permissions`, a `refreshInterval` of 0 or of an hour or
-    more, and a class whose `volumeName` lacks `{pvName}`, naming why;
+    more, naming why, and admits the namespace named `name` alone when
+    `claimNamespaces` is empty; the CSI chart refuses its shared class
+    without a git server, under a name of `storageClasses`, or with a
+    `volumeName` lacking `{pvName}` or an unknown `patchRemote`;
   - [`ci/helm-remote-chart.sh`](../ci/helm-remote-chart.sh): every mode of
     the remote chart rendered and checked object by object
     ([`ci/helm-remote-chart.py`](../ci/helm-remote-chart.py)): the plain
-    Secret's data and its grant alone, kept on uninstall; the class with
-    each patch remote and the server's four secret parameters; with the
+    Secret's data and its grant alone, kept on uninstall; a namespace's
+    remote admitting that namespace alone; the CSI chart's shared class
+    with each patch remote and the server's four secret parameters; with the
     App token, no Secret of the chart's, the generator's fields (empty
     `permissions` giving contents write, the user's own alone), the
     ExternalSecret's target the remote object, its template's data the
@@ -530,8 +564,8 @@ on every push and pull request:
   with no restart; and `helm uninstall` keeps the grant, so a new host
   start reads the Secret gone, removes the node's copy and leaves the
   mirror out as `missing`. The remote chart also installs
-  the remotes of `ci/e2e-csi-move.sh`, `ci/e2e-csi-home.sh` and
-  `ci/e2e-csi-node-death.sh`.
+  the remotes of `ci/e2e-csi-move.sh`, `ci/e2e-csi-home.sh`,
+  `ci/e2e-csi-node-death.sh` and `ci/e2e-chart-server.sh`.
 - **e2e (CSI move between nodes)**, in the f8 workflow: `helm install` of
   `charts/agentfs-csi` from this tree on a two-worker kind cluster, with
   values the script writes, and
@@ -552,9 +586,13 @@ on every push and pull request:
   non-fast-forward root, a deletion, an inbox ref and other prefixes; a pod
   moves; a deleted claim's volume is attached again by
   [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
-  login and a new certificate are taken; admission refuses a class without
-  its secret parameters, admits the remote chart's class on the server,
-  and refuses any other Secret from the node plugin; a
+  login and a new certificate are taken; the shared class (`remoteClass`)
+  mirrors a claim to its namespace's remote, a release of the remote chart
+  on the runner's git server, refuses a claim of a namespace with no remote
+  until one is installed, and keeps each namespace's volume out of the
+  other's repository; admission refuses a class without its secret
+  parameters, admits the shared class, and refuses any other Secret from
+  the node plugin; a
   second install (`install add`) reaches nothing of the first's; and, under
   the NetworkPolicy kindnet enforces, a pod outside the chart cannot
   connect to the server until its namespace is in

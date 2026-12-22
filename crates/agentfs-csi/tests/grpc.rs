@@ -1256,6 +1256,65 @@ async fn a_class_naming_a_bad_or_undefined_remote_is_refused() {
     d.stop().await;
 }
 
+/// One class for every namespace (`mirrors` and `patchRemote` of
+/// `{pvcNamespace}`): a claim of `apps` mirrors the remote `apps` and its
+/// context names it; a claim of `team-b`, which has no remote object, is
+/// refused `missing`, never served by `apps`'s remote, even one that admits
+/// any namespace; once `team-b`'s object exists but admits only `apps`, its
+/// claim is still refused (`claimNamespaces`).
+///
+/// Mutation: resolve `{pvcNamespace}` to any existing remote → `team-b`'s
+/// claim is made.
+#[tokio::test]
+async fn a_class_of_the_claims_namespace_reaches_only_its_remote() {
+    let d = Driver::start_with(Some(FAKE_INIT)).await;
+    let mut c = d.controller();
+    let shared = |pv: &str, namespace: &'static str| {
+        create_req(
+            pv,
+            &[
+                ("mirrors", "{pvcNamespace}"),
+                ("patchRemote", "{pvcNamespace}"),
+                (agentfs_csi::params::PVC_NAMESPACE, namespace),
+            ],
+        )
+    };
+    let config =
+        |remote: &str| format!("[remote \"{remote}\"]\n\turl = https://h.example/{remote}.git\n");
+    d.remotes.set(
+        "apps",
+        &[("config", &config("apps")), ("claimNamespaces", "*")],
+    );
+    let made = c
+        .create_volume(shared("pvc-a", "apps"))
+        .await
+        .unwrap()
+        .into_inner();
+    let ctx = made.volume.unwrap().volume_context;
+    assert_eq!(ctx["mirrors"], "apps");
+    assert_eq!(ctx["patchRemote"], "apps");
+    let err = c
+        .create_volume(shared("pvc-b", "team-b"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert!(
+        err.message().contains("agentfs-remote-team-b") && err.message().contains("missing"),
+        "{err:?}"
+    );
+    d.remotes.set(
+        "team-b",
+        &[("config", &config("team-b")), ("claimNamespaces", "apps")],
+    );
+    let err = c
+        .create_volume(shared("pvc-b", "team-b"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    assert!(err.message().contains("claim-namespace"), "{err:?}");
+    d.stop().await;
+}
+
 /// `params` and the claim's namespace, `apps`, as the provisioner passes
 /// it (`--extra-create-metadata`): the namespace every remote object of
 /// the tests' driver admits.

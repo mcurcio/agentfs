@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks charts/agentfs-remote's renders (docs/helm.md, "How it is tested"):
-# every mode (the plain remote object, the GitHub App token through ESO,
-# each with and without its StorageClass) object by object
+# every mode (the plain remote object, a namespace's remote, the GitHub App
+# token through ESO, and charts/agentfs-csi's shared class) object by object
 # (ci/helm-remote-chart.py), then every render validated with kubeconform
 # against the Kubernetes API's schemas and the ESO CRDs of
 # ci/install-kubeconform.sh, both pinned, strictly: an unknown or misspelt

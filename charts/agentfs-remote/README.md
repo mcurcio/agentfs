@@ -38,6 +38,8 @@ It renders the remote object, the Secret `agentfs-remote-<name>` (`config`,
 `claimNamespaces` and each file's contents), and its grant, a Role and
 RoleBinding letting the node plugin's account `agentfs-csi-node` get, list and
 watch that one Secret. A class names the remote in `homeRemote` or `mirrors`.
+With no `claimNamespaces`, the remote admits the claims of the namespace named
+`name` alone.
 `helm uninstall` keeps the grant (`helm.sh/resource-policy: keep`), so each
 node reads the Secret's deletion and removes its copy; delete the grant by
 hand once no volume names the remote
@@ -90,17 +92,22 @@ installed remote to the token is one `helm upgrade`; switching back deletes
 the ExternalSecret first
 ([runbook](../../docs/runbooks/remote-objects.md#switching-to-a-github-app-token-and-back)).
 
-**A class on the driver's git server.** With `storageClass.enabled`, the chart
-adds a StorageClass (`agentfs-<name>` unless `storageClass.name`) whose
-volumes are remote-backed, homed on the CSI chart's git server
-(`homeRemote: agentfs-server`, with the four secret parameters its admission
-policy requires) and mirrored to this remote; their patch queue is read from
-the home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
-chart must run the server (`server.enabled`) or name one (`homeServer.url`).
-A class's parameters cannot change: an upgrade that changes
-`storageClass.patchRemote` or `storageClass.volumeName` fails; delete the
-class first
-([runbook](../../docs/runbooks/remote-objects.md#changing-a-remotes-class)).
+**A workload's remote.** The CSI chart's shared class (its `remoteClass`)
+mirrors each claim to the remote named after the claim's namespace. Name the
+release's remote after the workload's namespace and give no
+`claimNamespaces`: that namespace's claims alone use it, and the workload adds
+no class.
+
+```yaml
+# team-a.yaml: the remote of the namespace team-a
+name: team-a
+config:
+  url: https://git.example.com/team-a/agent-history.git
+files:
+  agentfsCredentials: |
+    username=agentfs
+    password=<token>
+```
 
 ## Requirements
 
@@ -114,7 +121,7 @@ Kubernetes: `>=1.30.0-0`
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| claimNamespaces | list | `[]` | The namespaces whose claims may use the remote, required: names, or `["*"]` alone for any. |
+| claimNamespaces | list | `[]` | The namespaces whose claims may use the remote: names, or `["*"]` alone for any; empty: the namespace named `name` alone, as the shared class's remote of that namespace wants. |
 | config | object | `{}` | The remote's `[remote "<name>"]` git-config section, required, its keys those of docs/configuration.md: `url` (required), `pushurl`, `proxy`, ... Never a file key (`agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials`: give their contents in `files`), `agentfsSshAgent` or `agentfsRootBranch`, in any letter case. |
 | files | object | `{}` | Each file's contents, by its key: `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials`. They end up in the release record. With `githubAppToken.enabled`, `agentfsCredentials` is the minted token's and may not be given. |
 | githubAppToken.appID | string | `""` | The GitHub App's id, a string of digits (quote it). |
@@ -126,9 +133,4 @@ Kubernetes: `>=1.30.0-0`
 | githubAppToken.refreshInterval | string | `"30m"` | How often ESO mints a new token: minutes and seconds (`30m`, `90s`, `5m30s`), more than 0 and under an hour, which is how long an installation token lasts. |
 | githubAppToken.repositories | list | `[]` | The repositories the token reaches, by name; empty: every repository the installation reaches. |
 | githubAppToken.url | string | `""` | The GitHub API's base URL, for GitHub Enterprise Server (`https://<host>/api/v3`): ESO posts to `<url>/app/installations/<installID>/access_tokens`. Empty: ESO's default, `https://api.github.com`. |
-| name | string | `""` | The remote's name, required: its remote object is the Secret `agentfs-remote-<name>` and a class names it in `homeRemote` or `mirrors`. Lowercase letters, digits, `-` and `.`, at most 238 characters; never `agentfs-server`, the driver's git server's name. |
-| storageClass.annotations | object | `{}` | Annotations on the class. |
-| storageClass.enabled | bool | `false` | Make a StorageClass whose volumes are remote-backed, homed on the driver's git server (`homeRemote: agentfs-server`, docs/csi.md "Remote-backed volumes"), each mirrored to this remote. The chart adds the four secret parameters the server needs; the CSI chart must run the server (`server.enabled`) or name one (`homeServer.url`). |
-| storageClass.name | string | `""` | The class's name; empty: `agentfs-<name>`. |
-| storageClass.patchRemote | string | `"home"` | Where the volumes' patch queue is read from: `home` (the git server), `mirror` (this remote) or `none`. |
-| storageClass.volumeName | string | `""` | The agentfs volume name's template over `{pvcNamespace}`, `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's default. |
+| name | string | `""` | The remote's name, required: its remote object is the Secret `agentfs-remote-<name>` and a class names it in `homeRemote` or `mirrors`; named after a namespace, it is the remote the CSI chart's shared class (`remoteClass`) mirrors that namespace's claims to. Lowercase letters, digits, `-` and `.`, at most 238 characters; never `agentfs-server`, the driver's git server's name. |

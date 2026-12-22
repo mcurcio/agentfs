@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Render tests of charts/agentfs-remote (docs/helm.md, "How it is tested"):
-each mode rendered with helm and checked object by object, field by field,
-then written to OUT/<mode>.yaml for ci/helm-remote-chart.sh to validate
-against the Kubernetes and ESO schemas with kubeconform.
+"""Render tests of charts/agentfs-remote and of charts/agentfs-csi's shared
+class (docs/helm.md, "How it is tested"): each mode rendered with helm and
+checked object by object, field by field, then written to OUT/<mode>.yaml
+for ci/helm-remote-chart.sh to validate against the Kubernetes and ESO
+schemas with kubeconform.
 
   plain        the remote object (Secret) and its grant, nothing else;
-  class-*      plus the StorageClass on the driver's git server mirroring
-               the remote, its patch remote the home, the remote or none;
+  namespace    a remote named after a namespace with no claimNamespaces:
+               its object admits that namespace alone;
+  shared-*     charts/agentfs-csi's shared class (remoteClass) on the git
+               server, mirroring the remote of the claim's namespace, its
+               patch remote the home, that remote or none;
   eso          the GitHub App token: the generator and the ExternalSecret
                writing the whole remote object, no Secret of the chart's;
                its template's data is the plain Secret's, plus the token's
                credential line;
-  eso-class    both;
   eso-perm-*   the token's permissions: empty (contents write) and the
                user's own map alone, never merged with contents write.
 
@@ -70,12 +73,13 @@ def check(what, got, want):
         print(f"FAIL {what}:\n  got  {json.dumps(got, sort_keys=True)}\n  want {json.dumps(want, sort_keys=True)}")
 
 
-def render(out, mode, values):
+def render(out, mode, values, chart=CHART, release=f"agentfs-remote-{NAME}", only=()):
     path = os.path.join(out, f"{mode}.yaml")
     with open(os.path.join(out, f"{mode}.values.json"), "w", encoding="utf-8") as f:
         json.dump(values, f)
+    show = [arg for template in only for arg in ("--show-only", template)]
     text = subprocess.run(
-        ["helm", "template", f"agentfs-remote-{NAME}", CHART, "--namespace", NS, "-f", f.name],
+        ["helm", "template", release, chart, "--namespace", NS, "-f", f.name, *show],
         check=True, capture_output=True, text=True,
     ).stdout
     with open(path, "w", encoding="utf-8") as f:
@@ -104,18 +108,16 @@ def check_grant(mode, objs):
           [role.get("metadata", {}).get("annotations"), binding.get("metadata", {}).get("annotations")],
           [{"helm.sh/resource-policy": "keep"}] * 2)
     for key, obj in objs.items():
-        if key[0] != "StorageClass":
-            check(f"{mode}: {key[0]} {key[1]} is in the driver's namespace", obj["metadata"].get("namespace"), NS)
+        check(f"{mode}: {key[0]} {key[1]} is in the driver's namespace", obj["metadata"].get("namespace"), NS)
 
 
-def check_class(mode, objs, patch_remote):
-    name = f"agentfs-{NAME}"
+def check_shared_class(mode, objs, name, patch_remote):
     sc = objs.get(("StorageClass", name), {})
-    parameters = {"homeRemote": "agentfs-server", "mirrors": NAME, **SECRET_PARAMETERS}
+    parameters = {"homeRemote": "agentfs-server", "mirrors": "{pvcNamespace}", **SECRET_PARAMETERS}
     if patch_remote is not None:
         parameters["patchRemote"] = patch_remote
-    check(f"{mode}: the class is homed on the git server, mirrors the remote, patches from {patch_remote or 'the home'}",
-          sc.get("parameters"), parameters)
+    check(f"{mode}: the class is homed on the git server, mirrors the claim's namespace's remote, "
+          f"patches from {patch_remote or 'the home'}", sc.get("parameters"), parameters)
     check(f"{mode}: the class's driver, reclaim and binding",
           [sc.get("provisioner"), sc.get("reclaimPolicy"), sc.get("volumeBindingMode"), sc.get("allowVolumeExpansion")],
           ["agentfs.mcurcio.github.io", "Delete", "WaitForFirstConsumer", False])
@@ -141,48 +143,51 @@ def main():
     check("plain: the Secret is Opaque", plain.get("type"), "Opaque")
     check_grant("plain", objs)
 
-    for patch, want in [("home", None), ("mirror", NAME), ("none", "none")]:
-        mode = f"class-{patch}"
-        objs = render(out, mode, merged(files=plain_files, storageClass={"enabled": True, "patchRemote": patch}))
-        check(f"{mode}: the remote object, its grant and the class", sorted(objs),
-              sorted([("Secret", OBJECT), ("Role", OBJECT), ("RoleBinding", OBJECT), ("StorageClass", f"agentfs-{NAME}")]))
-        check_class(mode, objs, want)
-        check_grant(mode, objs)
-    objs = render(out, "class-named", merged(files=plain_files, storageClass={
-        "enabled": True, "name": "history", "volumeName": "{pvcNamespace}.{pvName}"}))
-    check("class-named: the class's own name and volumeName",
+    objs = render(out, "namespace", merged(name="team-a", claimNamespaces=[], files=plain_files))
+    check("namespace: a remote named after a namespace admits that namespace alone",
+          objs.get(("Secret", "agentfs-remote-team-a"), {}).get("stringData", {}).get("claimNamespaces"), "team-a")
+
+    csi = {"server": {"enabled": True}}
+    for patch, want in [("home", None), ("mirror", "{pvcNamespace}"), ("none", "none")]:
+        mode = f"shared-{patch}"
+        objs = render(out, mode, {**csi, "remoteClass": {"enabled": True, "patchRemote": patch}},
+                      chart="charts/agentfs-csi", release="agentfs-csi", only=["templates/storageclasses.yaml"])
+        check(f"{mode}: the shared class alone", sorted(objs), [("StorageClass", "agentfs-remote")])
+        check_shared_class(mode, objs, "agentfs-remote", want)
+    objs = render(out, "shared-named", {**csi, "remoteClass": {
+        "enabled": True, "name": "history", "volumeName": "{pvcNamespace}.{pvName}"}},
+        chart="charts/agentfs-csi", release="agentfs-csi", only=["templates/storageclasses.yaml"])
+    check("shared-named: the class's own name and volumeName",
           objs.get(("StorageClass", "history"), {}).get("parameters", {}).get("volumeName"), "{pvcNamespace}.{pvName}")
 
-    for mode, extra in [("eso", {}), ("eso-class", {"storageClass": {"enabled": True}})]:
-        objs = render(out, mode, merged(githubAppToken=APP, **extra))
-        want = [("GithubAccessToken", OBJECT), ("ExternalSecret", OBJECT), ("Role", OBJECT), ("RoleBinding", OBJECT)]
-        if extra:
-            want.append(("StorageClass", f"agentfs-{NAME}"))
-        check(f"{mode}: ESO's objects and the grant; no Secret of the chart's", sorted(objs), sorted(want))
-        generator = objs[("GithubAccessToken", OBJECT)]
-        check(f"{mode}: the generator's App, installation, repositories, permissions and key", generator["spec"], {
-            "appID": "12345", "installID": "67890", "repositories": ["history"],
-            "permissions": {"contents": "write"},
-            "auth": {"privateKey": {"secretRef": {"name": "example-app-key", "key": "private-key.pem"}}},
-        })
-        es = objs[("ExternalSecret", OBJECT)]["spec"]
-        check(f"{mode}: the ExternalSecret mints from the generator every 30m",
-              [es.get("refreshPolicy"), es.get("refreshInterval"), es.get("dataFrom")],
-              ["Periodic", "30m", [{"sourceRef": {"generatorRef": {
-                  "apiVersion": "generators.external-secrets.io/v1alpha1", "kind": "GithubAccessToken", "name": OBJECT}}}]])
-        target = es.get("target", {})
-        check(f"{mode}: its target is the remote object, owned by ESO, Opaque",
-              [target.get("name"), target.get("creationPolicy"), target.get("template", {}).get("type"),
-               target.get("template", {}).get("engineVersion")],
-              [OBJECT, "Owner", "Opaque", "v2"])
-        data = dict(target.get("template", {}).get("data", {}))
-        check(f"{mode}: the token's credential line is the one template",
-              data.pop("agentfsCredentials", None), "username=x-access-token\npassword={{ .token }}\n")
-        check(f"{mode}: the rest of the template is the plain Secret's data, its {{{{ escaped",
-              {k: unescape(v) for k, v in data.items()},
-              {k: v for k, v in plain["stringData"].items() if k != "agentfsCredentials"})
-        check(f"{mode}: a {{{{ of the remote's own text is no template", "{{x}}" in data.get("agentfsCAInfo", ""), False)
-        check_grant(mode, objs)
+    mode = "eso"
+    objs = render(out, mode, merged(githubAppToken=APP))
+    want = [("GithubAccessToken", OBJECT), ("ExternalSecret", OBJECT), ("Role", OBJECT), ("RoleBinding", OBJECT)]
+    check(f"{mode}: ESO's objects and the grant; no Secret of the chart's", sorted(objs), sorted(want))
+    generator = objs[("GithubAccessToken", OBJECT)]
+    check(f"{mode}: the generator's App, installation, repositories, permissions and key", generator["spec"], {
+        "appID": "12345", "installID": "67890", "repositories": ["history"],
+        "permissions": {"contents": "write"},
+        "auth": {"privateKey": {"secretRef": {"name": "example-app-key", "key": "private-key.pem"}}},
+    })
+    es = objs[("ExternalSecret", OBJECT)]["spec"]
+    check(f"{mode}: the ExternalSecret mints from the generator every 30m",
+          [es.get("refreshPolicy"), es.get("refreshInterval"), es.get("dataFrom")],
+          ["Periodic", "30m", [{"sourceRef": {"generatorRef": {
+              "apiVersion": "generators.external-secrets.io/v1alpha1", "kind": "GithubAccessToken", "name": OBJECT}}}]])
+    target = es.get("target", {})
+    check(f"{mode}: its target is the remote object, owned by ESO, Opaque",
+          [target.get("name"), target.get("creationPolicy"), target.get("template", {}).get("type"),
+           target.get("template", {}).get("engineVersion")],
+          [OBJECT, "Owner", "Opaque", "v2"])
+    data = dict(target.get("template", {}).get("data", {}))
+    check(f"{mode}: the token's credential line is the one template",
+          data.pop("agentfsCredentials", None), "username=x-access-token\npassword={{ .token }}\n")
+    check(f"{mode}: the rest of the template is the plain Secret's data, its {{{{ escaped",
+          {k: unescape(v) for k, v in data.items()},
+          {k: v for k, v in plain["stringData"].items() if k != "agentfsCredentials"})
+    check(f"{mode}: a {{{{ of the remote's own text is no template", "{{x}}" in data.get("agentfsCAInfo", ""), False)
+    check_grant(mode, objs)
 
     for mode, permissions, want in [
         ("eso-perm-empty", {}, {"contents": "write"}),

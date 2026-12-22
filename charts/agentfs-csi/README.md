@@ -75,6 +75,11 @@ Kubernetes: `>=1.30.0-0`
 | node.stateDir | string | `"/var/lib/agentfs-csi/node"` | Where the node keeps its published records (`--node-state`); must survive plugin restarts. |
 | node.terminationGracePeriodSeconds | int | `30` | A stopping plugin stops no host: it ends its connections to them. |
 | node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin and the hosts pod run on every node by default. |
+| remoteClass.annotations | object | `{}` | Annotations on the class. |
+| remoteClass.enabled | bool | `false` | Make the shared class. It needs the chart's git server (`server.enabled`) or another one (`homeServer.url`); the chart adds the four secret parameters the server needs. |
+| remoteClass.name | string | `"agentfs-remote"` | The class's name. |
+| remoteClass.patchRemote | string | `"home"` | Where each volume's patch queue is read from: `home` (the git server), `mirror` (the namespace's remote) or `none`. |
+| remoteClass.volumeName | string | `""` | The agentfs volume name's template over `{pvcNamespace}`, `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's default. |
 | server.affinity | object | `{}` | The server's affinity. |
 | server.cgiWorkers | int | `16` | How many git requests the server runs at once, of every volume together (fcgiwrap's processes); more wait for a free one. Each running request is one git process: its memory counts against `server.resources`. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |

@@ -7,8 +7,12 @@
 # case, the reserved name and a name no Secret can carry; with the GitHub App
 # token, a credential file beside it (two writers of one key), an App
 # without its ids or key, null permissions (every permission the App has)
-# and a refresh interval of 0 or of an hour or more (a token's life); a class whose volumeName lacks {pvName} or whose
-# patchRemote is unknown.
+# and a refresh interval of 0 or of an hour or more (a token's life); an
+# empty claimNamespaces admitting the namespace named `name`, refused when
+# the name is no namespace's. And that charts/agentfs-csi's shared class
+# (remoteClass) is refused without a git server, under a name a class of
+# storageClasses has, with a volumeName lacking {pvName} or an unknown
+# patchRemote.
 #
 # Needs helm.
 #
@@ -52,7 +56,11 @@ accepted "claimNamespaces [*]" "$(remote "{$URL}" '["*"]')"
 accepted "claimNamespaces [a, b]" "$(remote "{$URL}" '["team-a","team-b"]')"
 refused "claimNamespaces [*, a]" "$(remote "{$URL}" '["*","team-a"]')" "claimNamespaces"
 refused "claimNamespaces [a, *]" "$(remote "{$URL}" '["team-a","*"]')" "claimNamespaces"
-refused "claimNamespaces []" "$(remote "{$URL}" '[]')" "claimNamespaces"
+accepted "claimNamespaces [] admits the namespace named name" "$(remote "{$URL}" '[]' team-a)"
+grep -Fx '  claimNamespaces: team-a' "$work/out" >/dev/null ||
+  fail "claimNamespaces []: the object does not admit team-a alone: $(cat "$work/out")"
+refused "claimNamespaces [] beside a name that is no namespace's" \
+  "$(remote "{$URL}" '[]' team-a.history)" "no namespace's name"
 refused "no url" "$(remote '{"proxy":"http://p:3128"}' '["*"]')" "url"
 
 step "file keys in config, in any letter case"
@@ -107,11 +115,29 @@ refused "null permissions: every permission the App has" \
   "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"permissions\":null}")" \
   "permissions"
 
-step "the StorageClass"
-accepted "a class" "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"patchRemote":"mirror"}')"
-refused "a volumeName without {pvName}" \
-  "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"volumeName":"{pvcName}"}')" "volumeName"
-refused "an unknown patchRemote" \
-  "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"patchRemote":"origin"}')" "patchRemote"
+step "the CSI chart's shared class (remoteClass)"
+csi() { # what values-json text|-
+  printf '%s' "$2" >"$work/csi.json"
+  if helm template agentfs-csi charts/agentfs-csi --namespace agentfs-csi -f "$work/csi.json" \
+    >"$work/out" 2>&1; then
+    [ "$3" = - ] || fail "$1: rendered"
+  else
+    [ "$3" != - ] || fail "$1: refused: $(cat "$work/out")"
+    grep -F -- "$3" "$work/out" >/dev/null || fail "$1: refused, but not naming '$3': $(cat "$work/out")"
+  fi
+  pass "$1"
+}
+SERVER='"server":{"enabled":true}'
+csi "the shared class on the chart's server" "{$SERVER,\"remoteClass\":{\"enabled\":true}}" -
+csi "the shared class on another install's server" \
+  '{"homeServer":{"url":"https://git.example.com:8443"},"remoteClass":{"enabled":true}}' -
+csi "the shared class without a git server" '{"remoteClass":{"enabled":true}}' "server.enabled"
+csi "the shared class under a name of storageClasses" \
+  "{$SERVER,\"storageClasses\":[{\"name\":\"agentfs-remote\"}],\"remoteClass\":{\"enabled\":true}}" \
+  "remoteClass.name"
+csi "a volumeName without {pvName}" \
+  "{$SERVER,\"remoteClass\":{\"enabled\":true,\"volumeName\":\"{pvcName}\"}}" "volumeName"
+csi "an unknown patchRemote" \
+  "{$SERVER,\"remoteClass\":{\"enabled\":true,\"patchRemote\":\"origin\"}}" "patchRemote"
 
 step "helm-refusals passed"

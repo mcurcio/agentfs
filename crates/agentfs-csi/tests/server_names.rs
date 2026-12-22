@@ -71,13 +71,10 @@ fn server_names_match_chart_and_cel() {
             &[
                 "include \"agentfs-common.homeSecretParameters\"",
                 "(include \"agentfs-common.serverRemote\" $)",
-            ][..],
-        ),
-        (
-            "charts/agentfs-remote/templates/storageclass.yaml",
-            &[
-                "include \"agentfs-common.homeSecretParameters\"",
+                // The shared class (remoteClass).
                 "homeRemote: {{ include \"agentfs-common.serverRemote\" $ }}",
+                &format!("mirrors: \"{}\"", agentfs_csi::params::CLAIM_NAMESPACE),
+                &format!("patchRemote: \"{}\"", agentfs_csi::params::CLAIM_NAMESPACE),
             ][..],
         ),
     ] {
