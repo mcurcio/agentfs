@@ -194,7 +194,7 @@ pub fn observe_history(meter: &Meter, lag: impl Fn() -> Option<Lag> + Send + Syn
 }
 
 /// Where a remote-backed volume's host stands, for [`observe_host_phase`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostPhase {
     /// The phase of its cache, and why a leaving one waits (`none` for
     /// nothing).
@@ -202,16 +202,15 @@ pub struct HostPhase {
     pub blocked: &'static str,
     /// Seconds in that phase, for that reason.
     pub age: f64,
-    /// The step it is at with the seconds since it began; none between steps.
-    pub step: Option<(&'static str, f64)>,
+    /// What it waits for, each step with the seconds since it began.
+    pub steps: Vec<(&'static str, f64)>,
 }
 
 /// Registers where a remote-backed volume's host stands on `meter`, read from
 /// `read` at each collection while it lives: `agentfs.host.phase_age` (gauge,
 /// unit `s`), one point, the seconds in its phase, attributes `phase` and
-/// `blocked`; `agentfs.host.step_age` (gauge, unit `s`), the seconds at its
-/// step, attribute `step`, no point between steps. No point with no cache on
-/// the node. A step's age that keeps growing is a hung host. Call once per
+/// `blocked`; `agentfs.host.step_age` (gauge, unit `s`), one point per step it
+/// waits for, attribute `step`. No point with no cache on the node. A step's age that keeps growing is a hung host. Call once per
 /// host.
 pub fn observe_host_phase(meter: &Meter, read: Weak<dyn Fn() -> Option<HostPhase> + Send + Sync>) {
     let steps = read.clone();
@@ -234,14 +233,12 @@ pub fn observe_host_phase(meter: &Meter, read: Weak<dyn Fn() -> Option<HostPhase
     meter
         .f64_observable_gauge(names::HOST_STEP_AGE)
         .with_unit("s")
-        .with_description("Seconds a remote-backed volume's host has been at its step")
+        .with_description("Seconds a remote-backed volume's host has waited for each step")
         .with_callback(move |observer| {
-            if let Some((step, age)) = steps
-                .upgrade()
-                .and_then(|read| read())
-                .and_then(|now| now.step)
-            {
-                observer.observe(age, &[KeyValue::new("step", step)]);
+            if let Some(now) = steps.upgrade().and_then(|read| read()) {
+                for (step, age) in now.steps {
+                    observer.observe(age, &[KeyValue::new("step", step)]);
+                }
             }
         })
         .build();

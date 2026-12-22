@@ -286,6 +286,16 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
+- **A hung host and a stalled landing say why.** A remote-backed volume's
+  host exports its phase (`agentfs.host.phase_age`) and each step it waits
+  for (`agentfs.host.step_age`), and prints `tree HomePhase` at each change.
+  Tree volumes export how far history trails (`agentfs.history.lag`,
+  `.unbuilt`, `.unbuilt_age`, `.overlay`), their work by stage
+  (`agentfs.stage.*`), `agentfs.object.writes`, `agentfs.git.children` and
+  `agentfs.process.resident_memory`. `tree HistoryLagging` and `tree
+  HistoryStalled` name the lag and the overlay, each with its limit
+  (docs/telemetry.md).
+
 - **One CSI class for every namespace.** A class's `mirrors` and
   `patchRemote` may name `{pvcNamespace}`, the remote named after the
   claim's namespace (`agentfs-remote-<namespace>`), resolved at CreateVolume

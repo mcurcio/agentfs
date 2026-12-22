@@ -325,15 +325,15 @@ fn historys_lag_is_observed_zero_included() {
     assert_eq!(figures(), [None; 4]);
 }
 
-/// A host's phase is one point with its reason, its step another, and
-/// neither is left behind when the host moves on.
+/// A host's phase is one point with its reason, each step it waits for
+/// another, and none is left behind when the host moves on.
 #[test]
-fn a_hosts_phase_and_step_are_one_point_each() {
+fn a_hosts_phase_and_steps_are_one_point_each() {
     let metrics = MetricReader::new();
     let now = Arc::new(std::sync::Mutex::new(None));
     let read = Arc::clone(&now);
     let gauge: Arc<dyn Fn() -> Option<HostPhase> + Send + Sync> =
-        Arc::new(move || *read.lock().unwrap());
+        Arc::new(move || read.lock().unwrap().clone());
     observe_host_phase(&metrics.meter(scope()), Arc::downgrade(&gauge));
     let leaving = [("phase", "leaving"), ("blocked", "building")];
     let serving = [("phase", "serving"), ("blocked", "none")];
@@ -343,7 +343,7 @@ fn a_hosts_phase_and_step_are_one_point_each() {
         phase: "leaving",
         blocked: "building",
         age: 5640.0,
-        step: Some(("close_views", 5639.0)),
+        steps: vec![("close_views", 5639.0), ("confirm", 7.0)],
     });
     assert_eq!(
         metrics.gauge_f64(names::HOST_PHASE_AGE, &leaving),
@@ -353,11 +353,15 @@ fn a_hosts_phase_and_step_are_one_point_each() {
         metrics.gauge_f64(names::HOST_STEP_AGE, &closing),
         Some(5639.0)
     );
+    assert_eq!(
+        metrics.gauge_f64(names::HOST_STEP_AGE, &[("step", "confirm")]),
+        Some(7.0)
+    );
     *now.lock().unwrap() = Some(HostPhase {
         phase: "serving",
         blocked: "none",
         age: 1.0,
-        step: None,
+        steps: vec![],
     });
     assert_eq!(
         metrics.gauge_f64(names::HOST_PHASE_AGE, &serving),

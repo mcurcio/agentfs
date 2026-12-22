@@ -136,7 +136,11 @@ fn observe_host_phase(meter: &Meter, watch: agentfs_service::HomeWatch) -> Phase
             phase: now.phase,
             blocked: now.blocked,
             age: now.age.as_secs_f64(),
-            step: now.step.map(|(step, age)| (step, age.as_secs_f64())),
+            steps: now
+                .steps
+                .into_iter()
+                .map(|(step, age)| (step, age.as_secs_f64()))
+                .collect(),
         })
     });
     telemetry::observe_host_phase(meter, Arc::downgrade(&read));

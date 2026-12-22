@@ -191,7 +191,7 @@ pub(super) struct HomeServing {
     patches: QueueCounts,
     /// Registers the volume's gauges on staged domains.
     observe: Observe,
-    /// Registers history's lag, taken at the first work that finds the
+    /// Registers history's lag, taken at the first turn that leaves the
     /// domains staged: before the patch queue runs, so a landing shows.
     observe_history: Option<ObserveHistory>,
 }
@@ -387,10 +387,10 @@ impl<T: Send + 'static> Serving<T> {
     pub(super) fn home_turn(&mut self, driver: &mut impl Driver<T>, turn: HomeTurn) -> Result<()> {
         let mut work: std::collections::VecDeque<HostWork> = turn.work.into();
         self.home_mut().ended |= turn.ended;
+        self.home_mut().history_staged();
         while let Some(next) = work.pop_front() {
             let event = match next {
                 HostWork::RunPatches => {
-                    self.home_mut().history_staged();
                     let home = self.home_mut();
                     let domains = home
                         .host
@@ -404,7 +404,6 @@ impl<T: Send + 'static> Serving<T> {
                     HomeEvent::PatchesRun
                 }
                 HostWork::OpenViews => {
-                    self.home_mut().history_staged();
                     if self.host.is_none() {
                         self.start_views()?;
                         let home = self.home_mut();
@@ -424,6 +423,7 @@ impl<T: Send + 'static> Serving<T> {
             };
             let turn = self.home_mut().host.on(event)?;
             self.home_mut().ended |= turn.ended;
+            self.home_mut().history_staged();
             work.extend(turn.work);
         }
         driver.serving_changed(self);

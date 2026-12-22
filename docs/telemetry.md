@@ -96,7 +96,7 @@ SDK and the exporter.
 | `agentfs.home.ref_locked` | counter, per remote (the home) | A remote-backed volume's writes to its home refused by a ref lock a killed push left on a path home (`tree HomeRefLocked`): every write is refused until an operator removes the lock ([runbook](runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home)). Alert `AgentfsHomeRefLocked` |
 | `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
 | `agentfs.host.phase_age` | gauge (seconds), by `phase` and `blocked` | A remote-backed volume's host: seconds its cache has been in its phase (`laying_out`, `serving`, `leaving`, `settled`, `fenced`, `removing`), and for a leaving one why it waits (`building`, `forks_live`, `home_unreachable`, `refused`; else `none`). One point; none with no cache on the node ([below](#a-hosts-phase-and-step)) |
-| `agentfs.host.step_age` | gauge (seconds), by `step` | The same host: seconds at the step it is at; no point between steps. An age that keeps growing is a hung host ([below](#a-hosts-phase-and-step)) |
+| `agentfs.host.step_age` | gauge (seconds), by `step` | The same host: seconds it has waited for each step, one point per step waited for. An age that keeps growing is a hung host ([below](#a-hosts-phase-and-step)) |
 | `agentfs.history.lag` | gauge (seconds) | A tree volume's worst tree: the estimated time to build its recorded steps into history, which the lag gate compares with its limit, 120 s ([trees](trees.md#history-trails-the-files)). Always observed from before the patch queue runs, so a landing shows |
 | `agentfs.history.unbuilt` | gauge (`{step}`) | Steps recorded and not built into history, over every tree |
 | `agentfs.history.unbuilt_age` | gauge (seconds) | Seconds since the oldest of those was recorded; it grows while the builder hangs, 0 with none |
@@ -230,18 +230,19 @@ and `agentfs.object.writes`, `agentfs.history.unbuilt_age` and
 ### A host's phase and step
 
 A remote-backed volume's host ([csi](csi.md)) that waits prints nothing
-while it waits. `agentfs.host.step_age{step}` names what it waits for:
+while it waits. `agentfs.host.step_age{step}` names what it waits for, with
+one point for each thing it waits for at once:
 
 | `step` | The host waits for |
 |---|---|
-| `read`, `take`, `send`, `judge`, `confirm`, `reach`, `fetch_history`, `stage`, `release`, `save_fenced` | its home: the read or write of that name, its retry's delay included |
+| `confirm` | its home, to confirm after a restart that the line is still this host's; a serving host serves meanwhile |
+| `read`, `take`, `send`, `judge`, `reach`, `fetch_history`, `stage`, `release`, `save_fenced` | its home: the read or write of that name, its retry's delay included |
 | `lay_out`, `reopen` | its own disk: the cache laid out, or a kept one opened |
 | `run_patches` | the patch queue's run, every landing in it |
 | `open_views`, `close_views` | its views: `close_views` lasts until every view's mount is gone and the volume has drained |
-| `build_journal` | history, to build every record appended before the views closed |
-| `remove`, `keep` | the cache's end |
+| `build_journal` | history, to build every record appended: before a lay-out's stage or a fenced save, and once a leaving cache's views closed |
 
-A serving host with nothing to write to its home is at no step. Each change
+A serving host with nothing to write to its home waits for no step. Each change
 of phase, or of why a leaving cache waits, also writes `tree HomePhase:
 <volume>: <phase>[, waiting: <blocked>]` to stderr.
 
