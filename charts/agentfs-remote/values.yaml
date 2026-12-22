@@ -45,11 +45,14 @@ githubAppToken:
   # -- The repositories the token reaches, by name; empty: every repository
   # the installation reaches.
   repositories: []
-  # -- The token's permissions.
-  permissions:
-    contents: write
-  # -- The GitHub API's URL, for GitHub Enterprise Server; empty: ESO's
-  # default, GitHub's.
+  # -- The token's permissions, by name (`contents: write`, ...); empty:
+  # `contents: write`, what a push needs. Never null: a token without
+  # permissions has every one the App has, so the schema refuses it.
+  permissions: {}
+  # -- The GitHub API's base URL, for GitHub Enterprise Server
+  # (`https://<host>/api/v3`): ESO posts to
+  # `<url>/app/installations/<installID>/access_tokens`. Empty: ESO's
+  # default, `https://api.github.com`.
   url: ""
   privateKey:
     # -- The Secret holding the App's private key (PEM), in the release's
@@ -57,8 +60,9 @@ githubAppToken:
     secretName: ""
     # -- Its key in that Secret.
     key: ""
-  # -- How often ESO mints a new token, a Go duration. An installation
-  # token lasts an hour: keep this well under it.
+  # -- How often ESO mints a new token: minutes and seconds (`30m`, `90s`,
+  # `5m30s`), more than 0 and under an hour, which is how long an
+  # installation token lasts.
   refreshInterval: 30m
 
 storageClass:

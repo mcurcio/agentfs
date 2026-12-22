@@ -7,6 +7,16 @@
     "global": {
       "type": "object"
     },
+    "agentfs-common": {
+      "description": "charts/agentfs-common, a library chart: it takes no values",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": "object"
+        }
+      }
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,

@@ -44,8 +44,10 @@
 #   i. a new default certificate is published and a new claim is made
 #      with it; ref locks planted in a repository are gone after the
 #      server's restart, and its setup names each;
-#   j. admission: a class without its secret parameters is refused, and
-#      the node plugin's account may create no Secret but a home's;
+#   j. admission: a class without its secret parameters is refused, the
+#      class of charts/agentfs-remote (storageClass.enabled, its parameters
+#      from charts/agentfs-common) is admitted, and the node plugin's
+#      account may create no Secret but a home's;
 #   k. a second install (`install add`): its login creates only under its
 #      own name, with the hash of a login made here, and that login
 #      reaches nothing of the first's; `install rotate` refuses its old
@@ -625,6 +627,14 @@ parameters:
   homeRemote: agentfs-server
 EOF
 grep -q "must name the install login" "$WORK/refused.log" || fail "the refusal is not the class policy's: $(cat "$WORK/refused.log")"
+# The remote chart's class on the server, through the same policy: no claim
+# uses it (its mirror is no repository here).
+helm_remote example https://git.example.com/example.git --set storageClass.enabled=true >/dev/null ||
+  fail "charts/agentfs-remote's class on the server is refused"
+assert_eq agentfs-server "$(kubectl get storageclass agentfs-example -o jsonpath='{.parameters.homeRemote}')" \
+  "charts/agentfs-remote's class on the server is admitted"
+helm uninstall agentfs-remote-example --namespace "$DNS" >/dev/null
+kd delete role,rolebinding agentfs-remote-example >/dev/null
 AS_NODE=(--as "system:serviceaccount:$DNS:agentfs-csi-node")
 assert_eq no "$(kd auth can-i get secrets "${AS_NODE[@]}" || true)" \
   "the node plugin's account may not read a Secret: a create never reads a volume's login back"

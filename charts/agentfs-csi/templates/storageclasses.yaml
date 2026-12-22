@@ -4,7 +4,7 @@ StorageClasses of the driver. `parameters` go to the driver as written
 operator's, and pod authors only choose the class. A class with
 `homeRemote: agentfs-server` or `serverMirror: "true"` gets the four
 secret parameters of the chart's git server
-(agentfs-csi.homeSecretParameters).
+(agentfs-common.homeSecretParameters).
 */}}
 {{- range .Values.storageClasses }}
 ---
@@ -13,18 +13,18 @@ kind: StorageClass
 metadata:
   name: {{ .name }}
   labels:
-    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
   {{- with .annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-provisioner: {{ include "agentfs-csi.driverName" $ }}
+provisioner: {{ include "agentfs-common.driverName" $ }}
 {{- with .parameters }}
 parameters:
   {{- toYaml . | nindent 2 }}
-  {{- if or (eq (toString .homeRemote) "agentfs-server") (eq (toString .serverMirror) "true") }}
+  {{- if or (eq (toString .homeRemote) (include "agentfs-common.serverRemote" $)) (eq (toString .serverMirror) "true") }}
   # On the chart's git server: the install login and each volume's own.
-  {{- include "agentfs-csi.homeSecretParameters" $ | nindent 2 }}
+  {{- include "agentfs-common.homeSecretParameters" $ | nindent 2 }}
   {{- end }}
 {{- end }}
 # Always Delete (the class admission policy refuses any other):

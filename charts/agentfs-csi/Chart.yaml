@@ -17,3 +17,10 @@ home: https://github.com/mcurcio/agentfs
 sources:
   - https://github.com/mcurcio/agentfs
 keywords: [csi, fuse, git, audit]
+# The shared names and helpers (charts/agentfs-common), linked at
+# charts/agentfs-common so every render from the tree has it with no
+# `helm dependency build`; `helm package` bundles it.
+dependencies:
+  - name: agentfs-common
+    version: 0.1.0
+    repository: file://../agentfs-common

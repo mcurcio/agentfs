@@ -142,6 +142,26 @@ download_pinned() {
   mv "$2.part" "$2"
 }
 
+# The External Secrets Operator 3.0.0, which charts/agentfs-remote's
+# githubAppToken runs on (docs/helm.md "Remotes"): its Helm chart (the
+# SHA-256 is charts.external-secrets.io's index's) and its image by digest.
+# The one home of these pins: ci/install-kubeconform.sh reads the chart's
+# CRDs, ci/e2e-csi-remotes.sh installs the chart.
+ESO_CHART_VERSION=3.0.0
+ESO_CHART_SHA256=94fd12937d82a2c26b809b1bf4b1d1425f89ee10d9e9ff420d45891f3cbed56a
+ESO_IMAGE=ghcr.io/external-secrets/external-secrets
+ESO_IMAGE_DIGEST=sha256:2400b8eb28f4e58ddfba772facbe46bb8cffd0dae3c8d66a75bfe8744d1c2069
+
+# eso_chart <dir>: downloads ESO's pinned chart into <dir> (once) and
+# prints its path.
+eso_chart() {
+  local chart="$1/external-secrets-$ESO_CHART_VERSION.tgz"
+  [ -f "$chart" ] || download_pinned \
+    "https://github.com/external-secrets/external-secrets/releases/download/helm-chart-$ESO_CHART_VERSION/external-secrets-$ESO_CHART_VERSION.tgz" \
+    "$chart" "$ESO_CHART_SHA256"
+  echo "$chart"
+}
+
 # In GitHub Actions, fails unless the runner's dockerd pulls Docker Hub
 # through mirror.gcr.io (ci/docker-hub-mirror.sh): a script that pulls calls
 # it first. A no-op elsewhere: the mirror is CI's setup, not a user's.
@@ -272,6 +292,24 @@ pv_identity() { # pv jq-path
 runner_ca_secret() { # namespace name key
   : "${GIT_SERVER_DIR:?start ci/git-http-server.sh first}"
   kubectl -n "$1" create secret generic "$2" --from-file="$3=$GIT_SERVER_DIR/tls/ca.crt"
+}
+
+# Makes the fake GitHub API of ci/git-http-server.sh (GIT_SERVER_GITHUB_API=1)
+# answer each installation token request with <token>, as GitHub does
+# (201, `token` and `expires_at`), and returns once it does: nginx reloaded
+# and asked.
+github_api_token() { # token
+  : "${GIT_SERVER_DIR:?start ci/git-http-server.sh first}"
+  local said deadline=$((SECONDS + 30))
+  printf "return 201 '{\"token\":\"%s\",\"expires_at\":\"2099-01-01T00:00:00Z\"}';\n" "$1" \
+    >"$GIT_SERVER_DIR/github-token.conf"
+  nginx -p "$GIT_SERVER_DIR" -c "$GIT_SERVER_DIR/nginx.conf" -s reload
+  until said=$(curl -fsS --cacert "$GIT_SERVER_DIR/tls/ca.crt" -X POST -H "Authorization: Bearer a.b.c" \
+    https://localhost:8443/api/app/installations/1/access_tokens 2>/dev/null) &&
+    [ "$(jq -r .token <<<"$said")" = "$1" ]; do
+    [ $SECONDS -lt $deadline ] || fail "the fake GitHub API does not answer the new token"
+    sleep 0.5
+  done
 }
 
 # Installs the remote <name> with charts/agentfs-remote (docs/helm.md

@@ -18,8 +18,8 @@ name: f8
 # checks that the dead node's pushes land only as saves
 # (ci/e2e-csi-node-death.sh, docs/runbooks/divergence.md).
 # e2e-csi-remotes adds, rotates, removes and refuses remote objects, each
-# installed by charts/agentfs-remote (ci/e2e-csi-remotes.sh,
-# docs/runbooks/remote-objects.md).
+# installed by charts/agentfs-remote, and runs its GitHub App token on ESO
+# (ci/e2e-csi-remotes.sh, docs/runbooks/remote-objects.md).
 
 on:
   push:
@@ -192,8 +192,12 @@ jobs:
   # next push, a removed mirror never stops recording, and a reserved or
   # invalid name, a claim from a namespace the remote leaves out and a
   # missing grant are refused, the last until the chart makes it again.
-  # The remotes are repositories on the runner's git server
-  # (ci/git-http-server.sh).
+  # Then the GitHub App token on a running External Secrets Operator
+  # (ESO 3.0.0, pinned chart and image): a plain release upgraded to it,
+  # a rotated token reaching the next push, and an uninstall leaving no
+  # copy in use. The remotes are repositories on the runner's git server
+  # (ci/git-http-server.sh), which also serves the fake GitHub API ESO
+  # mints from.
   e2e-csi-remotes:
     name: e2e (CSI remote objects)
     runs-on: ubuntu-24.04
@@ -230,7 +234,7 @@ jobs:
           kubectl get nodes -o wide
       - name: start git server
         run: |
-          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-remotes.sh gateway) \
+          GIT_SERVER_EXTRA_LISTEN=$(ci/e2e-csi-remotes.sh gateway) GIT_SERVER_GITHUB_API=1 \
             ci/git-http-server.sh start "$RUNNER_TEMP/git-server" >>"$GITHUB_ENV"
       - run: ci/e2e-csi-remotes.sh
       - name: diagnose

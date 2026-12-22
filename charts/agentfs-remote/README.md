@@ -10,7 +10,12 @@ credentials"), and each refusal in
 [the runbook](../../docs/runbooks/remote-objects.md).
 
 Install it once per remote, into the driver's namespace (the CSI chart's,
-[`agentfs-csi`](../agentfs-csi/README.md)), each release with its own values:
+[`agentfs-csi`](../agentfs-csi/README.md)), each release with its own values.
+Whoever administers that namespace installs it, for example the cluster's
+infrastructure code on a workload's behalf: installing needs rights over every
+Secret there (a Secret `create` cannot be limited by name, Helm's release
+records are Secrets there, ESO reads the App's key there), which read every
+remote's credential. It is not a workload owner's self-service.
 
 ```sh
 helm install agentfs-remote-example-remote oci://ghcr.io/mcurcio/charts/agentfs-remote \
@@ -33,6 +38,13 @@ It renders the remote object, the Secret `agentfs-remote-<name>` (`config`,
 `claimNamespaces` and each file's contents), and its grant, a Role and
 RoleBinding letting the node plugin's account `agentfs-csi-node` get, list and
 watch that one Secret. A class names the remote in `homeRemote` or `mirrors`.
+`helm uninstall` keeps the grant (`helm.sh/resource-policy: keep`), so each
+node reads the Secret's deletion and removes its copy; delete the grant by
+hand once no volume names the remote
+([runbook](../../docs/runbooks/remote-objects.md#uninstalling-a-remote)).
+The names it shares with the CSI chart (the driver, the node plugin's account,
+the git server's secret parameters) come from the library
+[`agentfs-common`](../agentfs-common/README.md), bundled inside.
 
 **A GitHub App's token.** With `githubAppToken.enabled`, the External Secrets
 Operator (ESO 3.x) writes the remote object instead, so it has one writer:
@@ -40,14 +52,17 @@ Operator (ESO 3.x) writes the remote object instead, so it has one writer:
 - a [`GithubAccessToken`](https://external-secrets.io/latest/api/generator/github/)
   generator (`generators.external-secrets.io/v1alpha1`) mints an installation
   token of the App `appID`, installation `installID`, for `repositories` with
-  `permissions` (default `contents: write`), signing with the App's private
+  `permissions` (empty, the default, is `contents: write`; a null is refused,
+  since a token asked with none gets every permission the App has), signing
+  with the App's private
   key, the key `privateKey.key` of the Secret `privateKey.secretName`. ESO
   reads that Secret from the ExternalSecret's own namespace, so make it in the
   driver's namespace.
 - an [`ExternalSecret`](https://external-secrets.io/latest/api/externalsecret/)
   (`external-secrets.io/v1`) takes the token from the generator
   ([`dataFrom.sourceRef.generatorRef`](https://external-secrets.io/latest/guides/generator/))
-  every `refreshInterval` (30 minutes; a token lasts an hour) and writes the
+  every `refreshInterval` (30 minutes; more than 0 and under an hour, a
+  token's life) and writes the
   Secret `agentfs-remote-<name>` through its
   [`target.template`](https://external-secrets.io/latest/guides/templating/):
   `config`, `claimNamespaces` and the files as the plain Secret holds them, and
@@ -70,7 +85,10 @@ githubAppToken:
 
 ESO and its CRDs must be installed. Until ESO first writes the Secret, the
 driver refuses the remote as `missing`. CI checks these objects against ESO's
-CRDs but mints no token.
+CRDs and runs them on ESO 3.0.0 against a fake GitHub API. Switching an
+installed remote to the token is one `helm upgrade`; switching back deletes
+the ExternalSecret first
+([runbook](../../docs/runbooks/remote-objects.md#switching-to-a-github-app-token-and-back)).
 
 **A class on the driver's git server.** With `storageClass.enabled`, the chart
 adds a StorageClass (`agentfs-<name>` unless `storageClass.name`) whose
@@ -79,10 +97,18 @@ volumes are remote-backed, homed on the CSI chart's git server
 policy requires) and mirrored to this remote; their patch queue is read from
 the home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
 chart must run the server (`server.enabled`) or name one (`homeServer.url`).
+A class's parameters cannot change: an upgrade that changes
+`storageClass.patchRemote` or `storageClass.volumeName` fails; delete the
+class first
+([runbook](../../docs/runbooks/remote-objects.md#changing-a-remotes-class)).
 
 ## Requirements
 
 Kubernetes: `>=1.30.0-0`
+
+| Repository | Name | Version |
+|------------|------|---------|
+| file://../agentfs-common | agentfs-common | 0.1.0 |
 
 ## Values
 
@@ -94,12 +120,12 @@ Kubernetes: `>=1.30.0-0`
 | githubAppToken.appID | string | `""` | The GitHub App's id, a string of digits (quote it). |
 | githubAppToken.enabled | bool | `false` | Mint the remote's credential as a GitHub App installation token with the External Secrets Operator (ESO, `external-secrets.io/v1` and `generators.external-secrets.io/v1alpha1`, as in ESO 3.x): a `GithubAccessToken` generator and an `ExternalSecret` that writes the whole remote object (`config`, `claimNamespaces`, `files` and `agentfsCredentials` as `username=x-access-token`, `password=<token>`). ESO is then the object's one writer: the chart renders no Secret. |
 | githubAppToken.installID | string | `""` | The App's installation id, a string of digits (quote it). |
-| githubAppToken.permissions | object | `{"contents":"write"}` | The token's permissions. |
+| githubAppToken.permissions | object | `{}` | The token's permissions, by name (`contents: write`, ...); empty: `contents: write`, what a push needs. Never null: a token without permissions has every one the App has, so the schema refuses it. |
 | githubAppToken.privateKey.key | string | `""` | Its key in that Secret. |
 | githubAppToken.privateKey.secretName | string | `""` | The Secret holding the App's private key (PEM), in the release's namespace: ESO reads it from the ExternalSecret's own namespace. |
-| githubAppToken.refreshInterval | string | `"30m"` | How often ESO mints a new token, a Go duration. An installation token lasts an hour: keep this well under it. |
+| githubAppToken.refreshInterval | string | `"30m"` | How often ESO mints a new token: minutes and seconds (`30m`, `90s`, `5m30s`), more than 0 and under an hour, which is how long an installation token lasts. |
 | githubAppToken.repositories | list | `[]` | The repositories the token reaches, by name; empty: every repository the installation reaches. |
-| githubAppToken.url | string | `""` | The GitHub API's URL, for GitHub Enterprise Server; empty: ESO's default, GitHub's. |
+| githubAppToken.url | string | `""` | The GitHub API's base URL, for GitHub Enterprise Server (`https://<host>/api/v3`): ESO posts to `<url>/app/installations/<installID>/access_tokens`. Empty: ESO's default, `https://api.github.com`. |
 | name | string | `""` | The remote's name, required: its remote object is the Secret `agentfs-remote-<name>` and a class names it in `homeRemote` or `mirrors`. Lowercase letters, digits, `-` and `.`, at most 238 characters; never `agentfs-server`, the driver's git server's name. |
 | storageClass.annotations | object | `{}` | Annotations on the class. |
 | storageClass.enabled | bool | `false` | Make a StorageClass whose volumes are remote-backed, homed on the driver's git server (`homeRemote: agentfs-server`, docs/csi.md "Remote-backed volumes"), each mirrored to this remote. The chart adds the four secret parameters the server needs; the CSI chart must run the server (`server.enabled`) or name one (`homeServer.url`). |

@@ -2,9 +2,8 @@
 A StorageClass of remote-backed volumes homed on the driver's git server
 (homeRemote: agentfs-server, docs/csi.md "Remote-backed volumes"), each
 mirrored to this remote, with the four secret parameters the server's
-admission policy requires exactly (docs/csi.md "Parameters"; the names are
-agentfs-csi's server_home, held to it by crates/agentfs-csi's
-server_names test).
+admission policy requires exactly (docs/csi.md "Parameters"), all from
+charts/agentfs-common, the names' one home with the CSI chart.
 */}}
 {{- with .Values.storageClass }}
 {{- if .enabled }}
@@ -13,17 +12,17 @@ kind: StorageClass
 metadata:
   name: {{ .name | default (printf "agentfs-%s" $.Values.name) }}
   labels:
-    {{- include "agentfs-remote.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
   {{- with .annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-provisioner: agentfs.mcurcio.github.io
+provisioner: {{ include "agentfs-common.driverName" $ }}
 parameters:
   {{- with .volumeName }}
   volumeName: {{ . | quote }}
   {{- end }}
-  homeRemote: agentfs-server
+  homeRemote: {{ include "agentfs-common.serverRemote" $ }}
   mirrors: {{ $.Values.name | quote }}
   {{- if eq .patchRemote "mirror" }}
   patchRemote: {{ $.Values.name | quote }}
@@ -31,10 +30,7 @@ parameters:
   patchRemote: none
   {{- end }}
   # On the driver's git server: the install login and each volume's own.
-  csi.storage.k8s.io/provisioner-secret-name: agentfs-git-server-install
-  csi.storage.k8s.io/provisioner-secret-namespace: {{ $.Release.Namespace }}
-  csi.storage.k8s.io/node-publish-secret-name: agentfs-home-${pv.name}
-  csi.storage.k8s.io/node-publish-secret-namespace: {{ $.Release.Namespace }}
+  {{- include "agentfs-common.homeSecretParameters" $ | nindent 2 }}
 # Always Delete (the driver's class admission policy refuses any other):
 # DeleteVolume keeps a claim's volume.
 reclaimPolicy: Delete

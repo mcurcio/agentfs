@@ -10,7 +10,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: agentfs-node-switch
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -21,7 +21,7 @@ spec:
         resources: ["pods"]
   matchConditions:
     - name: the-node-plugins-account
-      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:agentfs-csi-node'
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ include "agentfs-common.nodeServiceAccount" . }}'
   variables:
     - name: node
       expression: >-
@@ -45,7 +45,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: agentfs-node-switch
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   policyName: agentfs-node-switch
   validationActions: [Deny]

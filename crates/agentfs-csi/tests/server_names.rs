@@ -1,7 +1,8 @@
 //! Every name on the chart's git server is built in `server_home`; the
-//! CSI chart's templates, its admission rules (CEL), deploy/csi, the remote
-//! chart's class and the server's nginx configuration spell the same
-//! names, and this test holds them to it.
+//! charts' one home of the names they share (`charts/agentfs-common`),
+//! deploy/csi's admission rules (CEL) and the server's nginx configuration
+//! spell the same names, and this test holds them to it, and the charts'
+//! templates to that one home.
 
 use std::path::Path;
 
@@ -32,34 +33,71 @@ fn assert_has(file: &str, text: &str, needle: &str) {
 
 #[test]
 fn server_names_match_chart_and_cel() {
-    let helpers = read("charts/agentfs-csi/templates/_helpers.tpl");
+    // The one home of the names both charts use: the driver, the node
+    // plugin's account, the server's remote name and its two logins.
+    let common = read("charts/agentfs-common/templates/_names.tpl");
     let node_publish = secret_name("${pv.name}");
-    assert_has(
-        "_helpers.tpl",
-        &helpers,
-        &format!("node-publish-secret-name: {node_publish}"),
-    );
-    assert_has(
-        "_helpers.tpl",
-        &helpers,
-        &format!("provisioner-secret-name: {INSTALL_SECRET}"),
-    );
+    for (helper, value) in [
+        ("agentfs-common.serverRemote", SERVER_REMOTE.to_owned()),
+        ("agentfs-common.installSecret", INSTALL_SECRET.to_owned()),
+        ("agentfs-common.volumeSecret", node_publish.clone()),
+    ] {
+        assert_has(
+            "agentfs-common _names.tpl",
+            &common,
+            &format!("{{{{- define \"{helper}\" -}}}}\n{value}\n{{{{- end }}}}"),
+        );
+    }
+    for key in [
+        "csi.storage.k8s.io/provisioner-secret-name\" (include \"agentfs-common.installSecret\"",
+        "csi.storage.k8s.io/node-publish-secret-name\" (include \"agentfs-common.volumeSecret\"",
+        "csi.storage.k8s.io/provisioner-secret-namespace\" $ns",
+        "csi.storage.k8s.io/node-publish-secret-namespace\" $ns",
+    ] {
+        assert_has("agentfs-common _names.tpl", &common, key);
+    }
+    // Each chart takes them from there and spells none itself.
+    for (file, needles) in [
+        (
+            "charts/agentfs-csi/templates/home-admission.yaml",
+            &[
+                "include \"agentfs-common.homeSecretParametersCel\"",
+                "== '{{ include \"agentfs-common.serverRemote\" . }}'",
+                "object.metadata.name == '{{ include \"agentfs-common.installSecret\" . }}'",
+            ][..],
+        ),
+        (
+            "charts/agentfs-csi/templates/storageclasses.yaml",
+            &[
+                "include \"agentfs-common.homeSecretParameters\"",
+                "(include \"agentfs-common.serverRemote\" $)",
+            ][..],
+        ),
+        (
+            "charts/agentfs-remote/templates/storageclass.yaml",
+            &[
+                "include \"agentfs-common.homeSecretParameters\"",
+                "homeRemote: {{ include \"agentfs-common.serverRemote\" $ }}",
+            ][..],
+        ),
+    ] {
+        let text = read(file);
+        for needle in needles {
+            assert_has(file, &text, needle);
+        }
+        for name in [INSTALL_SECRET, node_publish.as_str()] {
+            assert!(
+                !text.contains(name),
+                "{file} spells {name}: take it from charts/agentfs-common"
+            );
+        }
+    }
     assert_has(
         "deploy/csi/home-admission.yaml",
         &read("deploy/csi/home-admission.yaml"),
         &format!("'csi.storage.k8s.io/node-publish-secret-name': '{node_publish}'"),
     );
     let admission = read("charts/agentfs-csi/templates/home-admission.yaml");
-    assert_has(
-        "home-admission.yaml",
-        &admission,
-        &format!("'{node_publish}'"),
-    );
-    assert_has(
-        "home-admission.yaml",
-        &admission,
-        &format!("'{INSTALL_SECRET}'"),
-    );
     assert_has(
         "home-admission.yaml",
         &admission,
@@ -74,11 +112,6 @@ fn server_names_match_chart_and_cel() {
         "home-admission.yaml",
         &admission,
         &format!("startsWith('{SECRET_PREFIX}')"),
-    );
-    assert_has(
-        "home-admission.yaml",
-        &admission,
-        &format!("== '{SERVER_REMOTE}'"),
     );
     for (file, text) in [
         (
@@ -106,22 +139,6 @@ fn server_names_match_chart_and_cel() {
         &values,
         &format!("caConfigMap: {CA_CONFIGMAP}"),
     );
-    let classes = read("charts/agentfs-csi/templates/storageclasses.yaml");
-    assert_has(
-        "storageclasses.yaml",
-        &classes,
-        &format!("\"{SERVER_REMOTE}\""),
-    );
-    // charts/agentfs-remote's class on the server spells the same four
-    // secret parameters.
-    let remote_class = read("charts/agentfs-remote/templates/storageclass.yaml");
-    for needle in [
-        format!("homeRemote: {SERVER_REMOTE}"),
-        format!("provisioner-secret-name: {INSTALL_SECRET}"),
-        format!("node-publish-secret-name: {node_publish}"),
-    ] {
-        assert_has("agentfs-remote storageclass.yaml", &remote_class, &needle);
-    }
 
     // nginx: the repository's path and its login file from one capture.
     let nginx = read("examples/docker/git-server/nginx-homes.conf");

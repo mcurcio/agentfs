@@ -34,7 +34,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 automountServiceAccountToken: false
 ---
 # The setup's rights: create the CA's ConfigMap and the install's Secret,
@@ -46,7 +46,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: [configmaps, secrets]
@@ -57,7 +57,7 @@ rules:
     verbs: [get, update]
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [agentfs-git-server-install]
+    resourceNames: [{{ include "agentfs-common.installSecret" . }}]
     verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -66,7 +66,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}
@@ -87,7 +87,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
 spec:
   secretName: agentfs-git-server-tls
   dnsNames:
@@ -105,7 +105,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   selector:
     app.kubernetes.io/name: {{ $name }}
@@ -125,7 +125,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -155,7 +155,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   serviceName: {{ $name }}
   # One replica: a git remote on one claim, not a cluster.

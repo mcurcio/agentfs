@@ -1,4 +1,4 @@
-The agentfs CSI driver ({{ include "agentfs-csi.driverName" . }}) is installed in {{ .Release.Namespace }}.
+The agentfs CSI driver ({{ include "agentfs-common.driverName" . }}) is installed in {{ .Release.Namespace }}.
 
 Check it (one node plugin per node, each keeping its own node's volumes):
   kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod -l app.kubernetes.io/name=agentfs-csi-node

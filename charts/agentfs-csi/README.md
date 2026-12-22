@@ -32,6 +32,10 @@ flag `--remotes-dir` ([upgrading](../../docs/runbooks/upgrading-the-csi-driver.m
 
 Kubernetes: `>=1.30.0-0`
 
+| Repository | Name | Version |
+|------------|------|---------|
+| file://../agentfs-common | agentfs-common | 0.1.0 |
+
 ## Values
 
 | Key | Type | Default | Description |

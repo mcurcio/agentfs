@@ -300,7 +300,8 @@ class names, and only as far as the remote's *grant* lets it: a Role in
 the driver's namespace allowing `get`, `list` and `watch` on that one
 Secret (`resourceNames`), bound to the node plugin's account
 `agentfs-csi-node`. No rule of the driver's own grants Secrets (§10). The
-remote's owner makes the object and its grant, out of band or with the
+remote's owner, whoever administers the driver's namespace (§10), makes
+the object and its grant, out of band or with the
 chart `charts/agentfs-remote`, installed once per remote, which renders
 both and can have the External Secrets Operator mint a GitHub App's token
 into the object ([helm.md](helm.md#remotes)); the example is
@@ -959,7 +960,13 @@ the server only once it is added as `server.networkPolicy.extraPeers`, and
 so does another cluster or install that keeps its volumes on this server
 ([home-server.md](runbooks/home-server.md#adding-an-install)). Keep the
 driver's namespace to cluster administrators, since its Secrets hold every
-login.
+login. So each remote's release of `charts/agentfs-remote` is installed by
+whoever administers that namespace, for example the cluster's
+infrastructure code on a workload's behalf, never by the workload's owner:
+installing one needs rights over every Secret there (a Secret `create`
+cannot be limited by name, Helm's release records are Secrets there, and
+ESO reads the App's key there), which read every remote's credential
+([helm.md](helm.md#remotes)).
 
 **Pod Security inventory.**
 
@@ -987,7 +994,8 @@ reachable through the mount.
   choose in each class where its volumes' history goes: its home, mirrors
   and patch remote.
 - A remote's owner (who can write its Secret `agentfs-remote-<remote>`
-  and its grant in that namespace) chooses its url, its credentials and
+  and its grant in that namespace, so an administrator of the namespace,
+  who can read every remote's Secret) chooses its url, its credentials and
   which namespaces' claims may use it (`claimNamespaces`, §4). The driver
   reads no Secret its owner did not grant.
 - Claim authors choose a class and, once, when they make the claim, what
@@ -1182,7 +1190,12 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   what was recorded meanwhile pushed once the chart makes the object again; `agentfs-server` and `Bad_Name` refused; a claim from a
   namespace outside `claimNamespaces` refused; a remote whose grant was
   deleted refused, `not-granted`, and its claim bound once the chart makes
-  the grant again);
+  the grant again; then, on a running External Secrets Operator, a plain
+  release upgraded to the chart's GitHub App token serving the next write,
+  a token rotated at a fake GitHub API reaching the next push with no
+  restart, and an uninstall that keeps the grant, so a new host start reads
+  the remote gone, removes the node's copy and leaves the mirror out as
+  `missing`);
   `ci/e2e-csi-home.sh` (a
   remote-backed volume whose home is the runner's git server: its PV with no
   node affinity, files and a SQLite database written on one worker, a plain

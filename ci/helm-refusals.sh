@@ -5,8 +5,9 @@
 # ones it accepts: a claimNamespaces of `*` beside other names, a file key or
 # agentfsSshAgent in `config` in any letter case, agentfsRootBranch in any
 # case, the reserved name and a name no Secret can carry; with the GitHub App
-# token, a credential file beside it (two writers of one key) and an App
-# without its ids or key; a class whose volumeName lacks {pvName} or whose
+# token, a credential file beside it (two writers of one key), an App
+# without its ids or key, null permissions (every permission the App has)
+# and a refresh interval of 0 or of an hour or more (a token's life); a class whose volumeName lacks {pvName} or whose
 # patchRemote is unknown.
 #
 # Needs helm.
@@ -91,6 +92,20 @@ refused "an App id that is no number" \
 refused "a refresh interval that is no duration" \
   "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"refreshInterval\":\"half an hour\"}")" \
   "refreshInterval"
+for interval in 1s 90s 30m 59m59s 3599s; do
+  accepted "a refresh interval of $interval" \
+    "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"refreshInterval\":\"$interval\"}")"
+done
+for interval in 0s 0m -1m 60m 3600s 1h 1h30m 59m60s ""; do
+  refused "a refresh interval of '$interval': not more than 0 and under an hour" \
+    "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"refreshInterval\":\"$interval\"}")" \
+    "refreshInterval"
+done
+accepted "empty permissions (contents write)" \
+  "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"permissions\":{}}")"
+refused "null permissions: every permission the App has" \
+  "$(remote "{$URL}" '["*"]' origin "\"githubAppToken\":{$APP,\"permissions\":null}")" \
+  "permissions"
 
 step "the StorageClass"
 accepted "a class" "$(remote "{$URL}" '["*"]' origin '"storageClass":{"enabled":true,"patchRemote":"mirror"}')"

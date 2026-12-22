@@ -4,8 +4,9 @@
 # each with and without its StorageClass) object by object
 # (ci/helm-remote-chart.py), then every render validated with kubeconform
 # against the Kubernetes API's schemas and the ESO CRDs of
-# ci/install-kubeconform.sh, strictly: an unknown or misspelt field fails.
-# No ESO runs and no token is minted.
+# ci/install-kubeconform.sh, both pinned, strictly: an unknown or misspelt
+# field fails, and so does a kind with no pinned schema. ESO runs in
+# ci/e2e-csi-remotes.sh, not here.
 #
 # Needs helm, python3 with PyYAML and curl. Uses kubeconform from PATH when
 # KUBECONFORM_DIR names an install of ci/install-kubeconform.sh; otherwise
@@ -16,10 +17,6 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 cd "$(dirname "$0")/.."
-
-# The Kubernetes version whose API schemas the objects are checked against:
-# ci/install-kind.sh's kubectl and kind node.
-KUBERNETES_VERSION=1.37.0
 
 work=$(mktemp -d)
 on_exit 'rm -rf "$work"'
@@ -33,10 +30,9 @@ fi
 step "render checks"
 python3 ci/helm-remote-chart.py "$work/renders"
 
-step "schemas (Kubernetes $KUBERNETES_VERSION, ESO CRDs)"
+step "schemas (the Kubernetes API's and ESO's CRDs, pinned)"
 "$tools/bin/kubeconform" -strict -summary -output text \
-  -kubernetes-version "$KUBERNETES_VERSION" \
-  -schema-location default \
+  -schema-location "$tools/schemas/kubernetes/{{.ResourceKind}}{{.KindSuffix}}.json" \
   -schema-location "$tools/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
   "$work"/renders/*.yaml || fail "a render is refused by its schema"
 pass "every render matches its schema"

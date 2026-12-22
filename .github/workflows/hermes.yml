@@ -26,6 +26,7 @@ on:
       - ci/install-kind.sh
       - ci/kind-cluster.sh
       - charts/agentfs-csi/**
+      - charts/agentfs-common/**
       - examples/docker/git-server/**
       - ci/docker-hub-mirror.sh
       - ci/docker/daemon.json

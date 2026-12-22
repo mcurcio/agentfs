@@ -694,10 +694,12 @@ evidence. CI scripts judge the build:
   refuse, with no cache or fallback yet: dl.k8s.io for kubectl on a cache
   miss; get.helm.sh through `azure/setup-helm`; GitHub releases for
   Prometheus, helm-docs, kubeconform and ESO's chart (the remote chart's
-  schemas), resvg and the tools
+  schemas, and ESO installed by `ci/e2e-csi-remotes.sh`), resvg and the tools
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
   the pinned-git action; raw.githubusercontent.com in
-  `ci/install-replay-log.sh`; proxy.golang.org and sum.golang.org for
+  `ci/install-replay-log.sh` and for the Kubernetes API's schemas in
+  `ci/install-kubeconform.sh`; ghcr.io for ESO's image, pulled by
+  digest in `ci/e2e-csi-remotes.sh`; proxy.golang.org and sum.golang.org for
   csi-sanity on a cache miss and for kind's fallback itself; crates.io for mdBook's
   fallback; Docker Hub's mirror for
   images; and the Python packages of chart-testing. The next refusal

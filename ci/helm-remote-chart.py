@@ -11,7 +11,12 @@ against the Kubernetes and ESO schemas with kubeconform.
                writing the whole remote object, no Secret of the chart's;
                its template's data is the plain Secret's, plus the token's
                credential line;
-  eso-class    both.
+  eso-class    both;
+  eso-perm-*   the token's permissions: empty (contents write) and the
+               user's own map alone, never merged with contents write.
+
+Every mode's grant is kept on uninstall (helm.sh/resource-policy: keep),
+so it outlives the Secret (docs/helm.md "Remotes").
 
 Usage: helm-remote-chart.py OUT
 """
@@ -95,6 +100,9 @@ def check_grant(mode, objs):
           [binding.get("subjects"), binding.get("roleRef")],
           [[{"kind": "ServiceAccount", "name": "agentfs-csi-node", "namespace": NS}],
            {"kind": "Role", "name": OBJECT, "apiGroup": "rbac.authorization.k8s.io"}])
+    check(f"{mode}: the grant outlives the Secret: kept on uninstall",
+          [role.get("metadata", {}).get("annotations"), binding.get("metadata", {}).get("annotations")],
+          [{"helm.sh/resource-policy": "keep"}] * 2)
     for key, obj in objs.items():
         if key[0] != "StorageClass":
             check(f"{mode}: {key[0]} {key[1]} is in the driver's namespace", obj["metadata"].get("namespace"), NS)
@@ -175,6 +183,14 @@ def main():
               {k: v for k, v in plain["stringData"].items() if k != "agentfsCredentials"})
         check(f"{mode}: a {{{{ of the remote's own text is no template", "{{x}}" in data.get("agentfsCAInfo", ""), False)
         check_grant(mode, objs)
+
+    for mode, permissions, want in [
+        ("eso-perm-empty", {}, {"contents": "write"}),
+        ("eso-perm-own", {"metadata": "read"}, {"metadata": "read"}),
+    ]:
+        objs = render(out, mode, merged(githubAppToken={**APP, "permissions": permissions}))
+        check(f"{mode}: permissions {json.dumps(permissions)} give the token {json.dumps(want)}",
+              objs[("GithubAccessToken", OBJECT)]["spec"].get("permissions"), want)
 
     if failures:
         sys.exit(f"{len(failures)} render checks failed: {', '.join(failures)}")

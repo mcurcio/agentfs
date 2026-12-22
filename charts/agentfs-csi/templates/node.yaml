@@ -5,7 +5,7 @@
 # volume in use, started by the node's hosts pod (hosts.yaml); NodePublish
 # opens a view on it at the kubelet's target.
 {{- $kubelet := .Values.kubeletDir }}
-{{- $pluginDir := printf "%s/plugins/%s" $kubelet (include "agentfs-csi.driverName" .) }}
+{{- $pluginDir := printf "%s/plugins/%s" $kubelet (include "agentfs-common.driverName" .) }}
 {{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -14,7 +14,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: agentfs-csi-node
-    {{- include "agentfs-csi.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
 spec:
   selector:
     matchLabels:
@@ -34,7 +34,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: agentfs-csi-node
+      serviceAccountName: {{ include "agentfs-common.nodeServiceAccount" . }}
       # The token (the `api-token` volume) is mounted into csi-provisioner
       # and agentfs-csi: its eviction watch lists and watches PVs, it reads
       # the remote objects its grants name (agentfs-remote-<name>, by name),

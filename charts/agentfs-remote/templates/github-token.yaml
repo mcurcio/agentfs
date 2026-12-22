@@ -18,7 +18,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "agentfs-remote.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
 spec:
   appID: {{ .appID | quote }}
   installID: {{ .installID | quote }}
@@ -29,10 +29,10 @@ spec:
   repositories:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- with .permissions }}
+  {{- /* Empty: contents write, what a push needs. The schema refuses a
+  null, which would give the token every permission the App has. */}}
   permissions:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- toYaml (.permissions | default (dict "contents" "write")) | nindent 4 }}
   auth:
     privateKey:
       secretRef:
@@ -45,7 +45,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "agentfs-remote.labels" $ | nindent 4 }}
+    {{- include "agentfs-common.labels" $ | nindent 4 }}
 spec:
   refreshPolicy: Periodic
   refreshInterval: {{ .refreshInterval | quote }}

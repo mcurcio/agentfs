@@ -7,7 +7,8 @@ Only what Helm adds by design is ignored:
   - the release's own Namespace object in the expected side (Helm installs
     into a namespace that already exists, docs/helm.md);
   - Helm's standard labels (helm.sh/chart, app.kubernetes.io/instance,
-    managed-by, version, part-of) and `checksum/*` annotations;
+    managed-by, version, part-of), `checksum/*` annotations and Helm's own
+    `helm.sh/resource-policy` (kubectl ignores it);
   - kustomize's content-hash suffix on the names given with --unhash;
   - with --object-namespace, the namespace of an expected object that has
     none (a plain manifest, applied with `kubectl -n`).
@@ -49,7 +50,7 @@ def strip_metadata(meta):
             del meta["labels"]
     annotations = meta.get("annotations")
     if annotations is not None:
-        for k in [k for k in annotations if k.startswith("checksum/")]:
+        for k in [k for k in annotations if k.startswith("checksum/") or k == "helm.sh/resource-policy"]:
             del annotations[k]
         if not annotations:
             del meta["annotations"]

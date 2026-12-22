@@ -20,6 +20,7 @@ checks that they do (§5).
 | [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-remote`](../charts/agentfs-remote) | application | One remote of the driver, installed once per remote: its remote object and grant; optionally a StorageClass on the git server mirroring it, and a GitHub App token minted into it by the External Secrets Operator ([Remotes](#remotes)) |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
+| [`charts/agentfs-common`](../charts/agentfs-common) | library, not published | The one home of what the CSI and remote charts share: the driver's name, the node plugin's account, the git server's remote name and secret parameters, the labels. Each of the two links it at `charts/agentfs-common` (a symbolic link, so every render from the tree has it without `helm dependency build`) and `helm package` bundles it |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
 The three published charts are at `oci://ghcr.io/mcurcio/charts` (§7).
@@ -159,29 +160,62 @@ the next push) or uninstalled on its own.
 - `githubAppToken.enabled` makes the External Secrets Operator (ESO 3.x)
   the remote object's one writer: a `GithubAccessToken` generator mints an
   installation token of a GitHub App (`appID`, `installID`, `repositories`,
-  `permissions`, default `contents: write`) with the App's private key, a
-  Secret in the driver's namespace (ESO reads it from the ExternalSecret's
-  own), and an `ExternalSecret` writes the whole Secret from its template,
-  `config`, `claimNamespaces` and `files` as the plain Secret holds them and
-  `agentfsCredentials` as `username=x-access-token`, `password=<token>`,
-  every `refreshInterval` (30 minutes; a token lasts an hour). The chart then
-  renders no Secret, and refuses a `files.agentfsCredentials`. ESO and its
-  CRDs must be installed; until ESO first writes the Secret, the driver
-  refuses the remote as `missing`.
+  `permissions`; empty, the default, is `contents: write`, and a null is
+  refused, since a token asked with no permissions gets every one the App
+  has) with the App's private key, a Secret in the driver's namespace (ESO
+  reads it from the ExternalSecret's own), and an `ExternalSecret` writes
+  the whole Secret from its template, `config`, `claimNamespaces` and
+  `files` as the plain Secret holds them and `agentfsCredentials` as
+  `username=x-access-token`, `password=<token>`, every `refreshInterval`
+  (30 minutes by default; more than 0 and under an hour, a token's life,
+  or the chart refuses it). `url` is the API's base, for GitHub Enterprise
+  Server `https://<host>/api/v3`. The chart then renders no Secret, and
+  refuses a `files.agentfsCredentials`. ESO and its CRDs must be installed;
+  until ESO first writes the Secret, the driver refuses the remote as
+  `missing`. Only GitHub Apps: the chart has no other ESO source.
 - `storageClass.enabled` adds a class whose volumes are remote-backed on the
   CSI chart's git server (`homeRemote: agentfs-server`, with its four secret
   parameters) and mirrored to this remote, their patch queue read from the
   home, this remote (`patchRemote: mirror`) or nowhere (`none`). The CSI
-  chart must run the server or name one (below).
+  chart must run the server or name one (below). A class's parameters
+  cannot change: an upgrade that changes `storageClass.patchRemote` or
+  `storageClass.volumeName`, or `name` while `storageClass.name` keeps the
+  class's name, fails (`updates to parameters are forbidden`). Delete the
+  class and upgrade: the runbook's
+  [Changing a remote's class](runbooks/remote-objects.md#changing-a-remotes-class).
 
 A remote whose owner keeps its login out of any release record is made out
 of band instead, the Secret and the grant as
 [`deploy/csi/remote-origin.yaml`](../deploy/csi/remote-origin.yaml) shows.
 
-**Why a chart of its own.** A remote belongs to its workload's owner, not
-to the driver: one release per remote lets each owner install, rotate and
-remove theirs with their own values, without an upgrade of the driver's
-release. The remote object and grant templates have one home, this chart:
+**Who installs it.** Whoever administers the driver's namespace, for
+example the cluster's infrastructure code on a workload's behalf. Installing
+a release needs rights over every Secret in that namespace: Kubernetes cannot
+limit a Secret `create` to one name, Helm keeps each release's record as a
+Secret there, and ESO reads the App's key from there. So whoever installs a
+remote can read every remote's credential and the git server's logins
+([csi.md](csi.md#10-security)); the chart is not a workload owner's
+self-service.
+
+**Switching and uninstalling.** A remote moves from a plain Secret to a
+GitHub App token with one `helm upgrade`; the way back deletes the
+ExternalSecret first, since Helm cannot take over a Secret ESO owns. Each
+switch leaves the remote `missing` for a moment, from the Secret's deletion
+until its new writer's. `helm uninstall` deletes the remote object (in ESO
+mode, Kubernetes collects it with its ExternalSecret) and keeps the grant
+(`helm.sh/resource-policy: keep`): a node plugin removes its copy of a remote
+only when it reads the object gone (a 404), and with the grant deleted first
+it would read a 403, which it takes for a passing refusal and keeps the copy,
+so a host would go on starting on the uninstalled remote's credential. The
+grant is deleted by hand once no volume names the remote. The steps and what
+each window does to the volumes are the runbook's
+([switching](runbooks/remote-objects.md#switching-to-a-github-app-token-and-back),
+[uninstalling](runbooks/remote-objects.md#uninstalling-a-remote)).
+
+**Why a chart of its own.** A remote belongs to its workload, not to the
+driver: one release per remote lets the namespace's administrator install,
+rotate and remove each with its own values, without an upgrade of the
+driver's release. The remote object and grant templates have one home, this chart:
 the CSI chart's `remotes` value, which rendered the same objects, is gone,
 not kept beside it. A subchart of the CSI chart could not do this: a Helm
 dependency is rendered once per alias, so a list of remotes would need a
@@ -425,7 +459,7 @@ of the release their agentfs image is, or one built with
 
 The comparison ([`ci/helm-equivalence.py`](../ci/helm-equivalence.py))
 is object by object and field by field. It ignores only what Helm adds on its own: the release's Namespace object, Helm's standard labels, `checksum/`
-annotations, and kustomize's hash suffix on the sidecar's ConfigMap. A
+annotations, Helm's own `helm.sh/resource-policy` (the remote chart keeps its grant on uninstall; kubectl ignores the annotation), and kustomize's hash suffix on the sidecar's ConfigMap. A
 change to either side without the other fails the lint job with a diff.
 
 Run it locally with helm, kubectl and python3 with PyYAML:
@@ -452,19 +486,23 @@ on every push and pull request:
     `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
     case, the name `agentfs-server`, a name no Secret can carry), a
     credential file beside the GitHub App token, an App without its ids
-    or key, and a class whose `volumeName` lacks `{pvName}`, naming why;
+    or key, null `permissions`, a `refreshInterval` of 0 or of an hour or
+    more, and a class whose `volumeName` lacks `{pvName}`, naming why;
   - [`ci/helm-remote-chart.sh`](../ci/helm-remote-chart.sh): every mode of
     the remote chart rendered and checked object by object
     ([`ci/helm-remote-chart.py`](../ci/helm-remote-chart.py)): the plain
-    Secret's data and its grant alone; the class with each patch remote and
-    the server's four secret parameters; with the App token, no Secret of
-    the chart's, the generator's fields, the ExternalSecret's target the
-    remote object, its template's data the plain Secret's plus the token's
-    line, a `{{` of the remote's own text escaped. Then kubeconform
-    validates every render strictly against the Kubernetes API's schemas
-    and ESO's CRDs, both pinned with their SHA-256 in
-    [`ci/install-kubeconform.sh`](../ci/install-kubeconform.sh). No ESO
-    runs and no token is minted.
+    Secret's data and its grant alone, kept on uninstall; the class with
+    each patch remote and the server's four secret parameters; with the
+    App token, no Secret of the chart's, the generator's fields (empty
+    `permissions` giving contents write, the user's own alone), the
+    ExternalSecret's target the remote object, its template's data the
+    plain Secret's plus the token's line, a `{{` of the remote's own text
+    escaped. Then kubeconform validates every render strictly against the
+    Kubernetes API's schemas (yannh/kubernetes-json-schema at a fixed
+    commit, for ci/install-kind.sh's Kubernetes) and ESO's CRDs, each
+    pinned with its SHA-256 in
+    [`ci/install-kubeconform.sh`](../ci/install-kubeconform.sh); a kind
+    with no pinned schema fails.
 - **e2e (CSI chart on kind):** the image built as image.yml builds it,
   a kind cluster, then `ct install` of `charts/agentfs-csi`
   ([`ci/helm-csi-install.sh`](../ci/helm-csi-install.sh)) with the image
@@ -481,7 +519,17 @@ on every push and pull request:
   through it: a claim's writes reach the remote's repository, a
   credential rotated by `helm upgrade` reaches the next push, and an
   object or grant deleted out of band is made again by the next upgrade
-  ([csi.md](csi.md#13-how-it-is-tested)). The remote chart also installs
+  ([csi.md](csi.md#13-how-it-is-tested)). Then the GitHub App token on a
+  running ESO 3.0.0 (its chart by SHA-256, its image by digest, both in
+  `ci/lib.sh`), trusting the runner's CA, its generator's `url` a fake
+  GitHub API on the runner's git server that answers
+  `POST /app/installations/<id>/access_tokens` with the git login's
+  password: a plain release upgraded to the App token serves the next
+  write, the Secret's owner the ExternalSecret; a token rotated at the API
+  (and the login with it) reaches the next push through ESO's refresh,
+  with no restart; and `helm uninstall` keeps the grant, so a new host
+  start reads the Secret gone, removes the node's copy and leaves the
+  mirror out as `missing`. The remote chart also installs
   the remotes of `ci/e2e-csi-move.sh`, `ci/e2e-csi-home.sh` and
   `ci/e2e-csi-node-death.sh`.
 - **e2e (CSI move between nodes)**, in the f8 workflow: `helm install` of
@@ -505,7 +553,8 @@ on every push and pull request:
   moves; a deleted claim's volume is attached again by
   [home-server.md](runbooks/home-server.md)'s blocks as written; a rotated
   login and a new certificate are taken; admission refuses a class without
-  its secret parameters and any other Secret from the node plugin; a
+  its secret parameters, admits the remote chart's class on the server,
+  and refuses any other Secret from the node plugin; a
   second install (`install add`) reaches nothing of the first's; and, under
   the NetworkPolicy kindnet enforces, a pod outside the chart cannot
   connect to the server until its namespace is in
@@ -522,14 +571,18 @@ workflow's checks of the rules), the sidecar chart on a cluster
 runs), installing from the published OCI artifacts, the git server's
 cert-manager and `existingSecret` certificates on a cluster (rendered only),
 an install in another cluster reaching the server, the remote chart's
-GitHub App token with a running ESO (rendered and schema-checked only), and
-the remote chart's StorageClass on a cluster (rendered only).
+GitHub App token against GitHub itself (a fake API mints it in CI; ESO's
+signature of its JWT is not checked), switching a remote from the App
+token back to a plain Secret (the runbook's steps), and a claim of the
+remote chart's StorageClass (the class is admitted on a cluster, but no
+volume is made on it).
 
 ## 7. Publishing
 
 The `charts-publish` workflow
 ([`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml))
-packages the three charts and pushes them with the workflow's `GITHUB_TOKEN`
+packages the three charts and pushes them (`agentfs-csi` and
+`agentfs-remote` each with `charts/agentfs-common` bundled inside) with the workflow's `GITHUB_TOKEN`
 (`packages: write`) to `oci://ghcr.io/mcurcio/charts`, for a push to `main`
 or a `v*` tag:
 

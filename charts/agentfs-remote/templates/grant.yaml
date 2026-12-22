@@ -3,6 +3,11 @@ The remote's grant: a Role and RoleBinding letting the node plugin's
 account read the remote object, that one Secret, by name (docs/csi.md
 "Remotes and credentials"). Without it the driver refuses the remote
 (not-granted, docs/runbooks/remote-objects.md).
+
+Kept on uninstall (helm.sh/resource-policy: keep), so the grant outlives
+the Secret: a node plugin reads the Secret's deletion (a 404) and removes
+its copy, where a grant deleted first would answer 403, which keeps the
+copy (docs/helm.md "Remotes").
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -10,7 +15,9 @@ metadata:
   name: {{ include "agentfs-remote.objectName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "agentfs-remote.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
 rules:
   # The node plugin reads the remote's object by its name: a get, and a
   # list and watch with the field selector metadata.name=<it>.
@@ -25,10 +32,12 @@ metadata:
   name: {{ include "agentfs-remote.objectName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "agentfs-remote.labels" . | nindent 4 }}
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
 subjects:
   - kind: ServiceAccount
-    name: agentfs-csi-node
+    name: {{ include "agentfs-common.nodeServiceAccount" . }}
     namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role

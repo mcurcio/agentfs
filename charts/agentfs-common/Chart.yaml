@@ -1,0 +1,14 @@
+apiVersion: v2
+name: agentfs-common
+description: >-
+  The names and helpers the agentfs-csi and agentfs-remote charts share:
+  the driver's name, the node plugin's account, the git server's secret
+  parameters and the common labels.
+type: library
+# Bundled into both charts (each links it at charts/agentfs-common), never
+# installed or published on its own (docs/helm.md).
+version: 0.1.0
+home: https://github.com/mcurcio/agentfs
+sources:
+  - https://github.com/mcurcio/agentfs
+keywords: [csi, git]

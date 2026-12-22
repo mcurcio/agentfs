@@ -10,14 +10,6 @@ home of both; the CSI chart renders neither.
 agentfs-remote-{{ .Values.name }}
 {{- end }}
 
-{{/* The labels of every object the chart renders. */}}
-{{- define "agentfs-remote.labels" -}}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/part-of: agentfs
-app.kubernetes.io/instance: {{ .Release.Name }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-{{- end }}
-
 {{/*
 What the driver refuses and the schema cannot say, naming why: the
 reserved name; a credential file beside the minted token (two writers of
@@ -26,8 +18,8 @@ case-insensitive, a file key, agentfsSshAgent and agentfsRootBranch
 refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 */}}
 {{- define "agentfs-remote.validate" -}}
-{{- if eq .Values.name "agentfs-server" }}
-{{- fail "name: agentfs-server is the driver's git server's name: give the remote another (docs/runbooks/remote-objects.md)" }}
+{{- if eq .Values.name (include "agentfs-common.serverRemote" .) }}
+{{- fail (printf "name: %s is the driver's git server's name: give the remote another (docs/runbooks/remote-objects.md)" .Values.name) }}
 {{- end }}
 {{- $fileKeys := dict "agentfscredentials" "agentfsCredentials" "agentfscainfo" "agentfsCAInfo" "agentfssshkey" "agentfsSshKey" "agentfssshkeypassphrase" "agentfsSshKeyPassphrase" "agentfsknownhosts" "agentfsKnownHosts" "agentfslfscredentials" "agentfsLfsCredentials" }}
 {{- if and .Values.githubAppToken.enabled (hasKey .Values.files "agentfsCredentials") }}

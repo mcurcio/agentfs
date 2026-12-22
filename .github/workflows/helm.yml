@@ -56,7 +56,7 @@ jobs:
       - name: helm lint
         run: |
           helm version
-          helm lint --strict charts/agentfs-csi charts/agentfs-sidecar
+          helm lint --strict charts/agentfs-common charts/agentfs-csi charts/agentfs-sidecar
           helm lint --strict charts/agentfs-csi -f ci/helm/deploy-csi-values.yaml
           for values in charts/agentfs-remote/ci/*-values.yaml ci/helm/remote-origin-values.yaml; do
             helm lint --strict charts/agentfs-remote -f "$values"

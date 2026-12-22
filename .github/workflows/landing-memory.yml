@@ -18,6 +18,7 @@ on:
       - crates/**
       - vendor/**
       - charts/agentfs-csi/**
+      - charts/agentfs-common/**
       - examples/docker/git-server/**
       - ci/e2e-csi-seed-memory.sh
       - ci/trees-figures.py

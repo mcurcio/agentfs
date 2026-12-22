@@ -150,6 +150,9 @@ jobs:
             exit 0
           fi
           mkdir dist
+          # agentfs-csi and agentfs-remote bundle charts/agentfs-common, the
+          # library linked at their charts/agentfs-common: it is not
+          # published on its own.
           helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
           helm package charts/agentfs-sidecar --version "$VERSION" -d dist
           helm package charts/agentfs-remote --version "$VERSION" -d dist

@@ -100,7 +100,8 @@ makes it again. With the chart's GitHub App token
 it has, the remote is `missing`. Read why with
 `kubectl -n agentfs-csi describe externalsecret agentfs-remote-<remote>`
 (its `Ready` condition and events: a wrong App or installation id, a key
-Secret missing from the driver's namespace, a permission the App lacks). When a remote is removed on purpose, the classes that
+Secret missing from the driver's namespace, a permission the App lacks). When a remote is removed on purpose
+([uninstalling](#uninstalling-a-remote)), the classes that
 name it refuse their claims until the classes are replaced. Its volumes
 keep recording: a running host keeps serving, but its node's copy of the
 remote is removed when the object is deleted, so its pushes there fail
@@ -172,6 +173,117 @@ check ([upgrading](upgrading-the-csi-driver.md#to-remote-objects)).
 The provisioner passed no claim namespace, so `claimNamespaces` cannot be
 judged: csi-provisioner runs without `--extra-create-metadata`. The
 shipped manifests and chart set it; restore it.
+
+## Switching to a GitHub App token, and back
+
+A remote installed by `charts/agentfs-remote` ([helm.md](../helm.md#remotes))
+takes its credential either from the release's values (a plain Secret) or
+from the External Secrets Operator (`githubAppToken.enabled`). Each switch
+leaves the remote `missing` for a moment: from the deletion of the Secret's
+old writer until its new writer writes it. During that window each node's
+copy is removed ([missing](#missing)): a running host's pushes to the
+remote fail (`PushFailed`) and land once the copy is back; a host started
+inside it leaves a mirror out ([below](#a-mirror-dropped-at-a-start)) and
+refuses to start a remote-backed volume whose home it is (the kubelet
+retries). Prepare the values first, so the window is one command long.
+
+**Plain Secret to GitHub App token** (tested in CI, `ci/e2e-csi-remotes.sh`):
+
+1. ESO and its CRDs are installed, and the App's private key is a Secret in
+   the driver's namespace.
+2. Upgrade the release with the same values plus `githubAppToken`
+   (`enabled: true`, `appID`, `installID`, `privateKey`, ...) and without
+   `files.agentfsCredentials` (the chart refuses both together):
+
+   ```sh
+   helm upgrade agentfs-remote-<remote> oci://ghcr.io/mcurcio/charts/agentfs-remote \
+     --namespace agentfs-csi --version <version> -f <remote>.yaml
+   ```
+
+   Helm makes the generator and the ExternalSecret, then deletes its own
+   Secret. ESO writes the Secret: if it took the old one over first, it
+   writes it again after Helm's delete. The window is one token request
+   to GitHub long.
+3. Check that ESO is the writer:
+
+   ```sh
+   kubectl -n agentfs-csi get externalsecret agentfs-remote-<remote>   # READY True
+   kubectl -n agentfs-csi get secret agentfs-remote-<remote> \
+     -o jsonpath='{.metadata.ownerReferences[0].kind}'                 # ExternalSecret
+   ```
+
+**GitHub App token to plain Secret** (not tested in CI). Never upgrade
+straight back: the Secret is ESO's, owned by the ExternalSecret. Helm
+refuses to take over a Secret ESO made, and one ESO took over from Helm
+would be collected with the ExternalSecret Helm deletes, leaving the
+remote `missing` while Helm believes the Secret is there.
+
+1. Delete the ExternalSecret. Kubernetes collects its Secret: the window
+   starts.
+
+   ```sh
+   kubectl -n agentfs-csi delete externalsecret agentfs-remote-<remote>
+   kubectl -n agentfs-csi wait --for=delete secret/agentfs-remote-<remote> --timeout=2m
+   ```
+
+2. Upgrade the release with `githubAppToken.enabled: false` and the
+   credential in `files.agentfsCredentials`. Helm writes the Secret, which
+   ends the window, and deletes the generator.
+
+## Uninstalling a remote
+
+`helm uninstall agentfs-remote-<remote> --namespace agentfs-csi` deletes
+the remote object: the Secret, or with the GitHub App token the
+ExternalSecret and the generator, whose Secret Kubernetes then collects.
+It keeps the grant (`helm.sh/resource-policy: keep`), so the grant
+outlives the Secret and each node plugin reads the deletion:
+
+- a node where a host uses the remote removes its copy when the remote's
+  watch sees the delete; that host's pushes to the remote fail from then on;
+- any other node holding a copy removes it at the next start of a host that
+  uses the remote, which reads the object gone (a 404). That start leaves a
+  mirror out as `missing` ([above](#a-mirror-dropped-at-a-start)) and is
+  refused for a volume whose home the remote is;
+- a node where no host uses the remote again keeps its copy, a 0600 file
+  under the node state that no host reads.
+
+Had the grant gone first, a node would read a 403, which it takes for a
+passing refusal ([not-granted](#not-granted)): it would keep its copy, and
+each later host start would start on it and push with the uninstalled
+remote's credential.
+
+Replace or delete the classes that name the remote first (its own class,
+`storageClass.enabled`, goes with the release). Once no volume names the
+remote, delete the grant:
+
+```sh
+kubectl -n agentfs-csi delete role,rolebinding agentfs-remote-<remote>
+```
+
+A release installed again under the same name takes the kept grant back;
+under another release name, delete the grant first, since Helm refuses an
+object another release made.
+
+## Changing a remote's class
+
+A StorageClass's parameters cannot change, so a `helm upgrade` that changes
+the class of `storageClass.enabled` fails (`updates to parameters are
+forbidden`) when it changes `storageClass.patchRemote` or
+`storageClass.volumeName`, or the remote's `name` while `storageClass.name`
+keeps the class's name. Delete the class, then upgrade: Helm makes it
+again with the new parameters.
+
+```sh
+kubectl delete storageclass <class>
+helm upgrade agentfs-remote-<remote> oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --version <version> -f <remote>.yaml
+```
+
+Volumes made before keep the settings they were made with; a claim made
+while the class is gone stays `Pending` until it is back. A new `name` is
+another remote (another Secret, grant and mirror): install it as a release
+of its own, move the classes to it, and uninstall the old one
+([above](#uninstalling-a-remote)).
 
 ## Related
 
