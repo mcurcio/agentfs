@@ -67,4 +67,3 @@ githubAppToken:
   # `5m30s`), more than 0 and under an hour, which is how long an
   # installation token lasts.
   refreshInterval: 30m
-
