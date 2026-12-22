@@ -657,8 +657,9 @@ both images exist under the appVersion; otherwise it publishes nothing. It
 does not wait on image.yml's conclusion, which can be a failure of a job
 the images do not depend on; a cancelled run, superseded by a newer push,
 publishes nothing. A version already in the registry is kept, not pushed
-again. A tag push is told from a branch named like a tag by the tag
-existing at the commit. GitHub runs a `workflow_run` workflow from the
+again. A push the registry refuses fails the run with helm's own error
+and exit status in its log, and the charts after it are not pushed. A tag
+push is told from a branch named like a tag by the tag existing at the commit. GitHub runs a `workflow_run` workflow from the
 default branch's copy of its file, so a change to it takes effect once it
 is on `main`, and no pull request runs it. A digest (`image.digest`,
 `server.image.digest`) stays optional: it pins an image's content as well
