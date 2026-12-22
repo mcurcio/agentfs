@@ -250,7 +250,20 @@ refused. Then rebind each volume:
 
 3. **Delete the claim and the PV.** `kubectl -n <ns> delete pvc <claim>`,
    then `kubectl delete pv <pv>`. With `Retain`, the volume stays on its
-   node (or on its home).
+   node (or on its home). First check that no VolumeAttachment names the
+   PV: a PV deleted while one does stays `Terminating` behind it.
+
+   ```sh
+   kubectl get volumeattachment -o jsonpath='{range .items[*]}{.metadata.name} {.spec.source.persistentVolumeName} attached={.status.attached}{"\n"}{end}' | grep <pv>
+   ```
+
+   A pod refused on the old PV leaves one with `attached: false`. The
+   attach/detach controller removes it once the node's `volumesInUse`
+   stops naming the volume; when the refused pod was gone before the
+   kubelet reported the volume in use, that waits for the node's next
+   full status report, within about 5 minutes. Wait for it, or delete the
+   attachment (`kubectl delete volumeattachment <name>`): it attached
+   nothing.
 4. **Replace the class.** A StorageClass's parameters are immutable:
    delete it and create it again without `profile`, naming the profile's
    remotes as `mirrors` (or `homeRemote`) and its patch remote as
@@ -319,7 +332,8 @@ topology key instead of a node and, on the chart's git server, its Secret
 [home-server.md](home-server.md#attaching-a-kept-volume). CI runs this path
 from the last release with named profiles on one node
 (`ci/e2e-csi-upgrade-from-main.sh`): the idle node switches by itself, a
-pod on the old PV is refused naming `profile`, and after the rebind a new
+pod on the old PV is refused naming `profile` and its attachment is gone
+before the PV is deleted, and after the rebind a new
 pod reads what the old one wrote, the claim record is version 2 and the
 history holds both writes.
 
