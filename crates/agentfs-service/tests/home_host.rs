@@ -935,6 +935,48 @@ impl Node {
     }
 }
 
+/// A leaving cache whose views never end says so: its watch names the step,
+/// and the kubelet's repeated Unpublish, which asks for no work, neither
+/// clears it nor starts its time again.
+///
+/// Mutation: read the step from the turn's work alone (drop `asked`) → red.
+#[test]
+fn a_leaving_whose_views_do_not_close_names_its_step() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    let watch = node.host().watch();
+    assert_eq!(watch.now(), None, "no cache on the node");
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    assert_eq!(watch.now().unwrap().phase, "laying_out");
+    node.until("serving", Node::serving);
+    let now = watch.now().unwrap();
+    assert_eq!((now.phase, now.blocked), ("serving", "none"));
+
+    node.hold_close = true;
+    let (_, work) = node.unpublish();
+    assert_eq!(work, vec![HostWork::CloseViews]);
+    let step = |at: &str| {
+        let now = watch.now().unwrap();
+        assert_eq!((now.phase, now.blocked), ("leaving", "building"));
+        let (step, age) = now.step.expect("a step");
+        assert_eq!(step, at);
+        age
+    };
+    let first = step("close_views");
+    std::thread::sleep(Duration::from_millis(20));
+    let (answer, work) = node.unpublish();
+    assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+    assert_eq!(work, vec![]);
+    assert!(step("close_views") >= first + Duration::from_millis(20));
+
+    node.close_views();
+    let turn = node.host().on(HomeEvent::ViewClosed).unwrap();
+    step("build_journal");
+    node.handle(turn);
+    node.until("settled", |node| node.ended);
+    assert_eq!(watch.now().unwrap().phase, "settled");
+}
+
 /// Every request a plugin may ask again (a reply lost with a dead plugin):
 /// a Publish repeated for the pod the cache was taken for answers what it
 /// answered first, `unavailable` while the lay-out runs and `ok` once it

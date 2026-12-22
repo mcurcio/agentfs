@@ -10,8 +10,9 @@ record and alarm event, with its attributes, and how to turn export on.
 export none); a front (`mount` or `record` with `--history-service`)
 exports its own. `host`, the CSI driver's per-volume process, exports
 the `agentfs.not_built` gauge, the mirrors its start left out
-(`agentfs.remote.dropped`), the patch gauges, the latency figures ([below](#the-volume-lock)) and the
-export-failure counter through the
+(`agentfs.remote.dropped`), the patch gauges, the latency figures ([below](#the-volume-lock)), its work
+by stage, history's lag, its phase and step ([below](#a-hosts-phase-and-step))
+and the export-failure counter through the
 `OTEL_*` variables the node plugin passes on ([csi.md](csi.md#9-operations));
 the plugin itself exports nothing.
 
@@ -50,7 +51,8 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints, `agentfs.history.unverified`, the failed takes, the
+checkpoints, the stages, history's lag, a host's phase and step,
+`agentfs.history.unverified`, the failed takes, the
 collided landings and a remote-backed volume's unsettled home) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
 SDK and the exporter.
@@ -93,6 +95,18 @@ SDK and the exporter.
 | `agentfs.home.forks_left` | gauge, per remote | Forks whose rows on the home were not dropped and that this host's lay-out left out of its cache: their changes not landed in the root are only on the home. 0 for a cache the host did not lay out. Alert `AgentfsHomeForksLeft` |
 | `agentfs.home.ref_locked` | counter, per remote (the home) | A remote-backed volume's writes to its home refused by a ref lock a killed push left on a path home (`tree HomeRefLocked`): every write is refused until an operator removes the lock ([runbook](runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home)). Alert `AgentfsHomeRefLocked` |
 | `agentfs.takes.collided` | counter (`{take}`), by `volume` and `tree` | A tree volume's landings that dropped a fork's save since it opened, by the tree each landed in: the fork's commit is kept under `refs/collisions/<tree>/<loser>` and named in the landing's `Agentfs-Collisions` trailer; a database group's whole transaction is one. Each also writes `tree Collision` to stderr. A point appears with the first such landing in that tree ([trees](trees.md#collisions)) |
+| `agentfs.host.phase_age` | gauge (seconds), by `phase` and `blocked` | A remote-backed volume's host: seconds its cache has been in its phase (`laying_out`, `serving`, `leaving`, `settled`, `fenced`, `removing`), and for a leaving one why it waits (`building`, `forks_live`, `home_unreachable`, `refused`; else `none`). One point; none with no cache on the node ([below](#a-hosts-phase-and-step)) |
+| `agentfs.host.step_age` | gauge (seconds), by `step` | The same host: seconds at the step it is at; no point between steps. An age that keeps growing is a hung host ([below](#a-hosts-phase-and-step)) |
+| `agentfs.history.lag` | gauge (seconds) | A tree volume's worst tree: the estimated time to build its recorded steps into history, which the lag gate compares with its limit, 120 s ([trees](trees.md#history-trails-the-files)). Always observed from before the patch queue runs, so a landing shows |
+| `agentfs.history.unbuilt` | gauge (`{step}`) | Steps recorded and not built into history, over every tree |
+| `agentfs.history.unbuilt_age` | gauge (seconds) | Seconds since the oldest of those was recorded; it grows while the builder hangs, 0 with none |
+| `agentfs.history.overlay` | gauge (bytes) | The largest overlay of a tree, estimated, which the lag gate compares with `agentfs.overlayLimit` |
+| `agentfs.stage.time` | counter (seconds), by `stage` | The tree engine's work by stage, the metrics file's `stages` ([below](#the-stages)) |
+| `agentfs.stage.runs` | counter, by `stage` | Runs of each stage, each counted at its end |
+| `agentfs.stage.longest` | gauge (seconds), by `stage` | The longest run of each stage since the process started |
+| `agentfs.object.writes` | counter (`{object}`) | Objects a tree volume handed to Git's store: a landing's progress |
+| `agentfs.git.children` | counter (`{process}`) | `git` programs a tree volume's process started |
+| `agentfs.process.resident_memory` | gauge (bytes) | The process's resident memory (`VmRSS`), its `git` children not included: one volume's under the CSI driver |
 | `agentfs.host.open_files` | gauge (`{file}`) | Files open now across every view of a view host (`agentfs host`): counted at each open that returns a handle and each release of one ([csi](csi.md)) |
 | `agentfs.host.quiet` | counter (`{moment}`) | Times a view host's open files fell to zero since it started: how often nothing on its volume was in use, the moments its node could switch to a new release ([csi](csi.md)) |
 | `agentfs.history_service.fronts` | gauge | Fronts connected to this history service |
@@ -118,6 +132,7 @@ SDK and the exporter.
 | `agentfs.request.longest` | gauge, by `op` | Seconds of the longest FUSE request of each op, since the process started |
 
 Metric attributes are short and low-cardinality: `trigger`, `remote`, `kind`, `cause`, `op`,
+`phase`, `blocked`, `step`,
 `reason` (a refusal label, a push failure kind or a sandbox overlay
 refusal), `stage` (`record` or
 `commit` for refused paths, `git`, `lfs` or `queue` for push failures) and `part`
@@ -198,6 +213,37 @@ The longest values are kept since the process started, so a longest
 share or wait belongs to the whole run; compare two collections of the
 counters for an interval. `ci/trees-figures.py` reports these per workload
 ([performance](performance.md#tree-views-release-build)).
+
+### The stages
+
+`agentfs.stage.*` export what the `--metrics-output` file has under
+`stages` for the work of the actor and of history: `journal_append`,
+`journal_fsync`, `compaction`, `align`, `objects`, `ref_copy`, `checkout`,
+`queue_plan`, `snapshot_read`, `judge`, `sync_merge`, `prior_decisions`,
+`event_owners` and `repack`. A stage may enclose another (`queue_plan`
+encloses `snapshot_read` and `sync_merge`; `journal_append` encloses
+`journal_fsync`), so the stages do not add up to the wall clock. A run
+counts when it ends: while a long one is under way its stage stands still,
+and `agentfs.object.writes`, `agentfs.history.unbuilt_age` and
+`agentfs.host.step_age` are what move.
+
+### A host's phase and step
+
+A remote-backed volume's host ([csi](csi.md)) that waits prints nothing
+while it waits. `agentfs.host.step_age{step}` names what it waits for:
+
+| `step` | The host waits for |
+|---|---|
+| `read`, `take`, `send`, `judge`, `confirm`, `reach`, `fetch_history`, `stage`, `release`, `save_fenced` | its home: the read or write of that name, its retry's delay included |
+| `lay_out`, `reopen` | its own disk: the cache laid out, or a kept one opened |
+| `run_patches` | the patch queue's run, every landing in it |
+| `open_views`, `close_views` | its views: `close_views` lasts until every view's mount is gone and the volume has drained |
+| `build_journal` | history, to build every record appended before the views closed |
+| `remove`, `keep` | the cache's end |
+
+A serving host with nothing to write to its home is at no step. Each change
+of phase, or of why a leaving cache waits, also writes `tree HomePhase:
+<volume>: <phase>[, waiting: <blocked>]` to stderr.
 
 ### Pending saves
 

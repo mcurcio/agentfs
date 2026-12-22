@@ -38,8 +38,8 @@ pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
 pub use self::home::{home_spec, init_on_home};
 pub use self::home_host::{
-    Evicted, HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostWork,
-    PhaseAnswer, StopsRefused, evict,
+    Evicted, HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostNow,
+    HostWork, PhaseAnswer, StopsRefused, evict,
 };
 pub use self::hooks::{HookRefusal, inbox_pre_receive, server_pre_receive};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};

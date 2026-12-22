@@ -233,6 +233,28 @@ struct Stats {
     stops_refused: StopsRefused,
     forks_left: u64,
     ref_locked: u64,
+    /// The phase's name, why it waits, and since when; none with no cache.
+    phase: Option<(&'static str, &'static str, Instant)>,
+    /// The step the host is at and since when; none between steps.
+    step: Option<(&'static str, Instant)>,
+}
+
+/// Where a remote-backed volume's host stands ([`HomeWatch::now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostNow {
+    /// The phase, as its record spells it (`laying_out`, `serving`,
+    /// `leaving`, `settled`, `fenced`, `removing`).
+    pub phase: &'static str,
+    /// Why a leaving cache waits (`building`, `forks_live`,
+    /// `home_unreachable`, `refused`), else `none`.
+    pub blocked: &'static str,
+    /// How long in that phase, for that reason.
+    pub age: Duration,
+    /// The step the host is at, and for how long: an effect of the phase
+    /// machine, work it asked of its caller (`run_patches`, `open_views`,
+    /// `close_views`), or `build_journal`, a leaving cache's wait for every
+    /// record built. None between steps.
+    pub step: Option<(&'static str, Duration)>,
 }
 
 /// A remote-backed volume's home as its host last left it: what the
@@ -289,6 +311,40 @@ impl HomeWatch {
     /// dropped (the `agentfs.home.forks_left` gauge).
     pub fn forks_left(&self) -> u64 {
         self.read(|stats| stats.forks_left)
+    }
+
+    /// Where the host stands now; none with no cache on this node.
+    pub fn now(&self) -> Option<HostNow> {
+        self.read(|stats| {
+            stats.phase.map(|(phase, blocked, since)| HostNow {
+                phase,
+                blocked,
+                age: since.elapsed(),
+                step: stats.step.map(|(step, since)| (step, since.elapsed())),
+            })
+        })
+    }
+
+    /// The host is at `step` now: its time starts when the step changes.
+    fn at_step(&self, step: Option<&'static str>) {
+        self.update(|stats| {
+            if stats.step.map(|(at, _)| at) != step {
+                stats.step = step.map(|step| (step, Instant::now()));
+            }
+        });
+    }
+
+    /// The cache is in `phase` now: true when its name or reason changed.
+    fn at_phase(&self, phase: Option<&Phase>) -> bool {
+        let named = phase.map(phase_name);
+        let mut changed = false;
+        self.update(|stats| {
+            changed = stats.phase.map(|(phase, blocked, _)| (phase, blocked)) != named;
+            if changed {
+                stats.phase = named.map(|(phase, blocked)| (phase, blocked, Instant::now()));
+            }
+        });
+        changed
     }
 
     /// How many of the home's writes a stale ref lock refused
@@ -378,7 +434,9 @@ pub struct HomeHost {
     watch: Option<Watch>,
     /// The one wait for every record built, once a leaving's views closed.
     leaving: Option<Watch>,
-    /// What the `agentfs.home.*` figures read.
+    /// The work asked of the caller and not reported done.
+    asked: Option<HostWork>,
+    /// What the `agentfs.home.*` and `agentfs.host.*` figures read.
     stats: HomeWatch,
 }
 
@@ -470,9 +528,11 @@ impl HomeHost {
             dirty: false,
             watch: None,
             leaving: None,
+            asked: None,
             stats,
         };
         let mut turn = HomeTurn::default();
+        host.stats.at_phase(host.phase());
         if host.record.is_some() {
             host.apply(PhaseEvent::Resumed, &mut turn)?;
             // A host stopped between the settle and its keep.
@@ -583,6 +643,12 @@ impl HomeHost {
             // already removed.
             return Ok(turn);
         }
+        if matches!(
+            event,
+            HomeEvent::PatchesRun | HomeEvent::ViewOpened | HomeEvent::ViewClosed
+        ) {
+            self.asked = None;
+        }
         match event {
             HomeEvent::PatchesRun => {
                 self.apply(PhaseEvent::PatchesRun, &mut turn)?;
@@ -682,6 +748,7 @@ impl HomeHost {
             // leaving one's wait for every record built.
             self.dirty = false;
             self.closed = false;
+            self.asked = None;
         }
         if let Some(next) = &stepped.next
             && before.as_ref() != Some(next)
@@ -691,6 +758,13 @@ impl HomeHost {
                 .write(next.clone(), Writer::Host, &self.lock)
                 .map_err(CacheError::from)?;
             self.record = Some(written);
+            if self.stats.at_phase(self.phase()) {
+                let why = match phase_name(next) {
+                    (phase, "none") => phase.to_owned(),
+                    (phase, blocked) => format!("{phase}, waiting: {blocked}"),
+                };
+                eprintln!("tree HomePhase: {}: {why}", self.volume.identity.name);
+            }
             if matches!(next, Phase::Fenced { .. }) && !matches!(before, Some(Phase::Fenced { .. }))
             {
                 // Nothing more reaches a follower.
@@ -733,7 +807,27 @@ impl HomeHost {
             break;
         }
         self.keep_watch();
+        self.note_step(turn);
         Ok(())
+    }
+
+    /// The step this turn leaves the host at: the effect awaited, else the
+    /// work the caller was asked for and has not reported done (a repeated
+    /// Unpublish asks for none and ends none), else a leaving cache's wait
+    /// for every record built.
+    fn note_step(&mut self, turn: &HomeTurn) {
+        if let Some(work) = turn.work.last() {
+            self.asked = Some(*work);
+        }
+        let step = match (self.busy, self.asked) {
+            (Some(effect), _) => Some(effect_name(effect)),
+            (None, Some(HostWork::RunPatches)) => Some("run_patches"),
+            (None, Some(HostWork::OpenViews)) => Some("open_views"),
+            (None, Some(HostWork::CloseViews)) => Some("close_views"),
+            (None, None) if self.leaving.is_some() => Some("build_journal"),
+            (None, None) => None,
+        };
+        self.stats.at_step(step);
     }
 
     /// Serving or fenced, nothing queued, awaited, owed or pending.
@@ -805,6 +899,8 @@ impl HomeHost {
     /// One effect: a call on the worker (the queue waits for its answer),
     /// the caller's work, or a local step.
     fn run(&mut self, effect: Effect, turn: &mut HomeTurn) -> Result<Flow, ServiceError> {
+        // A lay-out or a reopen runs here, on the caller's thread.
+        self.stats.at_step(Some(effect_name(effect)));
         let call = match effect {
             Effect::Read => Call::Read,
             Effect::Take => {
@@ -1604,6 +1700,8 @@ impl HomeHost {
         self.end(turn);
         self.cache.remove(&self.lock)?;
         self.record = None;
+        self.stats.at_phase(None);
+        self.stats.at_step(None);
         eprintln!(
             "tree CacheRemoved: {}: the cache holds nothing the home {} lacks; removed",
             self.volume.identity.name, self.volume.home
@@ -1680,6 +1778,50 @@ fn kind(phase: Option<&Phase>) -> Option<(std::mem::Discriminant<Phase>, bool)> 
         );
         (std::mem::discriminant(phase), view_open)
     })
+}
+
+/// A phase's name as its record spells it, and why it waits.
+fn phase_name(phase: &Phase) -> (&'static str, &'static str) {
+    match phase {
+        Phase::LayingOut { .. } => ("laying_out", "none"),
+        Phase::Serving { .. } => ("serving", "none"),
+        Phase::Leaving { blocked, .. } => (
+            "leaving",
+            match blocked {
+                None => "none",
+                Some(Blocked::Building) => "building",
+                Some(Blocked::ForksLive) => "forks_live",
+                Some(Blocked::HomeUnreachable) => "home_unreachable",
+                Some(Blocked::Refused) => "refused",
+            },
+        ),
+        Phase::Settled { .. } => ("settled", "none"),
+        Phase::Fenced { .. } => ("fenced", "none"),
+        Phase::Removing => ("removing", "none"),
+    }
+}
+
+/// An effect's name, as the `step` of [`HostNow`] spells it.
+fn effect_name(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Read => "read",
+        Effect::Take => "take",
+        Effect::Send => "send",
+        Effect::Judge => "judge",
+        Effect::Confirm => "confirm",
+        Effect::Reach => "reach",
+        Effect::FetchHistory => "fetch_history",
+        Effect::LayOut => "lay_out",
+        Effect::Reopen => "reopen",
+        Effect::RunPatches => "run_patches",
+        Effect::Stage => "stage",
+        Effect::OpenView => "open_views",
+        Effect::Release => "release",
+        Effect::SaveFenced => "save_fenced",
+        Effect::CloseView => "close_views",
+        Effect::Remove => "remove",
+        Effect::Keep => "keep",
+    }
 }
 
 /// The hold a phase writes the line as.

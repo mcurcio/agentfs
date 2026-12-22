@@ -1464,6 +1464,9 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   waits, so a lookup or listing of that directory waits with it. A failed builder
   holds nothing back. Over 30 s,
   `tree HistoryLagging` is logged once; over the limit, `tree HistoryStalled`.
+  Both lines name the worst lag, its tree and steps, and the largest overlay,
+  each with its limit; `agentfs.history.*` export the same figures
+  ([telemetry](telemetry.md#metrics)).
   The levels are constants, not settings.
 - **The overlay limit.** The actor holds, per tree, each name, directory, object
   and file map its steps changed since the built point (its overlay), over the

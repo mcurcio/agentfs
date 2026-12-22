@@ -89,6 +89,22 @@ fn the_latency_figures_are_observed_by_attribute() {
             "{cause}"
         );
     }
+    // The metrics file's stages, by the names it gives them, but for the
+    // lock's, the gate's and the requests' (figures of their own).
+    let file = serde_json::to_value(Stages::current()).unwrap();
+    for (stage, _) in Stages::current().by_stage() {
+        assert!(file.get(stage).is_some(), "{stage} is the file's name");
+        assert!(
+            metrics
+                .sum(names::STAGE_RUNS, &[("stage", stage)])
+                .is_some(),
+            "{stage}"
+        );
+    }
+    assert!(metrics.sum(names::OBJECT_WRITES, &[]).is_some());
+    assert!(metrics.sum(names::GIT_CHILDREN, &[]).is_some());
+    let resident = metrics.gauge_u64(names::RESIDENT_MEMORY, &[]).unwrap();
+    assert!(resident > 1 << 20, "{resident} bytes");
     for op in ["lookup", "getattr", "open", "read", "flush", "other"] {
         assert!(
             metrics.sum(names::REQUESTS, &[("op", op)]).is_some(),
@@ -260,4 +276,93 @@ fn the_patch_queue_is_observed_zero_included() {
     assert_eq!(metrics.gauge_u64(names::PATCH_QUEUE_DEPTH, &[]), Some(3));
     assert_eq!(metrics.gauge_u64(names::PATCH_HELD, &[]), Some(1));
     assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(1));
+}
+
+/// History's lag figures are observed at every collection, zeros included,
+/// as they are then; none once the volume is gone, whose store they never
+/// keep open.
+#[test]
+fn historys_lag_is_observed_zero_included() {
+    use crate::tree_actor::{Health, Lag, TreeLag};
+    use std::time::Duration;
+    let metrics = MetricReader::new();
+    let lag = Arc::new(std::sync::Mutex::new(Some(Lag {
+        trees: vec![],
+        oldest_unbuilt: None,
+        overlay: 0,
+        health: Health::Current,
+    })));
+    let read = Arc::clone(&lag);
+    observe_history(&metrics.meter(scope()), move || {
+        read.lock().unwrap().clone()
+    });
+    let figures = || {
+        [
+            names::HISTORY_LAG,
+            names::HISTORY_UNBUILT,
+            names::HISTORY_UNBUILT_AGE,
+            names::HISTORY_OVERLAY,
+        ]
+        .map(|name| metrics.gauge_f64(name, &[]))
+    };
+    assert_eq!(figures(), [Some(0.0); 4]);
+    let tree = |tree, seconds, steps| TreeLag {
+        tree,
+        seconds,
+        steps,
+    };
+    *lag.lock().unwrap() = Some(Lag {
+        trees: vec![
+            tree(agentfs_contracts::TreeId::Root, 130.5, 3),
+            tree(agentfs_contracts::TreeId::Fork(1), 2.0, 4),
+        ],
+        oldest_unbuilt: Some(Duration::from_secs(9)),
+        overlay: 512,
+        health: Health::Stalled,
+    });
+    assert_eq!(figures(), [Some(130.5), Some(7.0), Some(9.0), Some(512.0)]);
+    *lag.lock().unwrap() = None;
+    assert_eq!(figures(), [None; 4]);
+}
+
+/// A host's phase is one point with its reason, its step another, and
+/// neither is left behind when the host moves on.
+#[test]
+fn a_hosts_phase_and_step_are_one_point_each() {
+    let metrics = MetricReader::new();
+    let now = Arc::new(std::sync::Mutex::new(None));
+    let read = Arc::clone(&now);
+    let gauge: Arc<dyn Fn() -> Option<HostPhase> + Send + Sync> =
+        Arc::new(move || *read.lock().unwrap());
+    observe_host_phase(&metrics.meter(scope()), Arc::downgrade(&gauge));
+    let leaving = [("phase", "leaving"), ("blocked", "building")];
+    let serving = [("phase", "serving"), ("blocked", "none")];
+    let closing = [("step", "close_views")];
+    assert_eq!(metrics.gauge_f64(names::HOST_PHASE_AGE, &leaving), None);
+    *now.lock().unwrap() = Some(HostPhase {
+        phase: "leaving",
+        blocked: "building",
+        age: 5640.0,
+        step: Some(("close_views", 5639.0)),
+    });
+    assert_eq!(
+        metrics.gauge_f64(names::HOST_PHASE_AGE, &leaving),
+        Some(5640.0)
+    );
+    assert_eq!(
+        metrics.gauge_f64(names::HOST_STEP_AGE, &closing),
+        Some(5639.0)
+    );
+    *now.lock().unwrap() = Some(HostPhase {
+        phase: "serving",
+        blocked: "none",
+        age: 1.0,
+        step: None,
+    });
+    assert_eq!(
+        metrics.gauge_f64(names::HOST_PHASE_AGE, &serving),
+        Some(1.0)
+    );
+    assert_eq!(metrics.gauge_f64(names::HOST_PHASE_AGE, &leaving), None);
+    assert_eq!(metrics.gauge_f64(names::HOST_STEP_AGE, &closing), None);
 }

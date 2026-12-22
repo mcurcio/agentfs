@@ -272,6 +272,10 @@ released.
   home](#a-stale-ref-lock-on-a-home).
 - Alert `AgentfsHomeForksLeft`: `agentfs.home.forks_left{remote}` is above
   zero: the serving host's lay-out left forks' rows on the home (below).
+- `agentfs.host.phase_age{phase="leaving"}` keeps growing with no alert
+  above: the host does not wait for its home. `agentfs.host.step_age{step}`
+  names what it waits for, `close_views` or `build_journal` for example
+  ([telemetry](../telemetry.md#a-hosts-phase-and-step)).
 - Alert `AgentfsHomeFencedSaves`: another pod took the line by force:
   [divergence.md](divergence.md#a-dead-nodes-tail).
 - The node plugin's log (`kubectl -n agentfs-csi logs <node plugin pod> -c

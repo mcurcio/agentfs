@@ -129,6 +129,8 @@ pub struct Lag {
     pub trees: Vec<TreeLag>,
     /// The age of the oldest durable step not yet built: the alert's gauge.
     pub oldest_unbuilt: Option<Duration>,
+    /// The largest overlay of a tree, in estimated bytes.
+    pub overlay: u64,
     pub health: Health,
 }
 
@@ -1318,12 +1320,22 @@ impl History {
         Some((state.built, trees.clone(), state.objects.clone()))
     }
 
+    /// [`History::lag`] for a reader that must not keep the store open: none
+    /// once every handle on history is dropped.
+    pub(in crate::tree_actor) fn watch_lag(
+        &self,
+    ) -> impl Fn() -> Option<Lag> + Send + Sync + 'static {
+        let inner = Arc::downgrade(&self.inner);
+        move || inner.upgrade().map(|inner| History { inner }.lag())
+    }
+
     /// Each tree's lag, the oldest unbuilt step's age and the builder's health.
     pub fn lag(&self) -> Lag {
         let state = self.state();
         Lag {
             trees: state.gate.trees(),
             oldest_unbuilt: state.oldest_unbuilt.map(|at| at.elapsed()),
+            overlay: state.gate.overlay_max(),
             health: match &state.failed {
                 Some(error) => Health::Failed(error.clone()),
                 None => state.gate.health(),

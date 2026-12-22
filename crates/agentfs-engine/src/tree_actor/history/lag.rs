@@ -251,12 +251,38 @@ impl LagGate {
         }
     }
 
+    /// The largest overlay of a tree, in estimated bytes; 0 with none.
+    pub(in crate::tree_actor) fn overlay_max(&self) -> u64 {
+        self.overlay.values().copied().max().unwrap_or(0)
+    }
+
+    /// What the health's line says: the worst lag with its tree and steps,
+    /// and the largest overlay, each against its limit, so the line names
+    /// which of the two holds new work.
+    fn why(&self) -> String {
+        let lag = self.trees().into_iter().next().map_or_else(
+            || "lag 0s".to_owned(),
+            |worst| {
+                format!(
+                    "lag {:.1}s in {} over {} step(s)",
+                    worst.seconds, worst.tree, worst.steps
+                )
+            },
+        );
+        format!(
+            "{lag} (limit {}s), overlay {} bytes (limit {})",
+            self.limit.as_secs(),
+            self.overlay_max(),
+            self.overlay_limit
+        )
+    }
+
     fn log(&mut self) {
         let health = self.health();
         if health != self.logged {
             match health {
-                Health::Lagging => eprintln!("tree HistoryLagging"),
-                Health::Stalled => eprintln!("tree HistoryStalled"),
+                Health::Lagging => eprintln!("tree HistoryLagging: {}", self.why()),
+                Health::Stalled => eprintln!("tree HistoryStalled: {}", self.why()),
                 Health::Current | Health::Failed(_) => {}
             }
             self.logged = health;
@@ -267,6 +293,23 @@ impl LagGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stall_names_the_limit_it_crossed() {
+        let mut gate = LagGate::with_limits(Duration::from_secs(30), Duration::from_secs(120));
+        gate.set_overlay_limit(100);
+        gate.overlay(TreeId::Root, 101);
+        assert_eq!(gate.health(), Health::Stalled);
+        assert_eq!(
+            gate.why(),
+            "lag 0s (limit 120s), overlay 101 bytes (limit 100)"
+        );
+        gate.appended(TreeId::Root, None, RecordNo::new(1), 0);
+        assert!(gate.why().starts_with(&format!(
+            "lag 0.0s in {} over 1 step(s) (limit 120s)",
+            TreeId::Root
+        )));
+    }
 
     const A: TreeId = TreeId::Root;
     const B: TreeId = TreeId::Fork(1);
