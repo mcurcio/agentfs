@@ -34,7 +34,7 @@ There are two ways to run agentfs on Kubernetes:
 | Workload pods | privileged (`Bidirectional` propagation); their namespace must allow `privileged` | unprivileged; their namespace can enforce `restricted` |
 | Pods per volume | one | one per claim; a fork claim gives a second pod its own fork of the volume (§14) |
 | Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good; a remote-backed volume on its home, a git remote, and a cache on the pod's node (§15) |
-| Settings | a ConfigMap in the workload's namespace | where history goes on the StorageClass, from the operator's remote definitions; what is recorded on the claim, in three annotations read once (§4, §5) |
+| Settings | a ConfigMap in the workload's namespace | where history goes on the StorageClass, from the remote objects (§4); what is recorded on the claim, in three annotations read once (§4, §5) |
 | Crash recovery | the sidecar's restart | automatic: the plugin starts a crashed volume host again; a restart of the node plugin keeps every open file (§8) |
 | Moving a pod | not built | a remote-backed volume's pod moves under a plain drain: Kubernetes attaches the volume to the new node only once the old node has unpublished it, which waits until the home holds every recorded change (§15) |
 
@@ -47,7 +47,7 @@ The driver's name is `agentfs.mcurcio.github.io`.
 area on its node and reaches each remote in the background.
 
 **What is not built yet**, and says so: alarms for those pushes, patch
-approvals and LFS. A remote definition's settings are accepted, and each
+approvals and LFS. A remote object's settings are accepted, and each
 volume host logs what it does not build at every start as
 `not built: <key> (<capability>): ...` and counts them in the
 `agentfs.not_built` gauge (§9). Deleting a volume, several pods on one
@@ -212,11 +212,11 @@ caches (§15), and the two pods' locks and sockets:
 <nodeState>/locks/<id>                its lock: one host or one eviction at a time
 <nodeState>/logins/<id>               a volume's writer login on the chart's git server (0600)
 <nodeState>/homes/<id>.config         the settings naming that server as a remote
+<nodeState>/remotes/<remote>/         a remote object's copy (0700): config and each file (0600)
+<nodeState>/checking/, creating/      scratch copies while a config is checked or a home volume made: removed on every exit of the call, and swept at the plugin's start
 ```
 
-The remote definitions are read from `--remotes-dir` (default
-`/etc/agentfs-csi/remotes`). Every flag is in
-[configuration](configuration.md#the-csi-driver-agentfs-csi).
+Every flag is in [configuration](configuration.md#the-csi-driver-agentfs-csi).
 
 ## 3. Requirements
 
@@ -245,7 +245,7 @@ The remote definitions are read from `--remotes-dir` (default
 ## 4. Install
 
 ```sh
-# 1. Edit the remote definitions (deploy/csi/remotes) and credentials.yaml.
+# 1. Edit the remote object and its grant (deploy/csi/remote-origin.yaml).
 kubectl apply -f deploy/csi/namespace.yaml
 # 2. Install the driver, its image pinned first (below).
 (cd deploy/csi &&
@@ -270,31 +270,109 @@ or a digest, which pins the content too; unpinned, every pod stays in
 pins its version by default ([helm.md](helm.md#7-publishing)). A repository
 test keeps `latest` out of `deploy/csi` and the chart.
 
-**Remotes and credentials.** A remote definition is one file in the
-`agentfs-csi-remotes` ConfigMap (the chart's `remotes`), mounted into the
-driver's pods at `/etc/agentfs-csi/remotes`, named for the remote and
-holding its one `[remote "<name>"]` section: `url`, `agentfsCredentials`
-and the other remote keys of [configuration](configuration.md). A
-definition on its own makes no volume push anywhere: a class names it, as
-its home (`homeRemote`) or one of its mirrors (`mirrors`, §5). The driver
-refuses (`FailedPrecondition`, naming the remote) a class naming a remote
-with no file, and a file that holds anything but its own section, an
-include, or `agentfsRootBranch`: a definition is shared by every volume of
-every class that names it, so it publishes no branch. Each named remote is
+**Remotes and credentials.** Each remote is a *remote object*: the Secret
+`agentfs-remote-<remote>` in the driver's namespace, with these data keys:
+
+| Key | Holds |
+|---|---|
+| `config` | the remote's one `[remote "<remote>"]` section: `url` and the other remote keys of [configuration](configuration.md), with no file key |
+| `claimNamespaces` | required: the namespaces whose claims may use the remote, comma-separated, or `*` for any |
+| `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials` | optional: each file's contents; the driver names the file in the remote's section itself |
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata: { name: agentfs-remote-origin, namespace: agentfs-csi }
+stringData:
+  config: |
+    [remote "origin"]
+    	url = https://git.example.com/acme/agent-history.git
+  claimNamespaces: team-a,team-b
+  agentfsCredentials: |
+    username=agentfs
+    password=<token>
+```
+
+A remote object on its own makes no volume push anywhere: a class names
+the remote, as its home (`homeRemote`) or one of its mirrors (`mirrors`,
+§5). The node plugin reads an object by its name only, for a remote a
+class names, and only as far as the remote's *grant* lets it: a Role in
+the driver's namespace allowing `get`, `list` and `watch` on that one
+Secret (`resourceNames`), bound to the node plugin's account
+`agentfs-csi-node`. No rule of the driver's own grants Secrets (§10). The
+remote's owner makes the object and its grant, out of band or with the
+chart's `remotes` value, which renders both ([helm.md](helm.md)); the
+example is `deploy/csi/remote-origin.yaml`.
+
+CreateVolume reads each remote the class names afresh and refuses the
+claim, with a `ProvisioningFailed` event, when the remote cannot serve it:
+its name is `agentfs-server` (reserved for the chart's git server) or no
+Secret can carry it, its object is missing, its grant is missing, its
+config is not one section of its own, sets a file key as a path or
+`agentfsRootBranch` (a remote is shared by every volume that names it, so
+it publishes no branch), it holds an unknown data key, or the claim's
+namespace is not in its `claimNamespaces` (`PERMISSION_DENIED`; the
+namespace comes from the provisioner's `--extra-create-metadata`, without
+which such a claim is refused). Each refusal names its kind and the
+[runbook](runbooks/remote-objects.md), which says what fixes it.
+`claimNamespaces` is judged only there: a static PV (§5, "Static PVs")
+never goes through CreateVolume, so its volume uses the remotes its
+`mirrors` and `patchRemote` attributes name whatever its claim's
+namespace. Only who may create PersistentVolumes, a cluster-scoped
+object, can make one: keep that to cluster administrators.
+
+Before a volume's host starts, the node plugin reads each remote it uses
+and writes the node's *copy* of it, `<nodeState>/remotes/<remote>/`: each
+file, then `config` naming them, every one written whole and renamed into
+place (directory 0700, files 0600), so a host never reads a config naming
+a file not yet there. The host includes the copy's `config`. While a host
+uses a remote, the node plugin watches its object and rewrites the copy
+at each change: a rotated credential reaches the next push with no
+restart. A deleted object (the API's 404) removes the copy; a refused read
+(403), a refused object or an unreachable API keeps the copy as it is, and
+the watch reads the object again on a backoff.
+
+A host start is refused only when the volume could not record: its home
+has no usable copy. A mirror, or the patch remote, never stops a volume
+recording. What a start does with each remote whose object is refused or
+not read:
+
+| The remote's object at the start | The volume's home (`homeRemote`) | A mirror, or the patch remote |
+|---|---|---|
+| read and accepted | the copy written, the start goes on | the same |
+| `missing` (deleted: the copy is removed) | refused, `FailedPrecondition` naming `missing` | the host starts without the remote |
+| `not-granted` (403), or a refused object (`bad-definition` and the other kinds of the [runbook](runbooks/remote-objects.md)) | the host starts on the node's copy; with none, refused naming the kind | the host starts on the node's copy; with none, without the remote |
+| the API not reached | the host starts on the node's copy; with none, `Unavailable` | the host starts on the node's copy; with none, without the remote |
+
+A start that goes on despite a refusal logs it in the node plugin's log,
+naming the volume, the remote, its role and the refusal's kind:
+`volume <v>: remote <r> (a mirror) at this start: <refusal>; ...`. A host
+on a copy whose credential no longer works raises `PushFailed` at each
+push ([stuck pushes](runbooks/stuck-pushes.md)). A host started without a
+mirror is told which, with the refusal's kind (`agentfs host
+--dropped-remote <r>=<kind>`, the kind `unreached` for an API not reached),
+and exports the gauge `agentfs.remote.dropped` for its life, labelled with
+the volume, the remote and the kind; the example alert
+`AgentfsRemoteDropped` fires on it ([telemetry](telemetry.md)). Such a
+host pushes nothing to the mirror, and one started without its patch
+remote logs `PatchBlocked` and runs no patch. A running host picks the
+mirror up only at its next start: once the object is fixed, the volume's
+next host start (its next pod) writes the copy, pushes what was recorded
+meanwhile, and no longer exports the gauge. A volume being created
+(CreateVolume) records nothing yet, so it is refused for any of these.
+
+Each named remote is
 mirrored: the volume's host pushes its history there under
-`refs/agentfs/<volume>/v0/` ([remotes](remotes.md#tree-volumes)). The
-ConfigMap has no hash suffix, so edits reach the running pods without
-restarts: a host reads the definitions it includes at each start. A
+`refs/agentfs/<volume>/v0/` ([remotes](remotes.md#tree-volumes)). A
 setting that tree volumes do not build yet (push intervals and limits,
 patch approvals, LFS) is logged as not built at each start, and the volume
 serves anyway. Each start runs the volume's patch queue from its patch
 remote (`patchRemote`, §5) before it serves ([patches](patches.md)).
 
-The `agentfs-csi-credentials` Secret is mounted into the node plugin and
-the hosts pod at `/etc/agentfs-csi/credentials` (mode 0400), for a
-definition's `agentfsCredentials` and SSH keys, which each volume's host
-reads for its pushes. A pod's view never holds them: a host refuses to open
-a view at a target that is, or holds, a mirrored remote's credential file.
+A pod's view never holds a credential: a host refuses to open a view at a
+target that is, or holds, a mirrored remote's file. Outside a cluster (no
+service account token), the driver reads no remote object, and a class
+naming a remote is refused.
 
 **Claim settings.** What a volume records is its claim's, in three
 annotations read once, when CreateVolume makes the volume, checked there
@@ -358,21 +436,22 @@ minimal git server in its namespace, over HTTPS, the home of the
 remote-backed volumes of every class with `homeRemote: agentfs-server`
 ([helm.md](helm.md#the-git-server), §15). Each volume has a repository and a
 login of its own there. `homeServer.url` names another install's server
-instead. No definition names the server: `agentfs-server` is the driver's
-reserved remote name, refused as a definition's name and as a mirror.
+instead. No remote object names the server: `agentfs-server` is the
+driver's reserved remote name, refused as a remote object's name and as a
+mirror.
 
 ## 5. Parameters
 
 A StorageClass's `parameters` say where each volume's history goes, from
-the install's remote definitions (§4). A claim never does.
+the remote objects (§4). A claim never does.
 
 | Parameter | Meaning | Default |
 |---|---|---|
 | `volumeName` | the agentfs volume name (the views' mount source, the volume in every commit's trailers), a template over `{pvcNamespace}`, `{pvcName}` and `{pvName}` that must contain `{pvName}` | `{pvcNamespace}.{pvcName}.{pvName}` (the provisioner runs with `--extra-create-metadata`), else the PV name |
 | `onDelete` | `retain` only: DeleteVolume keeps the volume's directory. `delete` is refused: `onDelete: delete is not built on tree volumes: a deleted claim's volume is kept, because no remote is sure to hold all of its history` | `retain` |
 | `fork` | `"true"` makes a fork class (§14) | `"false"` |
-| `homeRemote` | a remote definition, the volume's home: a remote-backed class (§15); `agentfs-server` is the chart's git server (§15, "The chart's git server") | none: a node-homed volume |
-| `mirrors` | a comma-separated list of remote definitions, each a mirror of every volume of the class; not the home, not `agentfs-server`, none twice | none |
+| `homeRemote` | a remote (its remote object, §4), the volume's home: a remote-backed class (§15); `agentfs-server` is the chart's git server (§15, "The chart's git server") | none: a node-homed volume |
+| `mirrors` | a comma-separated list of remotes (their remote objects, §4), each a mirror of every volume of the class; not the home, not `agentfs-server`, none twice | none |
 | `patchRemote` | the remote the volume's patch queue is read from ([patches](patches.md)): the home or one of the mirrors (`agentfs-server` when it is the home or with `serverMirror: "true"`), or `none` | the home; `none` for a node-homed volume |
 | `serverMirror` | `"true"`: a plain repository for each claim on the chart's git server, beside a home that is not the server (§15, "A mirror on the server") | `"false"` |
 
@@ -417,7 +496,7 @@ CreateVolume writes, every one, an empty one included:
 | Attribute | Meaning |
 |---|---|
 | `identity` | the claim's identity record, JSON in its one fixed form ([configuration](configuration.md#the-csi-driver-agentfs-csi)): the volume's name and id, and its home (`{"kind":"node"}` here). Its id must be the handle |
-| `mirrors` | the remote definitions it mirrors, comma-separated, as the class parameter; empty for none |
+| `mirrors` | the remotes it mirrors, comma-separated, as the class parameter; empty for none |
 | `patchRemote` | its patch remote, or `none` |
 | `exclude`, `attributes` | its rules, as the claim annotations; empty for none |
 | `sqlite` | `"true"` or `"false"`, as the claim annotation |
@@ -505,7 +584,7 @@ set the claim's rules (§4, "Claim settings").
 
 | Call | Does | Fails with |
 |---|---|---|
-| CreateVolume | Validates the parameters and capabilities; reads the claim once (its name and namespace from `--extra-create-metadata`; a claim that is gone, or whose uid the PV name does not end in, is `FailedPrecondition`) and checks its annotations (§4); checks the class's remote definitions; writes `volume.config` and the composed `rules/`; runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <definition>... --include <base>/<id>/volume.config`, the id the version 5 UUID of the PV name (Volume's ensure: it creates the tree volume or finds it under the same name), installs the rules as `state/history.git/info/{exclude,attributes}`, writes `csi.json` with the volume's settings, and answers the handle `<id>`, the six keys of the context (`identity`, `mirrors`, `patchRemote`, `exclude`, `attributes`, `sqlite`), and this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area it removes after, so the volume is made (or a prefix its own id made, adopted) on the home and the node keeps nothing; answers the handle `<id>`, the identity naming the home, and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`). On the chart's git server, or with `serverMirror`, it first makes the volume's repositories and logins there (§15) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`; a class naming `profile`; a claim annotation tree volumes do not build, unknown or over the context's 4096 bytes; a fork claim with annotations), `FailedPrecondition` (a class naming a remote with no definition, or a definition with anything but its own section or with `agentfsRootBranch`; a claim gone or made again; a remote-backed claim other than ReadWriteOncePod; a home that is unreachable or does not advertise `atomic`; a prefix on the home whose root names another volume id; on the chart's git server, a repository of another volume id, a refused install login, logins committed whose Secret is gone; the message gives the reason in words, and the node plugin's log has `agentfs init`'s own lines), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory), `Unavailable` (the chart's git server not answering, retried with new logins; the Kubernetes API not answering the claim's read) |
+| CreateVolume | Validates the parameters and capabilities; reads the claim once (its name and namespace from `--extra-create-metadata`; a claim that is gone, or whose uid the PV name does not end in, is `FailedPrecondition`) and checks its annotations (§4); reads the class's remote objects afresh and checks each, the claim's namespace against its `claimNamespaces` (§4); writes `volume.config` and the composed `rules/`; runs `agentfs --state <base>/<id>/state init --volume <name> --volume-id <id> --include <base>/<id>/volume.config` (the remotes' copies are written at the host's first start), the id the version 5 UUID of the PV name (Volume's ensure: it creates the tree volume or finds it under the same name), installs the rules as `state/history.git/info/{exclude,attributes}`, writes `csi.json` with the volume's settings, and answers the handle `<id>`, the six keys of the context (`identity`, `mirrors`, `patchRemote`, `exclude`, `attributes`, `sqlite`), and this node's topology. Idempotent for the same name, capacity and parameters. A fork class with a `dataSource` claim makes a fork claim (§14). A remote-backed class (`homeRemote`, §15): runs `agentfs init --home <remote> --volume-id <id>` in a scratch state area, with the remotes' copies in scratch beside it, both removed on every exit of the call (an error, a cancel, the plugin stopping) and, after a killed plugin, at the next plugin's start, so the volume is made (or a prefix its own id made, adopted) on the home and the node keeps nothing; answers the handle `<id>`, the identity naming the home, and the plugin's topology (`topology.agentfs.mcurcio.github.io/plugin = "true"`). On the chart's git server, or with `serverMirror`, it first makes the volume's repositories and logins there (§15) | `InvalidArgument` (bad parameters: a `volumeName` without `{pvName}`, an unknown key, `onDelete: delete`, `startFrom`, `workloadMounts`; a multi-node access mode, block volumes, mount flags; a content source on an ordinary class, a snapshot; a fork class whose source is remote-backed: `forks of remote-backed volumes are not built`; a class naming `profile`; a claim annotation tree volumes do not build, unknown or over the context's 4096 bytes; a fork claim with annotations), `PermissionDenied` (a claim namespace the remote's `claimNamespaces` leave out), `FailedPrecondition` (a remote refusal of §4, its kind and the [runbook](runbooks/remote-objects.md) named; a claim gone or made again; a remote-backed claim other than ReadWriteOncePod; a home that is unreachable or does not advertise `atomic`; a prefix on the home whose root names another volume id; on the chart's git server, a repository of another volume id, a refused install login, logins committed whose Secret is gone; the message gives the reason in words, and the node plugin's log has `agentfs init`'s own lines), `ResourceExhausted` (the accessibility requirements exclude this node), `AlreadyExists` (same name, other capacity or parameters; a recording-format volume in the directory), `Unavailable` (the chart's git server not answering, retried with new logins; the Kubernetes API not answering the claim's read) |
 | DeleteVolume | A remote-backed volume (§15), its handle the volume's id: removes nothing on any node. A node holding its claim record (its `csi.json`, kind `remote`) logs `kept volume <id> on <remote>: ...`; one with no claim record (the volume left every node with its pod, taking its record) answers OK and logs `volume <id>: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix)`. On the chart's git server the volume's logins are revoked there, and the node logs `kept volume <id> on agentfs-server: repository <install>/<id>.git kept, its logins revoked` (or `no repository <install>/<id>.git`). A root claim: starts the volume's host with no view and stops it, so Volume drains the volume to Released; then renames `csi.json` to `csi.retained.json` and logs `kept volume <pv> at <dir>: ...`. The directory and its history stay on the node: deleting a tree volume is not built, because no remote is sure to hold all of its history. A fork claim: ends its fork by key (§14). An unknown volume is a success | `FailedPrecondition` while any claim of the volume is published on this node (`volume <pv> is in use on this node (published at <target>); nothing deleted`), and for a recording-format volume (below) |
 | ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names, and so is a volume whose context a release before identity records wrote (§3). A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
 | ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force: at once from a node tainted out of service, or from a node that is not Ready once six minutes have passed since the detach was asked for; never from a Ready node that carries no such taint (§15) | `InvalidArgument` (no volume id) |
@@ -693,9 +772,11 @@ CreateVolume and DeleteVolume answer.
 
 **Telemetry.** The hosts pod passes its `OTEL_*` variables on to every host,
 which exports its metrics, the `agentfs.not_built` gauge per volume among
-them, and `agentfs.host.open_files` and `agentfs.host.quiet`, which show how
-often a node could switch to a new release ([telemetry](telemetry.md)); the
-alert `AgentfsNotBuilt` fires on the first. `deploy/csi` sets
+them, `agentfs.remote.dropped` for each mirror its start left out (§4,
+"Remotes and credentials"), and `agentfs.host.open_files` and
+`agentfs.host.quiet`, which show how often a node could switch to a new
+release ([telemetry](telemetry.md)); the alerts `AgentfsNotBuilt` and
+`AgentfsRemoteDropped` fire on the first two. `deploy/csi` sets
 `OTEL_SDK_DISABLED=true` in both pods: point the variables at your collector
 to turn it on. The plugin and the keeper export nothing themselves.
 
@@ -739,8 +820,8 @@ plugin pod after the upgrade, before creating remote-backed volumes.
 ## 10. Security
 
 **RBAC inventory** (`deploy/csi/rbac.yaml`). Only the node plugin's switch
-reads pods, nothing reads snapshots through the API, and Secrets only as
-below for the chart's git server.
+reads pods, nothing reads snapshots through the API, and Secrets only
+through each remote's own grant and as below for the chart's git server.
 
 | Subject | Role | Resources | Verbs | Why |
 |---|---|---|---|---|
@@ -752,6 +833,7 @@ below for the chart's git server.
 | | | volumeattachments | get, list, watch | wait for a volume's attachments to go before deleting it |
 | `agentfs-csi-node` (`agentfs-csi` in each node plugin pod) | Role `agentfs-csi-node-switch` (driver namespace) | daemonsets, controllerrevisions | get, list, watch | tell whether its node's two agentfs pods are outdated |
 | | | pods | get, list, watch, delete | watch its node's two agentfs pods, and delete them for the node's switch (§9) |
+| `agentfs-csi-node` (`agentfs-csi`) | Role `agentfs-remote-<remote>` (driver namespace), one per remote, its owner's | secrets, `resourceNames: [agentfs-remote-<remote>]` | get, list, watch | read that one remote object by name (list and watch with the field selector `metadata.name`), §4 |
 | `agentfs-csi-hosts` (the hosts pod) | none | | | its pod mounts no token |
 | `agentfs-csi-attacher` (csi-attacher in the controller Deployment) | ClusterRole `agentfs-csi-attacher` | volumeattachments | get, list, watch, patch | mark this driver's VolumeAttachments attached or detached |
 | | | volumeattachments/status | patch | the same, on their status |
@@ -781,7 +863,9 @@ plugin's account only for a pod in the driver's namespace labelled
 `app.kubernetes.io/name` `agentfs-csi-node` or `agentfs-csi-hosts`, on the node
 the request's pod-bound token names (`authentication.kubernetes.io/node-name`):
 a compromised node plugin can delete only its own node's two agentfs pods.
-The hosts pod holds no token at all: its keeper and hosts reach no API. That gives `agentfs-csi` nothing
+The hosts pod holds no token at all: its keeper and hosts reach no API,
+and read each remote from the node's copy (§4). A compromised node plugin
+can read every remote object its grants name, as every node needs them. That gives `agentfs-csi` nothing
 it could not already reach: its mount of the kubelet's directory holds
 csi-provisioner's projected token. The controller pod mounts a token
 only into csi-attacher; its `agentfs-csi` holds none. The
@@ -861,8 +945,9 @@ Admission policies hold what RBAC cannot scope: `agentfs-home-class` (a
 class on the server names the two logins exactly), `agentfs-home-secrets`
 (the node plugin creates only an Opaque `agentfs-home-<pv>` annotated with
 its repository), and the PV rules in `agentfs-provisioner` (above). The node
-plugin cannot `get` Secrets: CreateVolume learns whether a volume's Secret
-exists by a dry-run create, never by reading it. A NetworkPolicy,
+plugin cannot `get` those Secrets (its only reads are the remote objects
+its grants name): CreateVolume learns whether a volume's Secret exists by a
+dry-run create, never by reading it. A NetworkPolicy,
 `server.networkPolicy` (on by default), admits connections to the server's
 pod only from the chart's node plugin and hosts pods on its HTTPS port. It holds only
 where the cluster's CNI enforces NetworkPolicy (Calico, Cilium and kind's
@@ -897,8 +982,12 @@ reachable through the mount.
 **Who can change what.**
 
 - Operators (who can edit the `agentfs-csi` namespace and StorageClasses)
-  choose the remote definitions and their credentials, and in each class
-  where its volumes' history goes: its home, mirrors and patch remote.
+  choose in each class where its volumes' history goes: its home, mirrors
+  and patch remote.
+- A remote's owner (who can write its Secret `agentfs-remote-<remote>`
+  and its grant in that namespace) chooses its url, its credentials and
+  which namespaces' claims may use it (`claimNamespaces`, §4). The driver
+  reads no Secret its owner did not grant.
 - Claim authors choose a class and, once, when they make the claim, what
   its volume records: the three `agentfs.mcurcio.github.io/` annotations
   (§4). They cannot change them after (the `agentfs-claim-settings`
@@ -911,8 +1000,12 @@ reachable through the mount.
   can read every volume's history and credentials on that node: keep the
   `agentfs-csi` namespace to cluster administrators.
 
-**Restricting who uses a class.** A StorageClass is cluster-wide. Limit a
-namespace with a ResourceQuota on
+**Restricting who uses a class.** A StorageClass is cluster-wide. A
+remote's `claimNamespaces` limit which namespaces' claims reach it through
+CreateVolume (§4); a static PV bypasses them, and only who may create
+PersistentVolumes can make one;
+a class with no remote, or a namespace to keep off a class altogether, is
+limited with a ResourceQuota on
 `<class>.storageclass.storage.k8s.io/persistentvolumeclaims` (for example `0`
 where agentfs volumes are not allowed).
 
@@ -991,7 +1084,15 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   (`tests/keeper.rs`: one connection at a time, its hello listing hosts started
   earlier, exits reported with their generation and last lines, a keeper of
   another release refused, a plugin that waits for its keeper and learns its
-  loss); the node's switch over every order of its events (`node_switch`).
+  loss); the node's switch over every order of its events (`node_switch`);
+  remote objects (`remotes`: names, `claimNamespaces`, data keys, every
+  config refusal, a copy laid out and replaced with its modes, a 404 and a
+  403 from the API), the remote refusals at CreateVolume (`tests/grpc.rs`),
+  and a host start writing the copy first, a watch carrying a rotation and
+  a delete, a 403 keeping the copy, a mirror refused at a start never
+  refusing it, a home with no copy refusing it, and CreateVolume's scratch
+  area removed after an early error and a stopped task and swept at a
+  plugin's start (`tests/supervisor.rs`).
 - **The real binary** (`crates/agentfs-cli/tests/csi_trees.rs`): the Controller and
   Node services over a gRPC socket with real `agentfs init` and `agentfs host`
   children. Without root: CreateVolume makes a tree volume with the templated
@@ -1006,7 +1107,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - **csi-sanity** (`ci/csi-sanity.sh`, the `csi-sanity` job of the ci workflow):
   csi-test against `agentfs-csi` with real `agentfs init` and `agentfs host`
   children and FUSE views, then no agentfs mount, published record or host left
-  behind, every deleted volume kept, and each host's `not built:` line.
+  behind, and every deleted volume kept. Its class names no remote:
+  outside a cluster the driver reads no remote object.
 - **kind** (`ci/e2e-csi.sh`, the `e2e-csi` job of the image workflow, and
   against the chart in the helm workflow): the controller Ready, each of
   its pods' livenessprobe answering and its disruption budget, the
@@ -1067,7 +1169,17 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   patch landing through `/inbox`, many blobs past the producer's bound in
   one writer's stage, and the NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
-  while the first fork keeps landing in its source); `ci/e2e-csi-home.sh` (a
+  while the first fork keeps landing in its source); `ci/e2e-csi-remotes.sh`
+  (remote objects: one added after the install serving a new claim, its
+  copy 0700 with 0600 files; a rotated credential reaching the next push
+  after a push refused with the old one, with no restart; a removed mirror
+  never stopping recording: its copy removed, the running pod writing on
+  with a new `PushFailed` line, a new pod on the claim mounting on a host
+  started without the mirror (the plugin's line naming `missing`), and
+  what was recorded meanwhile pushed once the object is made again; `agentfs-server` and `Bad_Name` refused; a claim from a
+  namespace outside `claimNamespaces` refused; a remote without its grant
+  refused, `not-granted`, and its claim bound once the grant is made);
+  `ci/e2e-csi-home.sh` (a
   remote-backed volume whose home is the runner's git server: its PV with no
   node affinity, files and a SQLite database written on one worker, a plain
   `kubectl drain` of the whole worker (every pod on it evicted, a controller
@@ -1384,9 +1496,9 @@ has two movers:
   `fenced/<its hold>/`.
 
 **A published branch belongs to one volume.** Every volume of a class
-shares its home and its mirrors, so a remote definition that set
+shares its home and its mirrors, so a remote object that set
 `agentfsRootBranch` would have every volume push that one branch. A
-definition naming it is refused (`FailedPrecondition`, and the chart
+remote object naming it is refused (`bad-definition`, and the chart
 refuses to render one).
 
 **The cache and its phase.** A node's cache of the volume is under the

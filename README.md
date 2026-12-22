@@ -186,20 +186,19 @@ volume. On a **remote-backed** class (`homeRemote: <remote>`) the volume
 lives on a git remote, its home, and a node holds only a cache laid out
 from it: the pod may run on any node, and a drain moves it once the home
 holds every recorded change ([remote-backed volumes](docs/csi.md#15-remote-backed-volumes)).
-The install defines remotes; a class names its volumes' home and mirrors,
-and each volume's host pushes there. A claim's annotations say what its
-volume records, once, when it is made. Create the namespace and the
-credentials, then install the chart (the full steps
-and the values: [docs/helm.md](docs/helm.md)):
+Each remote is a Secret of its own in the driver's namespace, with a grant
+letting the driver read it and the namespaces whose claims may use it; a
+class names its volumes' home and mirrors, and each volume's host pushes
+there. A claim's annotations say what its volume records, once, when it is
+made. Create the namespace, then install the chart (the full steps and the
+values: [docs/helm.md](docs/helm.md)):
 
 ```sh
 kubectl apply -f deploy/csi/namespace.yaml
-kubectl -n agentfs-csi create secret generic agentfs-csi-credentials \
-  --from-literal=origin=$'username=agentfs\npassword=<token>'
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  --set credentials.existingSecret=agentfs-csi-credentials \
-  -f values.yaml
+  -f values.yaml \
+  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
 ```
 
 where `values.yaml` defines the remotes and names the StorageClasses and

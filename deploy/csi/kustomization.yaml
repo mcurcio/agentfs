@@ -1,6 +1,6 @@
 # The agentfs CSI driver (docs/csi.md).
 #
-#   kubectl apply -k deploy/csi     # after editing remotes/ and credentials.yaml
+#   kubectl apply -k deploy/csi     # after editing remote-origin.yaml
 #
 # Installs only the driver, in the agentfs-csi namespace; a workload using
 # it is in deploy/csi/example.
@@ -21,7 +21,9 @@ resources:
   # The switch at an idle node: the node plugin's account deletes only its
   # own node's two agentfs pods (docs/csi.md "Security").
   - node-switch-admission.yaml
-  - credentials.yaml
+  # The remote `origin`: its remote object and its grant (docs/csi.md
+  # "Remotes and credentials").
+  - remote-origin.yaml
   - node.yaml
   # The hosts pod: the host keeper, which starts and keeps every volume's
   # `agentfs host` through a restart of the node plugin.
@@ -34,19 +36,6 @@ resources:
   # CreateVolume: no edit, addition or removal after the claim is made
   # (docs/csi.md "Who can change what").
   - claim-admission.yaml
-
-# The remote definitions, one file per remote named for it, each a single
-# `[remote "<name>"]` section (docs/csi.md "Remotes and credentials"); a
-# StorageClass names them with `homeRemote` and `mirrors`. No hash suffix:
-# the pods see edits through the mounted ConfigMap without being restarted
-# (a volume's host reads its remotes when it starts).
-configMapGenerator:
-  - name: agentfs-csi-remotes
-    namespace: agentfs-csi
-    options:
-      disableNameSuffixHash: true
-    files:
-      - remotes/origin
 
 images:
   # The repository's version (charts/agentfs-csi/Chart.yaml `version`),

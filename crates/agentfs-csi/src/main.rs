@@ -70,10 +70,6 @@ struct Cli {
     /// restarts.
     #[arg(long, default_value = "/var/lib/agentfs-csi/node")]
     node_state: PathBuf,
-    /// The install's remote definitions: one `[remote "<name>"]` file per
-    /// remote, named by it (the agentfs-csi-remotes ConfigMap).
-    #[arg(long, default_value = "/etc/agentfs-csi/remotes")]
-    remotes_dir: PathBuf,
     /// The `agentfs` binary the node plugin runs.
     #[arg(long, default_value = "/usr/local/bin/agentfs")]
     agentfs_bin: PathBuf,
@@ -110,8 +106,7 @@ enum Command {
     /// The host keeper: the hosts pod's one process, which starts and
     /// parents every volume's `agentfs host` on its node and reports their
     /// exits to the node plugin. It reads `--base-path`, `--node-state`,
-    /// `--remotes-dir`, `--agentfs-bin`, `--node-id`, `--pod` and
-    /// `--namespace`.
+    /// `--agentfs-bin`, `--node-id`, `--pod` and `--namespace`.
     Hosts,
 }
 
@@ -273,13 +268,6 @@ async fn run(cli: Cli) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string());
     }
-    std::fs::read_dir(&cli.remotes_dir).map_err(|e| {
-        format!(
-            "the remote definitions' directory {} is unreadable: {e} (mount the \
-             agentfs-csi-remotes ConfigMap there)",
-            cli.remotes_dir.display()
-        )
-    })?;
     let node_id = cli.node_id.clone();
     if node_id.is_empty() {
         return Err("--node-id (or NODE_NAME) is required".into());
@@ -309,7 +297,6 @@ async fn run(cli: Cli) -> Result<(), String> {
     let layout = Layout {
         base: cli.base_path.clone(),
         node_state: cli.node_state.clone(),
-        remotes: cli.remotes_dir.clone(),
     };
     let mut cfg = NodeConfig::new(node_id.clone(), layout.clone());
     cfg.plugin = PluginIdentity {
@@ -321,6 +308,18 @@ async fn run(cli: Cli) -> Result<(), String> {
         max: cli.backoff_max,
         ..Backoff::default()
     };
+    // The remote objects, Secrets of the plugin's own namespace, read with
+    // its token; outside a pod, none (only classes naming no remote serve).
+    match agentfs_csi::kube::Kube::in_cluster() {
+        Ok(kube) if !cli.namespace.is_empty() => {
+            cfg.remotes = Arc::new(agentfs_csi::remotes::LiveRemotes {
+                kube,
+                namespace: cli.namespace.clone(),
+            });
+        }
+        Ok(_) => eprintln!("no remote object is read: AGENTFS_CSI_NAMESPACE is not set"),
+        Err(e) => eprintln!("no remote object is read: {e}"),
+    }
     if !cli.server_url.is_empty() {
         if !cli.server_url.starts_with("https://") {
             return Err(format!(
@@ -442,7 +441,6 @@ async fn keeper(cli: &Cli) -> Result<(), String> {
         layout: Layout {
             base: cli.base_path.clone(),
             node_state: cli.node_state.clone(),
-            remotes: cli.remotes_dir.clone(),
         },
         identity: PluginIdentity {
             namespace: cli.namespace.clone(),

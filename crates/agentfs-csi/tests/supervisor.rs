@@ -38,6 +38,7 @@ use agentfs_csi::records::{
     self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord,
     VolumeSettings,
 };
+use agentfs_csi::remotes::{FixedRemotes, SourceError};
 use agentfs_csi::server_home::ServerConfig;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
 use agentfs_fuse::MountState;
@@ -301,6 +302,7 @@ impl Fake {
                 &spec.volume,
                 &spec.name,
                 &PluginIdentity::default(),
+                &spec.dropped,
                 control.clone(),
             ),
             Some(home) => home_host_spec(
@@ -309,6 +311,7 @@ impl Fake {
                 &spec.name,
                 &PluginIdentity::default(),
                 home,
+                &spec.dropped,
                 control.clone(),
             ),
         };
@@ -563,7 +566,12 @@ struct Node {
     fake: Fake,
     table: Arc<Table>,
     sup: Arc<Supervisor>,
+    /// The remote objects the node plugin reads: `server`'s, to begin with.
+    remotes: Arc<FixedRemotes>,
 }
+
+/// The remote object of `server` the tests' nodes start with.
+const SERVER_CONFIG: &str = "[remote \"server\"]\n\turl = https://h.example/server.git\n";
 
 /// The claim settings of the tests' volumes: `*.tmp` left out.
 fn settings() -> VolumeSettings {
@@ -590,18 +598,17 @@ impl Node {
         let layout = Layout {
             base: dir.path().join("base"),
             node_state: dir.path().join("node"),
-            remotes: dir.path().join("remotes"),
         };
-        fs::create_dir_all(&layout.remotes).unwrap();
-        fs::write(
-            layout.remotes.join("server"),
-            "[remote \"server\"]\n\turl = https://h.example/server.git\n",
-        )
-        .unwrap();
+        let remotes = Arc::new(FixedRemotes::default());
+        remotes.set(
+            "server",
+            &[("config", SERVER_CONFIG), ("claimNamespaces", "*")],
+        );
         let fake = Fake::new();
         fake.world.lock().unwrap().layout = Some(layout.clone());
         let table = Arc::new(Table::default());
         let mut config = NodeConfig::new("node-1", layout.clone());
+        config.remotes = remotes.clone();
         if server {
             let ca = dir.path().join("ca.pem");
             fs::write(&ca, "ca").unwrap();
@@ -622,6 +629,7 @@ impl Node {
             fake,
             table,
             sup,
+            remotes,
         }
     }
 
@@ -677,8 +685,10 @@ impl Node {
     /// A new supervisor of this node, on the same keeper (the fake): the
     /// plugin restarted.
     fn restart(&self) -> Arc<Supervisor> {
+        let mut config = NodeConfig::new("node-1", self.layout.clone());
+        config.remotes = self.remotes.clone();
         Supervisor::new(
-            NodeConfig::new("node-1", self.layout.clone()),
+            config,
             Arc::new(self.fake.clone()),
             Arc::new(self.fake.clone()),
             self.table.clone(),
@@ -999,17 +1009,9 @@ async fn ensure_runs_init_and_installs_the_rules() {
         fs::read_to_string(n.layout.volume_settings("pvc-1")).unwrap(),
         "[agentfs]\n\tpatchRemote = none\n"
     );
-    // A mirror that is not defined is refused before init.
-    let undefined = agentfs_csi::params::VolumeParams {
-        mirrors: vec![RemoteName::parse("nowhere").unwrap()],
-        ..params.clone()
-    };
-    let e = n.sup.ensure("pvc-1", &undefined).await.unwrap_err();
-    assert!(
-        matches!(&e, Error::FailedPrecondition(m) if m.contains("nowhere is not defined")),
-        "{e:?}"
-    );
-    // A defined mirror and the patch remote: home, mirrors, volume.config.
+    // A mirror and the patch remote: the create's init includes only
+    // volume.config, and writes no copy of the remote (its object is read
+    // by CreateVolume's check and by the volume's first start).
     let mirrored = agentfs_csi::params::VolumeParams {
         mirrors: vec![RemoteName::parse("server").unwrap()],
         patch_remote: Some(RemoteName::parse("server").unwrap()),
@@ -1019,10 +1021,11 @@ async fn ensure_runs_init_and_installs_the_rules() {
     let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
     assert_eq!(
         arg_values(&spec, "--include"),
-        vec![
-            n.layout.remotes.join("server"),
-            n.layout.volume_settings("pvc-1")
-        ]
+        vec![n.layout.volume_settings("pvc-1")]
+    );
+    assert!(
+        !n.layout.remote_copy("server").exists(),
+        "a create writes no copy"
     );
     assert_eq!(
         fs::read_to_string(n.layout.volume_settings("pvc-1")).unwrap(),
@@ -1740,10 +1743,10 @@ async fn a_remote_backed_publish_opens_once_its_host_serves() {
     assert_eq!(
         arg_values(&spec, "--include"),
         vec![
-            n.layout.remotes.join("server"),
+            n.layout.remote_config("server"),
             n.layout.volume_settings("v")
         ],
-        "the home's definition, then volume.config"
+        "the home's node-state copy, then volume.config"
     );
     assert!(arg_after(&spec, "--staged-for").is_none());
     assert!(
@@ -1799,7 +1802,7 @@ async fn a_server_mirror_is_included_once_its_login_is_here() {
         let _ = n.sup.publish(n.view("v", "v", &a)).await;
         let spec = n.spec(0);
         let mut want = vec![
-            n.layout.remotes.join("server"),
+            n.layout.remote_config("server"),
             n.layout.volume_settings("v"),
         ];
         if with_login {
@@ -2064,6 +2067,99 @@ async fn create_on_home_answers_the_homes_id_and_leaves_nothing() {
     assert!(!n.layout.volume_dir("v").exists());
 }
 
+/// A create on a home that fails before its `agentfs init` (here: the
+/// chart's git server named, and this plugin reaches none) leaves no
+/// scratch area, nor one an earlier call left: the remotes' copies in it
+/// hold credentials.
+///
+/// Mutation: drop `ScratchArea`'s `Drop` → `creating/v` is left.
+#[tokio::test(start_paused = true)]
+async fn a_create_on_home_that_fails_early_leaves_no_scratch_area() {
+    let n = Node::new();
+    let scratch = n.layout.creating_dir().join("v");
+    fs::create_dir_all(scratch.join("remotes/server")).unwrap();
+    fs::write(
+        scratch.join("remotes/server/agentfsCredentials"),
+        "password=x\n",
+    )
+    .unwrap();
+    let params = node_params("n-v");
+    let home = RemoteName::parse("server").unwrap();
+    let id: VolumeId = HOME_ID.parse().unwrap();
+    let repo = agentfs_contracts::identity::ServerPath::of(
+        agentfs_contracts::identity::InstallId::parse("install").unwrap(),
+        id,
+    );
+    let login =
+        agentfs_csi::server_home::Login::generate(agentfs_contracts::identity::LoginUser::first(
+            id,
+            agentfs_contracts::identity::LoginKind::Writer,
+        ))
+        .unwrap();
+    let start = n.sup.hold_start("v").await;
+    let e = n
+        .sup
+        .create_on_home(&start, &params, &home, Some((&repo, &login)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::FailedPrecondition(m) if m.contains("reaches none")),
+        "{e:?}"
+    );
+    assert!(!scratch.exists(), "{}", scratch.display());
+}
+
+/// A create on a home whose task is dropped while its `agentfs init` runs
+/// (the plugin stopping: its runtime ends) removes its scratch area, and
+/// the next plugin's start sweeps whatever a killed one left under
+/// `creating/` and `checking/`.
+///
+/// Mutation: drop `ScratchArea`'s `Drop` → the area outlives the runtime;
+/// drop the sweep from `reconcile` → the planted areas stay.
+#[test]
+fn a_stopped_create_leaves_no_scratch_area_and_a_start_sweeps_them() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (n, scratch) = runtime.block_on(async {
+        let n = Node::new();
+        n.fake.world.lock().unwrap().held_inits = true;
+        let params = node_params("n-v");
+        let home = RemoteName::parse("server").unwrap();
+        let start = n.sup.hold_start("v").await;
+        let create = n.sup.create_on_home(&start, &params, &home, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), create)
+                .await
+                .is_err(),
+            "the init still runs"
+        );
+        let scratch = n.layout.creating_dir().join("v");
+        assert!(scratch.exists(), "the init runs in its scratch area");
+        (n, scratch)
+    });
+    drop(runtime);
+    assert!(!scratch.exists(), "{}", scratch.display());
+
+    let left = n.layout.creating_dir().join("w/remotes/server");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("agentfsCredentials"), "password=x\n").unwrap();
+    fs::create_dir_all(n.layout.checking_dir()).unwrap();
+    fs::write(n.layout.checking_dir().join("server.0011223344556677"), "x").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        n.restart().reconcile(Vec::new()).await;
+    });
+    assert!(!n.layout.creating_dir().exists());
+    assert!(!n.layout.checking_dir().exists());
+}
+
 /// One CSI call that asks its volume's host one request.
 #[derive(Debug, Clone, Copy)]
 enum Call {
@@ -2200,6 +2296,7 @@ async fn a_remote_backed_hosts_adoption_asks_no_publish() {
             exclude: None,
             attributes: None,
         }),
+        dropped: Vec::new(),
     });
     let report = n.sup.reconcile(n.fake.running()).await;
     assert_eq!((report.reconnected, report.hosts), (1, 0), "{report:?}");
@@ -2607,4 +2704,290 @@ async fn a_replay_retry_never_reopens_a_view_being_unpublished() {
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].handle, "b");
     assert!(!n.fake.events().contains(&"stop host v".to_owned()));
+}
+
+/// A node volume mirroring `server`, as CreateVolume leaves it.
+fn mirrored_volume(n: &Node, v: &str) {
+    fs::create_dir_all(n.layout.state(v).join("history.git")).unwrap();
+    records::store_claim(
+        &n.layout,
+        v,
+        &ClaimRecord {
+            v: CLAIM_RECORD_VERSION,
+            capacity_bytes: 0,
+            claim: ClaimKind::Volume {
+                name: VolumeName::parse(&format!("n-{v}")).unwrap(),
+                settings: VolumeSettings {
+                    mirrors: vec![RemoteName::parse("server").unwrap()],
+                    ..settings()
+                },
+            },
+        },
+    )
+    .unwrap();
+}
+
+/// Polls `done` while time is paused (each sleep lets the watch task run),
+/// for at most a minute of paused time.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{what}: not after a minute");
+}
+
+/// A host's start reads each remote it uses and writes its node-state
+/// copy before the host starts: the copy's files (0600, the directory
+/// 0700), then its config, which the host's includes name.
+///
+/// Mutation: start the host before the refresh → no copy at the spawn.
+#[tokio::test(start_paused = true)]
+async fn a_start_writes_the_remote_copy_before_the_host() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let n = Node::new();
+    n.remotes.set(
+        "server",
+        &[
+            ("config", SERVER_CONFIG),
+            ("claimNamespaces", "apps"),
+            ("agentfsCredentials", "username=u\npassword=one\n"),
+        ],
+    );
+    mirrored_volume(&n, "v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let copy = n.layout.remote_copy("server");
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&copy), 0o700);
+    assert_eq!(mode(&copy.join("config")), 0o600);
+    assert_eq!(mode(&copy.join("agentfsCredentials")), 0o600);
+    let config = fs::read_to_string(copy.join("config")).unwrap();
+    assert!(
+        config.contains(&format!(
+            "agentfsCredentials = \"{}\"",
+            copy.join("agentfsCredentials").display()
+        )),
+        "{config}"
+    );
+    let includes = agentfs_engine::operator_settings::OperatorSettings::read(&n.layout.state("v"))
+        .unwrap()
+        .includes()
+        .to_vec();
+    assert!(includes.contains(&copy.join("config")), "{includes:?}");
+}
+
+/// The includes installed into node volume `v`'s state area.
+fn includes_of(n: &Node, v: &str) -> Vec<PathBuf> {
+    agentfs_engine::operator_settings::OperatorSettings::read(&n.layout.state(v))
+        .unwrap()
+        .includes()
+        .to_vec()
+}
+
+/// While a host uses a remote, its object is watched: a rotated
+/// credential replaces the copy's file in place (the host re-reads it at
+/// its next push), and a deleted object removes the copy. A 403 at another
+/// volume's start keeps the copy, so a passing 403 never wipes live
+/// credentials, and that volume starts on it.
+///
+/// Mutation: remove the copy on a 403 → the copy is gone after the start.
+#[tokio::test(start_paused = true)]
+async fn a_watch_carries_a_rotation_and_a_delete_and_a_403_keeps_the_copy() {
+    let n = Node::new();
+    let object = |password: &str| {
+        vec![
+            ("config".to_owned(), SERVER_CONFIG.to_owned()),
+            ("claimNamespaces".to_owned(), "*".to_owned()),
+            (
+                "agentfsCredentials".to_owned(),
+                format!("username=u\npassword={password}\n"),
+            ),
+        ]
+    };
+    let set = |password: &str| {
+        let data = object(password);
+        let pairs: Vec<(&str, &str)> = data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        n.remotes.set("server", &pairs);
+    };
+    set("one");
+    mirrored_volume(&n, "v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let credentials = n.layout.remote_copy("server").join("agentfsCredentials");
+    let read = || fs::read_to_string(&credentials).unwrap_or_default();
+    assert!(read().contains("password=one"));
+    set("two");
+    eventually("the rotated credential reaches the copy", || {
+        read().contains("password=two")
+    })
+    .await;
+
+    // A 403 at a start: the start goes on, on the copy, which is kept.
+    n.remotes
+        .fail("server", SourceError::NotGranted("forbidden".into()));
+    mirrored_volume(&n, "w");
+    let b = n.target("b");
+    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
+    assert!(read().contains("password=two"), "a 403 keeps the copy");
+    assert!(includes_of(&n, "w").contains(&n.layout.remote_config("server")));
+
+    // Deleted: the watch removes the copy.
+    set("two");
+    n.remotes.delete("server");
+    eventually("the deleted object's copy is removed", || {
+        !n.layout.remote_copy("server").exists()
+    })
+    .await;
+}
+
+/// A mirror refused at a host's start never refuses it: the volume
+/// records whatever the mirror's object says. The API unreached, a 403 or
+/// a refused object start on the node's copy, kept as it was; a deleted
+/// object (404) removes the copy, and the host starts without the mirror,
+/// as it does for any refusal on a node holding no copy, told so by a
+/// `--dropped-remote` naming the refusal's kind (its alarm,
+/// `agentfs.remote.dropped`); a host on a copy is told of none.
+///
+/// Mutation: refuse the start on a mirror's refusal (the release before)
+/// → the publishes fail. Mutation: leave out `--dropped-remote` → no
+/// dropped remote is named.
+#[tokio::test(start_paused = true)]
+async fn a_mirror_refused_at_a_start_never_stops_recording() {
+    let n = Node::new();
+    mirrored_volume(&n, "v");
+    let a = n.target("a");
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    let copy = n.layout.remote_config("server");
+    let written = fs::read_to_string(&copy).unwrap();
+
+    // With the copy: the API unreached, a 403, a refused object.
+    let refusals = [
+        ("w", Some(SourceError::Unreached("no answer".into()))),
+        ("x", Some(SourceError::NotGranted("forbidden".into()))),
+        ("y", None),
+    ];
+    for (v, error) in refusals {
+        match error {
+            Some(error) => n.remotes.fail("server", error),
+            None => n.remotes.set(
+                "server",
+                &[
+                    (
+                        "config",
+                        "[remote \"server\"]\n\turl = https://h.example/s.git\n\tagentfsRootBranch = main\n",
+                    ),
+                    ("claimNamespaces", "*"),
+                ],
+            ),
+        }
+        mirrored_volume(&n, v);
+        let target = n.target(&format!("t-{v}"));
+        n.sup.publish(n.view(v, v, &target)).await.unwrap();
+        assert!(includes_of(&n, v).contains(&copy), "{v}: on the copy");
+        assert!(dropped_of(&n).is_empty(), "{v}: no mirror dropped");
+        assert_eq!(
+            fs::read_to_string(&copy).unwrap(),
+            written,
+            "{v}: the copy kept"
+        );
+    }
+
+    // Deleted: the copy is removed and the host starts without the mirror.
+    n.remotes.delete("server");
+    mirrored_volume(&n, "z");
+    let target = n.target("t-z");
+    n.sup.publish(n.view("z", "z", &target)).await.unwrap();
+    assert!(!n.layout.remote_copy("server").exists());
+    assert_eq!(includes_of(&n, "z"), vec![n.layout.volume_settings("z")]);
+    assert_eq!(dropped_of(&n), ["server=missing"]);
+
+    // No copy and a 403, or the API unreached: started without it too.
+    for (v, error, kind) in [
+        (
+            "p",
+            SourceError::NotGranted("forbidden".into()),
+            "not-granted",
+        ),
+        ("q", SourceError::Unreached("no answer".into()), "unreached"),
+    ] {
+        n.remotes.fail("server", error);
+        mirrored_volume(&n, v);
+        let target = n.target(&format!("t-{v}"));
+        n.sup.publish(n.view(v, v, &target)).await.unwrap();
+        assert_eq!(includes_of(&n, v), vec![n.layout.volume_settings(v)]);
+        assert_eq!(dropped_of(&n), [format!("server={kind}")]);
+    }
+
+    // Fixed: the next start includes the mirror again.
+    n.remotes.set(
+        "server",
+        &[("config", SERVER_CONFIG), ("claimNamespaces", "*")],
+    );
+    mirrored_volume(&n, "r");
+    let target = n.target("t-r");
+    n.sup.publish(n.view("r", "r", &target)).await.unwrap();
+    assert!(includes_of(&n, "r").contains(&copy));
+    assert!(dropped_of(&n).is_empty());
+}
+
+/// The `--dropped-remote` values of the last host started.
+fn dropped_of(n: &Node) -> Vec<String> {
+    let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
+    arg_values(&spec, "--dropped-remote")
+        .iter()
+        .map(|v| v.display().to_string())
+        .collect()
+}
+
+/// A remote-backed volume cannot record without its home: a home refused
+/// at a start with no copy on the node refuses the start, naming the
+/// refusal, and no host is started. With a copy, a 403 or the API
+/// unreached start on it.
+///
+/// Mutation: start without the home's copy → a host is spawned.
+#[tokio::test(start_paused = true)]
+async fn a_home_refused_without_a_copy_refuses_the_start() {
+    let n = Node::new();
+    n.remote("v");
+    n.remotes.delete("server");
+    let a = n.target("a");
+    let e = n.sup.publish(n.view("v", "v", &a)).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::FailedPrecondition(m)
+            if m.contains("missing") && m.contains("agentfs-remote-server")),
+        "{e:?}"
+    );
+    assert!(n.fake.world.lock().unwrap().specs.is_empty(), "no host");
+
+    n.remotes
+        .fail("server", SourceError::Unreached("no answer".into()));
+    let e = n.sup.publish(n.view("v", "v", &a)).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::Unavailable(m) if m.contains("was not read")),
+        "{e:?}"
+    );
+    assert!(n.fake.world.lock().unwrap().specs.is_empty(), "no host");
+
+    // With a copy written once, a 403 starts on it.
+    n.remotes.set(
+        "server",
+        &[("config", SERVER_CONFIG), ("claimNamespaces", "*")],
+    );
+    n.sup.publish(n.view("v", "v", &a)).await.unwrap();
+    n.remotes
+        .fail("server", SourceError::NotGranted("forbidden".into()));
+    n.remote_with("w", "6f1b3c1e-0d4e-4c55-9d43-3a8a2f0c6a11");
+    let b = n.target("b");
+    n.sup.publish(n.view("w", "w", &b)).await.unwrap();
+    let spec = n.fake.world.lock().unwrap().specs.last().unwrap().clone();
+    assert_eq!(
+        arg_values(&spec, "--include"),
+        vec![
+            n.layout.remote_config("server"),
+            n.layout.volume_settings("w")
+        ]
+    );
 }

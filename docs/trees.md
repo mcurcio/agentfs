@@ -272,8 +272,8 @@ messages and refusals are in
 ### CSI volumes
 
 The CSI driver ([csi](csi.md)) makes each claim's volume with `agentfs init
---include <remote definition>... --include volume.config` under
-`<base>/<pv>/state`, installs the rule files its claim's annotations make
+--include volume.config` under `<base>/<pv>/state` (each host start adds
+the node's copies of the class's remote objects before it), installs the rule files its claim's annotations make
 into `state/history.git/info/`, and runs one `agentfs host
 --launcher csi` per volume in use on its node. Each pod's view is opened at the
 kubelet's target with that pod's context; a fork claim is a keyed fork of its

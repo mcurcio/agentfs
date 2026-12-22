@@ -108,7 +108,6 @@ use crate::params::{
     is_server_class,
 };
 use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord};
-use crate::remotes::RemoteDefinitions;
 use crate::server_home::{
     AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
     REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached, VolumeLogins,
@@ -193,14 +192,10 @@ impl ClaimReader for LiveClaims {
     }
 }
 
-/// The gRPC error of a claim's settings or a remote definition: a setting
-/// the claim must change is `INVALID_ARGUMENT`; a definition the operator
-/// must add or fix is `FAILED_PRECONDITION`, retried.
+/// The gRPC error of a claim's settings: a setting the claim must change
+/// is `INVALID_ARGUMENT`.
 pub fn claim_error(e: ClaimError) -> Error {
     match e {
-        ClaimError::UndefinedRemote { .. }
-        | ClaimError::PublishedBranch { .. }
-        | ClaimError::Definition { .. } => Error::FailedPrecondition(e.to_string()),
         ClaimError::Rules { .. }
         | ClaimError::BadSwitch { .. }
         | ClaimError::TooLarge { .. }
@@ -887,6 +882,38 @@ impl ControllerService {
         Ok(Some(claim))
     }
 
+    /// The remote objects the class names (its home's and its mirrors'),
+    /// each read afresh, its claim namespace judged by its
+    /// `claimNamespaces` (the provisioner's `--extra-create-metadata`
+    /// names it; without it, unknown and refused), and its config checked:
+    /// nothing is written for good. A class that names none reads none.
+    async fn check_remotes(
+        &self,
+        req: &CreateVolumeRequest,
+        params: &VolumeParams,
+    ) -> Result<(), Error> {
+        let names = params.definitions();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let namespace = req
+            .parameters
+            .get(PVC_NAMESPACE)
+            .map(|ns| {
+                Label::parse(ns).map_err(|_| {
+                    Error::InvalidArgument(format!(
+                        "the claim's namespace {ns:?} is not a valid label"
+                    ))
+                })
+            })
+            .transpose()?;
+        let objects = self.supervisor.read_remotes(&names).await?;
+        for object in &objects {
+            object.admits(namespace.as_ref())?;
+        }
+        self.supervisor.check_remotes(&objects)
+    }
+
     async fn create_volume(
         &self,
         req: &CreateVolumeRequest,
@@ -959,9 +986,7 @@ impl ControllerService {
         )
         .map_err(invalid)?;
         claim::check_size(&params.to_context()).map_err(claim_error)?;
-        RemoteDefinitions::new(&layout.remotes)
-            .definitions(&params.definitions())
-            .map_err(claim_error)?;
+        self.check_remotes(req, &params).await?;
         let handle = params.handle();
         let handle = handle.as_str();
         let capacity_bytes = capacity(req)?;

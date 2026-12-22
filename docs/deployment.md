@@ -362,6 +362,7 @@ engine's metrics, which no launcher emits any more.
 | `AgentfsNotBuilt` | warning | a tree volume's operator settings name a key whose capability is not built yet (`agentfs.not_built`), for as long as the key stays |
 | `AgentfsHistoryUnverified` | warning | a tree volume's history has commits flagged `Agentfs-Unverified` that no later check has verified or acknowledged (`agentfs.history.unverified`, read at each start; [trees](trees.md#when-history-cannot-check-a-save)) |
 | `AgentfsTakeFailing` | critical | a tree volume's queue take has failed for 5 minutes (`agentfs.takes.failing`): later fork changes wait behind it, and a stop leaves its entries queued for the next start ([trees](trees.md#takes)) |
+| `AgentfsRemoteDropped` | warning | a CSI volume's host was started without a mirror whose remote object was refused or not read, with no copy on its node (`agentfs.remote.dropped`, by remote and kind), until its next start ([runbook](runbooks/remote-objects.md#a-mirror-dropped-at-a-start)) |
 | `AgentfsTelemetryExportFailing` | warning | a telemetry export failed in the last 15 minutes |
 | `AgentfsRecordFailed` | critical | a record failed in the last 10 minutes (`agentfs.record.failures`) |
 | `AgentfsCommitsFailing` | critical | commits failed in every 5 minutes for 10 minutes while the journal holds records |

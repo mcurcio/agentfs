@@ -1,0 +1,81 @@
+{{- /*
+Each remote of `remotes`: its remote object, the Secret
+agentfs-remote-<name>, and its grant, a Role and RoleBinding letting the
+node plugin's account read that one Secret (docs/csi.md "Remotes and
+credentials"). A StorageClass names the remote with `homeRemote` or
+`mirrors`. A remote made out of band, by its owner, is the same three
+objects; this chart makes only those in `remotes`.
+*/}}
+{{- /* Each file key by its lowercase form: git config keys are
+case-insensitive, so a file key is refused in any case. */}}
+{{- $fileKeys := dict "agentfscredentials" "agentfsCredentials" "agentfscainfo" "agentfsCAInfo" "agentfssshkey" "agentfsSshKey" "agentfssshkeypassphrase" "agentfsSshKeyPassphrase" "agentfsknownhosts" "agentfsKnownHosts" "agentfslfscredentials" "agentfsLfsCredentials" }}
+{{- range $name, $remote := .Values.remotes }}
+{{- if eq $name "agentfs-server" }}
+{{- fail "remotes: agentfs-server is the chart's git server's name: give the remote another" }}
+{{- end }}
+{{- if or (gt (len $name) 238) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name)) }}
+{{- fail (printf "remotes.%s: agentfs-remote-%s must be a Kubernetes object name: lowercase letters, digits, '-' and '.', at most 238 characters (docs/csi.md)" $name $name) }}
+{{- end }}
+{{- range $key := keys $remote.config }}
+{{- if eq (lower $key) "agentfsrootbranch" }}
+{{- fail (printf "remotes.%s.config.agentfsRootBranch: a volume's history is never published on a remote of the CSI driver (docs/csi.md)" $name) }}
+{{- end }}
+{{- if hasKey $fileKeys (lower $key) }}
+{{- fail (printf "remotes.%s.config.%s: a path is not a remote object's: give the file's contents as remotes.%s.files.%s (docs/csi.md)" $name $key $name (get $fileKeys (lower $key))) }}
+{{- end }}
+{{- if eq (lower $key) "agentfssshagent" }}
+{{- fail (printf "remotes.%s.config.%s: no SSH agent socket comes from a Secret: give the key itself as remotes.%s.files.agentfsSshKey (docs/csi.md)" $name $key $name) }}
+{{- end }}
+{{- end }}
+{{- $text := printf "[remote %q]\n" $name }}
+{{- range $key := keys $remote.config | sortAlpha }}
+{{- $value := index $remote.config $key | toString | replace "\\" "\\\\" | replace "\"" "\\\"" }}
+{{- $text = printf "%s\t%s = \"%s\"\n" $text $key $value }}
+{{- end }}
+{{- $data := dict "config" $text "claimNamespaces" (join "," $remote.claimNamespaces) }}
+{{- range $key, $value := $remote.files }}
+{{- $_ := set $data $key $value }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentfs-remote-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+type: Opaque
+stringData:
+  {{- toYaml $data | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-remote-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+rules:
+  # The node plugin reads the remote's object by its name: a get, and a
+  # list and watch with the field selector metadata.name=<it>.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agentfs-remote-{{ $name }}]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-remote-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "agentfs-csi.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  kind: Role
+  name: agentfs-remote-{{ $name }}
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

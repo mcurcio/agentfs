@@ -119,7 +119,7 @@ fork is judged against the remote its finish names, so agentfs never
 publishes it elsewhere.
 
 **Fix.** Restore the remote, under the same name, in the source's
-settings files (under CSI, the install's remote definitions).
+settings files (under CSI, its remote object, [remote objects](remote-objects.md)).
 
 ## `unsafe`
 

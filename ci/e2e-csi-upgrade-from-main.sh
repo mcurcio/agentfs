@@ -169,6 +169,8 @@ ports:
 endpoints:
   - addresses: ["$GW"]
 EOF
+# main's driver reads `origin` from its credentials Secret; this tree's from
+# its remote object (applied with this tree's overlay below).
 runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
 kubectl apply -k "$WORK/main-driver"
 # Both DaemonSets are OnDelete, which `kubectl rollout status` refuses.
@@ -257,6 +259,10 @@ pass "main's volume $HANDLE (context $(cat "$LOGS/main-context.json")) holds bef
 step "the upgrade, as the runbook says"
 # Step 1: stop the claim's pod, so the node is idle and switches by itself.
 ka delete pod before --wait=true --timeout=180s
+# The remote `origin` as a remote object (docs/runbooks/upgrading-the-csi-driver.md,
+# "To remote objects"); the old ConfigMap and Secret are deleted once the
+# node has switched.
+runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
 kubectl apply -k ci/k8s-csi/driver
 # main's plugin sees the new hosts template, finds nothing holds its node,
 # and deletes the hosts pod and then its own.
@@ -266,6 +272,8 @@ wait_for 300 on_new_release ||
 ready_pod "$PLUGIN_LABEL" >/dev/null
 ready_pod "$HOSTS_LABEL" >/dev/null
 pass "the idle node switched to this tree's plugin and hosts pod"
+kd delete configmap agentfs-csi-remotes --ignore-not-found
+kd delete secret agentfs-csi-credentials --ignore-not-found
 
 step "(1) a pod on the old claim is refused, naming the profile"
 pod_on_old refused "while :; do sleep 1; done"

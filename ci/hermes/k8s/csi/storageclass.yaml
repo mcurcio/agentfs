@@ -1,5 +1,5 @@
 # The Hermes class: each volume mirrored to the remote `origin`
-# (ci/k8s-csi/driver/remotes), which its host logs at every boot (`not
+# (ci/k8s-csi/driver/remote-origin-patch.yaml), which its host logs at every boot (`not
 # built: remote.origin.url (alarms): ...`), and patches queued there by
 # iac applied from it before serving (patchRemote); the volume kept on its
 # node when the claim is deleted (the only onDelete built). No server runs

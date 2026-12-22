@@ -173,22 +173,22 @@ for node in "$NODE_A" "$NODE_B"; do
   kubectl get node "$node" >/dev/null || fail "no node $node (ci/kind/two-workers.yaml)"
 done
 # The chart's values for this job: the image it built, the remote
-# `origin` (as ci/k8s-csi/driver/remotes/origin) and its credentials, and
-# the ordinary class, mirroring it.
+# `origin` (as ci/k8s-csi/driver/remote-origin-patch.yaml) as a remote
+# object, and the ordinary class, mirroring it.
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
   tag: ci
 remotes:
   origin:
-    url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
-    agentfsCredentials: /etc/agentfs-csi/credentials/ci-origin
-credentials:
-  stringData:
-    # A CI-only password the remote names; no server runs here.
-    ci-origin: |
-      username=agentfs
-      password=ci-csi-password
+    config:
+      url: https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    claimNamespaces: ["*"]
+    files:
+      # A CI-only password; no server runs here.
+      agentfsCredentials: |
+        username=agentfs
+        password=ci-csi-password
 storageClasses:
   - name: agentfs-move
     parameters:

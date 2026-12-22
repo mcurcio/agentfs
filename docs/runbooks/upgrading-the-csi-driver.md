@@ -137,12 +137,93 @@ in [Upgrade](#upgrade).
    use), and uncordon it. The new keeper is of the plugin's release, and
    the plugin opens every recorded view again.
 
+## To remote objects
+
+A release before remote objects kept every remote in the ConfigMap
+`agentfs-csi-remotes` (the chart's `remotes`, one file per remote, read
+through the flag `--remotes-dir`) and their files in a Secret mounted
+into the driver's pods: the chart's own `agentfs-csi-credentials`
+(`credentials.stringData`), or your `credentials.existingSecret`, which
+the chart then did not render. This release has none of them: each remote
+is a remote object, the Secret `agentfs-remote-<remote>` with its grant
+([csi.md](../csi.md#4-install), "Remotes and credentials"). A node plugin
+of this release refuses a start only for a remote-backed volume's home
+(`homeRemote`) with no object and no copy on the node (`missing`,
+[remote objects](remote-objects.md)); a mirror or patch remote with no
+object is dropped from the start: the volume records without it, and the
+host raises `AgentfsRemoteDropped`
+([remote objects](remote-objects.md#a-mirror-dropped-at-a-start)) until a
+start after its object is made. Volumes, their directories and their PVs
+are untouched: nothing is rebound.
+
+1. **Make each remote's object and grant before the upgrade.** For each
+   file of the ConfigMap, a Secret `agentfs-remote-<remote>` holding:
+   `config`, the file's `[remote "<remote>"]` section with every file key
+   (`agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`,
+   `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials`)
+   removed; under each removed key's name, the contents of the file it
+   named (its key in `agentfs-csi-credentials`, or your
+   `credentials.existingSecret`); and `claimNamespaces`, the
+   namespaces whose claims use the remote (`*` for any). An
+   `agentfsSshAgent` key has no remote-object form: use `agentfsSshKey`.
+   Then its grant, a Role and RoleBinding as in
+   [`deploy/csi/remote-origin.yaml`](../../deploy/csi/remote-origin.yaml).
+   With the chart, give each remote as `remotes.<remote>.config`,
+   `claimNamespaces` and `files` instead, and the upgrade renders both.
+2. **Keep the old objects for the nodes that have not switched.** Each
+   node switches only once its volumes are idle (both DaemonSets are
+   `OnDelete`), and until then its node plugin and hosts pod are the
+   earlier release's, reading the ConfigMap and the Secret through their
+   mounts. The chart no longer renders them, so `helm upgrade` would
+   delete the ones Helm owns; keep them with Helm's own annotation first:
+
+   ```sh
+   kubectl -n agentfs-csi annotate configmap agentfs-csi-remotes helm.sh/resource-policy=keep
+   kubectl -n agentfs-csi annotate secret agentfs-csi-credentials helm.sh/resource-policy=keep
+   ```
+
+   Annotate the Secret only when Helm owns it, the chart's own
+   `agentfs-csi-credentials`: your `credentials.existingSecret` was never
+   the chart's, so `helm upgrade` leaves it as it is.
+   `kubectl apply -k deploy/csi` deletes nothing, so with the manifests
+   they stay as they are. Deleted early, a node that has not switched
+   keeps the files its kubelet last wrote, but a credential changed after
+   that never reaches its pushes, and a pod of it started again (a node
+   reboot) cannot mount the missing objects and stays in
+   `ContainerCreating` until its two agentfs pods are deleted, which
+   switches the node.
+3. **Upgrade** (above). Each node switches once its volumes are idle; a
+   volume's next host start reads its remotes' objects and writes the
+   node's copies. Until every node has switched:
+   - a credential rotated in a remote object reaches only the switched
+     nodes: rotate it in `agentfs-csi-credentials`, or your
+     `credentials.existingSecret`, too;
+   - a claim provisioned on a node that has not switched goes through the
+     earlier release's CreateVolume, which reads the ConfigMap and has no
+     namespace check: `claimNamespaces` holds only for claims a switched
+     node provisions.
+4. **Check** that no start is refused or dropped a mirror: `kubectl get
+   events -A --field-selector reason=FailedMount` names no remote refusal,
+   `AgentfsRemoteDropped` does not fire, and the node plugins' logs have
+   no `at this start:` line ([remote objects](remote-objects.md)).
+5. **Delete the old objects** once every node runs this release (every
+   node plugin and hosts pod on the new image:
+   `kubectl -n agentfs-csi get pods -l 'app.kubernetes.io/name in
+   (agentfs-csi-node,agentfs-csi-hosts)' -o wide` and their images):
+   `kubectl -n agentfs-csi delete configmap agentfs-csi-remotes` and
+   `kubectl -n agentfs-csi delete secret agentfs-csi-credentials` (or your
+   `credentials.existingSecret`).
+
+CI upgrades main's driver of the release with named profiles this way,
+its remote `origin` made as an object before the switch
+(`ci/e2e-csi-upgrade-from-main.sh`).
+
 ## From a release with named profiles
 
 A release with named profiles kept each class's remotes and rules in the
 ConfigMap `agentfs-csi-profiles`, named by the class's `profile`. This
-release has no profiles: the install defines remotes (the ConfigMap
-`agentfs-csi-remotes`, the chart's `remotes`), a class names where history
+release has no profiles: each remote is a remote object (To remote
+objects, above), a class names where history
 goes (`homeRemote`, `mirrors`, `patchRemote`) and a claim's annotations
 say what is recorded ([csi.md](../csi.md#4-install)). A PV whose
 volume context carries `profile` is refused, naming it (`the volume
@@ -151,10 +232,9 @@ so its pods stay in `ContainerCreating` until the volume is rebound. The
 volume's directory and history on its node are untouched.
 
 First upgrade the driver itself (Upgrade, above), with each profile's
-remote sections moved into remote definitions, one file per remote
-holding only its own `[remote "<name>"]` section, and its credentials kept
-under the same Secret keys or the paths renamed to match. A definition
-with `agentfsRootBranch` is refused. Then rebind each volume:
+remote sections moved into remote objects, one per remote, as To remote
+objects (above) says. A remote object with `agentfsRootBranch` is
+refused. Then rebind each volume:
 
 1. **Stop the claim's pods.**
 2. **Keep the PV and read what the rebind needs.** A dynamically made PV

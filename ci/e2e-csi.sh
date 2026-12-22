@@ -302,7 +302,7 @@ endpoints:
 EOF
 case "${CSI_INSTALL:-kustomize}" in
 kustomize)
-  runner_ca_secret "$DNS" agentfs-csi-credentials ci-origin-ca
+  runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
   kubectl apply -k ci/k8s-csi/driver
   ;;
 chart) helm status agentfs-csi -n "$DNS" >/dev/null || fail "no agentfs-csi release (ci/helm-csi-install.sh)" ;;
@@ -359,6 +359,14 @@ for check in "get secrets" "list secrets" "create pods" "patch volumeattachments
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-node $check $APPS)" "the node plugin's account cannot $check in $APPS"
 done
+# The remote `origin`'s grant: its one remote object, by name (docs/csi.md
+# "Remotes and credentials").
+for check in "get secrets/agentfs-remote-origin" "watch secrets/agentfs-remote-origin"; do
+  # shellcheck disable=SC2086
+  assert_eq yes "$(can_i agentfs-csi-node $check)" "the node plugin's account can $check, by its grant"
+done
+assert_eq no "$(can_i agentfs-csi-node get secrets/agentfs-remote-other)" \
+  "the node plugin's account cannot read a remote object no grant names"
 # The switch at an idle node (Role agentfs-csi-node-switch): the plugin
 # reads its namespace's pods and DaemonSets and deletes pods there, which
 # the switch policy, checked below, narrows to its own node's two pods.
@@ -754,7 +762,10 @@ wait_event rwx ProvisioningFailed multi-node 180
 wait_event ondelete-delete ProvisioningFailed "onDelete: delete is not built on tree volumes" 180
 wait_event start-from ProvisioningFailed "startFrom is not built on tree volumes" 180
 wait_event profile ProvisioningFailed "the StorageClass parameter \`profile\` is deleted" 180
-wait_event undefined-mirror ProvisioningFailed "remote nowhere is not defined in this install" 180
+# No object and no grant: the node plugin may not read it, so it cannot
+# tell a missing object from an ungranted one (docs/runbooks/remote-objects.md).
+wait_event undefined-mirror ProvisioningFailed "agentfs-remote-nowhere" 180
+wait_event undefined-mirror ProvisioningFailed "(not-granted, docs/runbooks/remote-objects.md)" 10
 wait_event bad-attributes ProvisioningFailed "agentfs.mcurcio.github.io/attributes: info/attributes line 1" 180
 for claim in ondelete-delete start-from profile undefined-mirror bad-attributes; do
   assert_eq Pending "$(ka get pvc "$claim" -o jsonpath='{.status.phase}')" "the claim $claim stays Pending"

@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use agentfs_contracts::host::DroppedRemote;
 use agentfs_contracts::name::VolumeName;
 use agentfs_os::file_lock::{Attempt, FileLock, Mode};
 use rustix::process::Signal;
@@ -52,6 +53,10 @@ pub struct HostSpec {
     /// A remote-backed volume's home, cache settings and rule files; none
     /// for a node-homed volume.
     pub home: Option<HomeHost>,
+    /// The mirrors the start leaves out, the host told of each
+    /// (`--dropped-remote`); absent on the wire when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<DroppedRemote>,
 }
 
 /// A running host, as its starter reports it.
@@ -259,6 +264,7 @@ impl SpawnedHosts {
                 &spec.volume,
                 &spec.name,
                 &self.identity,
+                &spec.dropped,
                 control.clone(),
             ),
             Some(home) => launcher::home_host_spec(
@@ -267,6 +273,7 @@ impl SpawnedHosts {
                 &spec.name,
                 &self.identity,
                 home,
+                &spec.dropped,
                 control.clone(),
             ),
         };
@@ -358,6 +365,7 @@ mod tests {
             volume: volume.into(),
             name: VolumeName::parse("v").unwrap(),
             home: None,
+            dropped: Vec::new(),
         }
     }
 
@@ -365,7 +373,6 @@ mod tests {
         let layout = Layout {
             base: dir.join("base"),
             node_state: dir.join("node"),
-            remotes: dir.join("remotes"),
         };
         let launcher = Arc::new(Sh {
             inner: AgentfsLauncher::new("sh"),

@@ -30,7 +30,8 @@ spec:
     spec:
       serviceAccountName: agentfs-csi-node
       # The token (the `api-token` volume) is mounted into csi-provisioner
-      # and agentfs-csi (its eviction watch of PVs), never into the others.
+      # and agentfs-csi (its eviction watch of PVs, the remote objects its
+      # grants name), never into the others.
       automountServiceAccountToken: false
       priorityClassName: system-node-critical
       # A stopping plugin stops no host: it ends its connections to them.
@@ -52,7 +53,6 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --base-path=/var/lib/agentfs-csi/volumes
             - --node-state=/var/lib/agentfs-csi/node
-            - --remotes-dir=/etc/agentfs-csi/remotes
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
@@ -88,8 +88,6 @@ spec:
             # and run/, where it takes the node lock and reaches the hosts
             # pod's keeper and the hosts' control sockets.
             - { name: node-state, mountPath: /var/lib/agentfs-csi/node }
-            - { name: remotes, mountPath: /etc/agentfs-csi/remotes, readOnly: true }
-            - { name: credentials, mountPath: /etc/agentfs-csi/credentials, readOnly: true }
             - { name: dev-fuse, mountPath: /dev/fuse }
             # Its eviction watch lists and watches PVs: a node's settled
             # cache of a remote-backed volume is evicted once no PV names it.
@@ -157,10 +155,6 @@ spec:
           hostPath: { path: /var/lib/agentfs-csi/node, type: DirectoryOrCreate }
         - name: dev-fuse
           hostPath: { path: /dev/fuse, type: CharDevice }
-        - name: remotes
-          configMap: { name: agentfs-csi-remotes }
-        - name: credentials
-          secret: { secretName: agentfs-csi-credentials, defaultMode: 0400 }
         # The token of csi-provisioner and agentfs-csi.
         - name: api-token
           projected:

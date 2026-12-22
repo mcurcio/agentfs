@@ -24,7 +24,11 @@
 //!   run/                          0700: the node lock, the host keeper's lock
 //!                                 and socket, the hosts' control sockets
 //!                                 (docs/csi.md)
-//! <remotes>/<name>                --remotes-dir: one remote definition each
+//!   remotes/<name>/               0700: a remote's node-state copy, which
+//!                                 the hosts read: its files (0600), then
+//!                                 `config` (crate::remotes)
+//!   checking/                     CreateVolume's scratch checks of remote
+//!                                 objects' configs
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -51,8 +55,6 @@ pub struct Layout {
     pub base: PathBuf,
     /// `--node-state`: the published records.
     pub node_state: PathBuf,
-    /// `--remotes-dir`: the install's remote definitions.
-    pub remotes: PathBuf,
 }
 
 impl Layout {
@@ -103,6 +105,32 @@ impl Layout {
     /// `agentfs.patchRemote`, included last.
     pub fn volume_settings(&self, handle: &str) -> PathBuf {
         self.volume_dir(handle).join("volume.config")
+    }
+
+    /// `<node_state>/remotes/<name>`: the remote's node-state copy (mode
+    /// 0700), which the hosts read (`crate::remotes::lay_out`).
+    pub fn remote_copy(&self, remote: &str) -> PathBuf {
+        self.node_state.join("remotes").join(remote)
+    }
+
+    /// The config of the remote's node-state copy, which a volume's
+    /// settings include.
+    pub fn remote_config(&self, remote: &str) -> PathBuf {
+        self.remote_copy(remote).join(crate::remotes::CONFIG_KEY)
+    }
+
+    /// `<node_state>/creating`: CreateVolume's scratch state areas of
+    /// remote-backed volumes, each removed after its call and every one at
+    /// the plugin's start.
+    pub fn creating_dir(&self) -> PathBuf {
+        self.node_state.join("creating")
+    }
+
+    /// `<node_state>/checking`: where CreateVolume writes a remote's config
+    /// to check it, each file removed after, and every one at the plugin's
+    /// start.
+    pub fn checking_dir(&self) -> PathBuf {
+        self.node_state.join("checking")
     }
 
     /// The directory of the logins of volumes on the chart's git server
@@ -224,7 +252,6 @@ mod tests {
         let l = Layout {
             base: "/b".into(),
             node_state: "/n".into(),
-            remotes: "/r".into(),
         };
         assert_eq!(l.volume_dir("v"), Path::new("/b/v"));
         assert_eq!(l.state("v"), Path::new("/b/v/state"));

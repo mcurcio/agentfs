@@ -40,7 +40,7 @@ pub const PUBLISHED_RECORD_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeSettings {
-    /// The remote definitions it mirrors, sorted.
+    /// The remotes it mirrors, sorted.
     pub mirrors: Vec<RemoteName>,
     /// Its patch remote; `None`: none.
     pub patch_remote: Option<RemoteName>,
@@ -339,7 +339,6 @@ mod tests {
         Layout {
             base: dir.join("base"),
             node_state: dir.join("node"),
-            remotes: dir.join("remotes"),
         }
     }
 

@@ -1,0 +1,22 @@
+# CI: the remote `origin` on the runner's git server, which the e2e-csi
+# class mirrors to. Each volume's host pushes the volume's prefix there
+# (refs/agentfs/<volume>/v0/) and logs the remote at its boot (`not built:
+# remote.origin.url (alarms): ...`), which ci/e2e-csi.sh checks. Over
+# https: a login is never sent over http:// (docs/remotes.md). The
+# runner's CA is the object's key agentfsCAInfo, which each script adds
+# before applying this overlay (runner_ca_secret in ci/lib.sh). Claims of
+# any namespace may use it: the scripts make their own.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentfs-remote-origin
+  namespace: agentfs-csi
+stringData:
+  config: |
+    [remote "origin"]
+    	url = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+  claimNamespaces: "*"
+  # A CI-only password for the throwaway git server (ci/e2e-csi.sh).
+  agentfsCredentials: |
+    username=agentfs
+    password=ci-csi-password

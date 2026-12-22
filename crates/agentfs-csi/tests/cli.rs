@@ -9,14 +9,10 @@ use std::time::{Duration, Instant};
 #[test]
 fn a_node_plugin_refuses_an_empty_node_id() {
     let dir = tempfile::tempdir().unwrap();
-    let profiles = dir.path().join("profiles");
-    std::fs::create_dir(&profiles).unwrap();
     let socket = dir.path().join("csi.sock");
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentfs-csi"))
         .arg(format!("--endpoint=unix://{}", socket.display()))
         .arg("--node-id=")
-        .arg("--remotes-dir")
-        .arg(&profiles)
         .arg("--base-path")
         .arg(dir.path().join("volumes"))
         .arg("--node-state")

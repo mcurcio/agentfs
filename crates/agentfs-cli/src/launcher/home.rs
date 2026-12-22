@@ -102,6 +102,7 @@ pub(super) fn host(
     drop(unlaid);
     let otel = crate::otel::init(identity.name.as_str(), &Identity::of_pod(&args.pod));
     telemetry::observe_process(otel.meter(), &boot.not_built);
+    telemetry::observe_dropped_remotes(otel.meter(), &args.dropped_remotes);
     // The composition root's capabilities: the integrator, the grant of
     // each Publish, the launcher.
     let by = IntegratorCap::mint(&minter);

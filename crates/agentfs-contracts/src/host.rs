@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::name::{ClientLabel, ForkKey, VolumeName};
+use crate::name::{ClientLabel, ForkKey, RemoteName, VolumeName};
 use crate::phase::{Answer, PhaseRecord};
 use crate::pod::PodContext;
 use crate::tree::TreeId;
@@ -276,6 +276,61 @@ impl Resources {
         same(self.mount.as_ref(), held.mount.as_ref())
             || same(self.client.as_ref(), held.client.as_ref())
             || same(self.fork.as_ref(), held.fork.as_ref())
+    }
+}
+
+/// A mirror its starter left out of a host's start: the remote's
+/// definition could not be read and the node holds no copy of it, so the
+/// host records without it (docs/runbooks/remote-objects.md). `kind` is
+/// the refusal's kind as that runbook names it (`missing`, `not-granted`,
+/// `bad-definition`, ...), or `unreached` when the definition's source did
+/// not answer. On `agentfs host`'s command line as `REMOTE=KIND`
+/// (`--dropped-remote`), whose host exports it as `agentfs.remote.dropped`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedRemote {
+    pub remote: RemoteName,
+    pub kind: String,
+}
+
+impl DroppedRemote {
+    /// `remote` dropped for `kind`.
+    ///
+    /// # Errors
+    ///
+    /// A `kind` that is not one or more lowercase ASCII letters and `-`.
+    pub fn new(remote: RemoteName, kind: &str) -> Result<Self, String> {
+        let shaped = !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        if !shaped {
+            return Err(format!(
+                "a dropped remote's kind {kind:?} is not lowercase ASCII letters and '-'"
+            ));
+        }
+        Ok(Self {
+            remote,
+            kind: kind.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for DroppedRemote {
+    /// `REMOTE=KIND`, as `--dropped-remote` takes it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}={}", self.remote.as_str(), self.kind)
+    }
+}
+
+impl std::str::FromStr for DroppedRemote {
+    type Err = String;
+
+    /// `REMOTE=KIND`: a remote name ([`RemoteName::parse`]) and a kind
+    /// ([`DroppedRemote::new`]).
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (remote, kind) = text
+            .split_once('=')
+            .ok_or_else(|| format!("{text:?} is not REMOTE=KIND"))?;
+        let remote = RemoteName::parse(remote).map_err(|e| e.to_string())?;
+        Self::new(remote, kind)
     }
 }
 
@@ -660,5 +715,24 @@ mod tests {
             !Request::ForkEnd { key: key("k") }.names().overlaps(&root),
             "an absent fork is no resource"
         );
+    }
+
+    /// `--dropped-remote`'s text is `REMOTE=KIND` both ways; a kind or a
+    /// remote of another shape is refused.
+    #[test]
+    fn a_dropped_remote_reads_back_as_written() {
+        let dropped: DroppedRemote = "backup=not-granted".parse().unwrap();
+        assert_eq!(dropped.remote.as_str(), "backup");
+        assert_eq!(dropped.kind, "not-granted");
+        assert_eq!(dropped.to_string(), "backup=not-granted");
+        for bad in [
+            "backup",
+            "backup=",
+            "backup=Missing",
+            "=missing",
+            "a b=missing",
+        ] {
+            assert!(bad.parse::<DroppedRemote>().is_err(), "{bad}");
+        }
     }
 }

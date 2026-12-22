@@ -11,12 +11,11 @@
 //!
 //! None of them is git-config: nothing in a claim names a remote, a login
 //! or a limit. Where history goes is the class's alone (the StorageClass's
-//! `homeRemote`, `mirrors` and `patchRemote`, from the install's remote
-//! definitions: [`crate::remotes`]).
+//! `homeRemote`, `mirrors` and `patchRemote`, from the remote objects:
+//! [`crate::remotes`]).
 
 use std::collections::{BTreeMap, HashMap};
 
-use agentfs_contracts::name::RemoteName;
 use agentfs_rules::{RuleSet, RuleTexts, RulesError, SQLITE_GROUP_ATTRIBUTES};
 use serde::{Deserialize, Serialize};
 
@@ -103,19 +102,6 @@ pub enum ClaimError {
          {SQLITE_ANNOTATION})"
     )]
     UnknownAnnotation { key: String },
-    #[error(
-        "remote {remote} is not defined in this install: add it to the chart's `remotes` (the \
-         agentfs-csi-remotes ConfigMap)"
-    )]
-    UndefinedRemote { remote: RemoteName },
-    #[error(
-        "remote {remote}'s definition sets agentfsRootBranch: a published branch belongs to one \
-         volume, and a definition is shared by every volume of every class that names it; \
-         remove it"
-    )]
-    PublishedBranch { remote: RemoteName },
-    #[error("remote {remote}'s definition: {why}")]
-    Definition { remote: String, why: String },
 }
 
 /// What a claim sets: its rule texts and the SQLite switch. In a claim

@@ -12,7 +12,9 @@
 #   failures are only logged);
 # - a remote-backed volume's host whose home refuses its release exports
 #   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
-#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test);
+#   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test),
+#   and, started as the CSI driver starts a host whose mirror it could not
+#   read (--dropped-remote), agentfs_remote_dropped naming that mirror;
 #   once the home takes the release, the cache is kept, settled, until
 #   `agentfs evict` (the node plugin's, once no PersistentVolume names the
 #   volume) removes it.
@@ -113,6 +115,7 @@ PHASE=$WORK/node/caches/$HOME_ID/phase.json
 # --state is not read by a home host.
 python3 - "$HOST_PID_FILE" "$CLOSED" "$WORK/host.sock" "$AGENTFS_BIN" --state "$WORK/unused" host --launcher csi --volume homed \
   --home home --volume-id "$HOME_ID" --cache "$WORK/node" --include "$WORK/home.conf" --node node-a \
+  --dropped-remote backup=missing \
   2>"$HOST_LOG" <<'PY' &
 import json, socket, subprocess, sys, time
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -176,6 +179,12 @@ wait_for 60 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed
   fail "agentfs_home_unsettled_age_seconds did not rise for the refused home"
 }
 pass "agentfs_home_unsettled_age_seconds rises while the home lacks the volume's changes"
+
+wait_for 30 has_series 'agentfs_remote_dropped{agentfs_volume="homed",remote="backup",reason="missing"} == 1' || {
+  query 'agentfs_remote_dropped'
+  fail "agentfs_remote_dropped does not name the mirror the host was started without"
+}
+pass "agentfs_remote_dropped names the volume, the mirror and its reason"
 
 step "every metric the rules name is in Prometheus"
 # agentfs_volume is a label (the promoted agentfs.volume), checked below.

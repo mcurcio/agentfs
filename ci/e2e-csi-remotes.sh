@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# End-to-end test of remote objects on the CSI driver (docs/csi.md
+# "Remotes and credentials", docs/runbooks/remote-objects.md) in a one-node
+# kind cluster: each remote a Secret `agentfs-remote-<remote>` in the
+# driver's namespace, which the node plugin reads by name only when a class
+# names the remote, as far as a Role and RoleBinding of its own (the grant)
+# let it. It deploys ci/k8s-csi/forks/driver (the e2e-csi overlay, its
+# provisioner retrying within 20 seconds) and checks, in order:
+#
+#   1. a remote added after the install serves a new claim: its object and
+#      grant made, a class mirroring it, a claim's pod writes, and the
+#      runner's git server holds the write; the node's copy of the remote
+#      is 0700, its files 0600;
+#   2. a rotated credential reaches the next push: the server's password
+#      changed, a write's push is refused (`auth`), the object's
+#      credential changed, and the write's push lands, with no restart;
+#   3. a removed mirror never stops recording: its object deleted, the
+#      node's copy goes, the running pod keeps writing and its push to the
+#      mirror fails (a new `PushFailed: late:` line); a new pod on the claim
+#      still mounts, its host started without the mirror (the plugin's line
+#      names `missing`), and writes; once the object is made again, the next
+#      host start pushes what was recorded meanwhile;
+#   4. a reserved or invalid remote name is refused at CreateVolume:
+#      `agentfs-server`, and a name no Secret can carry (`Bad_Name`);
+#   5. a claim from a namespace the remote's claimNamespaces leave out is
+#      refused at CreateVolume (`claim-namespace`);
+#   6. a remote whose grant is missing is refused at CreateVolume
+#      (`not-granted`), and its claim binds once the grant is made.
+#
+# Needs kind, kubectl, the image agentfs:ci loaded into the cluster
+# $KIND_CLUSTER (default agentfs-remotes), and the git server from
+# ci/git-http-server.sh with GIT_SERVER_EXTRA_LISTEN=$(this script gateway).
+#
+#   ci/e2e-csi-remotes.sh            # ci/e2e-csi-remotes.sh diagnose after a failure
+
+. "$(dirname "$0")/lib.sh"
+. "$(dirname "$0")/tree-git-test-lib.sh"
+
+KIND_CLUSTER=${KIND_CLUSTER:-agentfs-remotes}
+NODE=$KIND_CLUSTER-control-plane
+DNS=agentfs-csi
+APPS=agentfs-csi-e2e-remotes
+OTHER=agentfs-csi-e2e-remotes-other
+DRIVER=agentfs.mcurcio.github.io
+COPIES=/var/lib/agentfs-csi/node/remotes
+PLUGIN_LABEL=app.kubernetes.io/name=agentfs-csi-node
+URL=https://git-server.agentfs-csi.svc.cluster.local:8443/git
+
+kd() { kubectl -n "$DNS" "$@"; }
+ka() { kubectl -n "$APPS" "$@"; }
+
+gateway() {
+  docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+    tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p
+}
+
+diagnose() {
+  set +e
+  step "diagnose"
+  kubectl get pods -A -o wide
+  kubectl get pv,storageclass -o wide
+  kubectl get pvc -A -o wide
+  kd get secrets,roles,rolebindings
+  for ns in "$APPS" "$OTHER"; do
+    kubectl -n "$ns" get events --sort-by=.lastTimestamp | tail -n 40
+  done
+  kd get events --sort-by=.lastTimestamp | tail -n 40
+  agentfs_node_log "$NODE" | tail -n 200
+  echo "---- remote copies on the node"
+  docker exec "$NODE" sh -c "ls -laR $COPIES"
+  echo "---- git server"
+  for repo in late.git ungranted.git; do
+    git --git-dir "${GIT_SERVER_REPOS:-/nonexistent}/$repo" for-each-ref 2>/dev/null
+  done
+  tail -n 40 "${GIT_SERVER_DIR:-/nonexistent}"/logs/*.log 2>/dev/null
+  return 0
+}
+
+case "${1:-}" in
+gateway) gateway; exit 0 ;;
+diagnose) diagnose; exit 0 ;;
+"") ;;
+*) echo "usage: $0 [gateway|diagnose]" >&2; exit 2 ;;
+esac
+
+: "${GIT_SERVER_REPOS:?start ci/git-http-server.sh first}" "${GIT_SERVER_HTPASSWD:?}" "${GIT_SERVER_DIR:?}"
+
+plugin_pod() {
+  kd get pod -l "$PLUGIN_LABEL" -o go-template \
+    --template '{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' |
+    sed -n 1p
+}
+in_plugin() { kd exec "$(plugin_pod)" -c agentfs-csi -- "$@"; }
+in_pod() { ka exec "$1" -- sh -c "$2"; }
+has_plugin_pod() { [ -n "$(plugin_pod)" ]; }
+csinode_lists_driver() {
+  local drivers
+  drivers=$(kubectl get csinode "$1" -o jsonpath='{.spec.drivers[*].name}')
+  grep -qw "$DRIVER" <<<"$drivers"
+}
+
+# Waits up to <seconds> for <command...> to succeed.
+until_ok() { # seconds message command...
+  local deadline=$((SECONDS + $1)) message=$2
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    [ $SECONDS -lt $deadline ] || fail "$message"
+    sleep 2
+  done
+  pass "$message"
+}
+
+# Waits for an event in <namespace> on <object> whose message contains <text>.
+wait_event() { # namespace object-name reason text seconds
+  local deadline=$((SECONDS + $5)) events
+  until events=$(kubectl -n "$1" get events --field-selector "involvedObject.name=$2,reason=$3" \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null) &&
+    grep -qF -- "$4" <<<"$events"; do
+    [ $SECONDS -lt $deadline ] || fail "no $3 event on $1/$2 naming '$4' (got: $events)"
+    sleep 2
+  done
+  pass "$1/$2: $3 names '$4'"
+}
+
+# The users of the runner's git server: agentfs (the overlay's `origin`) and
+# late, with <password>.
+server_logins() { # late's password
+  {
+    echo "agentfs:$(openssl passwd -apr1 ci-csi-password)"
+    echo "late:$(openssl passwd -apr1 "$1")"
+  } >"$GIT_SERVER_HTPASSWD"
+}
+
+# The remote object of <remote>: its repository <remote>.git on the runner's
+# git server, the login late with <password>, claims of <namespaces>.
+remote_object() { # remote password namespaces
+  kd create secret generic "agentfs-remote-$1" \
+    --from-literal=config="$(printf '[remote "%s"]\n\turl = %s/%s.git\n' "$1" "$URL" "$1")" \
+    --from-literal=claimNamespaces="$3" \
+    --from-literal=agentfsCredentials="$(printf 'username=late\npassword=%s\n' "$2")" \
+    --from-file=agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
+    --dry-run=client -o yaml | kubectl apply -f -
+}
+
+# The grant of <remote>: a Role and RoleBinding letting the node plugin's
+# account get, list and watch its object alone.
+remote_grant() { # remote
+  kd create role "agentfs-remote-$1" --verb=get,list,watch \
+    --resource=secrets --resource-name="agentfs-remote-$1"
+  kd create rolebinding "agentfs-remote-$1" --role="agentfs-remote-$1" \
+    --serviceaccount="$DNS:agentfs-csi-node"
+}
+
+# A class <name> mirroring <remote>.
+mirror_class() { # name remote
+  kubectl apply -f - <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: $1
+provisioner: $DRIVER
+parameters:
+  mirrors: $2
+  onDelete: retain
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+EOF
+}
+
+# A claim <name> of <class> in <namespace>.
+claim() { # namespace name class
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: $2
+  namespace: $1
+spec:
+  storageClassName: $3
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+}
+
+# A pod <name> in <namespace> on the claim <claim>, its volume at /data.
+pod_on() { # namespace name claim
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $2
+  namespace: $1
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    fsGroup: 10000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: work
+      image: agentfs:ci
+      imagePullPolicy: Never
+      command: [sh, -c, "trap 'exit 0' TERM; while :; do sleep 1; done"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: $3 }
+EOF
+}
+
+# Whether <repo> on the runner's git server holds a volume's root whose
+# <path> is <content> (docs/trees.md, "What a commit holds").
+remote_has() { # repo path content
+  local git=(git --git-dir "$GIT_SERVER_REPOS/$1") ref
+  ref=$("${git[@]}" for-each-ref --format='%(refname)' refs/agentfs/ | grep '/v0/root$' | sed -n 1p)
+  [ -n "$ref" ] && [ "$("${git[@]}" show "$ref:files/$(tree_git_fanned "$2")" 2>/dev/null)" = "$3" ]
+}
+push_refused() { agentfs_node_log "$NODE" | grep -F "PushFailed: late: auth" >/dev/null; }
+# How many PushFailed lines of late the node's logs hold.
+push_failures() { agentfs_node_log "$NODE" | grep -cF "PushFailed: late:" || true; }
+push_failed_since() { [ "$(push_failures)" -gt "$1" ]; }
+left_out_missing() {
+  agentfs_node_log "$NODE" | grep -F "remote late (a mirror) at this start" | grep -F "(missing," >/dev/null
+}
+copy_gone() { ! in_plugin test -e "$COPIES/late"; }
+# A host started without the mirror late is told so, and exports
+# agentfs.remote.dropped for it (docs/runbooks/remote-objects.md). Read
+# from the node's /proc: the node image has no pgrep.
+host_drops_late() {
+  docker exec "$NODE" sh -c '
+    for d in /proc/[0-9]*; do
+      [ "${d#/proc/}" = $$ ] && continue
+      c=$(tr "\\0" " " <"$d/cmdline" 2>/dev/null) || continue
+      case "$c" in
+        *" host --launcher csi "*"--dropped-remote late=missing "*) exit 0 ;;
+      esac
+    done
+    exit 1'
+}
+pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
+
+for namespace in "$APPS" "$OTHER"; do
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $namespace
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+EOF
+done
+
+step "git server and driver"
+for repo in history.git late.git ungranted.git; do
+  rm -rf "${GIT_SERVER_REPOS:?}/$repo"
+  git init -q --bare "$GIT_SERVER_REPOS/$repo"
+done
+server_logins late-one
+GW=$(gateway)
+[ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
+kubectl apply -f deploy/csi/namespace.yaml
+kubectl apply -f - <<EOF
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: git-server-runner
+  namespace: $DNS
+  labels:
+    kubernetes.io/service-name: git-server
+    endpointslice.kubernetes.io/managed-by: ci.agentfs
+addressType: IPv4
+ports:
+  - name: http
+    port: 8080
+    protocol: TCP
+  - name: https
+    port: 8443
+    protocol: TCP
+endpoints:
+  - addresses: ["$GW"]
+EOF
+runner_ca_secret "$DNS" agentfs-remote-origin agentfsCAInfo
+kubectl apply -k ci/k8s-csi/forks/driver
+until_ok 300 "a node plugin pod exists" has_plugin_pod
+kd wait --for=condition=Ready pod -l "$PLUGIN_LABEL" --timeout=300s >/dev/null ||
+  fail "the node plugin never became Ready"
+NODE_NAME=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+until_ok 120 "the CSINode lists $DRIVER" csinode_lists_driver "$NODE_NAME"
+PLUGIN=$(plugin_pod)
+
+step "(1) a remote added after the install serves a new claim"
+remote_object late late-one "$APPS"
+remote_grant late
+mirror_class agentfs-late late
+claim "$APPS" late agentfs-late
+pod_on "$APPS" late late
+ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null || fail "the pod late never became Ready"
+in_pod late 'printf one >/data/first.txt'
+until_ok 180 "the runner's git server holds first.txt in late.git" remote_has late.git first.txt one
+assert_eq 700 "$(in_plugin stat -c %a "$COPIES/late")" "the node's copy of late is 0700"
+for file in config agentfsCredentials agentfsCAInfo; do
+  assert_eq 600 "$(in_plugin stat -c %a "$COPIES/late/$file")" "its $file is 0600"
+done
+assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
+
+step "(2) a rotated credential reaches the next push"
+server_logins late-two
+in_pod late 'printf two >/data/second.txt'
+until_ok 180 "the push of second.txt is refused with the old credential (auth)" push_refused
+remote_object late late-two "$APPS"
+until_ok 300 "the runner's git server holds second.txt, pushed with the new credential" \
+  remote_has late.git second.txt two
+assert_eq "$PLUGIN" "$(plugin_pod)" "the node plugin did not restart"
+
+step "(3) a removed mirror never stops recording"
+FAILED_BEFORE=$(push_failures)
+kd delete secret agentfs-remote-late
+until_ok 120 "the node's copy of late is removed" copy_gone
+in_pod late 'printf three >/data/third.txt'
+until_ok 180 "the push of third.txt to late fails: a new PushFailed line" \
+  push_failed_since "$FAILED_BEFORE"
+assert_eq three "$(in_pod late 'cat /data/third.txt')" "the pod late keeps writing"
+ka delete pod late --wait=true --timeout=180s
+pod_on "$APPS" late late
+ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
+  fail "the pod late never became Ready: a removed mirror refused its host's start"
+pass "a host restart on the claim still mounts"
+until_ok 60 "the plugin's line names the mirror left out (missing)" left_out_missing
+until_ok 60 "its host is started with --dropped-remote late=missing, its alarm" host_drops_late
+in_pod late 'printf four >/data/fourth.txt'
+assert_eq three "$(in_pod late 'cat /data/third.txt')" "and reads third.txt"
+remote_object late late-two "$APPS"
+ka delete pod late --wait=true --timeout=180s
+pod_on "$APPS" late late
+ka wait --for=condition=Ready pod/late --timeout=300s >/dev/null ||
+  fail "the pod late never became Ready once the object was made again"
+host_drops_late && fail "the host started after the object was made again still drops late"
+pass "the host started after the object was made again includes late"
+until_ok 300 "the runner's git server holds third.txt, recorded while the mirror was gone" \
+  remote_has late.git third.txt three
+until_ok 120 "and fourth.txt, written on a host started without the mirror" \
+  remote_has late.git fourth.txt four
+assert_eq two "$(in_pod late 'cat /data/second.txt')" "and reads second.txt"
+
+step "(4) a reserved or invalid remote name is refused"
+mirror_class agentfs-reserved agentfs-server
+mirror_class agentfs-invalid Bad_Name
+claim "$APPS" reserved agentfs-reserved
+pod_on "$APPS" reserved reserved
+claim "$APPS" invalid agentfs-invalid
+pod_on "$APPS" invalid invalid
+wait_event "$APPS" reserved ProvisioningFailed "agentfs-server is the chart's git server" 180
+wait_event "$APPS" invalid ProvisioningFailed "(not-an-object-name, docs/runbooks/remote-objects.md)" 180
+assert_eq Pending "$(ka get pvc reserved -o jsonpath='{.status.phase}')" "the claim reserved stays Pending"
+assert_eq Pending "$(ka get pvc invalid -o jsonpath='{.status.phase}')" "the claim invalid stays Pending"
+ka delete pod reserved invalid --wait=false
+
+step "(5) a claim from a namespace the remote does not admit is refused"
+claim "$OTHER" elsewhere agentfs-late
+pod_on "$OTHER" elsewhere elsewhere
+wait_event "$OTHER" elsewhere ProvisioningFailed "(claim-namespace, docs/runbooks/remote-objects.md)" 180
+assert_eq Pending "$(kubectl -n "$OTHER" get pvc elsewhere -o jsonpath='{.status.phase}')" \
+  "the claim elsewhere stays Pending"
+kubectl -n "$OTHER" delete pod elsewhere --wait=false
+
+step "(6) a remote without its grant is refused, and serves once granted"
+remote_object ungranted late-two "$APPS"
+mirror_class agentfs-ungranted ungranted
+claim "$APPS" ungranted agentfs-ungranted
+pod_on "$APPS" ungranted ungranted
+wait_event "$APPS" ungranted ProvisioningFailed "(not-granted, docs/runbooks/remote-objects.md)" 180
+remote_grant ungranted
+ka wait --for=condition=Ready pod/ungranted --timeout=300s >/dev/null ||
+  fail "the pod ungranted never became Ready once its remote was granted"
+pass "the claim ungranted binds once its grant is made"
+in_pod ungranted 'printf granted >/data/granted.txt'
+until_ok 180 "the runner's git server holds granted.txt in ungranted.git" \
+  remote_has ungranted.git granted.txt granted
+
+step "e2e-csi-remotes passed"

@@ -37,8 +37,8 @@ use agentfs_contracts::TreeId;
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter};
 use agentfs_contracts::clients::{Access, ClientError, ClientSet};
 use agentfs_contracts::host::{
-    Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources, ServedView,
-    TreeRef, ViewRequest,
+    DroppedRemote, Envelope, HOST_PROTOCOL, Hello, Refusal, RefusalKind, Reply, Request, Resources,
+    ServedView, TreeRef, ViewRequest,
 };
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError};
@@ -112,6 +112,12 @@ pub struct HostArgs {
     /// installs before it reads each file's form.
     #[arg(long, value_name = "FILE", requires = "home")]
     pub attributes: Option<PathBuf>,
+    /// A mirror the starter left out of this start, its remote not read
+    /// and no copy of it on the node, as `REMOTE=KIND` (the refusal's
+    /// kind); repeatable. Each is exported as `agentfs.remote.dropped`
+    /// for the host's life: the host records without it.
+    #[arg(long = "dropped-remote", value_name = "REMOTE=KIND")]
+    pub dropped_remotes: Vec<DroppedRemote>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -253,6 +259,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     let boot = settings::at_boot(state, &[])?;
     let otel = crate::otel::init(volume.name.as_str(), &Identity::of_pod(&args.pod));
     telemetry::observe_process(otel.meter(), &boot.not_built);
+    telemetry::observe_dropped_remotes(otel.meter(), &args.dropped_remotes);
     let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);

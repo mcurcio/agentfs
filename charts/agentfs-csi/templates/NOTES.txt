@@ -13,16 +13,17 @@ standard; the node plugin needs "privileged" (docs/helm.md):
   kubectl label --overwrite namespace {{ $.Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
 {{- end }}
 {{- end }}
-{{- if not .Values.remotes }}
+{{- if .Values.remotes }}
 
-No remotes are defined: a class's volumes keep their history on their node
-only. Define one with --set remotes.<name>.url=<url>, then name it in a
-class with mirrors or homeRemote (docs/csi.md).
-{{- end }}
-{{- if .Values.credentials.existingSecret }}
+Remotes: {{ range $i, $n := keys .Values.remotes | sortAlpha }}{{ if $i }}, {{ end }}{{ $n }}{{ end }}, each the Secret
+agentfs-remote-<name> with its grant. A remote made out of band is its owner's
+Secret, Role and RoleBinding (docs/csi.md "Remotes and credentials").
+{{- else }}
 
-Remote credentials come from Secret {{ .Values.credentials.existingSecret }}; the node plugin
-does not start until it exists.
+No remotes are in this release: a remote is the Secret agentfs-remote-<name>
+in {{ .Release.Namespace }} and its grant, made by its owner, or set in
+remotes.<name> (docs/csi.md "Remotes and credentials"). A class names one with
+mirrors or homeRemote.
 {{- end }}
 {{- $homeServer := include "agentfs-csi.homeServerUrl" . }}
 {{- if .Values.server.enabled }}

@@ -1,6 +1,7 @@
 # The CI overlay of deploy/csi for the e2e-csi job (ci/e2e-csi.sh): the
-# image built by the job, the remote `origin` on the runner's git server
-# (each volume of the e2e-csi class mirrors there), and its credentials.
+# image built by the job, and the remote `origin` on the runner's git
+# server (each volume of the e2e-csi class mirrors there), its remote
+# object patched with the CI login (remote-origin-patch.yaml).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -13,14 +14,5 @@ images:
     newName: agentfs
     newTag: ci
 
-configMapGenerator:
-  - name: agentfs-csi-remotes
-    namespace: agentfs-csi
-    behavior: merge
-    options:
-      disableNameSuffixHash: true
-    files:
-      - remotes/origin
-
 patches:
-  - path: credentials-patch.yaml
+  - path: remote-origin-patch.yaml

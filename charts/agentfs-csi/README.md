@@ -12,10 +12,16 @@ kubectl create namespace agentfs-csi
 kubectl label namespace agentfs-csi pod-security.kubernetes.io/enforce=privileged
 helm install agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
   --namespace agentfs-csi --version <version> \
-  --set credentials.existingSecret=agentfs-csi-credentials \
-  --set remotes.origin.url=https://git.example.com/acme/agent-history.git \
-  --set remotes.origin.agentfsCredentials=/etc/agentfs-csi/credentials/origin
+  --set remotes.origin.config.url=https://git.example.com/acme/agent-history.git \
+  --set 'remotes.origin.claimNamespaces={agents}' \
+  --set-file remotes.origin.files.agentfsCredentials=origin-credentials
 ```
+
+**Breaking in this release:** a remote is its own Secret,
+`agentfs-remote-<name>`, with a grant for the node plugin; the values
+`credentials.*` and the flat `remotes.<name>.<key>` are gone, and so are the
+ConfigMap `agentfs-csi-remotes`, the Secret `agentfs-csi-credentials` and the
+flag `--remotes-dir` ([upgrading](../../docs/runbooks/upgrading-the-csi-driver.md#to-remote-objects)).
 
 ## Requirements
 
@@ -37,8 +43,6 @@ Kubernetes: `>=1.30.0-0`
 | controller.replicas | int | `2` | Its replicas; one attacher acts at a time (leader election), and a disruption budget lets a drain evict one at a time, so a drain of the leader's node hands the lease to another replica. |
 | controller.resources | object | `{}` | The agentfs-csi container's resources. |
 | controller.tolerations | list | `[]` | The controller's tolerations. |
-| credentials.existingSecret | string | `""` | Use this existing Secret for remote credentials instead of the chart's; create it out of band (`kubectl create secret generic`). |
-| credentials.stringData | object | `{}` | Keys of the chart's own Secret, mounted at `/etc/agentfs-csi/credentials/<key>`. Prefer `existingSecret`: values end up in the release record. |
 | homeServer.caConfigMap | string | `"agentfs-git-server-ca"` | The ConfigMap (key `ca.crt`) in this namespace the nodes check the server's certificate against. With the default certificate the server's setup publishes `agentfs-git-server-ca`; with `server.tls.existingSecret` or cert-manager, the operator keeps it (or trust-manager's Bundle does). |
 | homeServer.url | string | `""` | The server's URL, `https://host:port`. Empty: the chart's own server (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when server.enabled, else none. Another install's server is named here, with its install login in the Secret `agentfs-git-server-install` and its CA in the ConfigMap `homeServer.caConfigMap` (docs/runbooks/home-server.md). |
 | hosts.env | list | `[{"name":"OTEL_SDK_DISABLED","value":"true"}]` | Environment of the host keeper, inherited by every volume's `agentfs host`: the `OTEL_*` variables (docs/telemetry.md), which export the `agentfs.not_built` gauge. Point `OTEL_EXPORTER_OTLP_ENDPOINT` at your collector to turn telemetry on. |
@@ -62,7 +66,7 @@ Kubernetes: `>=1.30.0-0`
 | node.stateDir | string | `"/var/lib/agentfs-csi/node"` | Where the node keeps its published records (`--node-state`); must survive plugin restarts. |
 | node.terminationGracePeriodSeconds | int | `30` | A stopping plugin stops no host: it ends its connections to them. |
 | node.tolerations | list | `[{"operator":"Exists"}]` | The node plugin and the hosts pod run on every node by default. |
-| remotes | object | `{}` | Remote definitions, by name (docs/csi.md "Remotes and credentials"): each is `{<variable>: <value>}`, rendered as one `[remote "<name>"]` git-config section (`url`, `agentfsCredentials`, `pushurl`, ...; every key is in docs/configuration.md). A StorageClass names them with `homeRemote` and `mirrors`. `agentfsRootBranch` is refused: a volume's history is never published on a remote of the driver. |
+| remotes | object | `{}` | Remotes this release makes, by name (docs/csi.md "Remotes and credentials"): for each, its remote object, the Secret `agentfs-remote-<name>`, and its grant, a Role and RoleBinding letting the node plugin read that one Secret. Each is `{config: {<variable>: <value>}, claimNamespaces: [<namespace>...], files: {<file key>: <contents>}}`: `config` is rendered as one `[remote "<name>"]` git-config section (`url`, `pushurl`, `proxy`, ...; every key is in docs/configuration.md), with no file key, no `agentfsSshAgent` and no `agentfsRootBranch`, in any letter case; `claimNamespaces` (required) names the namespaces whose claims may use it, or is `["*"]` alone for any; `files` holds the contents of `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts` or `agentfsLfsCredentials`, which end up in the release record. A remote whose owner makes its Secret and grant out of band is not listed here. A StorageClass names a remote with `homeRemote` and `mirrors`. |
 | server.affinity | object | `{}` | The server's affinity. |
 | server.cgiWorkers | int | `16` | How many git requests the server runs at once, of every volume together (fcgiwrap's processes); more wait for a free one. Each running request is one git process: its memory counts against `server.resources`. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |

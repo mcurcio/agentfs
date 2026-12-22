@@ -3,7 +3,7 @@
 #   promtool test rules deploy/alerts/agentfs.rules.test.yml
 #
 # Series are as Prometheus stores agentfs's OTLP metrics; `_` is no sample,
-# so `_x5 1x30` is a counter that first appears at its first count. Eight
+# so `_x5 1x30` is a counter that first appears at its first count. Thirteen
 # alerts are checked with their annotations (the templates); the rest
 # through the ALERTS series, labels only.
 rule_files:
@@ -318,6 +318,25 @@ tests:
       - expr: ALERTS{alertname="AgentfsPushDiverged"}
         eval_time: 14m
         exp_samples: []
+
+  # A mirror a host was started without warns at once, by volume, remote
+  # and reason, for the host's life; a host started with it resolves it.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_remote_dropped{job="agentfs",instance="node-0",agentfs_volume="v",remote="backup",reason="missing"}'
+        values: '1x5 _x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AgentfsRemoteDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, job: agentfs, instance: node-0, agentfs_volume: v, remote: backup, reason: missing}
+            exp_annotations:
+              summary: "a volume's host started without mirror backup: missing (node-0)"
+              description: "The CSI driver could not read remote backup (missing) when it started the host of volume v, and the node holds no copy of it, so the volume records without that mirror: nothing is pushed to it and no patch is fetched from it. Fix the remote object; the host picks the mirror up only at its next start."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/remote-objects.md#a-mirror-dropped-at-a-start
+      - eval_time: 10m
+        alertname: AgentfsRemoteDropped
+        exp_alerts: []
 
   # A setting a tree volume does not build yet warns at once and for as
   # long as it is configured: a capability counted 0 does not.

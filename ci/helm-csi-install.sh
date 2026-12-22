@@ -7,9 +7,10 @@
 #
 # Before the install, what the CI overlay ci/k8s-csi/driver adds to
 # deploy/csi: the privileged namespace (deploy/csi/namespace.yaml), the
-# runner's git server Service and the credentials of the remote `origin`
-# (charts/agentfs-csi/ci/e2e-values.yaml), with the runner's CA (the
-# remote is on https).
+# runner's git server Service and the remote `origin` as a remote object,
+# with the runner's CA (the remote is on https), and its grant: the Role
+# and RoleBinding of deploy/csi/remote-origin.yaml, made out of band as
+# an owner who keeps the login out of the chart's values does.
 #
 # Needs kubectl, helm and ct, and a kind cluster with agentfs:ci loaded.
 
@@ -21,9 +22,17 @@ NS=agentfs-csi
 kubectl apply -f deploy/csi/namespace.yaml
 kubectl apply -f ci/k8s-csi/driver/git-server.yaml
 # The CI-only password of the throwaway git server (ci/e2e-csi.sh).
-kubectl -n "$NS" create secret generic agentfs-csi-ci-credentials \
-  --from-literal=ci-origin=$'username=agentfs\npassword=ci-csi-password' \
-  --from-file=ci-origin-ca="$GIT_SERVER_DIR/tls/ca.crt" \
+kubectl -n "$NS" create secret generic agentfs-remote-origin \
+  --from-literal=config=$'[remote "origin"]\n\turl = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git\n' \
+  --from-literal=claimNamespaces='*' \
+  --from-literal=agentfsCredentials=$'username=agentfs\npassword=ci-csi-password\n' \
+  --from-file=agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n "$NS" create role agentfs-remote-origin --verb=get,list,watch \
+  --resource=secrets --resource-name=agentfs-remote-origin \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n "$NS" create rolebinding agentfs-remote-origin --role=agentfs-remote-origin \
+  --serviceaccount="$NS:agentfs-csi-node" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 ct install --config ci/ct.yaml --charts charts/agentfs-csi --release-name agentfs-csi \

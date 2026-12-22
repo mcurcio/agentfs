@@ -3,7 +3,7 @@
 | Path | What |
 |---|---|
 | [`sidecar/`](sidecar) | A kustomize base: a Deployment with agentfs as a privileged native sidecar on the tree engine, a `ReadWriteOncePod` PVC for its state area, the operator ConfigMap (the settings include, and the rule files mounted as `history.git/info/exclude` and `info/attributes`) and the credentials Secret |
-| [`csi/`](csi) | The CSI driver: its namespace, CSIDriver, RBAC, controller Deployment, node and hosts DaemonSets, the remote definitions ConfigMap (`remotes/`), the claim and class admission policies and the credentials Secret; sidecars pinned by digest. Installs only the driver |
+| [`csi/`](csi) | The CSI driver: its namespace, CSIDriver, RBAC, controller Deployment, node and hosts DaemonSets, the remote object `origin` with its grant (`remote-origin.yaml`), the claim and class admission policies; sidecars pinned by digest. Installs only the driver |
 | [`csi/example/`](csi/example) | A workload on the driver: a restricted namespace, a StorageClass mirroring to `origin`, a remote-backed class, a fork class, a `ReadWriteOncePod` claim whose annotations set what it records and a one-replica Deployment |
 | [`alerts/`](alerts) | Example alert rules for agentfs's metrics: a Prometheus rules file, the same as a `PrometheusRule`, and their promtool tests ([docs/deployment.md](../docs/deployment.md#alerts)) |
 | [`examples/hermes/`](examples/hermes) | Operator settings and rules for Hermes, the first consumer |
@@ -21,9 +21,9 @@ engine to the tree engine is
 
 The CSI driver is explained in [docs/csi.md](../docs/csi.md). In order:
 
-1. edit `csi/remotes/` (one file per remote, its `[remote "<name>"]`
-   section only) and create the `agentfs-csi-credentials` Secret (or edit
-   `csi/credentials.yaml`);
+1. make each remote's object, the Secret `agentfs-remote-<name>`, and its
+   grant, as `csi/remote-origin.yaml` shows (create the Secret out of band
+   rather than committing its login);
 2. `kubectl apply -k deploy/csi`, and wait for the `agentfs-csi-node`
    pods and the controller;
 3. create StorageClasses naming your remotes (`homeRemote`, `mirrors`,

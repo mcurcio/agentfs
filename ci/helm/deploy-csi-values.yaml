@@ -2,13 +2,13 @@
 # plus the StorageClasses of deploy/csi/example (ci/helm-equivalence.sh).
 remotes:
   origin:
-    url: https://git.example.com/acme/agent-history.git
-    agentfsCredentials: /etc/agentfs-csi/credentials/origin
-credentials:
-  stringData:
-    origin: |
-      username=agentfs
-      password=REPLACE_ME
+    config:
+      url: https://git.example.com/acme/agent-history.git
+    claimNamespaces: [agentfs-example]
+    files:
+      agentfsCredentials: |
+        username=agentfs
+        password=REPLACE_ME
 storageClasses:
   - name: agentfs
     parameters:

@@ -116,7 +116,7 @@ user give them. Where the old volume pushed to a remote, its branch
 `refs/heads/agentfs/<volume>` stays there untouched; the new claim's
 volume, under a name of its own, pushes beside it under
 `refs/agentfs/<new volume>/v0/` ([remotes](../remotes.md#the-layout-on-a-remote)),
-and a remote definition naming `agentfsRootBranch` is refused, so it never
+and a remote object naming `agentfsRootBranch` is refused, so it never
 meets the old branch ([upgrading-the-sidecar.md](upgrading-the-sidecar.md#the-old-branch-on-the-remote)).
 
 ## Moving a tree volume to another node
