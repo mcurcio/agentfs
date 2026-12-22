@@ -656,33 +656,54 @@ by the second publishes if the helm workflow (lint and e2e, §6) passed and
 both images exist under the appVersion; otherwise it publishes nothing. It
 does not wait on image.yml's conclusion, which can be a failure of a job
 the images do not depend on; a cancelled run, superseded by a newer push,
-publishes nothing. Each chart is published on its own: a chart whose
-version is already in the registry is kept, not pushed again, and the
-others are pushed, so a re-run of a run that failed part way completes it.
-A re-run uses the workflow file of the original run, not main's current
-one. The charts go in the order `agentfs-sidecar`, `agentfs-remote`,
-`agentfs-csi`: `agentfs-csi` and `agentfs-remote` are installed at one
-version (§2), so once `agentfs-csi` is visible at a version, the other two
-are already there. A chart is packaged once, and every attempt pushes that
-same file, so every attempt has the same digest. GHCR can answer "not
-found" for a manifest it has just accepted. helm's push tags the chart by
-reading the manifest back by digest and then writing the tag; when the read
-fails (`failed to perform "Tag" on destination`), the tag is never written
-and the manifest stays untagged, so the push is tried again: six attempts
-in all, 2, 4, 8, 16 and 32 seconds apart. Only that failure is retried; any
-other, such as `denied`, fails the run at once. Before each retry the chart
-is looked up, which catches a tag that was written although its reply was
-lost; that chart is not pushed again. The lookup counts a chart as missing
-only when helm says it is not found; any other error is asked again, and
-if it persists the run fails without pushing, since a push on an unknown
-answer could move a published version to a new digest. The run's summary
-lists each chart with its digest, or says it was already published or was
-found in the registry after a failed push. A failed push fails the run
-with helm's own error and exit status in its log, and the charts after it
-are not pushed. A tag
-push is told from a branch named like a tag by the tag existing at the
-commit. GitHub runs a `workflow_run` workflow from the default branch's copy of its file, so a change to it takes effect once it
-is on `main`, and no pull request runs it. A digest (`image.digest`,
+publishes nothing.
+
+A version is released only when its run's summary says
+`<version> published`, listing the three charts with their digests.
+Until then a version may be partly in the registry; nothing announces it.
+The run packages each chart once and `helm push`es it to a registry it
+starts on the runner (`crane registry serve`), then copies each chart from
+there to GHCR with `crane copy`, in the order `agentfs-sidecar`,
+`agentfs-remote`, `agentfs-csi`. `agentfs-csi` and `agentfs-remote` are
+installed at one version (§2), so once `agentfs-csi` is there, the other
+two are already there. Before each copy the chart is looked up: a chart
+already at the version is kept, with its digest, and not copied again, so
+re-running a run that failed part way finishes it. A re-run uses the
+workflow file of the original run, not main's current one. The lookup
+counts a chart as missing only when GHCR says the tag is unknown
+(`MANIFEST_UNKNOWN`, or a 404 without a code), or that the repository is
+new (`NAME_UNKNOWN` for the tag and for the repository's tag list alike).
+Any other answer is asked again after 2, 4 and 8 seconds, and if it
+persists the run fails without copying, since a copy on an unknown answer
+could move a published version to a new digest. A copy that fails with a
+5xx, `BLOB_UNKNOWN` or a rate limit is tried again, four attempts in all,
+4, 8 and 16 seconds apart (crane also retries a 5xx or a 429 itself);
+copying the same bytes again cannot move the tag. Any other failure, such
+as `DENIED`, fails the run at once with crane's error in its log, and the
+charts after it are not copied. Each copy must then resolve, by its tag,
+to the digest copied within 60 seconds before the next chart starts; once
+all three are in place, each is looked up again at the digest the run
+copied or kept, and only then is the summary written.
+
+Why the charts are staged and copied: helm 3.22.1's `helm push` (oras-go
+2.6.2) puts the manifest by digest and then reads it back by digest to
+tag it. GHCR can answer "not found" for a manifest it has just accepted,
+so the read fails (`failed to perform "Tag" on destination`), the tag is
+never written and the manifest stays untagged. The fix,
+[oras-go#1946](https://github.com/oras-project/oras-go/pull/1946), is in
+no helm release yet. A runner-local registry has no such lag, and
+`crane copy` writes the manifest to GHCR with one put by tag and never
+reads it back. crane is go-containerregistry's registry client, installed
+from its release archive pinned by version and SHA-256 in the workflow;
+it is used here, in CI, only. Retrying `helm push` would still depend on
+the race; `oras cp` is the same oras-go code. Once a helm release vendors
+the fix, the staging registry and crane can be dropped and `helm push`
+can push to GHCR again.
+
+A tag push is told from a branch named like a tag by the tag existing at
+the commit. GitHub runs a `workflow_run` workflow from the default
+branch's copy of its file, so a change to it takes effect once it is on
+`main`, and no pull request runs it. A digest (`image.digest`,
 `server.image.digest`) stays optional: it pins an image's content as well
 as its tag. Nothing here creates tags.
 
