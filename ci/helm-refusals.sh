@@ -80,6 +80,7 @@ refused "an unknown file key" "$(remote "{$URL}" '["*"]' origin '"files":{"agent
 
 step "names"
 refused "the reserved name agentfs-server" "$(remote "{$URL}" '["*"]' agentfs-server)" "agentfs-server"
+refused "the reserved name none" "$(remote "{$URL}" '[]' none)" "no patch remote"
 refused "a name no Secret can carry" "$(remote "{$URL}" '["*"]' Bad_Name)" "name"
 refused "no name" "{\"config\":{$URL},\"claimNamespaces\":[\"*\"]}" "name"
 

@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::kube::{Kube, KubeError, secret_bytes};
+use crate::params::NO_PATCH_REMOTE;
 use crate::server_admin::write_atomic;
 
 /// The prefix of every remote object's name: `agentfs-remote-<remote>`.
@@ -68,9 +69,13 @@ pub const RUNBOOK: &str = "docs/runbooks/remote-objects.md";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteRefusal {
     #[error(
-        "remote {remote}: {SERVER_REMOTE} is the reserved name of the chart's git server; name \
-         it with homeRemote: {SERVER_REMOTE} or serverMirror, never as a remote object \
-         (reserved-name, {RUNBOOK})"
+        "remote {remote}: {}, never a remote object's (reserved-name, {RUNBOOK})",
+        if remote == NO_PATCH_REMOTE {
+            "none is patchRemote's value for no patch remote, so it is reserved"
+        } else {
+            "agentfs-server is the reserved name of the chart's git server; name it with \
+             homeRemote: agentfs-server or serverMirror"
+        }
     )]
     ReservedName { remote: String },
     #[error(
@@ -118,6 +123,19 @@ pub enum RemoteRefusal {
          csi-provisioner with --extra-create-metadata (claim-namespace-unknown, {RUNBOOK})"
     )]
     ClaimNamespaceUnknown { remote: String },
+    /// The remote a class's `{pvcNamespace}` named, the claim's
+    /// namespace's, is missing or not granted: the namespace has no
+    /// remote of its own. Only CreateVolume says so.
+    #[error(
+        "claim namespace {namespace} has no remote of its own: the class mirrors each claim to \
+         the remote named after its namespace ({{pvcNamespace}}), and the node plugin cannot read \
+         {OBJECT_PREFIX}{namespace} ({why}): install charts/agentfs-remote with name: {namespace} \
+         in the driver's namespace (no-namespace-remote, {RUNBOOK})"
+    )]
+    NoNamespaceRemote {
+        namespace: String,
+        why: &'static str,
+    },
 }
 
 impl RemoteRefusal {
@@ -133,6 +151,7 @@ impl RemoteRefusal {
             Self::UnknownDataKey { .. } => "unknown-data-key",
             Self::ClaimNamespace { .. } => "claim-namespace",
             Self::ClaimNamespaceUnknown { .. } => "claim-namespace-unknown",
+            Self::NoNamespaceRemote { .. } => "no-namespace-remote",
         }
     }
 }
@@ -153,11 +172,12 @@ impl From<RemoteRefusal> for Error {
 ///
 /// # Errors
 ///
-/// [`RemoteRefusal::ReservedName`] for `agentfs-server`;
+/// [`RemoteRefusal::ReservedName`] for `agentfs-server` and `none`
+/// (`patchRemote: none`, no patch remote);
 /// [`RemoteRefusal::NotAnObjectName`] for a name no Secret can carry.
 pub fn object_name(remote: &RemoteName) -> Result<String, RemoteRefusal> {
     let text = remote.as_str();
-    if text == SERVER_REMOTE {
+    if text == SERVER_REMOTE || text == NO_PATCH_REMOTE {
         return Err(RemoteRefusal::ReservedName {
             remote: text.to_owned(),
         });
@@ -699,6 +719,9 @@ fn of_list(items: &[Value], object: &str) -> Change {
 pub struct FixedRemotes {
     objects: std::sync::Mutex<BTreeMap<String, Result<ObjectData, SourceError>>>,
     changed: tokio::sync::Notify,
+    /// Whether an object not held answers 403 instead of 404
+    /// ([`FixedRemotes::grant_only_held`]).
+    only_held_granted: std::sync::atomic::AtomicBool,
 }
 
 impl FixedRemotes {
@@ -725,6 +748,15 @@ impl FixedRemotes {
         self.changed.notify_waiters();
     }
 
+    /// Makes a read of an object not held answer
+    /// [`SourceError::NotGranted`], as the Kubernetes API answers the node
+    /// plugin about a Secret no grant names: in a cluster, a remote that
+    /// was never installed has neither its object nor its grant.
+    pub fn grant_only_held(&self) {
+        self.only_held_granted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn put(&self, remote: &str, value: Result<ObjectData, SourceError>) {
         self.objects
             .lock()
@@ -734,12 +766,23 @@ impl FixedRemotes {
     }
 
     fn now(&self, object: &str) -> Result<Option<ObjectData>, SourceError> {
-        self.objects
+        let held = self
+            .objects
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(object)
-            .cloned()
-            .transpose()
+            .cloned();
+        match held {
+            None if self
+                .only_held_granted
+                .load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                Err(SourceError::NotGranted(format!(
+                    "secrets \"{object}\" is forbidden"
+                )))
+            }
+            held => held.transpose(),
+        }
     }
 }
 

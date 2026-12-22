@@ -22,7 +22,7 @@
       }
     },
     "name": {
-      "description": "agentfs-remote-<name> must be a Kubernetes object name (the template refuses agentfs-server, naming why)",
+      "description": "agentfs-remote-<name> must be a Kubernetes object name (the template refuses agentfs-server and none, naming why)",
       "type": "string",
       "minLength": 1,
       "maxLength": 238,

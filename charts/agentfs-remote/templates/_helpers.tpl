@@ -12,7 +12,7 @@ agentfs-remote-{{ .Values.name }}
 
 {{/*
 What the driver refuses and the schema cannot say, naming why: the
-reserved name; a credential file beside the minted token (two writers of
+reserved names (agentfs-server, none); a credential file beside the minted token (two writers of
 one key); and, since git config keys are
 case-insensitive, a file key, agentfsSshAgent and agentfsRootBranch
 refused in `config` in any letter case (docs/runbooks/remote-objects.md).
@@ -20,6 +20,9 @@ refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 {{- define "agentfs-remote.validate" -}}
 {{- if eq .Values.name (include "agentfs-common.serverRemote" .) }}
 {{- fail (printf "name: %s is the driver's git server's name: give the remote another (docs/runbooks/remote-objects.md)" .Values.name) }}
+{{- end }}
+{{- if eq .Values.name "none" }}
+{{- fail "name: none is patchRemote's value for no patch remote, so no remote may carry it: give the remote another (docs/runbooks/remote-objects.md)" }}
 {{- end }}
 {{- $fileKeys := dict "agentfscredentials" "agentfsCredentials" "agentfscainfo" "agentfsCAInfo" "agentfssshkey" "agentfsSshKey" "agentfssshkeypassphrase" "agentfsSshKeyPassphrase" "agentfsknownhosts" "agentfsKnownHosts" "agentfslfscredentials" "agentfsLfsCredentials" }}
 {{- if and .Values.githubAppToken.enabled (hasKey .Values.files "agentfsCredentials") }}

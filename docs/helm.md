@@ -204,7 +204,20 @@ limit a Secret `create` to one name, Helm keeps each release's record as a
 Secret there, and ESO reads the App's key from there. So whoever installs a
 remote can read every remote's credential and the git server's logins
 ([csi.md](csi.md#10-security)); the chart is not a workload owner's
-self-service.
+self-service. With the shared class, the same rights decide every
+namespace's remote: whoever can write Secrets, Roles and RoleBindings in
+the driver's namespace chooses where each namespace's history goes, by
+installing a remote under that namespace's name. Keep that namespace with
+the operator. An admission policy limiting who may create
+`agentfs-remote-*` Secrets there is an option; the charts ship none.
+
+Never give `claimNamespaces: ["*"]` to a remote whose name is, or could
+become, a namespace's name: that namespace's claims on the shared class
+would reach it. With `claimNamespaces` left empty, a remote admits the
+namespace of its `name`, so a namespace of that name created later has
+its claims mirrored there. `none` and `agentfs-server` are refused as
+names: `none` is `patchRemote`'s value for no patch remote, and
+`agentfs-server` the git server's name.
 
 **Switching and uninstalling.** A remote moves from a plain Secret to a
 GitHub App token with one `helm upgrade`; the way back deletes the

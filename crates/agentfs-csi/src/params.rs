@@ -23,7 +23,8 @@
 //! resolved name into the volume context: every later call reads a named
 //! remote and never the namespace. The remote is then judged as any other
 //! (`claimNamespaces` included), so a claim of namespace B never reaches
-//! namespace A's remote through such a class.
+//! namespace A's remote through such a class. A namespace named `none` or
+//! `agentfs-server` has no remote of its own: both names are reserved.
 //!
 //! `profile` is refused, naming the deleted key. `startFrom`,
 //! `workloadMounts` and `onDelete: delete` are refused: they
@@ -165,6 +166,20 @@ pub enum ParamError {
          did not provide the namespace (run csi-provisioner with --extra-create-metadata)"
     )]
     NoClaimNamespace { key: &'static str },
+    /// `{pvcNamespace}` resolved to a name no remote of a namespace may
+    /// carry: `none` (no patch remote) or `agentfs-server` (the chart's git
+    /// server).
+    #[error(
+        "{key} names {{pvcNamespace}}, the remote named after the claim's namespace, and the \
+         claim's namespace {namespace} has a reserved name ({why}): no namespace of that name \
+         has a remote of its own; make the claim in another namespace, or on a class that \
+         names its remotes (reserved-name, docs/runbooks/remote-objects.md)"
+    )]
+    ReservedClaimNamespace {
+        key: &'static str,
+        namespace: String,
+        why: &'static str,
+    },
     /// The volume context's identity record.
     #[error("{0}")]
     Identity(#[from] IdentityError),
@@ -228,6 +243,11 @@ pub struct VolumeParams {
     pub patch_remote: Option<RemoteName>,
     /// What it records.
     pub claim: ClaimSettings,
+    /// CreateVolume's only: the remote `{pvcNamespace}` resolved to, the
+    /// one named after the claim's namespace, so a refusal of it can say
+    /// that the namespace has no remote of its own. `None` from a context,
+    /// which names remotes only by name.
+    pub namespace_remote: Option<RemoteName>,
 }
 
 /// The StorageClass parameter that mirrors a claim to the chart's git
@@ -300,6 +320,19 @@ fn with_namespace(
         return Ok(value.to_owned());
     }
     let namespace = namespace.ok_or(ParamError::NoClaimNamespace { key })?;
+    let reserved = |why| {
+        Err(ParamError::ReservedClaimNamespace {
+            key,
+            namespace: namespace.to_owned(),
+            why,
+        })
+    };
+    if namespace == NO_PATCH_REMOTE {
+        return reserved("patchRemote: none means no patch remote");
+    }
+    if namespace == SERVER_REMOTE {
+        return reserved("agentfs-server is the chart's git server");
+    }
     Ok(value
         .split(',')
         .map(|part| {
@@ -421,6 +454,14 @@ impl VolumeParams {
             }
         };
         let namespace = parameters.get(PVC_NAMESPACE).map(String::as_str);
+        let names_namespace = |value: Option<&str>| {
+            value.is_some_and(|v| v.split(',').any(|part| part == CLAIM_NAMESPACE))
+        };
+        let namespace_remote = if names_namespace(mirrors) || names_namespace(patch_remote) {
+            namespace.and_then(|ns| RemoteName::parse(ns).ok())
+        } else {
+            None
+        };
         let mirrors = with_namespace(mirrors.unwrap_or(""), MIRRORS_PARAM, namespace)?;
         let mirrors = parse_mirrors(&mirrors, &home)?;
         let patch_remote = patch_remote
@@ -442,6 +483,7 @@ impl VolumeParams {
             mirrors,
             patch_remote,
             claim,
+            namespace_remote,
         })
     }
 
@@ -497,6 +539,7 @@ impl VolumeParams {
             mirrors,
             patch_remote,
             claim,
+            namespace_remote: None,
         };
         claim::check_size(&params.to_context())?;
         Ok(params)
@@ -1324,10 +1367,18 @@ mod tests {
         assert_eq!(p.definitions(), [remote("home"), remote("apps")]);
         assert_eq!(p.to_context()[MIRRORS], "apps");
         assert_eq!(p.to_context()[PATCH_REMOTE], "apps");
+        // CreateVolume marks the remote it resolved; a context never does.
+        assert_eq!(p.namespace_remote, Some(remote("apps")));
         assert_eq!(
             VolumeParams::from_context(&p.handle(), &p.to_context()),
-            Ok(p)
+            Ok(VolumeParams {
+                namespace_remote: None,
+                ..p
+            })
         );
+        // A class naming its remotes marks none.
+        let named = create("pvc-1", &with_meta(&[(MIRRORS_PARAM, "origin")])).unwrap();
+        assert_eq!(named.namespace_remote, None);
         // Another namespace, another remote, through the same class.
         let mut other = with_meta(&shared);
         other.insert(PVC_NAMESPACE.to_owned(), "team-b".to_owned());
@@ -1365,8 +1416,21 @@ mod tests {
         assert!(e.contains("home"), "{e}");
         let e = refused(&[(MIRRORS_PARAM, "apps,{pvcNamespace}")], "apps");
         assert!(e.contains("named twice"), "{e}");
-        let e = refused(&[(MIRRORS_PARAM, CLAIM_NAMESPACE)], SERVER_REMOTE);
-        assert!(e.contains("serverMirror"), "{e}");
+        // A namespace of a reserved name has no remote of its own: `none`
+        // would read as no patch remote, `agentfs-server` as the chart's
+        // git server.
+        for (key, ns) in [
+            (MIRRORS_PARAM, SERVER_REMOTE),
+            (PATCH_REMOTE_PARAM, SERVER_REMOTE),
+            (MIRRORS_PARAM, NO_PATCH_REMOTE),
+            (PATCH_REMOTE_PARAM, NO_PATCH_REMOTE),
+        ] {
+            let e = refused(&[(key, CLAIM_NAMESPACE)], ns);
+            assert!(
+                e.contains("reserved name") && e.contains(&format!("namespace {ns} ")),
+                "{e}"
+            );
+        }
         let e = refused(&[(PATCH_REMOTE_PARAM, CLAIM_NAMESPACE)], "apps");
         assert!(e.contains("neither the volume's home"), "{e}");
         // Only a whole element: a placeholder inside a name, or as the

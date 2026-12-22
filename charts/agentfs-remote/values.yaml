@@ -9,7 +9,8 @@
 # `mirrors`; named after a namespace, it is the remote the CSI chart's
 # shared class (`remoteClass`) mirrors that namespace's claims to.
 # Lowercase letters, digits, `-` and `.`, at most 238 characters; never
-# `agentfs-server`, the driver's git server's name.
+# `agentfs-server`, the driver's git server's name, or `none`,
+# `patchRemote`'s value for no patch remote.
 name: ""
 
 # -- The remote's `[remote "<name>"]` git-config section, required, its
@@ -22,7 +23,10 @@ config: {}
 
 # -- The namespaces whose claims may use the remote: names, or `["*"]`
 # alone for any; empty: the namespace named `name` alone, as the shared
-# class's remote of that namespace wants.
+# class's remote of that namespace wants, a namespace of that name created
+# later included. Never `["*"]` when `name` is, or could become, a
+# namespace's name: that namespace's claims on the shared class would
+# reach it.
 claimNamespaces: []
 
 # -- Each file's contents, by its key: `agentfsCredentials`,

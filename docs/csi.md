@@ -318,18 +318,39 @@ the claim's namespace (the provisioner's `--extra-create-metadata`;
 without it the class is refused, `INVALID_ARGUMENT`) and writes the name
 itself into the PV's volume context, so every later call, the node's copy,
 its watch and each host start read a named remote, as for any class. The
-resolved remote is then judged as any other: a namespace with no remote of
-its own is refused (`not-granted`, or `missing` when only its grant is
-there), and its `claimNamespaces` must admit the claim's namespace, which
-the remote chart's default, `claimNamespaces` left empty, does for that
-namespace alone. A claim of one namespace can never reach another
-namespace's remote through such a class: the class names no remote but
-the claim's own namespace's.
+resolved remote is then judged as any other, and its `claimNamespaces`
+must admit the claim's namespace, which the remote chart's default,
+`claimNamespaces` left empty, does for that namespace alone. A namespace
+with no remote of its own is refused `no-namespace-remote`, which tells the
+claim's author to install the namespace's remote. A namespace named `none`
+or `agentfs-server` has no remote of its own: those names are reserved
+(`none` is `patchRemote`'s value for no patch remote), and its claims on
+such a class are refused, `INVALID_ARGUMENT`. Such a class names no remote
+but the claim's own namespace's, and every PV, a static one included, is
+judged again by its pod's namespace at each host start (below), so a claim
+of one namespace reaches another namespace's remote only when that
+remote's `claimNamespaces` admit it.
+
+Never give `*` (any namespace) to a remote whose name is, or could become,
+a namespace's name: that namespace's claims on the shared class would
+reach it. And a remote named after no namespace yet, installed with the
+remote chart's default (`claimNamespaces` left empty), admits the
+namespace of its name: a namespace of that name created later has its
+claims mirrored there. Name the admitted namespaces when a remote is not
+meant for the namespace of its name.
+
+**Who decides each namespace's remote.** The shared class names no remote:
+whoever can write Secrets, Roles and RoleBindings in the driver's
+namespace decides every namespace's remote, by installing a remote object
+and its grant under the namespace's name. Keep that namespace with the
+operator (§10). An admission policy that limits who may create
+`agentfs-remote-*` Secrets there is an option the driver does not ship.
 
 CreateVolume reads each remote the class names afresh and refuses the
 claim, with a `ProvisioningFailed` event, when the remote cannot serve it:
-its name is `agentfs-server` (reserved for the chart's git server) or no
-Secret can carry it, its object is missing, its grant is missing, its
+its name is `agentfs-server` (reserved for the chart's git server) or
+`none` (`patchRemote`'s value for no patch remote), no Secret can carry
+it, its object is missing, its grant is missing, its
 config is not one section of its own, sets a file key as a path or
 `agentfsRootBranch` (a remote is shared by every volume that names it, so
 it publishes no branch), it holds an unknown data key, or the claim's
@@ -337,11 +358,25 @@ namespace is not in its `claimNamespaces` (`PERMISSION_DENIED`; the
 namespace comes from the provisioner's `--extra-create-metadata`, without
 which such a claim is refused). Each refusal names its kind and the
 [runbook](runbooks/remote-objects.md), which says what fixes it.
-`claimNamespaces` is judged only there: a static PV (§5, "Static PVs")
-never goes through CreateVolume, so its volume uses the remotes its
-`mirrors` and `patchRemote` attributes name whatever its claim's
-namespace. Only who may create PersistentVolumes, a cluster-scoped
-object, can make one: keep that to cluster administrators.
+
+`claimNamespaces` is judged again at each start of a volume's host, by the
+namespace of each pod it serves (the CSIDriver's `podInfoOnMount` gives
+NodePublish the pod's namespace): a static PV (§5, "Static PVs"), which
+never goes through CreateVolume, or a PV rebound to a claim of another
+namespace, reaches a remote only from a namespace it admits, and
+narrowing a remote's `claimNamespaces` takes effect at each volume's next
+host start. A mirror or patch remote that does not admit the pod's
+namespace is left out of the start, whatever copy the node holds, with the
+alarm of a dropped mirror (`--dropped-remote <r>=claim-namespace`, below):
+the volume keeps recording. A home that does not admit it refuses the
+start (`PERMISSION_DENIED`), since nothing could be recorded without
+pushing there; the pod stays in `ContainerCreating`. A host already
+running keeps the remotes it started with until its next start; a
+NodePublish that joins a host started for no pod judges its namespace
+then, and is refused (the host stopped once idle, so the kubelet's retry
+starts one without the mirror) when a remote leaves it out. A start whose
+pods carry no namespace (`podInfoOnMount` off), or whose remote's object
+cannot be read (it starts on the node's copy), judges nothing.
 
 Before a volume's host starts, the node plugin reads each remote it uses
 and writes the node's *copy* of it, `<nodeState>/remotes/<remote>/`: each
@@ -365,6 +400,7 @@ not read:
 | `missing` (deleted: the copy is removed) | refused, `FailedPrecondition` naming `missing` | the host starts without the remote |
 | `not-granted` (403), or a refused object (`bad-definition` and the other kinds of the [runbook](runbooks/remote-objects.md)) | the host starts on the node's copy; with none, refused naming the kind | the host starts on the node's copy; with none, without the remote |
 | the API not reached | the host starts on the node's copy; with none, `Unavailable` | the host starts on the node's copy; with none, without the remote |
+| read, and its `claimNamespaces` leave out the namespace of a pod the host serves (`claim-namespace`) | refused, `PermissionDenied`, whatever copy the node holds | the host starts without the remote, whatever copy the node holds |
 
 A start that goes on despite a refusal logs it in the node plugin's log,
 naming the volume, the remote, its role and the refusal's kind:
@@ -611,7 +647,7 @@ set the claim's rules (§4, "Claim settings").
 | ControllerPublish | The attach step (`attachRequired: true`), answered by the controller Deployment (`agentfs-csi --controller-only`, beside csi-attacher). No work and no publish context: a remote-backed volume is attached to any node, a node-homed volume or fork claim to the node its PV names, and so is a volume whose context a release before identity records wrote (§3). A node plugin (csi-sanity calls it there) attaches a volume on its own disk only to itself. Kubernetes attaches a ReadWriteOnce or ReadWriteOncePod volume to one node at a time | `InvalidArgument` (no volume id, node id or capability; a multi-node mode), `NotFound` (a volume no context names; on a node plugin, a volume it holds asked for another node, or one it does not hold asked for itself) |
 | ControllerUnpublish | Always done: attaching did nothing. Kubernetes calls it only once the old node's kubelet has unpublished the volume, or when it detaches by force: at once from a node tainted out of service, or from a node that is not Ready once six minutes have passed since the detach was asked for; never from a Ready node that carries no such taint (§15) | `InvalidArgument` (no volume id) |
 | NodeStage, NodeUnstage | Not offered (`Unimplemented`): the plugin does not advertise `STAGE_UNSTAGE_VOLUME`, and NodePublish opens the view | |
-| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<handle>.json`. A remote-backed claim: on the chart's git server (home or mirror), stores the volume's writer login from the Secret the kubelet hands it; writes its `csi.json` (kind `remote`), starts the host with `--home <remote> --volume-id <id> --cache <nodeState>` and sends it `publish` with the pod, which takes the line and lays the cache out from the home before the view is opened (§15) | `Unavailable` (a remote-backed cache not serving yet: being laid out, or its home unreachable, redirecting or holding another volume's line; the kubelet retries; the message names the wait from the cache's phase, and the host's lines, which name the home's URL, stay in the node plugin's log), `FailedPrecondition` (an identity naming a home over a handle this node holds as a node-homed volume or fork claim, or over a volume directory no record names; on the chart's git server, no Secret, or a Secret whose username is not the writer of the claim's volume id), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it) |
+| NodePublish | Resolves the claim (its `csi.json`, or a static PV over a kept volume), starts the volume's host if none runs, asks it to open a view of the claim's tree at the target with the pod's context (read-only for a read-only mount), and records it in `<nodeState>/published/<handle>.json`. A remote-backed claim: on the chart's git server (home or mirror), stores the volume's writer login from the Secret the kubelet hands it; writes its `csi.json` (kind `remote`), starts the host with `--home <remote> --volume-id <id> --cache <nodeState>` and sends it `publish` with the pod, which takes the line and lays the cache out from the home before the view is opened (§15) | `Unavailable` (a remote-backed cache not serving yet: being laid out, or its home unreachable, redirecting or holding another volume's line; the kubelet retries; the message names the wait from the cache's phase, and the host's lines, which name the home's URL, stay in the node plugin's log), `FailedPrecondition` (an identity naming a home over a handle this node holds as a node-homed volume or fork claim, or over a volume directory no record names; on the chart's git server, no Secret, or a Secret whose username is not the writer of the claim's volume id), `FailedPrecondition` (another pod has the claim: `several pods on one volume are not built`; a recording-format volume), `AlreadyExists` (the target is published with another read-only flag; a static PV naming another volume than the directory's), `NotFound` (no volume in the directory on this node: the pod waits), `InvalidArgument` (an inline ephemeral volume; a multi-node access mode), `Aborted` (another publish or unpublish of the claim is still running on this node), `FailedPrecondition` (the volume's host speaks another host protocol version; the restarted host refused a view opened on the host before it), `PermissionDenied` (the volume's home does not admit the pod's namespace, §4), `Unavailable` (a host started for no pod mirrors to a remote the pod's namespace may not use: it stops once idle, §4) |
 | NodeUnpublish | Asks the host to close the view, then detaches every agentfs mount left at the target (stale layers of crashed hosts, or a view the host no longer serves), removes the record and the target directory, and stops the host once the volume is idle (no view recorded and no open in flight). Unknown targets are a success. A remote-backed claim's host is sent `unpublish`: it closes the view and releases the line once the home holds every recorded change; until then each call answers `Aborted`, and once the cache has settled the record, the target and the claim's files are removed and the call answers OK (§15). With no host running, the cache's phase record answers | `Aborted` (another publish or unpublish of the claim is still running on this node, such as a close that waits for a held file; a remote-backed cache not settled on its home), `Unavailable` (a remote-backed host that cannot answer yet) |
 | ValidateVolumeCapabilities | Confirms single-node mount capabilities; a multi-node mode is not confirmed, with the same message | `NotFound` for an unknown volume |
 | NodeGetInfo | The node id and its topology: `topology.agentfs.mcurcio.github.io/node = <node>` and `topology.agentfs.mcurcio.github.io/plugin = "true"`, which the kubelet puts on the node as labels | |
@@ -1016,7 +1052,12 @@ reachable through the mount.
   and its grant in that namespace, so an administrator of the namespace,
   who can read every remote's Secret) chooses its url, its credentials and
   which namespaces' claims may use it (`claimNamespaces`, §4). The driver
-  reads no Secret its owner did not grant.
+  reads no Secret its owner did not grant. Through a class naming
+  `{pvcNamespace}`, such as the CSI chart's shared class, the same rights
+  decide every namespace's remote: whoever writes `agentfs-remote-<ns>`
+  and its grant chooses where namespace `<ns>`'s history goes. Keep the
+  driver's namespace with the operator; an admission policy on the
+  `agentfs-remote-*` Secrets there is an option, not shipped.
 - Claim authors choose a class and, once, when they make the claim, what
   its volume records: the three `agentfs.mcurcio.github.io/` annotations
   (§4). They cannot change them after (the `agentfs-claim-settings`
@@ -1030,9 +1071,9 @@ reachable through the mount.
   `agentfs-csi` namespace to cluster administrators.
 
 **Restricting who uses a class.** A StorageClass is cluster-wide. A
-remote's `claimNamespaces` limit which namespaces' claims reach it through
-CreateVolume (§4); a static PV bypasses them, and only who may create
-PersistentVolumes can make one;
+remote's `claimNamespaces` limit which namespaces' claims reach it, at
+CreateVolume and, by the pod's namespace, at each host start, a static
+PV's included (§4);
 a class with no remote, or a namespace to keep off a class altogether, is
 limited with a ResourceQuota on
 `<class>.storageclass.storage.k8s.io/persistentvolumeclaims` (for example `0`

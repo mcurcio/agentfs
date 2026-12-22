@@ -29,8 +29,8 @@
 #      charts/agentfs-remote named after the namespace, no claimNamespaces:
 #      its object admits $APPS alone), and the pod's write reaches that
 #      remote's repository on the runner's git server; a claim of $OTHER,
-#      which has no remote, is refused (`not-granted`: the node plugin may
-#      read no Secret it is not granted) and stays Pending, and nothing
+#      which has no remote, is refused (`no-namespace-remote`, naming the
+#      remote chart to install) and stays Pending, and nothing
 #      reaches $APPS's repository from it; once $OTHER's remote is
 #      installed, the claim binds and writes to its own repository alone;
 #   d. two claims: volume 1's login is refused on volume 2's repository;
@@ -570,8 +570,8 @@ until_ok 180 "the runner's git server holds the write in $APPS.git, the remote o
   runner_has "$APPS" shared.txt shared
 IN=$OTHER claim elsewhere agentfs-remote
 IN=$OTHER pod_apply elsewhere
-until_ok 180 "a claim of $OTHER, which has no remote, is refused (not-granted)" \
-  provisioning_failed "$OTHER" elsewhere "(not-granted, docs/runbooks/remote-objects.md)"
+until_ok 180 "a claim of $OTHER, which has no remote, is refused, told to install its namespace's remote" \
+  provisioning_failed "$OTHER" elsewhere "install charts/agentfs-remote with name: $OTHER in the driver's namespace (no-namespace-remote, docs/runbooks/remote-objects.md)"
 assert_eq Pending "$(IN=$OTHER ka get pvc elsewhere -o jsonpath='{.status.phase}')" "and stays Pending"
 only_volume "$APPS" "$VOLS" "$APPS.git holds only its own claim's volume"
 namespace_remote "$OTHER"

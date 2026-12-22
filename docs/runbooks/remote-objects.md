@@ -11,16 +11,16 @@ the remote (`homeRemote`, `mirrors`), or names `{pvcNamespace}`, the
 remote named after the claim's namespace, as the CSI chart's shared class
 does, at CreateVolume and before each start of a volume's host. It refuses a claim the remote cannot serve, and
 a start only when the remote is the volume's home and the node holds no
-copy of it. Each refusal names its kind, one section below, and says
+copy of it or it does not admit the pod's namespace. Each refusal names its kind, one section below, and says
 what to change.
 
 ## How it shows
 
 A claim on the shared class (`{pvcNamespace}`) whose namespace has no
-remote shows as `not-granted` for the remote named after that namespace
-([not-granted](#not-granted)): install the namespace's remote
-([helm.md](../helm.md#remotes), "A workload's remote"), and the claim
-binds.
+remote shows as `no-namespace-remote`
+([no-namespace-remote](#no-namespace-remote)): install the namespace's
+remote ([helm.md](../helm.md#remotes), "A workload's remote"), and the
+claim binds.
 
 - **At CreateVolume:** the claim stays `Pending`, with a
   `ProvisioningFailed` event naming the refusal and its kind, for example
@@ -33,10 +33,13 @@ binds.
   volume's home (`homeRemote`) and the node holds no copy of it: the pod
   stays in `ContainerCreating`, with a `FailedMount` event naming the
   refusal. The kubelet retries; once the object is fixed the pod starts.
-  A home's refusal with a copy on the node starts on the copy.
+  A home's refusal with a copy on the node starts on the copy, except
+  [claim-namespace](#claim-namespace): a home that does not admit the
+  pod's namespace refuses the start whatever the node holds.
 - **A mirror or the patch remote at a host's start** never refuses it:
   the volume records. The host starts on the node's copy of the remote
-  or, with none (a deleted object removes it), without the remote, and
+  or, with none (a deleted object removes it) or when the remote does not
+  admit the pod's namespace, without the remote, and
   the node plugin's log names it:
   `volume <v>: remote <r> (a mirror) at this start: <refusal>; ...`.
   A host on a stale copy shows `PushFailed` lines when its credential no
@@ -71,7 +74,8 @@ log). The node plugin starts the host with `--dropped-remote
 `remote` and `reason`, the volume as `agentfs_volume`) for its life;
 the example alert `AgentfsRemoteDropped` warns while it does
 ([telemetry](../telemetry.md)). The kind is one of the sections of this
-page, or `unreached` (the Kubernetes API did not answer the read: the
+page (`claim-namespace` when the remote does not admit the pod's
+namespace, whatever copy the node holds), or `unreached` (the Kubernetes API did not answer the read: the
 plugin's log names why) or `copy-failed` (the node's copy could not be
 written: a full or read-only node state directory).
 
@@ -85,9 +89,15 @@ the gauge. To start it now, restart the workload's pod.
 ## reserved-name
 
 The remote is named `agentfs-server`, the chart's git server's reserved
-name. The server is named by `homeRemote: agentfs-server` or
-`serverMirror: "true"` on a class, never by a remote object, and never as
-a mirror. Rename the remote and its object.
+name, or `none`, `patchRemote`'s value for no patch remote. The server is
+named by `homeRemote: agentfs-server` or `serverMirror: "true"` on a
+class, never by a remote object, and never as a mirror. Rename the remote
+and its object.
+
+On a class naming `{pvcNamespace}`, such as the shared class, a claim in
+a namespace named `none` or `agentfs-server` is refused the same way
+(`INVALID_ARGUMENT`): no remote can be named after that namespace. Make
+the claim in another namespace, or on a class that names its remotes.
 
 ## not-an-object-name
 
@@ -161,6 +171,26 @@ or the six file keys. `agentfsSshAgent` is one: an SSH agent's socket
 cannot come from a Secret, so give the key itself as `agentfsSshKey`.
 Remove the key.
 
+## no-namespace-remote
+
+A class naming `{pvcNamespace}` (the shared class) mirrors each claim to
+the remote named after the claim's namespace, and that namespace has
+none: the node plugin found no Secret `agentfs-remote-<namespace>`, or no
+grant lets it read one (a remote never installed has neither, and the
+API answers 403 for a Secret no grant names). The claim stays `Pending`.
+Install the namespace's remote, named after the namespace, in the
+driver's namespace ([helm.md](../helm.md#remotes), "A workload's
+remote"):
+
+```sh
+helm install agentfs-remote-<namespace> oci://ghcr.io/mcurcio/charts/agentfs-remote \
+  --namespace agentfs-csi --set name=<namespace> --set config.url=<url> ...
+```
+
+The provisioner retries, and the claim binds once the object and its
+grant are there. If the claim should not be mirrored per namespace, put
+it on a class that names its remotes instead.
+
 ## claim-namespace
 
 The claim's namespace is not in the remote's `claimNamespaces`
@@ -168,10 +198,24 @@ The claim's namespace is not in the remote's `claimNamespaces`
 owner adds the namespace to `claimNamespaces` (comma-separated; `*` admits
 any, and is given alone). On the shared class, the remote named after the
 claim's namespace admits it only if its `claimNamespaces` names it: the
-chart's default, with no `claimNamespaces`, does. Only CreateVolume judges it: a volume made
-before keeps its remote, and a static PV, which never goes through
-CreateVolume, uses the remotes its attributes name whatever its claim's
-namespace. Only who may create PersistentVolumes can make one.
+chart's default, with no `claimNamespaces`, does.
+
+It is judged at CreateVolume, by the claim's namespace, and at each start
+of a volume's host, by the namespace of each pod it serves, so a static PV,
+or a PV rebound to a claim of another namespace, reaches a remote only
+from a namespace it admits. A home that does not admit the pod's
+namespace refuses the start (`PERMISSION_DENIED` at NodePublish, the pod
+in `ContainerCreating`); a mirror or the patch remote is left out of the
+start, the volume recording without it ([above](#a-mirror-dropped-at-a-start),
+kind `claim-namespace`). Narrowing `claimNamespaces` takes effect at each
+volume's next host start: a running host keeps the remotes it started
+with, so restart the workload's pod to apply it now.
+
+Never give `*` to a remote whose name is, or could become, a namespace's
+name: that namespace's claims on the shared class would reach it. A remote
+installed with the chart's default admits the namespace of its name, so a
+namespace of that name created later is mirrored there: name the
+admitted namespaces when the remote is not that namespace's.
 
 During an upgrade to remote objects, a node whose plugin has not switched
 yet runs the earlier release's CreateVolume, which has no namespace

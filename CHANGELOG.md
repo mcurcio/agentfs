@@ -294,7 +294,16 @@ design was reviewed on 2026-10-12.
   adds nothing cluster-wide: its remote, a release of `charts/agentfs-remote`
   named after its namespace, whose `claimNamespaces` left empty admits that
   namespace alone. A claim from a namespace with no remote is refused
-  (docs/csi.md, "One class for every namespace").
+  `no-namespace-remote`, naming the remote chart to install; a namespace
+  named `none` or `agentfs-server` has none (docs/csi.md, "One class for
+  every namespace"). `none` is refused as a remote's name.
+
+- **A remote's `claimNamespaces` is judged at each host start.** The CSI
+  node plugin judges each remote a volume's host uses by the namespace of
+  each pod it serves, so a static or rebound PV reaches a remote only from
+  a namespace it admits, and narrowing `claimNamespaces` takes effect at the
+  next start: a home that does not admit it refuses the start, and a mirror
+  is left out with `--dropped-remote <remote>=claim-namespace`.
 
 - **A patch from a directory.** `agentfs patch submit --dir DIR` builds one
   patch from a directory, as the volume's rules record it, and queues it: a

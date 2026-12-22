@@ -254,6 +254,34 @@ struct Host {
     started: Instant,
     /// The delay before this host was started, if it is a restart.
     backoff: Option<Duration>,
+    /// The claim namespaces whose use of the volume's remotes was judged
+    /// for this host ([`Supervisor::namespaces_of`]): at its start, or at a
+    /// later NodePublish ([`Supervisor::judge_joined`]).
+    judged: BTreeSet<Label>,
+}
+
+/// A NodePublish in flight, in the supervisor's `publishing` while it
+/// lives: its pod's namespace judges the host it starts.
+struct Publishing<'a> {
+    supervisor: &'a Supervisor,
+    handle: String,
+}
+
+impl<'a> Publishing<'a> {
+    fn of(supervisor: &'a Supervisor, view: &ViewSpec) -> Option<Self> {
+        let namespace = view.pod.namespace.clone()?;
+        lock(&supervisor.publishing).insert(view.handle.clone(), (view.volume.clone(), namespace));
+        Some(Self {
+            supervisor,
+            handle: view.handle.clone(),
+        })
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        lock(&self.supervisor.publishing).remove(&self.handle);
+    }
 }
 
 /// A host just started and in service.
@@ -369,6 +397,10 @@ pub struct Supervisor {
     remote_watches: Mutex<BTreeSet<RemoteName>>,
     /// Held while a node-state copy is written or removed.
     copies: Mutex<()>,
+    /// Each NodePublish in flight, by handle: its volume and its pod's
+    /// namespace, which the host it starts judges its remotes by before
+    /// the view's record names it ([`Supervisor::namespaces_of`]).
+    publishing: Mutex<HashMap<String, (String, Label)>>,
 }
 
 /// The node's judge of its release (what holds the node, and whether it
@@ -653,6 +685,9 @@ const KIND_COPY_FAILED: &str = "copy-failed";
 struct Unread {
     kind: &'static str,
     error: Error,
+    /// Whether the start may still use the node's copy of the remote:
+    /// every refusal but the claim's namespace's ([`Unread::not_admitted`]).
+    copy_allowed: bool,
 }
 
 impl Unread {
@@ -660,6 +695,17 @@ impl Unread {
         Self {
             kind: refusal.kind(),
             error: refusal.into(),
+            copy_allowed: true,
+        }
+    }
+
+    /// The remote, read, does not admit the namespace of a claim the host
+    /// serves (`claimNamespaces`): the node's copy is not the volume's to
+    /// use, whatever another volume does with it.
+    fn not_admitted(refusal: remotes::RemoteRefusal) -> Self {
+        Self {
+            copy_allowed: false,
+            ..Self::refused(refusal)
         }
     }
 }
@@ -688,7 +734,9 @@ struct StartCopies {
 /// `FAILED_PRECONDITION`. A mirror with no copy is left out and named in
 /// `dropped`, with its refresh's kind, or `missing` when its copy is gone
 /// since; the volume records without it. A remote refused with a copy
-/// starts on the copy.
+/// starts on the copy, unless it does not admit the namespace of a claim
+/// the host serves ([`Unread::not_admitted`]): then a home refuses the
+/// start and a mirror is left out, as with no copy.
 fn start_copies(
     home: Option<&RemoteName>,
     mirrors: &[RemoteName],
@@ -697,7 +745,16 @@ fn start_copies(
     node: &str,
 ) -> Result<StartCopies, Error> {
     let mut copies = StartCopies::default();
+    let barred = |remote: &RemoteName| {
+        refreshed
+            .unread
+            .get(remote)
+            .filter(|unread| !unread.copy_allowed)
+    };
     if let Some(home) = home {
+        if let Some(unread) = barred(home) {
+            return Err(unread.error.clone());
+        }
         let Some(at) = copy(home) else {
             return Err(match refreshed.unread.get(home) {
                 Some(unread) => unread.error.clone(),
@@ -712,7 +769,7 @@ fn start_copies(
         copies.includes.push(at);
     }
     for mirror in mirrors {
-        match copy(mirror) {
+        match copy(mirror).filter(|_| barred(mirror).is_none()) {
             Some(at) => copies.includes.push(at),
             None => {
                 let kind = refreshed.unread.get(mirror).map_or(
@@ -876,6 +933,7 @@ impl Supervisor {
             claims: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
             using: Mutex::new(HashMap::new()),
+            publishing: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             switch: Arc::new(Switch {
                 node_id,
@@ -1044,6 +1102,26 @@ impl Supervisor {
     }
 
     /// The published records of `volume`.
+    /// The namespaces of the pods `volume`'s host serves or is about to:
+    /// each recorded view's, and each NodePublish's in flight
+    /// (`publishing`). A pod without one (the CSIDriver's `podInfoOnMount`
+    /// off) adds none. A claim is namespaced, so every view of one volume
+    /// is of one namespace; a set, so nothing rests on it.
+    fn namespaces_of(&self, volume: &str) -> BTreeSet<Label> {
+        let mut namespaces: BTreeSet<Label> = self
+            .records_of(volume)
+            .into_iter()
+            .filter_map(|r| r.pod.namespace)
+            .collect();
+        namespaces.extend(
+            lock(&self.publishing)
+                .values()
+                .filter(|(of, _)| of == volume)
+                .map(|(_, namespace)| namespace.clone()),
+        );
+        namespaces
+    }
+
     fn records_of(&self, volume: &str) -> Vec<PublishedRecord> {
         records::load_published(self.layout())
             .0
@@ -1084,19 +1162,39 @@ impl Supervisor {
     // ----- remote objects -------------------------------------------------
 
     /// The object of `remote`, read afresh ([`RemoteSource::read`]) and
-    /// parsed: CreateVolume's read, which writes no copy.
+    /// parsed: CreateVolume's read, which writes no copy. `of_namespace`:
+    /// the remote is the one a class's `{pvcNamespace}` named, so no object
+    /// (404) or no grant (403) says the claim's namespace has no remote of
+    /// its own ([`remotes::RemoteRefusal::NoNamespaceRemote`]).
     ///
     /// # Errors
     ///
     /// Its [`remotes::RemoteRefusal`] (`FAILED_PRECONDITION`): a name no
     /// object can carry, no object (404), no grant (403), a refused
     /// object; `UNAVAILABLE` when the API is not reached.
-    async fn read_remote(&self, remote: &RemoteName) -> Result<RemoteObject, Error> {
+    async fn read_remote(
+        &self,
+        remote: &RemoteName,
+        of_namespace: bool,
+    ) -> Result<RemoteObject, Error> {
         let object = object_name(remote)?;
+        let absent = |refusal: remotes::RemoteRefusal| {
+            if of_namespace {
+                remotes::RemoteRefusal::NoNamespaceRemote {
+                    namespace: remote.as_str().to_owned(),
+                    why: match refusal {
+                        remotes::RemoteRefusal::Missing { .. } => "no such Secret",
+                        _ => "no grant names it",
+                    },
+                }
+            } else {
+                refusal
+            }
+        };
         let refused = |e| match e {
-            SourceError::NotGranted(_) => Error::from(remotes::RemoteRefusal::NotGranted {
+            SourceError::NotGranted(_) => Error::from(absent(remotes::RemoteRefusal::NotGranted {
                 remote: remote.as_str().to_owned(),
-            }),
+            })),
             SourceError::Unreached(why) => Error::Unavailable(format!(
                 "remote {}'s object {object} was not read: {why}",
                 remote.as_str()
@@ -1104,23 +1202,28 @@ impl Supervisor {
         };
         match self.cfg.remotes.read(&object).await.map_err(refused)? {
             Some(data) => Ok(RemoteObject::parse(remote, &data)?),
-            None => Err(remotes::RemoteRefusal::Missing {
+            None => Err(absent(remotes::RemoteRefusal::Missing {
                 remote: remote.as_str().to_owned(),
-            }
+            })
             .into()),
         }
     }
 
-    /// The objects of `names`, in their order, each read afresh
-    /// ([`Self::read_remote`]).
+    /// The objects of the remotes `params` names
+    /// ([`VolumeParams::definitions`]), in their order, each read afresh
+    /// ([`Self::read_remote`]); the one its class's `{pvcNamespace}` named
+    /// ([`VolumeParams::namespace_remote`]) refused, when absent, as the
+    /// claim's namespace having no remote.
     ///
     /// # Errors
     ///
     /// The first refusal.
-    pub async fn read_remotes(&self, names: &[RemoteName]) -> Result<Vec<RemoteObject>, Error> {
+    pub async fn read_remotes(&self, params: &VolumeParams) -> Result<Vec<RemoteObject>, Error> {
+        let names = params.definitions();
         let mut objects = Vec::with_capacity(names.len());
-        for name in names {
-            objects.push(self.read_remote(name).await?);
+        for name in &names {
+            let of_namespace = params.namespace_remote.as_ref() == Some(name);
+            objects.push(self.read_remote(name, of_namespace).await?);
         }
         Ok(objects)
     }
@@ -1176,10 +1279,12 @@ impl Supervisor {
     /// be read kept with its refusal. What the start does with them is
     /// [`start_copies`]'s: the remote's watch, which runs while the host
     /// does, reads the object again (docs/runbooks/remote-objects.md).
-    async fn refresh_remotes(&self, volume: &str) -> Refreshed {
+    /// Each remote read is judged by `namespaces`, the namespaces of the
+    /// claims the host serves ([`Self::namespaces_of`]).
+    async fn refresh_remotes(&self, volume: &str, namespaces: &BTreeSet<Label>) -> Refreshed {
         let mut unread = BTreeMap::new();
         for remote in self.remotes_of(volume).all() {
-            if let Err(e) = self.refresh_remote(remote).await {
+            if let Err(e) = self.refresh_remote(remote, namespaces).await {
                 unread.insert(remote.clone(), e);
             }
         }
@@ -1193,9 +1298,15 @@ impl Supervisor {
     /// object is its refusal and keeps the copy, so a passing 403 never
     /// wipes live credentials; an API not reached is `UNAVAILABLE`, kind
     /// `unreached`, the copy kept; a copy not written is `INTERNAL`, kind
-    /// `copy-failed`. What a refusal does to the start is
-    /// [`start_copies`]'s.
-    async fn refresh_remote(&self, remote: &RemoteName) -> Result<(), Unread> {
+    /// `copy-failed`. The object read, its `claimNamespaces` must admit
+    /// each of `namespaces`, or it is [`Unread::not_admitted`]: the copy is
+    /// still written, for the node's other volumes. What a refusal does to
+    /// the start is [`start_copies`]'s.
+    async fn refresh_remote(
+        &self,
+        remote: &RemoteName,
+        namespaces: &BTreeSet<Label>,
+    ) -> Result<(), Unread> {
         let object = object_name(remote).map_err(Unread::refused)?;
         let name = remote.as_str();
         match self.cfg.remotes.read(&object).await {
@@ -1208,9 +1319,15 @@ impl Supervisor {
                         remotes::LayOutError::Io(why) => Unread {
                             kind: KIND_COPY_FAILED,
                             error: Error::Internal(format!("remote {name}'s copy: {why}")),
+                            copy_allowed: true,
                         },
                     },
                 )?;
+                for namespace in namespaces {
+                    parsed
+                        .admits(Some(namespace))
+                        .map_err(Unread::not_admitted)?;
+                }
                 Ok(())
             }
             Ok(None) => {
@@ -1220,6 +1337,7 @@ impl Supervisor {
                 self.remove_copy(remote).map_err(|error| Unread {
                     kind: missing.kind(),
                     error,
+                    copy_allowed: true,
                 })?;
                 Err(Unread::refused(missing))
             }
@@ -1233,6 +1351,7 @@ impl Supervisor {
                 error: Error::Unavailable(format!(
                     "remote {name}'s object {object} was not read: {why}"
                 )),
+                copy_allowed: true,
             }),
         }
     }
@@ -1438,7 +1557,7 @@ impl Supervisor {
     ) -> Result<VolumeId, Error> {
         let handle = start.volume();
         let layout = self.layout();
-        let objects = self.read_remotes(&params.definitions()).await?;
+        let objects = self.read_remotes(params).await?;
         let scratch = Layout {
             base: layout.creating_dir(),
             ..layout.clone()
@@ -1562,16 +1681,22 @@ impl Supervisor {
         let copies = start_copies(home, mirrors, refreshed, copy, &self.cfg.node_id)?;
         for dropped in &copies.dropped {
             let name = dropped.remote.as_str();
-            let why = refreshed.unread.get(&dropped.remote).map_or_else(
+            let unread = refreshed.unread.get(&dropped.remote);
+            let why = unread.map_or_else(
                 || "its copy was removed since".to_owned(),
                 |u| u.error.to_string(),
             );
+            let without = if unread.is_some_and(|u| !u.copy_allowed) {
+                "the volume's claim may not use it, so the host starts without it, whatever \
+                 copy this node holds"
+            } else {
+                "this node holds no copy of it, so the host starts without it"
+            };
             eprintln!(
-                "volume {volume}: remote {name} (a mirror) at this start: {why}; this node \
-                 holds no copy of it, so the host starts without it: the volume records, \
-                 pushes nothing to {name} and runs no patch from it, and exports \
-                 agentfs.remote.dropped (reason {}), until the object is fixed and its host \
-                 starts again",
+                "volume {volume}: remote {name} (a mirror) at this start: {why}; {without}: the \
+                 volume records, pushes nothing to {name} and runs no patch from it, and \
+                 exports agentfs.remote.dropped (reason {}), until the object is fixed and its \
+                 host starts again",
                 dropped.kind
             );
         }
@@ -1774,7 +1899,8 @@ impl Supervisor {
         replay: bool,
         backoff: Option<Duration>,
     ) -> Result<Started, NotStarted> {
-        let refreshed = self.refresh_remotes(volume).await;
+        let judged = self.namespaces_of(volume);
+        let refreshed = self.refresh_remotes(volume, &judged).await;
         let (spec, name, remote) = self.host_spec_of(volume, refreshed)?;
         let hold = self.admit(Holder::Host(volume.to_owned()))?;
         // A refused start, or a call cancelled before the keeper answered,
@@ -1892,7 +2018,7 @@ impl Supervisor {
                 views,
             ));
         }
-        self.keep(volume, client, kept, backoff);
+        self.keep(volume, client, kept, backoff, judged);
         Ok(Started { views, dropped })
     }
 
@@ -1903,6 +2029,7 @@ impl Supervisor {
         client: HostClient,
         kept: KeptHost,
         backoff: Option<Duration>,
+        judged: BTreeSet<Label>,
     ) {
         let KeptHost {
             exited,
@@ -1919,6 +2046,7 @@ impl Supervisor {
                 generation,
                 started: Instant::now(),
                 backoff,
+                judged,
             },
         );
         self.watch(volume.to_owned(), generation, exited);
@@ -2005,7 +2133,10 @@ impl Supervisor {
             "reconnected to the host of volume {volume} (generation {}): {views} view(s) served",
             kept.generation.0
         );
-        self.keep(&volume, client, kept, None);
+        // Its start judged the namespaces of the views recorded then; a
+        // later NodePublish of another is judged when it joins.
+        let judged = self.namespaces_of(&volume);
+        self.keep(&volume, client, kept, None, judged);
         self.stop_if_idle(&volume).await;
         Ok(views)
     }
@@ -2513,6 +2644,7 @@ impl Supervisor {
                 view.read_only
             )));
         }
+        let _publishing = Publishing::of(self, view);
         let result = match self.remote_id(&view.volume)? {
             Some(_) => {
                 let event = PublishEvent {
@@ -2530,11 +2662,64 @@ impl Supervisor {
         result
     }
 
+    /// A NodePublish joining a host in service whose start did not judge
+    /// its pod's namespace (a host started for no pod, or adopted at
+    /// plugin start): each remote the volume uses is read now and judged
+    /// as a start judges it ([`Self::refresh_remote`]). Admitted, or not
+    /// read (the start's rule: a host keeps what it started with), the
+    /// namespace is judged for the host. Refused, the publish is: a home
+    /// with its refusal (`PERMISSION_DENIED`); a mirror the running host
+    /// pushes to with `UNAVAILABLE`, once the host stops when idle (the
+    /// caller's error path), the kubelet's next try starts one without it.
+    async fn judge_joined(&self, view: &ViewSpec) -> Result<(), Error> {
+        let Some(namespace) = &view.pod.namespace else {
+            return Ok(());
+        };
+        let judged = |hosts: &HashMap<String, Host>| {
+            hosts
+                .get(&view.volume)
+                .is_none_or(|h| h.judged.contains(namespace))
+        };
+        if judged(&self.hosts()) {
+            return Ok(());
+        }
+        let used = self.remotes_of(&view.volume);
+        for remote in used.all() {
+            let Ok(object) = object_name(remote) else {
+                continue;
+            };
+            let Ok(Some(data)) = self.cfg.remotes.read(&object).await else {
+                continue;
+            };
+            let Ok(parsed) = RemoteObject::parse(remote, &data) else {
+                continue;
+            };
+            if let Err(refusal) = parsed.admits(Some(namespace)) {
+                if used.home.as_ref() == Some(remote) {
+                    return Err(refusal.into());
+                }
+                return Err(Error::Unavailable(format!(
+                    "volume {}'s host was started for no pod of namespace {} and mirrors to \
+                     remote {}, which that namespace may not use ({refusal}): it stops once \
+                     idle, and the kubelet's next try starts it without that mirror",
+                    view.volume,
+                    namespace.as_str(),
+                    remote.as_str()
+                )));
+            }
+        }
+        if let Some(host) = self.hosts().get_mut(&view.volume) {
+            host.judged.insert(namespace.clone());
+        }
+        Ok(())
+    }
+
     /// The host in service for the claim's open, which joins `using`; one
     /// is started when none is.
     async fn attach(self: &Arc<Self>, view: &ViewSpec) -> Result<(HostClient, Generation), Error> {
         loop {
             if let Some(host) = self.join(&view.volume, &view.handle) {
+                self.judge_joined(view).await?;
                 return Ok(host);
             }
             let _start = self.lock_start(&view.volume).await;
@@ -3413,6 +3598,7 @@ mod tests {
         let unreached = Unread {
             kind: KIND_UNREACHED,
             error: Error::Unavailable("not read".into()),
+            copy_allowed: true,
         };
 
         // A home read, its copy gone since: refused on its own.
@@ -3458,6 +3644,49 @@ mod tests {
         );
         let dropped: Vec<String> = copies.dropped.iter().map(ToString::to_string).collect();
         assert_eq!(dropped, ["audit=not-granted", "old=missing"]);
+    }
+
+    /// A remote that does not admit the namespace of a claim the host
+    /// serves is never used from the node's copy: a home refuses the start
+    /// with its refusal (`PERMISSION_DENIED`), a mirror is left out with
+    /// the kind `claim-namespace`, though the node holds both copies.
+    ///
+    /// Mutation: let a not-admitted remote start on its copy → the home
+    /// starts, and the mirror is included.
+    #[test]
+    fn a_remote_that_does_not_admit_the_claim_is_never_used_from_a_copy() {
+        let name = |text: &str| RemoteName::parse(text).unwrap();
+        let copy = |remote: &RemoteName| Some(PathBuf::from(format!("/r/{}", remote.as_str())));
+        let refusal = |remote: &str| {
+            Unread::not_admitted(remotes::RemoteRefusal::ClaimNamespace {
+                remote: remote.into(),
+                namespace: "team-b".into(),
+                allowed: "apps".into(),
+            })
+        };
+        let refreshed = |remote: &str| Refreshed {
+            unread: BTreeMap::from([(name(remote), refusal(remote))]),
+        };
+        let e = start_copies(Some(&name("home")), &[], &refreshed("home"), copy, "n1").unwrap_err();
+        assert!(
+            matches!(&e, Error::PermissionDenied(m)
+                if m.contains("claim namespace team-b may not use remote home")),
+            "{e:?}"
+        );
+        let copies = start_copies(
+            Some(&name("home")),
+            &[name("backup"), name("audit")],
+            &refreshed("audit"),
+            copy,
+            "n1",
+        )
+        .unwrap();
+        assert_eq!(
+            copies.includes,
+            [PathBuf::from("/r/home"), PathBuf::from("/r/backup")]
+        );
+        let dropped: Vec<String> = copies.dropped.iter().map(ToString::to_string).collect();
+        assert_eq!(dropped, ["audit=claim-namespace"]);
     }
 
     /// A hold is released by its drop, once per hold: two holds of one
