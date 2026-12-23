@@ -1759,6 +1759,11 @@ figures ([telemetry](telemetry.md#metrics)):
 | `agentfs.home.forks_left` | `AgentfsHomeForksLeft` | the lay-out left forks' rows on the home: their unlanded changes are not in the cache ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)) |
 | `agentfs.home.ref_locked` | `AgentfsHomeRefLocked`, at its first count | a ref lock a killed push left on the home refuses every write ([stuck-pushes.md](runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home)) |
 
+Beside them, `agentfs.host.phase_age{phase,blocked}` and
+`agentfs.host.step_age{step}` say where the host stands and what it waits
+for ([telemetry](telemetry.md#a-hosts-phase-and-step)); a step's age that
+keeps growing is a hung host.
+
 The node plugin itself exports no metrics: a leaving that keeps failing
 alarms through its host's figures.
 

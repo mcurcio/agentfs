@@ -137,13 +137,18 @@ pub(super) fn host(
     )
     .context("opening the volume's cache")?;
     let _home_gauge = super::observe_home(otel.meter(), host.watch());
+    let _phase_gauge = super::observe_host_phase(otel.meter(), host.watch());
     let meter = otel.meter().clone();
+    let observe_history: serving::ObserveHistory = {
+        let meter = meter.clone();
+        Box::new(move |domains| super::observe_history(&meter, domains))
+    };
     let observe: serving::Observe = Box::new(move |domains, patches| {
         super::observe_volume(&meter, domains, patches)
             .ok()
             .map(|gauges| Box::new(gauges) as Box<dyn std::any::Any>)
     });
-    let home = HomeServing::new(host, by, boot.settings, state, observe);
+    let home = HomeServing::new(host, by, boot.settings, state, observe, observe_history);
     let mut serving = Serving::home(home, sender.clone(), triggers);
     let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(true, identity.name.clone(), id);

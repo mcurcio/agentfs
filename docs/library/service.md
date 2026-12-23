@@ -283,9 +283,10 @@ answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
 on the host's worker thread; their results, and the host's own wakes (a new
 built point, a retry due), reach the caller through `notify` as
 `HomeEvent`s, which it hands to `on`. `watch()` gives the figures the
-`agentfs.home.*` metrics read (`HomeWatch`). `abandon()` stops the worker
-and drops the domains with nothing stepped or written: the record and the
-line stay for the next host.
+`agentfs.home.*` metrics read (`HomeWatch`), and `HomeWatch::now` where the
+host stands: its phase, why it waits and the steps it waits for, with how long.
+`abandon()` stops the worker and drops the domains with nothing stepped or
+written: the record and the line stay for the next host.
 
 ## Errors
 

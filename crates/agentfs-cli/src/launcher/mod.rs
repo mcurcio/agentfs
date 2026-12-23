@@ -118,6 +118,38 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     })
 }
 
+/// How far `domains`' history trails, registered on `meter`
+/// ([`telemetry::observe_history`]). A stopped actor registers nothing: the
+/// boot fails on it next.
+fn observe_history(meter: &Meter, domains: &Domains) {
+    if let Ok(actor) = domains.sessions().recording().actor() {
+        telemetry::observe_history(meter, actor.history_lag());
+    }
+}
+
+/// Where a remote-backed volume's host stands (`agentfs.host.phase_age`,
+/// `.step_age`), registered on `meter` and read from its host's `watch` while
+/// the returned handle lives.
+fn observe_host_phase(meter: &Meter, watch: agentfs_service::HomeWatch) -> PhaseGauge {
+    let read: PhaseGauge = Arc::new(move || {
+        watch.now().map(|now| telemetry::HostPhase {
+            phase: now.phase,
+            blocked: now.blocked,
+            age: now.age.as_secs_f64(),
+            steps: now
+                .steps
+                .into_iter()
+                .map(|(step, age)| (step, age.as_secs_f64()))
+                .collect(),
+        })
+    });
+    telemetry::observe_host_phase(meter, Arc::downgrade(&read));
+    read
+}
+
+/// What keeps the host's phase read.
+type PhaseGauge = Arc<dyn Fn() -> Option<telemetry::HostPhase> + Send + Sync>;
+
 /// A remote-backed volume's home figures, registered on `meter` and read
 /// from its host's `watch` while the returned handle lives
 /// (`agentfs.home.unsettled_age`, `.fenced_saves`, `.stops_refused`,
@@ -802,7 +834,10 @@ impl Mount {
         }
         let by = IntegratorCap::mint(&minter);
         let launcher = root_launcher(minter, self.at.clone())?;
-        let staged = serving::stage::<MountTrigger>(state, launcher, &by, &self.settings)?;
+        let staged =
+            serving::stage::<MountTrigger>(state, launcher, &by, &self.settings, |domains| {
+                observe_history(&self.meter, domains);
+            })?;
         let mut staged = match staged {
             Ok(staged) => staged,
             Err(code) => return Ok(code),

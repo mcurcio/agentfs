@@ -806,6 +806,15 @@ fn a_live_fork_holds_the_release() {
         )
     });
     assert_eq!(made.line().1.kind(), LineKind::Stage);
+    // A fork's end that leaves another alive finds the same reason again:
+    // the wait's time goes on.
+    let held = node.host().watch().now().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let turn = node.host().on(HomeEvent::ForkEnded).unwrap();
+    node.handle(turn);
+    let now = node.host().watch().now().unwrap();
+    assert_eq!((now.phase, now.blocked), ("leaving", "forks_live"));
+    assert!(now.age >= held.age + Duration::from_millis(20), "{now:?}");
     let domains = node.host().domains().unwrap();
     domains.end_keyed(&key).unwrap();
     domains.settle();
@@ -933,6 +942,88 @@ impl Node {
             n.serving() && made.line().1.tips().root == head
         });
     }
+}
+
+/// A leaving cache whose views never end says so: its watch names the step,
+/// and the kubelet's repeated Unpublish, which asks for no work, neither
+/// clears it nor starts its time again.
+///
+/// Mutation: read the step from the turn's work alone (drop `asked`) → red.
+#[test]
+fn a_leaving_whose_views_do_not_close_names_its_step() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    let watch = node.host().watch();
+    assert_eq!(watch.now(), None, "no cache on the node");
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    assert_eq!(watch.now().unwrap().phase, "laying_out");
+    node.until("serving", Node::serving);
+    let now = watch.now().unwrap();
+    assert_eq!((now.phase, now.blocked), ("serving", "none"));
+
+    node.hold_close = true;
+    let (_, work) = node.unpublish();
+    assert_eq!(work, vec![HostWork::CloseViews]);
+    let step = |at: &str| {
+        let now = watch.now().unwrap();
+        assert_eq!((now.phase, now.blocked), ("leaving", "building"));
+        let [(step, age)] = now.steps[..] else {
+            panic!("one step: {now:?}");
+        };
+        assert_eq!(step, at);
+        age
+    };
+    let first = step("close_views");
+    std::thread::sleep(Duration::from_millis(20));
+    let (answer, work) = node.unpublish();
+    assert_eq!(answer, Answer::Aborted(Some(Blocked::Building)));
+    assert_eq!(work, vec![]);
+    assert!(step("close_views") >= first + Duration::from_millis(20));
+
+    node.close_views();
+    let turn = node.host().on(HomeEvent::ViewClosed).unwrap();
+    step("build_journal");
+    node.handle(turn);
+    node.until("settled", |node| node.ended);
+    let now = watch.now().unwrap();
+    assert_eq!((now.phase, now.steps), ("settled", vec![]));
+}
+
+/// A restart whose home is down says it waits for its confirm, serving or
+/// leaving, and each wait keeps its own time: the confirm's failed retries
+/// neither hide the views that do not close nor start their time again.
+///
+/// Mutations, each red: leave the owed confirm out of the steps; report one
+/// step at a time.
+#[test]
+fn a_restarts_confirm_is_named_beside_the_views() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    drop(node.host.take());
+    let away = Node::home_away(&made);
+    node.hold_close = true;
+    node.open(&made);
+    node.until_a_call_failed();
+    let watch = node.host().watch();
+    let age = |step: &str| {
+        let now = watch.now().unwrap();
+        now.steps
+            .iter()
+            .find(|(at, _)| *at == step)
+            .map(|(_, a)| *a)
+    };
+    assert_eq!(watch.now().unwrap().phase, "serving");
+    assert!(age("confirm").is_some(), "{:?}", watch.now());
+    node.unpublish();
+    let span = Duration::from_millis(600);
+    node.handle_for(span);
+    assert!(age("close_views").unwrap() >= span, "{:?}", watch.now());
+    assert!(age("confirm").unwrap() >= span, "{:?}", watch.now());
+    Node::home_back(&made, &away);
+    node.closed();
+    node.until("settled", |n| n.ended);
+    assert_eq!(watch.now().unwrap().steps, vec![]);
 }
 
 /// Every request a plugin may ask again (a reply lost with a dead plugin):

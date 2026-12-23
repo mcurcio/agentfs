@@ -13,6 +13,8 @@
 # - a remote-backed volume's host whose home refuses its release exports
 #   agentfs_home_unsettled_age_seconds, labelled with its home, above zero
 #   (AgentfsHomeUnsettled's metric; its 15 minutes are promtool's to test),
+#   says where it stands (agentfs_host_phase_age_seconds,
+#   agentfs_host_step_age_seconds) and exports its volume's history lag,
 #   and, started as the CSI driver starts a host whose mirror it could not
 #   read (--dropped-remote), agentfs_remote_dropped naming that mirror;
 #   once the home takes the release, the cache is kept, settled, until
@@ -179,6 +181,21 @@ wait_for 60 has_series 'agentfs_home_unsettled_age_seconds{agentfs_volume="homed
   fail "agentfs_home_unsettled_age_seconds did not rise for the refused home"
 }
 pass "agentfs_home_unsettled_age_seconds rises while the home lacks the volume's changes"
+
+# Between two attempts no step is awaited, so the step's point comes and goes:
+# any at all within the window will do.
+for stands in \
+  'agentfs_host_phase_age_seconds{agentfs_volume="homed",phase="leaving"} > 0' \
+  'last_over_time(agentfs_host_step_age_seconds{agentfs_volume="homed"}[5m])' \
+  'agentfs_history_unbuilt_age_seconds{agentfs_volume="homed"}' \
+  'agentfs_stage_runs_total{agentfs_volume="homed",stage="journal_append"} > 0' \
+  'agentfs_process_resident_memory_bytes{agentfs_volume="homed"} > 0'; do
+  wait_for 30 has_series "$stands" || {
+    query '{__name__=~"agentfs_.*",agentfs_volume="homed"}' | jq -c '.[] | [.metric, .value[1]]'
+    fail "no series: $stands"
+  }
+done
+pass "the leaving host exports its phase, its step, history's lag, its stages and its memory"
 
 wait_for 30 has_series 'agentfs_remote_dropped{agentfs_volume="homed",remote="backup",reason="missing"} == 1' || {
   query 'agentfs_remote_dropped'

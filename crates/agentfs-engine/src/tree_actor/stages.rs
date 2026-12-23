@@ -77,6 +77,30 @@ pub struct Stages {
     pub checkpoints: u64,
 }
 
+impl Stages {
+    /// Each stage of the actor's and history's work with its name, as the
+    /// metrics file and OpenTelemetry's `stage` attribute spell it. The lock,
+    /// the gate and the requests have figures of their own.
+    pub fn by_stage(&self) -> [(&'static str, Stage); 14] {
+        [
+            ("journal_append", self.journal_append),
+            ("journal_fsync", self.journal_fsync),
+            ("compaction", self.compaction),
+            ("align", self.align),
+            ("objects", self.objects),
+            ("ref_copy", self.ref_copy),
+            ("checkout", self.checkout),
+            ("queue_plan", self.queue_plan),
+            ("snapshot_read", self.snapshot_read),
+            ("judge", self.judge),
+            ("sync_merge", self.sync_merge),
+            ("prior_decisions", self.prior_decisions),
+            ("event_owners", self.event_owners),
+            ("repack", self.repack),
+        ]
+    }
+}
+
 /// Why a call that starts new work waited at the lag gate (docs/trees.md,
 /// "History trails the files"), the first that holds of: the overlay limit,
 /// the lag limit.

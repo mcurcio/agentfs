@@ -1847,6 +1847,13 @@ impl TreeActor {
         Ok(false)
     }
 
+    /// How far history trails the journal: what the `agentfs.history.*`
+    /// lag figures read, without the actor's lock. It keeps nothing of the
+    /// volume alive, and answers none once history is gone.
+    pub fn history_lag(&self) -> impl Fn() -> Option<Lag> + Send + Sync + 'static {
+        self.history.watch_lag()
+    }
+
     /// The volume's failed takes: what `agentfs.takes.failing` and
     /// `agentfs.takes.failed` read, without the actor's lock.
     pub fn take_failures(&self) -> TakeFailures {

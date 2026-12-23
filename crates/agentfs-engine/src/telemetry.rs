@@ -12,7 +12,7 @@
 //! meter, which drops every callback: no caller branches.
 
 use std::collections::BTreeMap;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use agentfs_contracts::host::DroppedRemote;
 use agentfs_contracts::patches::QueueCounts;
@@ -21,7 +21,7 @@ use opentelemetry::metrics::Meter;
 
 use crate::operator_settings::{Capability, NotBuilt};
 use crate::tree_actor::stages::{Stage, Stages};
-use crate::tree_actor::{CollisionCounts, TakeFailureCounts, UnverifiedCounts};
+use crate::tree_actor::{CollisionCounts, Lag, TakeFailureCounts, UnverifiedCounts};
 
 /// Metric names.
 mod names {
@@ -49,6 +49,18 @@ mod names {
     pub const GATE_WAITS: &str = "agentfs.gate.waits";
     pub const GATE_WAIT_LONGEST: &str = "agentfs.gate.wait.longest";
     pub const JOURNAL_CHECKPOINTS: &str = "agentfs.journal.checkpoints";
+    pub const HISTORY_LAG: &str = "agentfs.history.lag";
+    pub const HISTORY_UNBUILT: &str = "agentfs.history.unbuilt";
+    pub const HISTORY_UNBUILT_AGE: &str = "agentfs.history.unbuilt_age";
+    pub const HISTORY_OVERLAY: &str = "agentfs.history.overlay";
+    pub const HOST_PHASE_AGE: &str = "agentfs.host.phase_age";
+    pub const HOST_STEP_AGE: &str = "agentfs.host.step_age";
+    pub const RESIDENT_MEMORY: &str = "agentfs.process.resident_memory";
+    pub const STAGE_TIME: &str = "agentfs.stage.time";
+    pub const STAGE_RUNS: &str = "agentfs.stage.runs";
+    pub const STAGE_LONGEST: &str = "agentfs.stage.longest";
+    pub const OBJECT_WRITES: &str = "agentfs.object.writes";
+    pub const GIT_CHILDREN: &str = "agentfs.git.children";
     pub const REQUEST_TIME: &str = "agentfs.request.time";
     pub const REQUESTS: &str = "agentfs.requests";
     pub const REQUEST_LONGEST: &str = "agentfs.request.longest";
@@ -73,9 +85,163 @@ mod names {
 /// `agentfs.request.longest`); and the journal checkpoints history's
 /// compactors published (`agentfs.journal.checkpoints`). Every attribute
 /// value is observed, zero included.
+///
+/// Beside them, what a slow landing is doing: the actor's and history's work
+/// by `stage` (`agentfs.stage.time`, `.runs`, `.longest`), a run counted at
+/// its end; the objects handed to Git's store (`agentfs.object.writes`), which
+/// rise through a landing; the Git children started (`agentfs.git.children`);
+/// and the process's resident memory (`agentfs.process.resident_memory`), its
+/// Git children not included.
 pub fn observe_process(meter: &Meter, not_built: &[NotBuilt]) {
     observe_not_built(meter, not_built);
     observe_latency(meter);
+    observe_work(meter);
+}
+
+fn observe_work(meter: &Meter) {
+    meter
+        .u64_observable_counter(names::OBJECT_WRITES)
+        .with_unit("{object}")
+        .with_description("Objects handed to Git's store")
+        .with_callback(|observer| observer.observe(Stages::current().object_writes, &[]))
+        .build();
+    meter
+        .u64_observable_counter(names::GIT_CHILDREN)
+        .with_unit("{process}")
+        .with_description("Git children started")
+        .with_callback(|observer| observer.observe(Stages::current().git_children, &[]))
+        .build();
+    meter
+        .u64_observable_gauge(names::RESIDENT_MEMORY)
+        .with_unit("By")
+        .with_description("This process's resident memory, its children's not included")
+        .with_callback(|observer| {
+            if let Some(bytes) = resident_memory() {
+                observer.observe(bytes, &[]);
+            }
+        })
+        .build();
+}
+
+/// This process's resident memory in bytes, `VmRSS` of `/proc/self/status`;
+/// none where it cannot be read.
+fn resident_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+/// Registers how far a tree volume's history trails its journal on `meter`
+/// (docs/trees.md, "History trails the files"), read from `lag` at each
+/// collection until it answers none, zeros included: `agentfs.history.lag` (gauge,
+/// unit `s`), the worst tree's estimated build time, which the lag gate
+/// compares with its limit; `agentfs.history.unbuilt` (gauge, unit `{step}`),
+/// the steps not built, of every tree; `agentfs.history.unbuilt_age` (gauge,
+/// unit `s`), how long ago the oldest of them was recorded, which keeps
+/// growing while the builder hangs; and `agentfs.history.overlay` (gauge, unit
+/// `By`), the largest overlay of a tree, which the gate compares with
+/// `agentfs.overlayLimit`. Call once per volume, before its patch queue runs,
+/// so a landing shows.
+pub fn observe_history(meter: &Meter, lag: impl Fn() -> Option<Lag> + Send + Sync + 'static) {
+    let lag = Arc::new(lag);
+    type Read = fn(&Lag) -> f64;
+    let gauges: [(&'static str, &'static str, &'static str, Read); 4] = [
+        (
+            names::HISTORY_LAG,
+            "s",
+            "The worst tree's estimated time to build its steps into history",
+            |lag| lag.trees.first().map_or(0.0, |worst| worst.seconds),
+        ),
+        (
+            names::HISTORY_UNBUILT,
+            "{step}",
+            "Steps recorded and not built into history",
+            |lag| lag.trees.iter().map(|tree| tree.steps).sum::<u64>() as f64,
+        ),
+        (
+            names::HISTORY_UNBUILT_AGE,
+            "s",
+            "Seconds since the oldest step not built into history was recorded",
+            |lag| lag.oldest_unbuilt.map_or(0.0, |age| age.as_secs_f64()),
+        ),
+        (
+            names::HISTORY_OVERLAY,
+            "By",
+            "The largest overlay of a tree, in estimated bytes",
+            |lag| lag.overlay as f64,
+        ),
+    ];
+    for (name, unit, what, read) in gauges {
+        let lag = Arc::clone(&lag);
+        meter
+            .f64_observable_gauge(name)
+            .with_unit(unit)
+            .with_description(what)
+            .with_callback(move |observer| {
+                if let Some(lag) = lag() {
+                    observer.observe(read(&lag), &[]);
+                }
+            })
+            .build();
+    }
+}
+
+/// Where a remote-backed volume's host stands, for [`observe_host_phase`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostPhase {
+    /// The phase of its cache, and why a leaving one waits (`none` for
+    /// nothing).
+    pub phase: &'static str,
+    pub blocked: &'static str,
+    /// Seconds in that phase, for that reason.
+    pub age: f64,
+    /// What it waits for, each step with the seconds since it began.
+    pub steps: Vec<(&'static str, f64)>,
+}
+
+/// Registers where a remote-backed volume's host stands on `meter`, read from
+/// `read` at each collection while it lives: `agentfs.host.phase_age` (gauge,
+/// unit `s`), one point, the seconds in its phase, attributes `phase` and
+/// `blocked`; `agentfs.host.step_age` (gauge, unit `s`), one point per step it
+/// waits for, attribute `step`. No point with no cache on the node. A step's age that keeps growing is a hung host. Call once per
+/// host.
+pub fn observe_host_phase(meter: &Meter, read: Weak<dyn Fn() -> Option<HostPhase> + Send + Sync>) {
+    let steps = read.clone();
+    meter
+        .f64_observable_gauge(names::HOST_PHASE_AGE)
+        .with_unit("s")
+        .with_description("Seconds a remote-backed volume's host has been in its phase")
+        .with_callback(move |observer| {
+            if let Some(now) = read.upgrade().and_then(|read| read()) {
+                observer.observe(
+                    now.age,
+                    &[
+                        KeyValue::new("phase", now.phase),
+                        KeyValue::new("blocked", now.blocked),
+                    ],
+                );
+            }
+        })
+        .build();
+    meter
+        .f64_observable_gauge(names::HOST_STEP_AGE)
+        .with_unit("s")
+        .with_description("Seconds a remote-backed volume's host has waited for each step")
+        .with_callback(move |observer| {
+            if let Some(now) = steps.upgrade().and_then(|read| read()) {
+                for (step, age) in now.steps {
+                    observer.observe(age, &[KeyValue::new("step", step)]);
+                }
+            }
+        })
+        .build();
 }
 
 fn observe_not_built(meter: &Meter, not_built: &[NotBuilt]) {
@@ -152,6 +318,13 @@ fn observe_latency(meter: &Meter) {
             .map(|(cause, stage)| (Some(KeyValue::new("cause", cause)), stage))
             .collect()
     };
+    let work: Read = |stages| {
+        stages
+            .by_stage()
+            .into_iter()
+            .map(|(name, stage)| (Some(KeyValue::new("stage", name)), stage))
+            .collect()
+    };
     let requests: Read = |stages| {
         stages
             .requests
@@ -192,6 +365,14 @@ fn observe_latency(meter: &Meter) {
             "{request}",
             names::REQUEST_LONGEST,
             "the tree views' FUSE requests",
+        ),
+        (
+            work,
+            names::STAGE_TIME,
+            names::STAGE_RUNS,
+            "{run}",
+            names::STAGE_LONGEST,
+            "the actor's and history's work",
         ),
     ] {
         meter

@@ -393,7 +393,9 @@ listing shows, so a push in flight cannot tear what a node reads.
   `agentfs.home.fenced_saves` counts fenced saves, `agentfs.home.stops_refused{reason}`
   a leaving cache's waits, `agentfs.home.forks_left` the forks the lay-out
   left on the home, and `agentfs.home.ref_locked` writes a stale ref lock
-  refused.
+  refused. `agentfs.host.phase_age` and `agentfs.host.step_age` say where the
+  host stands and what it waits for
+  ([telemetry](telemetry.md#a-hosts-phase-and-step)).
 
 **What the protocol holds.** Six invariants, each checked after every step
 of the home protocol's model on the real `git` program

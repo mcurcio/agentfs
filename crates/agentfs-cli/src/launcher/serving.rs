@@ -71,7 +71,8 @@ pub(super) struct Staged<T> {
 /// ([`Domains::stage`]: it recovers it, and never creates one; the lag
 /// gate's overlay limit is set before any view opens; Trees and Clients
 /// are restored on one store), finishes what a kill left of an integrator's
-/// change as `by`, before any view is bound
+/// change as `by`, before any view is bound, with `observe` called first, so
+/// the queue's landings show
 /// ([`Domains::finish_integrations`]: a failure is the line `tree
 /// IntegrationFailed: <error>` and never fails the boot), runs the patch
 /// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
@@ -88,8 +89,9 @@ pub(super) fn stage<T: Send + 'static>(
     launcher: Launcher,
     by: &IntegratorCap,
     settings: &OperatorSettings,
+    observe: impl FnOnce(&Domains),
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
-    stage_with(state, by, settings, || {
+    stage_with(state, by, settings, observe, || {
         Domains::stage(state, launcher, settings)
     })
 }
@@ -98,6 +100,7 @@ fn stage_with<T: Send + 'static>(
     state: &Path,
     by: &IntegratorCap,
     settings: &OperatorSettings,
+    observe: impl FnOnce(&Domains),
     staged: impl FnOnce() -> std::result::Result<Domains, ServiceError>,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
     let (sender, triggers) = mpsc::channel();
@@ -111,6 +114,7 @@ fn stage_with<T: Send + 'static>(
         Err(ServiceError::Volume(e)) => bail!("opening tree state: {e}"),
         Err(e) => return Err(e.into()),
     };
+    observe(&domains);
     if let Err(e) = domains.finish_integrations(by) {
         eprintln!("tree IntegrationFailed: {e}");
     }
@@ -187,7 +191,13 @@ pub(super) struct HomeServing {
     patches: QueueCounts,
     /// Registers the volume's gauges on staged domains.
     observe: Observe,
+    /// Registers history's lag, taken at the first turn that leaves the
+    /// domains staged: before the patch queue runs, so a landing shows.
+    observe_history: Option<ObserveHistory>,
 }
+
+/// Registers how far a staged volume's history trails, once.
+pub(super) type ObserveHistory = Box<dyn FnOnce(&Domains)>;
 
 /// Registers a staged volume's gauges, kept while the returned handle lives.
 pub(super) type Observe = Box<dyn Fn(&Domains, QueueCounts) -> Option<Box<dyn std::any::Any>>>;
@@ -199,6 +209,7 @@ impl HomeServing {
         settings: OperatorSettings,
         state: PathBuf,
         observe: Observe,
+        observe_history: ObserveHistory,
     ) -> Self {
         Self {
             host,
@@ -210,6 +221,16 @@ impl HomeServing {
             gauges: None,
             patches: QueueCounts::default(),
             observe,
+            observe_history: Some(observe_history),
+        }
+    }
+
+    /// History's lag registered, the first time the domains are staged.
+    fn history_staged(&mut self) {
+        if let Some(domains) = self.host.domains()
+            && let Some(observe) = self.observe_history.take()
+        {
+            observe(domains);
         }
     }
 }
@@ -366,6 +387,7 @@ impl<T: Send + 'static> Serving<T> {
     pub(super) fn home_turn(&mut self, driver: &mut impl Driver<T>, turn: HomeTurn) -> Result<()> {
         let mut work: std::collections::VecDeque<HostWork> = turn.work.into();
         self.home_mut().ended |= turn.ended;
+        self.home_mut().history_staged();
         while let Some(next) = work.pop_front() {
             let event = match next {
                 HostWork::RunPatches => {
@@ -401,6 +423,7 @@ impl<T: Send + 'static> Serving<T> {
             };
             let turn = self.home_mut().host.on(event)?;
             self.home_mut().ended |= turn.ended;
+            self.home_mut().history_staged();
             work.extend(turn.work);
         }
         driver.serving_changed(self);
