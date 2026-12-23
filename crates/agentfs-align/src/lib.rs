@@ -9,7 +9,7 @@
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `PATH` git is looked up in and runs with.
@@ -136,12 +136,35 @@ pub fn parse(output: &[u8]) -> Result<Vec<Hunk>, Error> {
     Ok(hunks)
 }
 
+/// A `git` a spawner started: std's [`Child`], or a caller's own that measures
+/// what its child used.
+pub trait Started {
+    /// Its standard output, once; `None` when it is not piped.
+    fn take_stdout(&mut self) -> Option<ChildStdout>;
+    /// Reads what is left of its output and waits for its exit.
+    ///
+    /// # Errors
+    ///
+    /// The read's or the wait's.
+    fn finish(self) -> io::Result<Output>;
+}
+
+impl Started for Child {
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    fn finish(self) -> io::Result<Output> {
+        self.wait_with_output()
+    }
+}
+
 /// Git's text-mode histogram diff of two byte strings, the program started by
 /// `spawn` (a caller that counts its children passes its own).
-pub fn histogram_with(
+pub fn histogram_with<C: Started>(
     old: &[u8],
     new: &[u8],
-    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<C>,
 ) -> Result<Vec<Hunk>, Error> {
     if old == new {
         return Ok(Vec::new());
@@ -157,16 +180,16 @@ pub fn histogram_with(
 /// run in `old`'s directory. Its output is read as it streams and only the hunk
 /// headers are kept, so neither file's lines are held: the call for images too
 /// large to hold. `git diff` itself reads both files whole.
-pub fn histogram_files_with(
+pub fn histogram_files_with<C: Started>(
     old: &Path,
     new: &Path,
-    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<C>,
 ) -> Result<Vec<Hunk>, Error> {
     let dir = old.parent().unwrap_or(Path::new("/"));
     let mut child = spawn(&mut command(dir, old, new))?;
-    let stdout = child.stdout.take().ok_or(Error::Invalid)?;
+    let stdout = child.take_stdout().ok_or(Error::Invalid)?;
     let headers = headers(stdout);
-    let out = child.wait_with_output()?;
+    let out = child.finish()?;
     let headers = headers?;
     if !matches!(out.status.code(), Some(0 | 1)) {
         return Err(Error::Git(
@@ -231,7 +254,7 @@ mod tests {
     #[test]
     fn identical_bytes_have_no_hunks_and_run_nothing() {
         let hunks = histogram_with(b"same\n", b"same\n", |_| {
-            Err(io::Error::other("nothing should run"))
+            Err::<Child, _>(io::Error::other("nothing should run"))
         });
         assert_eq!(hunks.unwrap(), Vec::new());
     }

@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use agentfs_test_metrics::MetricReader;
+use agentfs_contracts::TreeId;
+use agentfs_test_metrics::{MetricReader, Point};
 use opentelemetry::InstrumentationScope;
 
 use super::*;
@@ -105,7 +106,9 @@ fn the_latency_figures_are_observed_by_attribute() {
     assert!(metrics.sum(names::GIT_CHILDREN, &[]).is_some());
     let resident = metrics.gauge_u64(names::RESIDENT_MEMORY, &[]).unwrap();
     assert!(resident > 1 << 20, "{resident} bytes");
-    for op in ["lookup", "getattr", "open", "read", "flush", "other"] {
+    for op in [
+        "lookup", "getattr", "open", "read", "flush", "rename", "fsync", "other",
+    ] {
         assert!(
             metrics.sum(names::REQUESTS, &[("op", op)]).is_some(),
             "{op}"
@@ -160,6 +163,98 @@ fn the_latency_figures_are_observed_by_attribute() {
             .is_some()
             && metrics.point(names::LOCK_WAIT, &[]).is_some()
     );
+}
+
+/// Each request is one point of `agentfs.request.duration` under its op, once
+/// its answer is dropped, which can be after its handler returned.
+#[test]
+fn a_request_is_timed_until_its_answer() {
+    use crate::tree_actor::stages;
+    let metrics = MetricReader::new();
+    observe_process(&metrics.meter(scope()), &[]);
+    let answered = |op| metrics.histogram_count(names::REQUEST_DURATION, &[("op", op)]);
+    let request = stages::request(Op::Fsync);
+    let answer = request.answer();
+    drop(request);
+    assert_eq!(answered("fsync"), None, "the handler's return is no answer");
+    std::thread::spawn(move || drop(answer)).join().unwrap();
+    assert_eq!(answered("fsync"), Some(1));
+    assert_eq!(answered("write"), None);
+}
+
+/// A real volume's Git children are counted by command, the repack's
+/// uncounted ones too, with every command observed, and its store's size is
+/// read until its state area is gone.
+#[test]
+fn git_children_and_the_stores_size_are_observed() {
+    use crate::tree_actor::test_support::{ATTRS, new_actor, writer};
+    let metrics = MetricReader::new();
+    observe_process(&metrics.meter(scope()), &[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let mut actor = new_actor(&state);
+    observe_store(&metrics.meter(scope()), actor.store_size());
+    // Each settled save is a pack of its own; the repack, which runs beside
+    // them, writes its first index within a few.
+    let written = [("command", "multi-pack-index write")];
+    for i in 0.. {
+        assert!(i < 200, "no repack in {i} saves");
+        let path = format!("f{i}");
+        let open = actor
+            .write_open(TreeId::Root, &path, &writer("w"), Some(ATTRS))
+            .unwrap();
+        actor.write(open, 0, path.as_bytes(), false).unwrap();
+        actor.close(open).unwrap();
+        actor.settle().unwrap();
+        if metrics.sum(names::GIT_RUNS, &written).unwrap() > 0 {
+            break;
+        }
+    }
+    drop(actor);
+    for name in [names::GIT_RUNS, names::GIT_WRITTEN] {
+        for command in ["push", "multi-pack-index expire", "other"] {
+            assert!(
+                metrics.sum(name, &[("command", command)]).is_some(),
+                "{name} {command}"
+            );
+        }
+    }
+    for command in ["fast-import", "multi-pack-index write"] {
+        let with = [("command", command)];
+        assert!(
+            metrics.sum(names::GIT_RUNS, &with).unwrap() > 0,
+            "{command}"
+        );
+        for name in [names::GIT_TIME, names::GIT_CPU_TIME] {
+            let Some(Point::F64(seconds)) = metrics.point(name, &with) else {
+                panic!("{name} {command}");
+            };
+            assert!(seconds > 0.0, "{name} {command}");
+        }
+    }
+    assert!(metrics.sum(names::PROCESS_WRITTEN, &[]).is_some());
+    let size = |part| metrics.gauge_u64(names::STORE_SIZE, &[("part", part)]);
+    for part in ["packs", "pack_indexes", "multi_pack_index", "journal"] {
+        assert!(size(part).unwrap() > 0, "{part}");
+    }
+    assert!(metrics.gauge_u64(names::STORE_PACKS, &[]).unwrap() > 0);
+    let mut stored = 0;
+    git2::Repository::open(state.join("history.git"))
+        .and_then(|store| {
+            store.odb()?.foreach(|_| {
+                stored += 1;
+                true
+            })
+        })
+        .unwrap();
+    let objects = metrics.gauge_u64(names::STORE_OBJECTS, &[]).unwrap();
+    assert!(
+        objects > 0 && objects <= stored,
+        "{objects} named of {stored} stored"
+    );
+    std::fs::remove_dir_all(&state).unwrap();
+    assert_eq!(size("packs"), None);
+    assert_eq!(metrics.gauge_u64(names::STORE_PACKS, &[]), None);
 }
 
 /// A11: both verdicts are observed at every collection, zeros included,

@@ -137,7 +137,7 @@ Each such workload also reports `gate_wait`: the lag gate's waits by
 cause (`lag`, `overlay`), each `waits`, `total_ms` and
 `longest_ms` as above; and `requests`: the view's FUSE requests by op
 (`lookup`, `getattr`, `open`, `create`, `read`, `write`, `flush`,
-`release`, `readdir`, `other`), each op with any requests giving
+`release`, `readdir`, `setattr`, `unlink`, `rename`, `fsync`, `other`), each op with any requests giving
 `requests`, `total_ms`, `longest_ms` as above, and `p50_under_ms` and
 `p99_under_ms`, the power-of-two bound in ms under which that quantile
 falls (null past 8.4 s): each the time the view's one thread spent on it, without
@@ -942,7 +942,7 @@ LOCK_KINDS = ("compaction", "catch_up", "drops", "close", "take", "fork_copy", "
               "other")
 GATE_CAUSES = ("lag", "overlay")
 OPS = ("lookup", "getattr", "open", "create", "read", "write", "flush", "release", "readdir",
-       "other")
+       "setattr", "unlink", "rename", "fsync", "other")
 # Workloads the probe runs beside (--probe).
 PROBED = ("create", "close_1g", "close_frag", "write_1m")
 PROBE_FILE = "fig-probe"

@@ -1,10 +1,12 @@
 //! Git as agentfs uses it below both engines: the `git` program run in an
-//! environment of its own, with the count of the children it starts and
+//! environment of its own, with the count of the children it starts, what
+//! each command cost ([`git_child`]) and
 //! every repack's memory bounds, and the process's one libgit2 setup (the
 //! `libgit2` feature, on by default). docs/architecture.md, "Technology
 //! choices", says why each runs where it does. Nothing here knows a volume,
 //! a tree's layout or a recording rule.
 
+pub mod git_child;
 pub mod git_cli;
 #[cfg(feature = "libgit2")]
 mod setup;

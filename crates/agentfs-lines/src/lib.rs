@@ -19,6 +19,8 @@
 //! ancestors retained; a line's identity is independent of a filesystem object's
 //! identity.
 
+#[cfg(feature = "io")]
+use agentfs_align::Started;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,7 +33,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(feature = "io")]
 use std::path::Path;
 #[cfg(feature = "io")]
-use std::process::{Child, Command};
+use std::process::Command;
 
 pub use agentfs_align::Hunk;
 use serde::de::DeserializeOwned;
@@ -1025,11 +1027,11 @@ impl<V: Id> LineMap<V> {
     ///
     /// As [`LineMap::align`].
     #[cfg(feature = "io")]
-    pub fn align_bytes_with(
+    pub fn align_bytes_with<C: Started>(
         &self,
         old: &[u8],
         new: &[u8],
-        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+        spawn: impl FnOnce(&mut Command) -> io::Result<C>,
         next: impl FnMut(u64) -> V,
     ) -> Result<Self, Error> {
         self.align(&old, &new, || histogram_with(old, new, spawn), next)
@@ -1172,10 +1174,10 @@ pub fn render(sources: &[&dyn Image], pieces: &[Piece]) -> io::Result<Vec<u8>> {
 ///
 /// The diff's.
 #[cfg(feature = "io")]
-pub fn histogram_with(
+pub fn histogram_with<C: Started>(
     old: &[u8],
     new: &[u8],
-    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<C>,
 ) -> Result<Vec<Hunk>, Error> {
     if old.is_empty() {
         let count = LineIndex::of(&new)?.count();
@@ -1201,10 +1203,10 @@ pub fn histogram_with(
 ///
 /// The diff's.
 #[cfg(feature = "io")]
-pub fn histogram_files_with(
+pub fn histogram_files_with<C: Started>(
     old: &Path,
     new: &Path,
-    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    spawn: impl FnOnce(&mut Command) -> io::Result<C>,
 ) -> Result<Vec<Hunk>, Error> {
     Ok(agentfs_align::histogram_files_with(old, new, spawn)?)
 }

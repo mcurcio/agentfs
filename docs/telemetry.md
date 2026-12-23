@@ -51,7 +51,7 @@ agentfs run
 agentfs exports these signals through the OpenTelemetry API only. The
 recording engine's go through `agentfs_core::telemetry`; the tree volumes'
 figures (`agentfs.not_built`, the latency figures, the journal's
-checkpoints, the stages, history's lag, a host's phase and step,
+checkpoints, the stages, the `git` programs' cost, the store's size, history's lag, a host's phase and step,
 `agentfs.history.unverified`, the failed takes, the
 collided landings and a remote-backed volume's unsettled home) through
 `agentfs_engine::telemetry`, on the binary's meter. The binary picks the
@@ -105,7 +105,15 @@ SDK and the exporter.
 | `agentfs.stage.runs` | counter, by `stage` | Runs of each stage, each counted at its end |
 | `agentfs.stage.longest` | gauge (seconds), by `stage` | The longest run of each stage since the process started |
 | `agentfs.object.writes` | counter (`{object}`) | Objects a tree volume handed to Git's store: a landing's progress |
-| `agentfs.git.children` | counter (`{process}`) | `git` programs a tree volume's process started |
+| `agentfs.git.children` | counter (`{process}`) | `git` programs a tree volume's process started on its own path: not the repack's, nor its remotes' |
+| `agentfs.git.runs` | counter (`{process}`), by `command` | `git` programs of a tree volume that ended, the repack's and its remotes' included ([below](#what-git-costs)) |
+| `agentfs.git.time` | counter (seconds), by `command` | Seconds they ran, each from its start to its exit |
+| `agentfs.git.cpu_time` | counter (seconds), by `command` | Processor seconds they used |
+| `agentfs.git.written` | counter (bytes), by `command` | Bytes they wrote to disk |
+| `agentfs.process.written` | counter (bytes) | Bytes the process wrote to disk, its ended children's included |
+| `agentfs.store.size` | gauge (bytes), by `part` | What a tree volume's history and journal hold on disk: `packs`, `pack_indexes` (each pack's own), `multi_pack_index` (the one index over every pack) and `journal` |
+| `agentfs.store.packs` | gauge (`{pack}`) | Packs its history is kept in |
+| `agentfs.store.objects` | gauge (`{object}`) | Objects its multi-pack index names; no point with no index |
 | `agentfs.process.resident_memory` | gauge (bytes) | The process's resident memory (`VmRSS`), its `git` children not included: one volume's under the CSI driver |
 | `agentfs.host.open_files` | gauge (`{file}`) | Files open now across every view of a view host (`agentfs host`): counted at each open that returns a handle and each release of one ([csi](csi.md)) |
 | `agentfs.host.quiet` | counter (`{moment}`) | Times a view host's open files fell to zero since it started: how often nothing on its volume was in use, the moments its node could switch to a new release ([csi](csi.md)) |
@@ -127,8 +135,9 @@ SDK and the exporter.
 | `agentfs.gate.wait` | counter, by `cause` | Seconds calls waited at the lag gate before starting new work, by why they waited (`lag`, `overlay`: [below](#the-volume-lock)) |
 | `agentfs.gate.waits` | counter, by `cause` | Calls held at the lag gate |
 | `agentfs.gate.wait.longest` | gauge, by `cause` | Seconds of the longest wait at the lag gate, since the process started |
-| `agentfs.request.time` | counter, by `op` | Seconds the tree views spent answering FUSE requests, by op (`lookup`, `getattr`, `open`, `create`, `read`, `write`, `flush`, `release`, `readdir`, `other`) |
+| `agentfs.request.time` | counter, by `op` | Seconds the tree views spent answering FUSE requests, by op (`lookup`, `getattr`, `open`, `create`, `read`, `write`, `flush`, `release`, `readdir`, `setattr`, `unlink` (with `rmdir`), `rename`, `fsync` (with `fsyncdir`), `other`) |
 | `agentfs.requests` | counter, by `op` | FUSE requests the tree views answered |
+| `agentfs.request.duration` | histogram (seconds), by `op` | Each FUSE request until its reply is sent, a wait for the lag gate or the disk included: what the workload waits ([below](#the-volume-lock)) |
 | `agentfs.request.longest` | gauge, by `op` | Seconds of the longest FUSE request of each op, since the process started |
 
 Metric attributes are short and low-cardinality: `trigger`, `remote`, `kind`, `cause`, `op`,
@@ -204,7 +213,11 @@ view answers its FUSE requests on one thread, so a request waits behind
 every earlier one of that view: each request is timed from the handler's
 start to its return, by `op`, which is how long it held that thread. A
 reply that waits for the lag gate or the disk is sent later from another
-thread, and that wait is not in the request's time. In the metrics file these are
+thread, and that wait is not in the request's time:
+`agentfs.request.duration` is the request until its reply is sent, wherever
+that happens, so an `fsync` there includes the disk. Neither includes the
+time a request waited for the view's thread before its handler began. In the
+metrics file these are
 `requests.<op>`, each with `count`, `nanos`, `max_nanos` and `buckets`,
 where `buckets[i]` counts the requests under 2^`i` µs (the last, every
 longer one).
@@ -226,6 +239,26 @@ encloses `snapshot_read` and `sync_merge`; `journal_append` encloses
 counts when it ends: while a long one is under way its stage stands still,
 and `agentfs.object.writes`, `agentfs.history.unbuilt_age` and
 `agentfs.host.step_age` are what move.
+
+### What git costs
+
+`agentfs.git.runs`, `.time`, `.cpu_time` and `.written` split a tree
+volume's `git` programs by `command`: `fast-import` (the builder's pack of
+each batch), `pack-objects`, `multi-pack-index write` and `multi-pack-index
+expire` (the repack), `push`, `fetch` and `ls-remote` (its remotes),
+`cat-file`, `diff`, `log` and `rev-list`, and `other` for the rest. Each
+program counts once it has ended and been waited for, with what the programs
+it started itself used, so a `push` includes its transport's. A command that
+never ran reads 0.
+
+Processor time and bytes are the kernel's own accounts of the process. Bytes
+count what a program made the page cache write: a write to a filesystem in
+memory is none, and one its disk's filesystem adds (a journal, a copied
+block) is not seen. `agentfs.process.written` is the same account for the
+whole process, so what it holds above the sum of `agentfs.git.written` is
+agentfs's own writes: the journal, checkouts and the untracked area. A
+program's peak memory is not reported: the kernel's figure starts at the
+memory of the process that started it.
 
 ### A host's phase and step
 

@@ -27,6 +27,7 @@ mod points;
 mod recording;
 mod rows;
 pub mod stages;
+mod store_size;
 mod takes;
 mod tree;
 mod untrack;
@@ -93,6 +94,7 @@ use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
+pub use store_size::StoreSize;
 pub use takes::{CollisionCounts, Collisions, TakeFailureCounts, TakeFailures};
 
 /// The histogram diffs this process has run for the line alignments of the
@@ -1852,6 +1854,16 @@ impl TreeActor {
     /// volume alive, and answers none once history is gone.
     pub fn history_lag(&self) -> impl Fn() -> Option<Lag> + Send + Sync + 'static {
         self.history.watch_lag()
+    }
+
+    /// What the volume's history and journal take on disk: what the
+    /// `agentfs.store.*` figures read, without the actor's lock. It keeps
+    /// nothing of the volume alive, and answers none once its state area is
+    /// gone.
+    pub fn store_size(&self) -> impl Fn() -> Option<StoreSize> + Send + Sync + 'static {
+        let store = self.history.store_path();
+        let journal = store.with_file_name(JOURNAL);
+        move || StoreSize::read(&store, &journal)
     }
 
     /// The volume's failed takes: what `agentfs.takes.failing` and

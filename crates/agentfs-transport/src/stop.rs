@@ -36,6 +36,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use agentfs_git::git_child::GitChild;
 use rustix::process::{Pid, Signal, WaitIdOptions};
 
 /// How long past the push grace a shutdown (the recording engine's
@@ -177,7 +178,7 @@ impl PushStop {
             .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = {
+        let (mut child, group) = {
             let mut state = self.lock();
             if state.cancelled {
                 state.stopped = true;
@@ -186,15 +187,15 @@ impl PushStop {
             // Started under the lock, so a cancel either refuses it or
             // finds it registered.
             let child = command.spawn()?;
-            state.children.push((Pid::from_child(&child), local));
+            let group = Pid::from_child(&child);
+            state.children.push((group, local));
             if local && state.phase == PushPhase::Attempting {
                 state.phase = PushPhase::Updating;
             }
-            child
+            (GitChild::new(child, &command), group)
         };
-        let group = Pid::from_child(&child);
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let stdout = child.take_stdout();
+        let stderr = child.take_stderr();
         let errors = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut stderr) = stderr {

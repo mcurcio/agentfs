@@ -118,12 +118,13 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     })
 }
 
-/// How far `domains`' history trails, registered on `meter`
-/// ([`telemetry::observe_history`]). A stopped actor registers nothing: the
+/// How far `domains`' history trails and what it takes on disk, registered on
+/// `meter` ([`telemetry::observe_history`], [`telemetry::observe_store`]). A stopped actor registers nothing: the
 /// boot fails on it next.
 fn observe_history(meter: &Meter, domains: &Domains) {
     if let Ok(actor) = domains.sessions().recording().actor() {
         telemetry::observe_history(meter, actor.history_lag());
+        telemetry::observe_store(meter, actor.store_size());
     }
 }
 

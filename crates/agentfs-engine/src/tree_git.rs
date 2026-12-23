@@ -16,10 +16,11 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use agentfs_git::git_child::GitChild;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::{ErrorCode, ObjectType, Oid, Repository};
 use thiserror::Error;
@@ -207,13 +208,15 @@ impl TreeGit {
     }
 
     /// Starts `cmd` as a holder of the volume's lease, counted
-    /// ([`agentfs_git::git_cli::children`]): every process the engine starts
+    /// ([`agentfs_git::git_cli::children`]), its cost too once it is waited
+    /// for ([`agentfs_git::git_child`]): every process the engine starts
     /// on this repository's behalf starts here
     /// ([`InheritedLock::spawn_with`]). After the lease's holder has ended
     /// its children, refused with `ENOTCONN`.
-    pub(crate) fn start(&self, cmd: &mut Command) -> io::Result<Child> {
+    pub(crate) fn start(&self, cmd: &mut Command) -> io::Result<GitChild> {
         git_from_tests(cmd);
-        self.lease.spawn_with(cmd, agentfs_git::git_cli::counted)
+        let child = self.lease.spawn_with(cmd, agentfs_git::git_cli::counted)?;
+        Ok(GitChild::new(child, cmd))
     }
 
     /// Whether the lease's holder has ended its children
@@ -442,9 +445,9 @@ impl TreeGit {
     ) -> Result<()> {
         let mut child = self.start(&mut cmd)?;
         let piped = || io::Error::other("git log's pipes were not set up");
-        let stdin = child.stdin.take().ok_or_else(piped)?;
-        let stdout = child.stdout.take().ok_or_else(piped)?;
-        let mut stderr = child.stderr.take().ok_or_else(piped)?;
+        let stdin = child.take_stdin().ok_or_else(piped)?;
+        let stdout = child.take_stdout().ok_or_else(piped)?;
+        let mut stderr = child.take_stderr().ok_or_else(piped)?;
         let mut record = Vec::new();
         let (read, written, drained) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || {
@@ -564,7 +567,7 @@ impl TreeGit {
     /// A blob over [`STREAMED_BLOB`] is streamed into the pack whole, never
     /// held or deltified (`core.bigFileThreshold`), so the packer's memory does
     /// not grow with a file's size.
-    pub fn fast_import(&self, marks: &Path) -> Result<std::process::Child> {
+    pub fn fast_import(&self, marks: &Path) -> Result<GitChild> {
         let mut cmd = self.command(true);
         cmd.args([
             "-c",
@@ -1122,10 +1125,10 @@ fn visit_record(record: &[u8], visit: &mut impl FnMut(Oid, &[u8])) -> Result<()>
 // Feed a started child's stdin (piped when there is `input`) and wait. The exit
 // status wins over a failed stdin write: a git that died of a full disk also
 // breaks the pipe, and stderr says why.
-fn run_command(mut child: Child, input: Option<&[u8]>) -> Result<Output> {
+fn run_command(mut child: GitChild, input: Option<&[u8]>) -> Result<Output> {
     let (output, write_result) = std::thread::scope(|scope| {
         let writer = input.map(|bytes| {
-            let mut stdin = child.stdin.take().expect("piped stdin");
+            let mut stdin = child.take_stdin().expect("piped stdin");
             scope.spawn(move || stdin.write_all(bytes))
         });
         let output = child.wait_with_output();

@@ -12,16 +12,18 @@
 //! meter, which drops every callback: no caller branches.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use agentfs_contracts::host::DroppedRemote;
 use agentfs_contracts::patches::QueueCounts;
+use agentfs_git::git_child::{self, Runs};
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::Meter;
+use opentelemetry::metrics::{Histogram, Meter};
 
 use crate::operator_settings::{Capability, NotBuilt};
-use crate::tree_actor::stages::{Stage, Stages};
-use crate::tree_actor::{CollisionCounts, Lag, TakeFailureCounts, UnverifiedCounts};
+use crate::tree_actor::stages::{Op, Stage, Stages};
+use crate::tree_actor::{CollisionCounts, Lag, StoreSize, TakeFailureCounts, UnverifiedCounts};
 
 /// Metric names.
 mod names {
@@ -61,9 +63,36 @@ mod names {
     pub const STAGE_LONGEST: &str = "agentfs.stage.longest";
     pub const OBJECT_WRITES: &str = "agentfs.object.writes";
     pub const GIT_CHILDREN: &str = "agentfs.git.children";
+    pub const GIT_RUNS: &str = "agentfs.git.runs";
+    pub const GIT_TIME: &str = "agentfs.git.time";
+    pub const GIT_CPU_TIME: &str = "agentfs.git.cpu_time";
+    pub const GIT_WRITTEN: &str = "agentfs.git.written";
+    pub const PROCESS_WRITTEN: &str = "agentfs.process.written";
+    pub const STORE_SIZE: &str = "agentfs.store.size";
+    pub const STORE_PACKS: &str = "agentfs.store.packs";
+    pub const STORE_OBJECTS: &str = "agentfs.store.objects";
+    pub const REQUEST_DURATION: &str = "agentfs.request.duration";
     pub const REQUEST_TIME: &str = "agentfs.request.time";
     pub const REQUESTS: &str = "agentfs.requests";
     pub const REQUEST_LONGEST: &str = "agentfs.request.longest";
+}
+
+/// Bucket boundaries of `agentfs.request.duration`, in seconds: from an
+/// answer out of memory to one held at the lag gate for minutes.
+const REQUEST_DURATION_BOUNDARIES: [f64; 16] = [
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 5.0, 15.0,
+    60.0, 300.0,
+];
+
+/// `agentfs.request.duration`, once [`observe_process`] has made it: a
+/// histogram has no callback to read it by, so each answer records in it.
+static REQUEST_DURATION: OnceLock<Histogram<f64>> = OnceLock::new();
+
+/// Records a request of `op` answered `after` its handler began.
+pub(crate) fn answered(op: Op, after: Duration) {
+    if let Some(histogram) = REQUEST_DURATION.get() {
+        histogram.record(after.as_secs_f64(), &[KeyValue::new("op", op.as_str())]);
+    }
 }
 
 /// Registers `agentfs.not_built` and the latency figures (lock, gate,
@@ -92,10 +121,71 @@ mod names {
 /// rise through a landing; the Git children started (`agentfs.git.children`);
 /// and the process's resident memory (`agentfs.process.resident_memory`), its
 /// Git children not included.
+///
+/// And what fills the disk and the processors: the bytes the process and its
+/// ended children wrote (`agentfs.process.written`), and what the ended Git
+/// children cost by `command` ([`git_child::GitCommand`]: `agentfs.git.runs`, `.time`,
+/// `.cpu_time`, `.written`), the repack's and the remotes' included.
+///
+/// `agentfs.request.duration` (histogram, unit `s`, by `op`) is the one
+/// figure not read at a collection: each FUSE request, from its handler's
+/// start until its reply is sent, a wait for the gate or the disk included.
+/// The first call's meter keeps it.
 pub fn observe_process(meter: &Meter, not_built: &[NotBuilt]) {
     observe_not_built(meter, not_built);
     observe_latency(meter);
     observe_work(meter);
+    observe_git(meter);
+    REQUEST_DURATION.get_or_init(|| {
+        meter
+            .f64_histogram(names::REQUEST_DURATION)
+            .with_unit("s")
+            .with_description("FUSE requests of the tree views, until each reply is sent")
+            .with_boundaries(REQUEST_DURATION_BOUNDARIES.to_vec())
+            .build()
+    });
+}
+
+fn observe_git(meter: &Meter) {
+    fn each<T>(read: impl Fn(&Runs) -> T, mut observe: impl FnMut(T, &[KeyValue])) {
+        for (command, runs) in git_child::runs() {
+            observe(read(&runs), &[KeyValue::new("command", command.as_str())]);
+        }
+    }
+    meter
+        .u64_observable_counter(names::GIT_RUNS)
+        .with_unit("{process}")
+        .with_description("Git children ended, by command")
+        .with_callback(|observer| each(|runs| runs.count, |n, with| observer.observe(n, with)))
+        .build();
+    meter
+        .f64_observable_counter(names::GIT_TIME)
+        .with_unit("s")
+        .with_description("Seconds Git children ran, by command")
+        .with_callback(|observer| {
+            each(
+                |runs| runs.time.as_secs_f64(),
+                |n, with| observer.observe(n, with),
+            );
+        })
+        .build();
+    meter
+        .f64_observable_counter(names::GIT_CPU_TIME)
+        .with_unit("s")
+        .with_description("Processor seconds Git children used, by command")
+        .with_callback(|observer| {
+            each(
+                |runs| runs.cpu.as_secs_f64(),
+                |n, with| observer.observe(n, with),
+            );
+        })
+        .build();
+    meter
+        .u64_observable_counter(names::GIT_WRITTEN)
+        .with_unit("By")
+        .with_description("Bytes Git children wrote to disk, by command")
+        .with_callback(|observer| each(|runs| runs.written, |n, with| observer.observe(n, with)))
+        .build();
 }
 
 fn observe_work(meter: &Meter) {
@@ -112,6 +202,16 @@ fn observe_work(meter: &Meter) {
         .with_callback(|observer| observer.observe(Stages::current().git_children, &[]))
         .build();
     meter
+        .u64_observable_counter(names::PROCESS_WRITTEN)
+        .with_unit("By")
+        .with_description("Bytes this process and its ended children wrote to disk")
+        .with_callback(|observer| {
+            if let Some(bytes) = written() {
+                observer.observe(bytes, &[]);
+            }
+        })
+        .build();
+    meter
         .u64_observable_gauge(names::RESIDENT_MEMORY)
         .with_unit("By")
         .with_description("This process's resident memory, its children's not included")
@@ -121,6 +221,18 @@ fn observe_work(meter: &Meter) {
             }
         })
         .build();
+}
+
+/// The bytes this process and the children it reaped made the kernel write to
+/// a disk, `write_bytes` of `/proc/self/io`; none where it cannot be read.
+fn written() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes:"))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// This process's resident memory in bytes, `VmRSS` of `/proc/self/status`;
@@ -191,6 +303,55 @@ pub fn observe_history(meter: &Meter, lag: impl Fn() -> Option<Lag> + Send + Syn
             })
             .build();
     }
+}
+
+/// Registers what a tree volume's history and journal take on disk on
+/// `meter`, read from `size` at each collection until it answers none:
+/// `agentfs.store.size` (gauge, unit `By`) by `part` (`packs`,
+/// `pack_indexes`, `multi_pack_index`, `journal`), `agentfs.store.packs`
+/// (gauge, unit `{pack}`) and `agentfs.store.objects` (gauge, unit
+/// `{object}`), the objects the multi-pack index names, no point with no
+/// index. Each read lists two directories. Call once per volume.
+pub fn observe_store(meter: &Meter, size: impl Fn() -> Option<StoreSize> + Send + Sync + 'static) {
+    let size = Arc::new(size);
+    let (packs, objects) = (Arc::clone(&size), Arc::clone(&size));
+    meter
+        .u64_observable_gauge(names::STORE_SIZE)
+        .with_unit("By")
+        .with_description("Bytes a tree volume's history and journal hold on disk, by part")
+        .with_callback(move |observer| {
+            if let Some(size) = size() {
+                for (part, bytes) in [
+                    ("packs", size.packs),
+                    ("pack_indexes", size.pack_indexes),
+                    ("multi_pack_index", size.multi_pack_index),
+                    ("journal", size.journal),
+                ] {
+                    observer.observe(bytes, &[KeyValue::new("part", part)]);
+                }
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(names::STORE_PACKS)
+        .with_unit("{pack}")
+        .with_description("Packs a tree volume's history is kept in")
+        .with_callback(move |observer| {
+            if let Some(size) = packs() {
+                observer.observe(size.pack_count, &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_gauge(names::STORE_OBJECTS)
+        .with_unit("{object}")
+        .with_description("Objects the multi-pack index of a tree volume's history names")
+        .with_callback(move |observer| {
+            if let Some(objects) = objects().and_then(|size| size.objects) {
+                observer.observe(objects, &[]);
+            }
+        })
+        .build();
 }
 
 /// Where a remote-backed volume's host stands, for [`observe_host_phase`].
