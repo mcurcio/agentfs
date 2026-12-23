@@ -149,53 +149,132 @@ can be granted the producer login without the writer's
 Volumes, their repositories, their logins and their PVs are untouched: no
 login changes and nothing is rebound.
 
-1. **Upgrade as above.** Install the new chart. The server's commit now
-   removes only logins of the kinds it names, so upgrade the server with
-   the nodes (the chart does both).
-2. **Each volume gets its producer Secret at its next publish.** A node
-   plugin of this release, handed an `agentfs-home-<pv>` that holds
-   `producerUsername`, creates `agentfs-producer-<pv>` with that login and
-   logs `Secret agentfs-producer-<pv> made with the producer login its
-   older Secret held`. It needs the PV of the volume's handle, whose
-   `nodePublishSecretRef` names `agentfs-home-<pv>`. A failure is logged
-   (`its producer Secret was not made`) and the publish goes on; the next
-   publish tries again. A volume whose pod keeps running gets it at its
-   next restart.
-3. **A volume not published since, or one you want now:** copy the login
-   by hand (with `PV` the PV's name, as the Secret names it):
+It is a breaking change with manual steps. The driver creates Secrets only
+at CreateVolume, and never reads, changes or removes one, so it does not
+move an existing volume's producer login. The steps below do, from an
+operator's shell with `kubectl` on the driver's namespace.
+
+1. **Server first.** A create of this release can send the server one
+   commit an older release never sent: a create that finds the producer
+   Secret an earlier attempt made commits its writer alone and asks the
+   server to keep every producer login (`keep`). A server of this release
+   honours it. A server of the older release refuses it (400: the create
+   answers `FAILED_PRECONDITION` and csi-provisioner retries), so it never
+   reads it as a commit that removes the producer Secret's login. Apply the
+   release as [above](#upgrade): the git server's StatefulSet restarts on
+   the new image at once, while a node plugin switches only once nothing
+   holds its node. Wait until the server's `admin` container runs the new
+   image before you drain or restart anything to let nodes switch
+   (Upgrade, step 3):
 
    ```sh
-   S=agentfs-home-$PV
-   get() { kubectl -n agentfs-csi get secret "$S" -o jsonpath="{.data.$1}" | base64 -d; }
-   kubectl -n agentfs-csi create secret generic "agentfs-producer-$PV" \
-     --from-literal=username="$(get producerUsername)" \
-     --from-literal=password="$(get producerPassword)"
-   kubectl -n agentfs-csi annotate secret "agentfs-producer-$PV" \
-     agentfs.mcurcio.github.io/repository="$(kubectl -n agentfs-csi get secret "$S" \
-       -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')"
-   kubectl -n agentfs-csi label secret "agentfs-producer-$PV" app.kubernetes.io/managed-by=agentfs-csi
+   kubectl -n agentfs-csi rollout status statefulset/agentfs-git-server
+   kubectl -n agentfs-csi get pod agentfs-git-server-0 -o jsonpath='{.spec.containers[?(@.name=="admin")].image}'
    ```
 
-4. **Point each producer at the new Secret.** A producer that read
-   `producerUsername` and `producerPassword` from `agentfs-home-<pv>`
-   reads `username` and `password` from `agentfs-producer-<pv>`; narrow its
+2. **Give every volume its producer Secret.** Once the server runs this
+   release, run this loop. It goes over every PV of the driver, takes `<pv>`
+   from the login Secret the PV names (`nodePublishSecretRef`, the kept
+   PV's name for a kept volume bound again), and creates
+   `agentfs-producer-<pv>` with the producer login its `agentfs-home-<pv>`
+   holds, as CreateVolume makes it for a new volume: annotated with its
+   repository and labelled as the driver's. A PV whose home Secret holds no
+   producer login, or whose producer Secret exists, is passed over, so the
+   loop can run again. A kept volume with no PV keeps its Secret: run the
+   loop's body with `S=agentfs-home-<pv>`.
+
+<!-- ci: producer-secrets -->
+```sh
+home_secrets() { kubectl get pv -o jsonpath='{range .items[?(@.spec.csi.driver=="agentfs.mcurcio.github.io")]}{.spec.csi.nodePublishSecretRef.name}{"\n"}{end}' |
+  grep '^agentfs-home-' | sort -u; }
+field() { kubectl -n agentfs-csi get secret "$1" -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d || true; }
+for S in $(home_secrets); do
+  PV=${S#agentfs-home-}
+  user=$(field "$S" producerUsername) password=$(field "$S" producerPassword)
+  [ -n "$user" ] && [ -n "$password" ] || continue
+  kubectl -n agentfs-csi get secret "agentfs-producer-$PV" >/dev/null 2>&1 && continue
+  repo=$(kubectl -n agentfs-csi get secret "$S" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')
+  kubectl -n agentfs-csi create -f - <<EOF
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: agentfs-producer-$PV
+  annotations:
+    agentfs.mcurcio.github.io/repository: "$repo"
+  labels:
+    app.kubernetes.io/managed-by: agentfs-csi
+stringData:
+  username: "$user"
+  password: "$password"
+EOF
+done
+unset user password
+```
+
+3. **Point each producer at the new Secret.** A producer that read
+   `producerUsername` and `producerPassword` from `agentfs-home-<pv>` reads
+   `username` and `password` from `agentfs-producer-<pv>`; narrow its
    account's Role to `get` on that Secret by `resourceNames`.
-5. **Then take the producer login out of the writer's Secret.** Once
-   `agentfs-producer-<pv>` exists and no producer reads the old keys:
 
-   ```sh
-   kubectl -n agentfs-csi patch secret "agentfs-home-$PV" --type json -p \
-     '[{"op":"remove","path":"/data/producerUsername"},{"op":"remove","path":"/data/producerPassword"}]'
-   ```
+4. **Then take the producer login out of each writer's Secret.** Once no
+   producer reads the old keys, remove them from every home Secret that has
+   its producer Secret. Only this step removes them: the driver never
+   changes a Secret. Until then they are harmless (whoever reads
+   `agentfs-home-<pv>` holds the writer login already), but remove them
+   before any producer rotation of the volume
+   ([home-server.md](home-server.md#rotating-a-volumes-login)), or they
+   keep naming a login the rotation removes.
 
-   Until then the old keys are harmless: whoever reads `agentfs-home-<pv>`
-   holds the writer login already. Removing them also ends step 2's check
-   at each publish.
+<!-- ci: producer-old-keys -->
+```sh
+for S in $(home_secrets); do
+  PV=${S#agentfs-home-}
+  [ -n "$(field "$S" producerUsername)" ] || continue
+  kubectl -n agentfs-csi get secret "agentfs-producer-$PV" >/dev/null 2>&1 || continue
+  kubectl -n agentfs-csi patch secret "$S" --type json -p \
+    '[{"op":"remove","path":"/data/producerUsername"},{"op":"remove","path":"/data/producerPassword"}]'
+done
+```
 
-CI lays a volume out as the older release did (its producer login in
-`agentfs-home-<pv>`, no producer Secret) and checks that its next publish
-makes the producer Secret with the same login, which then reaches the
-volume's inbox (`ci/e2e-chart-server.sh`, step l).
+5. **Check that every producer Secret's login is held**, once every node
+   runs this release (Upgrade, step 4). With `admin` as in
+   [home-server.md](home-server.md):
+
+<!-- ci: producer-check -->
+```sh
+for S in $(home_secrets); do
+  P=agentfs-producer-${S#agentfs-home-}
+  user=$(field "$P" username)
+  [ -n "$user" ] || { echo "$P: missing"; continue; }
+  repo=$(kubectl -n agentfs-csi get secret "$P" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')
+  logins=$(admin list "${repo%%/*}" | awk -F'\t' -v r="$repo" '$1 == r { sub(/^logins=/, "", $4); print $4 }')
+  case ",$logins," in *",$user,"*) ;; *) echo "$P: $user is not held on $repo: rotate it" ;; esac
+done
+```
+
+   It prints nothing when every producer Secret's login is held. A line
+   names a volume whose producer Secret holds a login the server no longer
+   has. That is the one race this upgrade accepts: two creates of one claim
+   at once on two nodes (a claim rescheduled while a cancelled create still
+   runs) while one node still runs the older release. The new release's
+   create makes `agentfs-producer-<pv>` first; the older create makes
+   `agentfs-home-<pv>`, with its own producer login under the old keys, and
+   its commit names both its logins, so the server removes every other
+   login of both kinds, the producer Secret's among them. For each volume
+   named, remove the old keys (step 4), then rotate its producer login
+   ([home-server.md](home-server.md#rotating-a-volumes-login)): `rotate
+   begin --kind producer`, the new login into `agentfs-producer-<pv>`, then
+   `rotate finish`. Never run `rotate finish --kind producer` without that
+   `begin` first, its login written to the Secret: `finish` keeps only the
+   newest producer login, and the Secret may name an older one.
+
+CI runs steps 2, 4 and 5 as written (`ci/e2e-chart-server.sh`, step l): a
+volume laid out as the older release left it (its producer login in
+`agentfs-home-<pv>`, no producer Secret) gets `agentfs-producer-<pv>` with
+the same login, which reaches the volume's inbox; its old keys are removed;
+the check prints nothing; and once the producer Secret names a login the
+server does not hold, the check names it.
 
 ## To remote objects
 

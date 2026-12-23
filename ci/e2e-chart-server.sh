@@ -71,8 +71,11 @@
 #      /inbox with the login of agentfs-producer-<pv> alone (no writer
 #      login in it), lands with the restarted pod's stage, and the producer
 #      may not write the root; a volume of an older release (its producer
-#      login in agentfs-home-<pv>, no agentfs-producer-<pv>) gets its
-#      producer Secret, with the same login, at its next publish;
+#      login in agentfs-home-<pv>, no agentfs-producer-<pv>) gets no
+#      producer Secret at its publish, and the upgrade runbook's commands,
+#      run as written, give it one with the same login, remove the old
+#      keys, and check the login is held, naming it once a producer
+#      rotation finished without it; the runbook's rotation fixes that;
 #   m. the NetworkPolicy: on by default, admitting the node plugin alone
 #      (every step above runs through it); a pod outside the
 #      chart cannot connect to the server until it is one of
@@ -858,6 +861,7 @@ pass "the producer's patch is queued in the inbox"
 # Volume 2 laid out as a release before the producer Secret left it (the
 # upgrade's case, docs/runbooks/upgrading-the-csi-driver.md): its producer
 # login beside the writer's in agentfs-home-<pv>, and no producer Secret.
+# The driver moves nothing: the runbook's steps do, run here as written.
 kd patch secret "agentfs-home-$PV2" --type merge \
   -p "{\"stringData\":{\"producerUsername\":\"${PRODUCER2%%:*}\",\"producerPassword\":\"${PRODUCER2#*:}\"}}"
 kd delete secret "agentfs-producer-$PV2"
@@ -865,13 +869,43 @@ kd delete secret "agentfs-producer-$PV2"
 # its lay-out, before its view opens.
 pod two
 assert_eq patched "$(ka exec two-writer -- cat /data/patched.txt)" "the restarted pod reads the producer's patch"
-until_ok 60 "the publish of the older layout makes agentfs-producer-$PV2" kd get secret "agentfs-producer-$PV2"
-assert_eq "$PRODUCER2" "$(secret_login "agentfs-producer-$PV2")" "with the producer login the older Secret held"
+refused "a publish makes no producer Secret: only the runbook does" kd get secret "agentfs-producer-$PV2"
+run_block upgrading-the-csi-driver.md producer-secrets
+assert_eq "$PRODUCER2" "$(secret_login "agentfs-producer-$PV2")" "the runbook's loop makes the producer Secret with the login the older Secret held"
 assert_eq "password username" "$(secret_keys "agentfs-producer-$PV2")" "and it alone"
-upgraded_line() { plugin_log | grep -F "Secret agentfs-producer-$PV2 made with the producer login its older Secret held"; }
-until_ok 30 "the plugin logs the producer Secret it made" upgraded_line
+assert_eq "$REPO2.git" "$(kd get secret "agentfs-producer-$PV2" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
+  "annotated with its repository"
 g "$PRODUCER2" ls-remote "$(inbox_url "$REPO2")" >/dev/null || fail "the upgraded producer Secret's login does not reach the inbox"
 pass "the upgraded producer Secret's login reaches the inbox"
+run_block upgrading-the-csi-driver.md producer-secrets
+pass "the loop runs again, passing over the volume it gave a producer Secret"
+run_block upgrading-the-csi-driver.md producer-old-keys
+assert_eq "password username" "$(secret_keys "agentfs-home-$PV2")" "the runbook removes the old keys from the writer's Secret"
+run_block home-server.md admin
+# The check's block, run here with its output read.
+checked=$(eval "$(runbook_block upgrading-the-csi-driver.md producer-check)")
+assert_eq "" "$(grep -F "agentfs-producer-$PV2" <<<"$checked" || true)" "the check passes volume 2's producer Secret"
+# The accepted race's outcome, made by hand: the server no longer holds
+# the login the producer Secret names. A rotation finished without its
+# login written to the Secret does just that (never do it: runbook).
+kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate begin --repository "$REPO2.git" --kind producer >/dev/null
+kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate finish --repository "$REPO2.git" --kind producer >/dev/null
+checked=$(eval "$(runbook_block upgrading-the-csi-driver.md producer-check)")
+assert_contains "$checked" "agentfs-producer-$PV2: ${PRODUCER2%%:*} is not held on $REPO2.git: rotate it" \
+  "the check names the producer Secret whose login the server lost"
+# The remedy, as the runbook says: begin, the new login into the Secret,
+# then finish.
+ROTATEDP=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate begin --repository "$REPO2.git" --kind producer)
+kd patch secret "agentfs-producer-$PV2" --type merge -p "{\"stringData\":{\
+\"username\":\"$(sed -n 's/^username=//p' <<<"$ROTATEDP")\",\
+\"password\":\"$(sed -n 's/^password=//p' <<<"$ROTATEDP")\"}}"
+kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin rotate finish --repository "$REPO2.git" --kind producer >/dev/null
+PRODUCER2=$(secret_login "agentfs-producer-$PV2")
+assert_eq "$ID2-producer.3" "${PRODUCER2%%:*}" "the rotation's login is in the producer Secret"
+checked=$(eval "$(runbook_block upgrading-the-csi-driver.md producer-check)")
+assert_eq "" "$(grep -F "agentfs-producer-$PV2" <<<"$checked" || true)" "and the check passes it again"
+g "$PRODUCER2" ls-remote "$(inbox_url "$REPO2")" >/dev/null || fail "the rotated producer login does not reach the inbox"
+pass "the rotated producer login reaches the inbox"
 assert_eq 64 "$(ka exec two-writer -- ls /data/blobs | wc -l)" "and the 64 blobs"
 until_ok 60 "rotate finish completes once the restarted pod moved the line" finish2
 refused "generation 1's login is removed" g "$LOGIN2" ls-remote "$(repo_url "$REPO2")"

@@ -38,11 +38,6 @@ pub const SECRET_PREFIX: &str = "agentfs-home-";
 /// the driver's namespace.
 pub const PRODUCER_SECRET_PREFIX: &str = "agentfs-producer-";
 
-/// The keys a release before the producer Secret kept the producer login
-/// under in `agentfs-home-<pv>`: read only to give such a volume its
-/// producer Secret ([`Login::older_producer`]).
-pub const OLDER_PRODUCER_KEYS: [&str; 2] = ["producerUsername", "producerPassword"];
-
 /// The Secret, in the driver's namespace, that holds the install login
 /// (`username`, `password`): csi-provisioner hands it to CreateVolume and
 /// DeleteVolume.
@@ -147,18 +142,6 @@ impl Login {
         Some(Self {
             username: get("username")?,
             password: get("password")?,
-        })
-    }
-
-    /// The producer login a release before the producer Secret kept in
-    /// `agentfs-home-<pv>` ([`OLDER_PRODUCER_KEYS`]); none when either key
-    /// is missing or empty, as in every Secret this release makes.
-    pub fn older_producer(secrets: &HashMap<String, String>) -> Option<Self> {
-        let [user, password] = OLDER_PRODUCER_KEYS;
-        let get = |key: &str| secrets.get(key).filter(|v| !v.is_empty()).cloned();
-        Some(Self {
-            username: get(user)?,
-            password: get(password)?,
         })
     }
 
@@ -364,18 +347,46 @@ impl EnsureResult {
     }
 }
 
-/// The commit request, sent by the create whose Secret now names `logins`:
+/// The commit request, sent by the create whose Secrets now name `logins`:
 /// the repository `path`'s logins committed, so no ensure adds one beside
 /// them. The first commit naming logins removes every login held but
-/// `logins` (other attempts'), even after a seal; later ones remove
-/// nothing. With no logins it is a seal: sent by a create that found the
-/// Secret made, it commits what is held and removes nothing.
+/// `logins` (other attempts'), even after a seal, except those of a kind
+/// in `keep`; later ones remove nothing. With no logins it is a seal: sent
+/// by a create that found the writer's Secret made, it commits what is held
+/// and removes nothing.
+///
+/// `keep` is sent only by a create that found the producer Secret an
+/// earlier attempt made (`["producer"]`): that attempt's producer login
+/// must stay. It is left out of the JSON when empty, so every other request
+/// reads as before, and a server of a release before it refuses a request
+/// that carries it (400, `deny_unknown_fields`) rather than removing the
+/// producer login the Secret names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommitRequest {
     pub install: String,
     pub path: String,
     pub logins: Vec<EnsureLogin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<KeptKind>,
+}
+
+/// A kind of login a commit keeps every login of ([`CommitRequest::keep`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeptKind {
+    /// The producer logins: a producer Secret an earlier attempt made holds
+    /// one of them.
+    Producer,
+}
+
+impl KeptKind {
+    /// The kind of login it keeps.
+    pub fn kind(self) -> LoginKind {
+        match self {
+            Self::Producer => LoginKind::Producer,
+        }
+    }
 }
 
 /// The commit answer, one per HTTP status.
@@ -875,18 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_releases_secret_names_its_producer_login() {
-        let logins = VolumeLogins::generate(id(1)).unwrap();
-        // This release's writer Secret holds no producer login.
-        assert_eq!(Login::older_producer(&logins.writer.to_secret()), None);
-        // An older release's held both, the producer's under its own keys.
-        let mut older = logins.writer.to_secret();
-        older.insert("producerUsername".into(), logins.producer.username.clone());
-        older.insert("producerPassword".into(), logins.producer.password.clone());
-        assert_eq!(Login::older_producer(&older), Some(logins.producer.clone()));
-        assert_eq!(Login::from_secrets(&older), Some(logins.writer.clone()));
-        older.insert("producerPassword".into(), String::new());
-        assert_eq!(Login::older_producer(&older), None);
+    fn a_producer_secret_is_named_after_its_pv() {
         assert_eq!(
             producer_secret_name("pvc-0b1c"),
             "agentfs-producer-pvc-0b1c"

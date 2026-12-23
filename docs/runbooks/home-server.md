@@ -108,10 +108,11 @@ curl -sS --cacert ca.crt \
 ```
 
 It answers 200 (`committed`), having removed every other login of the
-repository. A volume of a release before the producer Secret that was
-never published since keeps its producer login in `agentfs-home-$PV`
-(`producerUsername` and `producerPassword`): make its producer Secret
-first ([upgrading](upgrading-the-csi-driver.md#to-the-producer-secret)).
+repository. A volume of a release before the producer Secret that has
+not been through the upgrade's steps keeps its producer login in
+`agentfs-home-$PV` (`producerUsername` and `producerPassword`): make its
+producer Secret first
+([upgrading](upgrading-the-csi-driver.md#to-the-producer-secret)).
 A lost Secret cannot be
 given back, since no password is kept anywhere else: give the volume new
 logins by rotating them (below), with `rotate begin` for each kind.
@@ -195,7 +196,12 @@ rm -f /tmp/login
 
 For the producer's login use `--kind producer` and the producer's Secret,
 `agentfs-producer-$PV`, with the same keys `username` and `password`; a
-producer that reads that Secret takes the new login at its next read. A writer's new login reaches a pod only at its next NodePublish:
+producer that reads that Secret takes the new login at its next read. On a
+volume of a release before the producer Secret, first remove the old keys
+`producerUsername` and `producerPassword` from `agentfs-home-$PV`
+([upgrading](upgrading-the-csi-driver.md#to-the-producer-secret), step 4):
+the rotation removes the login they name, so left there they name a login
+the server no longer holds. A writer's new login reaches a pod only at its next NodePublish:
 restart the volume's workload (a planned move, as for any restart). Then
 finish:
 
@@ -210,6 +216,13 @@ reflog names the login of each update), and no `fenced/*` save is left
 (below). Until then it removes nothing and exits 75: run it again once the
 restarted pod serves. A producer's older logins are removed at once, as are
 a server mirror's.
+
+Never run `rotate finish --kind producer` without a `rotate begin --kind
+producer` before it whose login you wrote to `agentfs-producer-$PV`.
+`finish` keeps only the newest producer login, and the Secret can name an
+older one (a create's leftover, below, or the upgrade's race): the
+Secret's login would be removed, and no producer could push until the
+next rotation.
 
 ## A create's leftover logins
 

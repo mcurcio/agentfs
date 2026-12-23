@@ -200,8 +200,10 @@ roleRef:
 # install login (the class's provisioner secret) for CreateVolume and
 # DeleteVolume, and agentfs-csi creates each volume's two login Secrets,
 # the writer's `agentfs-home-<pv>` and the producer's
-# `agentfs-producer-<pv>`. Create only: no Secret is read, changed or
-# deleted by name pattern, and agentfs-home-secrets (home-admission.yaml)
+# `agentfs-producer-<pv>`, at CreateVolume only (NodePublish writes none).
+# Create only: no Secret is read, changed or deleted, an older release's
+# Secret included (its producer keys move by the upgrade runbook, by hand),
+# and agentfs-home-secrets (home-admission.yaml)
 # admits only an Opaque `agentfs-home-*` or `agentfs-producer-*` with its
 # repository annotation.
 apiVersion: rbac.authorization.k8s.io/v1

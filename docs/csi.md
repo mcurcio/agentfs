@@ -1003,7 +1003,7 @@ release it was taken from, and a test fails when the image's git differs.
 A volume's logins reach no other repository: a leaked login exposes one
 volume. Logins are random 256-bit tokens, a writer and a producer per
 volume, each a user `<id>-<kind>.<generation>`; the server keeps only their
-hashes, so the Secret is the one copy of a password, and no login crosses
+hashes, so the Secrets are the one copy of a password, and no login crosses
 the network after its create. The install login is random too, made once by
 the server's setup. Rotation adds the next generation beside the old one
 ([home-server.md](runbooks/home-server.md#rotating-a-volumes-login)); an
@@ -1017,8 +1017,12 @@ class on the server names the two logins exactly), `agentfs-home-secrets`
 (the node plugin creates only an Opaque `agentfs-home-<pv>` or
 `agentfs-producer-<pv>` annotated with its repository), and the PV rules in `agentfs-provisioner` (above). The node
 plugin cannot `get` those Secrets (its only reads are the remote objects
-its grants name): CreateVolume learns whether a volume's Secret exists by a
-dry-run create, never by reading it. A NetworkPolicy,
+its grants name): CreateVolume learns whether a volume's writer Secret
+exists by a dry-run create, never by reading it. CreateVolume is its only
+Secret write, and it never changes or deletes one: the producer login an
+older release kept in `agentfs-home-<pv>` stays there until an operator
+removes it
+([upgrading](runbooks/upgrading-the-csi-driver.md#to-the-producer-secret)). A NetworkPolicy,
 `server.networkPolicy` (on by default), admits connections to the server's
 pod only from the chart's node plugin and hosts pods on its HTTPS port. It holds only
 where the cluster's CNI enforces NetworkPolicy (Calico, Cilium and kind's
@@ -1483,15 +1487,26 @@ own ([helm](helm.md#the-git-server)). The repository's role is `home`: its
 7. creates the Secret `agentfs-home-<pv>` with the writer login alone
    (`username` and `password`), annotated with its repository: the
    create's last write to the Kubernetes API;
-8. commits the Secrets' logins on the server (`/admin/v1/commit`): the
-   writer's, and the producer's when step 6 made its Secret. The server
-   removes every other login of each kind the commit names, keeps every
-   login of a kind it names none of, and from then on adds none
+8. commits the Secrets' logins on the server (`/admin/v1/commit`): both,
+   when step 6 made the producer Secret; otherwise the writer's alone, with
+   `keep: ["producer"]`. The server removes every other login, but every
+   login of a kind the commit keeps, and from then on adds none
    (`Committed`, 409) until a revoke. A seal (a commit naming none) also
    stops the adds, but removes nothing, so this commit removes the others
    even when another create's seal came first.
 
-The server, not a lock, keeps the Secret and the server in step, and no
+A server of a release before `keep` refuses a commit that carries it
+(400, so the create fails and is retried) rather than removing the
+producer Secret's login: upgrade the server first
+([upgrading](runbooks/upgrading-the-csi-driver.md#to-the-producer-secret)).
+Two creates can split the Secrets, one making the producer's and the
+other the writer's: the writer's maker finds the producer Secret made, so
+its commit keeps every producer login, the other create's among them, and
+the other create finds the writer's Secret and seals. Its own producer
+login, which no Secret holds, is left on the server like any leftover
+below.
+
+The server, not a lock, keeps the Secrets and the server in step, and no
 Secret is read. The start lock is the node's own, so two node plugins can
 run one claim's create at once (a claim rescheduled while a cancelled
 create still runs). Until a commit the server only adds, so whichever
@@ -1516,12 +1531,13 @@ the driver the volume's writer Secret: the driver refuses one whose `username` i
 not the writer of the claim's volume id, stores the writer login under the
 node state (0600), and names it, with the server's URL and CA, in a
 settings file each host of the volume includes before its own settings. The
-producer login is never written on a node. A writer Secret that a release
-before the producer Secret made also holds the producer login
-(`producerUsername` and `producerPassword`): NodePublish then creates
-`agentfs-producer-<pv>` with it, once, beside the `agentfs-home-<pv>` the
-PV of the volume's handle names
-([upgrading](runbooks/upgrading-the-csi-driver.md)). Both files go with the claim's
+producer login is never written on a node, and NodePublish writes no
+Secret: CreateVolume is the driver's only Secret write. A volume a release
+before the producer Secret made keeps its producer login in
+`agentfs-home-<pv>` (`producerUsername` and `producerPassword`) until an
+operator gives it `agentfs-producer-<pv>` and removes the old keys, by the
+upgrade runbook's commands
+([upgrading](runbooks/upgrading-the-csi-driver.md#to-the-producer-secret)). Both files go with the claim's
 record once its cache leaves the node.
 
 **Patches on the server.** A class that names no `patchRemote` takes the
