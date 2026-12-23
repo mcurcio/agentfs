@@ -67,7 +67,9 @@ target/debug/agentfs --state /tmp/agentfs-trees/state mount \
 
 Before any view is bound, the mount runs the volume's patch queue: it fetches
 the patches queued on the patch remote and lands them
-([patches](patches.md)). Use ordinary file calls in either view. Once every view is up the command prints
+([patches](patches.md)). While it serves, it lands live patches as they
+arrive, each only as a fast-forward of the root
+([live patches](patches.md#live-patches)). Use ordinary file calls in either view. Once every view is up the command prints
 `mounted volume trial at /tmp/agentfs-trees/root, fork fork/N at
 /tmp/agentfs-trees/fork; stop with SIGINT or SIGTERM` on stderr, after `fork tree:
 fork/N`. Without `--fork-key` every mount makes a new fork, which ends when its view
@@ -2049,7 +2051,7 @@ What the tree views do not support:
   and each create cost an `lstat` in the area, plus one per directory above
   the name.
 - **Patches in part, and pushes in part**: a tree volume lands its patch
-  queue at each start ([patches](patches.md)), without landing approvals,
+  queue at each start, and live patches while it serves ([patches](patches.md)), without landing approvals,
   merge drivers or notices, and serves no patch source over git; its pushes raise no alarm (failures are stderr lines), have no
   spacing, size or blob limits and no LFS, push no fork's line, and never replace
   a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A

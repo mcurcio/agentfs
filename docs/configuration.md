@@ -752,7 +752,7 @@ sections, and log nothing for them:
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
 | `tokenFile` | absolute path | none: required | A file whose contents, trimmed, are the pusher's token; read at each request, compared in constant time. An unreadable or empty file authenticates no one. Keep it outside the mount |
-| `right` | `offer`, `barrier`, `approve` or `integrator`; repeatable | none: fetch only | `offer`: create `refs/agentfs/<volume>/v0/inbox/<n>`, or move one whose patch has not landed, with a tip that reads as a patch (else the push is refused with the queue's reason, such as `merge_commit`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `approve` and `integrator`: accepted, and grant nothing (landing approvals are not built; the queue runs at a boot or `agentfs patch apply`). No right writes any other ref, or deletes one |
+| `right` | `offer`, `barrier`, `live`, `approve` or `integrator`; repeatable | none: fetch only | `offer`: create `refs/agentfs/<volume>/v0/inbox/<n>`, or move one whose patch has not landed, with a tip that reads as a patch (else the push is refused with the queue's reason, such as `merge_commit`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `live`: offer a live patch, a tip carrying `Agentfs-Land: live` whose parent is on the root's line (with `offer`; [patches](patches.md#live-patches)). `approve` and `integrator`: accepted, and grant nothing (landing approvals are not built; the queue runs at a boot or `agentfs patch apply`). No right writes any other ref, or deletes one |
 
 ## Git LFS
 
@@ -1022,13 +1022,18 @@ section. A subcommand with its own subcommands lists them after it.
   it; exit 1, the cache left as it is, when the cache is not settled (it
   may hold what its home lacks); exit 0 when it is removed (`evicted <id>`)
   or there is none (`absent <id>`).
-- `server-hook`: its one subcommand, `pre-receive`, is the hook of the CSI
-  chart's git server (its `homes.gitconfig` names it), hidden from help. It reads the
-  push on stdin, the pusher in `REMOTE_USER` and the repository in
-  `GIT_DIR`, and judges it as the repository's `agentfs.role` and the
-  login's kind say: a writer's by its home or plain rules, a producer's as
-  a patch in the inbox. A refusal prints `agentfs: push refused: <why>`,
-  which git relays, and exits 1.
+- `server-hook`: the hooks of the CSI chart's git server (its
+  `homes.gitconfig` names them), hidden from help.
+- `server-hook` `pre-receive` reads the push on stdin, the pusher in
+  `REMOTE_USER` and the repository in `GIT_DIR`, and judges it as the
+  repository's `agentfs.role` and the login's kind say: a writer's by its
+  home or plain rules, a producer's as a patch in the inbox, a live patch
+  only when the repository's `agentfs.livePatches` is `true`. A refusal
+  prints `agentfs: push refused: <why>`, which git relays, and exits 1.
+- `server-hook` `post-receive` runs once git has moved the refs and sends
+  the admin service one notice naming the repository, which answers the
+  ref watches held on it ([remotes](remotes.md#ref-watch)). It always
+  exits 0: a notice that fails is one line on stderr, and the push stands.
 - `probe`: report what is mounted at a mount point: a live agentfs mount
   (exit 0), a stale one whose daemon died (exit 1, or 0 with
   `--allow-stale`), nothing, or another filesystem (exit 1). It takes no
@@ -1171,6 +1176,8 @@ working directory, which is the caller's, not the view's
 | `--replace N` | | | `patch submit`: replace queued patch N, leased on the tip the remote lists, or fill gap N (a number below the next that the remote does not list), leased on its absence |
 | `--skip N` | | | `patch submit`: replace queued patch N, or fill gap N, with an empty patch, so the queue moves on |
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
+| `--live` | | off | `patch submit`: ask for live landing ([patches](patches.md#live-patches)): the volume lands the patch while it serves, only as a fast-forward of its parent (`--on REV`, else the root's head the remote holds), else holds it `moved`; the commit gets the trailer `Agentfs-Land: live`. The pusher needs the `live` right |
+| `--socket PATH` | | `/run/git-server/admin/admin.sock` | `server-hook post-receive`: the git server's admin socket; with nothing there, no notice is sent |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |
 | `--link linked\|unlinked` | | `linked` | `fork create`: whether the fork delivers back to its source (`agentfs.fork.link`, fixed at create); `unlinked` makes an independent fork, which `fork finish` refuses and which has no `fork status` |
@@ -1391,10 +1398,12 @@ built.
 | `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built) |
 | `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
 
-**Claim annotations.** A claim sets what its volume records, and only
-that, by three annotations, read once at CreateVolume (the provisioner's
+**Claim annotations.** A claim sets what its volume records by three
+annotations, and whether it takes live patches by a fourth, read once at
+CreateVolume (the provisioner's
 `--extra-create-metadata` names the claim; the plugin reads it with its
-own token) and frozen into the volume context. The chart's admission
+own token) and frozen: the three into the volume context, `live-patches`
+into the volume's repositories on the chart's git server. The chart's admission
 policy `agentfs-claim-settings` (`claimAdmission.enabled`) refuses adding,
 editing or removing them once the claim exists; other annotations stay
 free. The driver reads them only when the external-provisioner runs
@@ -1410,6 +1419,7 @@ unknown key under the prefix is refused too.
 | `agentfs.mcurcio.github.io/exclude` | empty | gitignore lines: the volume's `info/exclude` |
 | `agentfs.mcurcio.github.io/attributes` | empty | gitattributes lines, checked as the Rules domain checks `info/attributes` ([recording](recording.md)): the volume's `info/attributes`, after the SQLite lines |
 | `agentfs.mcurcio.github.io/sqlite` | `"true"` | `"true"`: the SQLite lines (agentfs-rules `SQLITE_GROUP_ATTRIBUTES`: `*.db`, `*.sqlite`, `*.sqlite3` and their `-*` siblings as `agentfs.commit=fsync agentfs.group=sqlite`) come first, so databases are database groups; `"false"`: those names are left out (`-agentfs` lines in their place). Anything else is `INVALID_ARGUMENT` |
+| `agentfs.mcurcio.github.io/live-patches` | `"false"` | `"true"`: the volume's producer logins on the chart's git server may push live patches ([patches](patches.md#live-patches)); CreateVolume writes `agentfs.livePatches = true` into each of the volume's repositories there. Only on a class with the chart's git server (`homeRemote: agentfs-server` or `serverMirror: "true"`), else `INVALID_ARGUMENT`; anything but `"true"` or `"false"` is `INVALID_ARGUMENT` |
 
 **Volume context.** CreateVolume answers six keys, and every node call
 and the attach step read them back; a static PV's `volumeAttributes`

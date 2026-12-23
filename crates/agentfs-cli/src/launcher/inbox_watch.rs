@@ -176,7 +176,7 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
                 }
             }
             Ok(Watched::Unchanged) => backoff = BACKOFF,
-            Err(e @ WatchError::Unsupported) => return unwatched(name, &e),
+            Err(e @ (WatchError::Unsupported | WatchError::NoTls)) => return unwatched(name, &e),
             Err(WatchError::Failed(why)) => {
                 eprintln!(
                     "tree PatchWatchFailed: remote={name}: {why}; asked again in {}s",

@@ -506,7 +506,8 @@ What a replay decides, each reported rather than hidden:
   16 are.
   Patches (rules 18 and 19) are out: a producer's patch, its run's `TreeStep::Apply` and a start's `TreeStep::Serve`
   are recorded as out of scope (`patch`), so no `live` seed and no `r19_*` scenario is a trace. Their replay on the
-  library and on real mounts comes with the engine's live patch (the live-landing design page).
+  library and on real mounts is still to build (the live-landing design page); the engine's own test of a live
+  patch whose head moves between its decision and its land covers that re-check meanwhile.
 - **A take.** A take is one atomic step, at `take_next`, in the model as in the real system (the owner, 2026-11-08,
   finding 49: "Without any other information, B sounds reasonable. Obviously atomic operations are more reliable"): it
   chooses its entry, locks its keys and writes, with no call in between. So the trace is the order the calls ran in, a

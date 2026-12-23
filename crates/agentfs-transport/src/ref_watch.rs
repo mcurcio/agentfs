@@ -14,10 +14,13 @@
 //! [`WatchError::Unsupported`]: such a remote offers no watch. The login is
 //! the remote's own (`agentfsCredentials`), sent only over `https://`;
 //! its certificate is checked against `agentfsCAInfo`, else the system's
-//! roots; its proxy is the remote's (`remote.<name>.proxy`). The watch is
+//! roots, by OpenSSL through the crate's `https` feature (without it an
+//! `https://` watch is [`WatchError::NoTls`]); its proxy is the remote's
+//! (`remote.<name>.proxy`). The watch is
 //! level-triggered: each request carries the last list's tag, so a change
 //! the server missed is answered by the next request.
 
+#[cfg(feature = "https")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,6 +68,10 @@ pub enum WatchError {
     /// watch's URL with no list (`404`, `405`, `501`).
     #[error("the remote offers no ref watch")]
     Unsupported,
+    /// An `https://` remote, and this build has no TLS for the watch (the
+    /// crate's `https` feature).
+    #[error("this build has no TLS for the ref watch (its `https` feature)")]
+    NoTls,
     /// The request failed: the connection, TLS, the login refused, a
     /// server error. The caller asks again after a backoff.
     #[error("{0}")]
@@ -110,12 +117,6 @@ impl RefWatch {
                 "a login is never sent over http://; use https://".into(),
             ));
         }
-        let roots = roots(spec)?;
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::Specific(Arc::new(roots)))
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
         let proxy = match &spec.proxy {
             Some(proxy) if crate::proxy::git_uses_proxy(remote) => Some(
                 ureq::Proxy::new(&proxy.url)
@@ -123,13 +124,14 @@ impl RefWatch {
             ),
             _ => None,
         };
-        let agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .tls_config(tls)
             .proxy(proxy)
-            .timeout_global(Some(MAX_WAIT + SLACK))
-            .build()
-            .new_agent();
+            .timeout_global(Some(MAX_WAIT + SLACK));
+        if https {
+            config = with_tls(config, spec)?;
+        }
+        let agent = config.build().new_agent();
         Ok(Self { url, agent, login })
     }
 
@@ -188,31 +190,45 @@ impl RefWatch {
     }
 }
 
-/// The roots a remote's certificate is checked against: `agentfsCAInfo`'s
-/// certificates, else the system's.
-fn roots(spec: &RemoteSpec) -> Result<Vec<ureq::tls::Certificate<'static>>, WatchError> {
-    if let Some(ca) = &spec.files.ca_info {
-        let unreadable =
-            |why: String| WatchError::Failed(format!("agentfsCAInfo {}: {why}", ca.display()));
-        let pem = std::fs::read(ca).map_err(|e| unreadable(e.to_string()))?;
-        let certs: Vec<_> = ureq::tls::parse_pem(&pem)
-            .filter_map(|item| match item {
-                Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
-                _ => None,
-            })
-            .collect();
-        if certs.is_empty() {
-            return Err(unreadable("no certificate".into()));
+/// OpenSSL, checking a remote's certificate against `agentfsCAInfo`'s
+/// certificates, else the system's roots.
+#[cfg(feature = "https")]
+fn with_tls(config: Config, spec: &RemoteSpec) -> Result<Config, WatchError> {
+    use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
+    let roots = match &spec.files.ca_info {
+        Some(ca) => {
+            let unreadable =
+                |why: String| WatchError::Failed(format!("agentfsCAInfo {}: {why}", ca.display()));
+            let pem = std::fs::read(ca).map_err(|e| unreadable(e.to_string()))?;
+            let certs: Vec<_> = parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(PemItem::Certificate(cert)) => Some(cert),
+                    _ => None,
+                })
+                .collect();
+            if certs.is_empty() {
+                return Err(unreadable("no certificate".into()));
+            }
+            RootCerts::Specific(Arc::new(certs))
         }
-        return Ok(certs);
-    }
-    let found = rustls_native_certs::load_native_certs();
-    Ok(found
-        .certs
-        .into_iter()
-        .map(|der| ureq::tls::Certificate::from_der(der.as_ref()).to_owned())
-        .collect())
+        None => RootCerts::PlatformVerifier,
+    };
+    Ok(config.tls_config(
+        TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(roots)
+            .build(),
+    ))
 }
+
+/// No TLS in this build: an `https://` remote's watch is not built.
+#[cfg(not(feature = "https"))]
+fn with_tls(_config: Config, _spec: &RemoteSpec) -> Result<Config, WatchError> {
+    Err(WatchError::NoTls)
+}
+
+/// The agent's settings, as built.
+type Config = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
 
 /// `Authorization: Basic` for `credential`.
 fn basic(credential: &crate::credentials::Credential) -> String {
@@ -259,6 +275,95 @@ mod tests {
         ] {
             assert_eq!(watch_url(url).as_deref(), want, "{url}");
         }
+    }
+
+    /// A server that answers each connection with the next of `answers`,
+    /// and hands back each request's head.
+    fn server(answers: Vec<&'static str>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/git/east/v.git", listener.local_addr().unwrap());
+        let (heads, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                heads.send(head).unwrap();
+                (&stream).write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        (url, received)
+    }
+
+    fn spec(url: &str) -> RemoteSpec {
+        RemoteSpec {
+            name: agentfs_contracts::name::RemoteName::parse("home").unwrap(),
+            push_url: url.to_owned(),
+            published: None,
+            files: agentfs_contracts::replication::CredentialFiles::default(),
+            proxy: None,
+        }
+    }
+
+    /// The first request carries no tag and gets the list; the next carries
+    /// its tag and the wait, and gets `304`; a `404` is no watch.
+    #[test]
+    fn a_watch_sends_its_tag_and_reads_the_answer() {
+        let list = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 15\r\nConnection: close\r\n\r\naaaa refs/x/1\nb";
+        let (url, heads) = server(vec![
+            list,
+            "HTTP/1.1 304 Not Modified\r\nETag: \"t1\"\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let watch = RefWatch::bind(&spec(&url)).unwrap();
+        assert!(watch.url().contains("/watch/git/east/v.git"));
+        assert_eq!(
+            watch.wait(None, Duration::from_secs(5)).unwrap(),
+            Watched::Changed {
+                etag: "\"t1\"".into(),
+                refs: vec![RefLine {
+                    oid: "aaaa".into(),
+                    name: "refs/x/1".into()
+                }],
+            }
+        );
+        let first = heads.recv().unwrap();
+        assert!(first.starts_with("GET /watch/git/east/v.git "), "{first}");
+        assert!(
+            !first.to_ascii_lowercase().contains("if-none-match"),
+            "{first}"
+        );
+        assert_eq!(
+            watch.wait(Some("\"t1\""), MAX_WAIT * 2).unwrap(),
+            Watched::Unchanged
+        );
+        let second = heads.recv().unwrap().to_ascii_lowercase();
+        assert!(second.contains("if-none-match: \"t1\""), "{second}");
+        assert!(second.contains("prefer: wait=240"), "{second}");
+        assert_eq!(
+            watch.wait(None, Duration::from_secs(5)),
+            Err(WatchError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn a_login_is_never_sent_over_http() {
+        let mut spec = spec("http://git.example/git/east/v.git");
+        spec.files.credentials = Some("/nonexistent".into());
+        assert!(matches!(RefWatch::bind(&spec), Err(WatchError::Failed(_))));
+        assert!(matches!(
+            RefWatch::bind(&super::tests::spec("ssh://git.example/x.git")),
+            Err(WatchError::Unsupported)
+        ));
     }
 
     #[test]

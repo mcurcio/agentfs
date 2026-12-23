@@ -19,7 +19,9 @@ module.
 
 ## Features
 
-None. The `git` program serves paths, `file://`, `http://`, `https://` and
+`https`: TLS for the ref watch, through native-tls (OpenSSL); without it a
+watch of an `https://` remote answers `NoTls`. Pushes and fetches need no
+feature: the `git` program serves paths, `file://`, `http://`, `https://` and
 SSH in every build. The crate takes `agentfs-git` without its `libgit2`
 feature, and `ci/check-deps.sh` builds it alone so it stays that way.
 
@@ -117,6 +119,19 @@ Past `timeout` the fetch is killed with its group and the call fails
 remote's stop cancels it (`RemoteFailure::Cancelled`). The answer,
 `FetchedInbox`, names each patch whose ref was created or moved, with its new
 tip, in number order.
+
+## The ref watch
+
+`RefWatch::bind(&spec)` binds a remote's ref watch
+([remotes](../remotes.md#ref-watch)): its URL is `/watch` before the
+remote's path (`watch_url`), with the remote's login, CA and proxy.
+`wait(etag, wait)` sends one conditional GET (`If-None-Match: <etag>`,
+`Prefer: wait=<s>`, at most `MAX_WAIT`, 240 s) and answers `Changed` with the
+ref list and its new tag, or `Unchanged`. `WatchError::Unsupported` is a
+remote with no watch (not `http(s)://`, or `404`, `405`, `501`), `NoTls` an
+`https://` remote in a build without the `https` feature, `Failed` anything
+the caller retries after a backoff. A login is never sent over `http://`.
+The watch is `ureq`, blocking, one request at a time.
 
 ## Failures and the stop
 

@@ -446,6 +446,15 @@ files as database groups:
 | `agentfs.mcurcio.github.io/attributes` | the claim's own `info/attributes` lines (`-agentfs`, `binary`, `agentfs.commit`, `agentfs.group`, ...; [recording](recording.md)) | empty |
 | `agentfs.mcurcio.github.io/sqlite` | `"true"`: the driver writes the six SQLite lines (`*.db`, `*.sqlite`, `*.sqlite3` and each one's `-*` files as database groups, [trees](trees.md#members-and-points)) ahead of the claim's own lines; `"false"`: it writes `-agentfs` lines for those names instead, so the volume's databases are not recorded | `"true"` |
 
+A fourth annotation records nothing:
+`agentfs.mcurcio.github.io/live-patches: "true"` lets the volume's
+producers push live patches, which land while its pod runs
+([patches](patches.md#live-patches)). CreateVolume writes it into the
+volume's repositories on the chart's git server, whose `pre-receive`
+refuses a live patch from a volume without it; a class without the
+chart's git server refuses the annotation. Like the other three, it
+cannot be added, changed or removed once the claim exists.
+
 ```yaml
 apiVersion: v1
 kind: PersistentVolumeClaim

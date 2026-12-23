@@ -79,7 +79,18 @@
 #      no keepalive meanwhile, so nginx reads nothing for 70 s);
 #   p. supervision: fcgiwrap killed, the container restarts (its log names
 #      fcgiwrap), the pod is Ready again and a writer's login reads its
-#      repository.
+#      repository;
+#   q. live patches (docs/patches.md "Live patches"): a claim annotated
+#      live-patches: "true" has its repository give its producers the live
+#      right; the writer's ref watch answers the list with its tag, waits
+#      on that tag and answers 304, and refuses another volume's writer; a
+#      live patch on the root its producer reads lands while the pod runs,
+#      writing an untracked log and reading its config: the same pod, no
+#      restart, reads the new config and writes on, and the server's root
+#      holds it; a second live patch on the same parent is
+#      held moved, naming the head it found, and changes nothing; a volume
+#      whose claim did not ask refuses a live patch, naming the right; the
+#      annotation cannot be removed.
 #
 # Needs docker, kind, kubectl, helm, curl, git, jq and openssl, a kind
 # cluster $KIND_CLUSTER (default agentfs-server) made from
@@ -939,10 +950,151 @@ port_forward
 [ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root after the restart"
 pass "volume 2's login reads its repository after the restart"
 
+step "(q) live patches"
+# A claim that asks for live patches. Its pod appends to a log its claim
+# leaves untracked, so the root's head stays where a producer read it, and
+# reads its config, all the while.
+ka apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: live
+  annotations:
+    agentfs.mcurcio.github.io/live-patches: "true"
+    agentfs.mcurcio.github.io/exclude: "*.log"
+spec:
+  storageClassName: agentfs-server-home
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: live-writer
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    runAsGroup: 10000
+    fsGroup: 10000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: writer
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command:
+        - sh
+        - -c
+        - |
+          trap 'exit 0' TERM
+          while :; do
+            date +%s.%N >>/data/work.log
+            cat /data/config.txt >/dev/null 2>&1 || true
+            sleep 0.2
+          done
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data, mountPropagation: HostToContainer }
+  volumes:
+    - name: data
+      persistentVolumeClaim: { claimName: live }
+EOF
+pod_ready live
+PV5=$(pv_of live)
+VOL5=$(pv_identity "$PV5" .volume.name)
+ID5=$(handle_of "$PV5")
+REPO5=$INSTALL/$ID5
+LOGIN5=$(secret_login "agentfs-home-$PV5")
+PRODUCER5="$(kd get secret "agentfs-home-$PV5" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV5" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+assert_eq true "$(kd exec "$SERVER-0" -c admin -- git --git-dir "/srv/git/repos/$REPO5.git" config --get agentfs.livePatches)" \
+  "the claim's repository gives its producers the live right"
+LIVE_UID=$(ka get pod live-writer -o jsonpath='{.metadata.uid}')
+ka exec live-writer -- sh -c 'echo v1 >/data/config.txt'
+config_on_server() { [ "$(server_file "$LOGIN5" "$REPO5" "refs/agentfs/$VOL5/v0/root" config.txt)" = "$1" ]; }
+until_ok 120 "the pod's config reaches the server's root" config_on_server v1
+# The watch, as the host holds it: a writer's GET answers the ref list
+# with its tag, and the same tag again waits.
+watch_url="https://$HOST:$PORT/watch/git/$REPO5.git"
+etag=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$LOGIN5" -D - -o "$WORK/watch.txt" "$watch_url" |
+  tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: //p')
+[ -n "$etag" ] || fail "the writer's watch answers no ETag"
+grep -q " refs/agentfs/$VOL5/v0/root$" "$WORK/watch.txt" || fail "the watch's list lacks the root"
+pass "the writer's watch answers the ref list with its tag"
+status=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$LOGIN5" -o /dev/null -w '%{http_code}' \
+  -H "If-None-Match: $etag" -H 'Prefer: wait=1' "$watch_url")
+assert_eq 304 "$status" "the same tag waits, then answers 304"
+status=$(curl -sS --cacert "$CA" --resolve "$HOST:$PORT:127.0.0.1" -u "$LOGIN2" -o /dev/null -w '%{http_code}' "$watch_url")
+assert_eq 401 "$status" "another volume's writer may not watch it"
+# A live patch on the root the producer reads, and a second on the same
+# parent, which finds the root moved by the first.
+PG="$WORK/live-producer.git"
+rm -rf "$PG"
+git init -q --bare "$PG"
+g "$PRODUCER5" --git-dir "$PG" fetch -q "$(inbox_url "$REPO5")" "refs/agentfs/$VOL5/v0/root:refs/root" ||
+  fail "the producer login does not read the inbox's repository"
+live_patch() { # content message
+  local blob tree
+  blob=$(printf '%s\n' "$1" | git --git-dir "$PG" hash-object -w --stdin)
+  GIT_INDEX_FILE="$WORK/live.index" git --git-dir "$PG" read-tree refs/root
+  GIT_INDEX_FILE="$WORK/live.index" git --git-dir "$PG" update-index --add \
+    --cacheinfo "100644,$blob,files/$(tree_git_fanned config.txt)"
+  tree=$(GIT_INDEX_FILE="$WORK/live.index" git --git-dir "$PG" write-tree)
+  git --git-dir "$PG" -c user.name=producer -c user.email=producer@example.invalid \
+    commit-tree "$tree" -p refs/root -m "$2" -m "Agentfs-Land: live"
+}
+first=$(live_patch v2 "config v2")
+stale=$(live_patch v3 "config v3, on a parent the first patch moves")
+g "$PRODUCER5" --git-dir "$PG" push -q "$(inbox_url "$REPO5")" "$first:refs/agentfs/$VOL5/v0/inbox/0000000001" ||
+  fail "the live patch was refused"
+pass "the live patch is queued in the inbox"
+reads() { [ "$(ka exec live-writer -- cat /data/config.txt)" = "$1" ]; }
+until_ok 120 "the pod reads the live patch's config while it runs" reads v2
+assert_eq "$LIVE_UID" "$(ka get pod live-writer -o jsonpath='{.metadata.uid}')" "the same pod"
+assert_eq 0 "$(ka get pod live-writer -o jsonpath='{.status.containerStatuses[0].restartCount}')" "with no restart"
+log_lines() { ka exec live-writer -- sh -c 'wc -l </data/work.log'; }
+lines=$(log_lines)
+writes_on() { [ "$(log_lines)" -gt "$lines" ]; }
+until_ok 30 "and the pod writes on" writes_on
+# The root's new head is the patch's Apply, made on the patch's fork.
+until_ok 120 "the root on the server holds the live patch's config" config_on_server v2
+landed=$(remote_ref "$LOGIN5" "$REPO5" "refs/agentfs/$VOL5/v0/root")
+g "$PRODUCER5" --git-dir "$PG" push -q "$(inbox_url "$REPO5")" "$stale:refs/agentfs/$VOL5/v0/inbox/0000000002" ||
+  fail "the second live patch was refused"
+moved() {
+  local said # captured first: grep closing a pipe would fail it (pipefail)
+  said=$(plugin_log 2>/dev/null)
+  grep -qF "patch 2 held (moved): the root's head was $landed" <<<"$said"
+}
+until_ok 120 "the stale live patch is held moved, naming the head it found" moved
+assert_eq v2 "$(ka exec live-writer -- cat /data/config.txt)" "and changes nothing"
+# A volume whose claim did not ask: its producer may not push a live patch.
+PG2="$WORK/producer.git"
+g "$PRODUCER2" --git-dir "$PG2" fetch -q "$(inbox_url "$REPO2")" "+refs/agentfs/$VOL2/v0/root:refs/root" ||
+  fail "volume 2's producer login does not read its root"
+blob=$(printf live | git --git-dir "$PG2" hash-object -w --stdin)
+GIT_INDEX_FILE="$WORK/producer2.index" git --git-dir "$PG2" read-tree refs/root
+GIT_INDEX_FILE="$WORK/producer2.index" git --git-dir "$PG2" update-index --add \
+  --cacheinfo "100644,$blob,files/$(tree_git_fanned live.txt)"
+tree=$(GIT_INDEX_FILE="$WORK/producer2.index" git --git-dir "$PG2" write-tree)
+unasked=$(git --git-dir "$PG2" -c user.name=producer -c user.email=producer@example.invalid \
+  commit-tree "$tree" -p refs/root -m "a live patch" -m "Agentfs-Land: live")
+refused "a volume whose claim did not ask refuses a live patch" \
+  g "$PRODUCER2" --git-dir "$PG2" push "$(inbox_url "$REPO2")" "$unasked:refs/agentfs/$VOL2/v0/inbox/0000000002"
+grep -qF "live: this login may not ask for live landing" "$WORK/refused.log" ||
+  fail "the refusal does not name the live right: $(cat "$WORK/refused.log")"
+pass "naming the live right"
+refused "a claim cannot take its live-patches annotation away" \
+  ka annotate pvc live agentfs.mcurcio.github.io/live-patches-
+
 step "clean up"
-ka delete pod probe two-writer down-writer --wait=true
-ka delete pvc two again three down shared --wait=true
+ka delete pod probe two-writer down-writer live-writer --wait=true
+ka delete pvc two again three down shared live --wait=true
 kubectl -n "$OTHER" delete pvc elsewhere --wait=true
 kubectl delete pv "$PV1-again" --wait=true
-echo "kept: $PV2 $PV3 $PV4 on the server"
+echo "kept: $PV2 $PV3 $PV4 $PV5 on the server"
 pass "the chart's git server as a home works"

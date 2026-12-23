@@ -8,7 +8,7 @@ agentfs has two engines. Every launcher runs tree views: the sidecar, the
 Docker examples, the CLI's `agentfs init` and `agentfs mount`, and the CSI
 driver. Their promises are under [tree views](#tree-views) below; they push
 to their remotes, never forcing or deleting a ref ([remotes](remotes.md#tree-volumes)),
-and land queued patches only at a start, before any view ([patches](patches.md)). Most of this page is about the recording engine,
+and land queued patches at a start, before any view, and a live patch while they serve, only as a fast-forward of the root ([patches](patches.md#live-patches)). Most of this page is about the recording engine,
 which serves recording state areas and which no launcher runs any more.
 
 Other pages hold the detail: [recording.md](recording.md) (what is recorded and
@@ -260,9 +260,11 @@ pod can fill it for every volume on that node.
 
 - **Enforcing content rules.** agentfs records; it does not reject writes.
 - **Detecting secrets.** See above.
-- **Pushing remote changes into a running workload.** Remote changes enter only
-  at mount time, with nothing attached. An apply while a workload is attached
-  only judges. Landing a patch while a workload runs is not supported.
+- **Merging remote changes into a running workload.** Remote changes enter at
+  mount time, with nothing attached. An apply while a workload is attached
+  only judges. A live patch lands while a workload runs only when the root has
+  not moved since its parent; agentfs never merges it with the workload's
+  changes ([live patches](patches.md#live-patches)).
 - **Showing history to the workload.**
 - **Undo tooling beyond `restore`, `revert` and the runbooks.** There is no
   read-only history view for operators and no undo through the patch queue.

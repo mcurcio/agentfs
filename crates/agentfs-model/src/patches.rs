@@ -3,9 +3,8 @@
 //! refs in the model's repository so the checks read them from git. A patch is
 //! one commit on its parent, by its own writer `p<n>`; a live patch's carries
 //! the trailer `Agentfs-Land: live` (rule 19, the owner, 2026-12-23), read from
-//! git at every take, never kept in memory. The live-landing design
-//! (`docs/target-architecture/future/live-landing.md`) names the engine's
-//! refs; the model keeps one ref per patch for each:
+//! git at every take, never kept in memory. The engine's refs are in
+//! `docs/patches.md`; the model keeps one ref per patch for each:
 //!
 //! | Ref | Holds |
 //! |---|---|

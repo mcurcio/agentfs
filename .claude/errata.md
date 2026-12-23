@@ -3672,3 +3672,32 @@ Against the approved live-landing design (v4) and the model as it stood.
    patch's".
 4. VERIFYING.md's tier text said "two of the nested repositories" and "83 of 83" though the seeds file held
    five nested seeds and the corpus 98 bugs; corrected with the measured figures.
+
+## 2026-12-23, live-landing slice 1b (engine, CLI, git server)
+
+Against the approved live-landing design (v4), as built.
+
+1. The design keeps `fast_forward_only` in a patch fork's Trees row, read from the tip when the fork is made.
+   The engine reads it from the fork's Apply commit (`Agentfs-Source: patch <n> <tip>`, `Agentfs-Land: live`)
+   at every take, as the model does (slice 1a, entry 2): no new row field, and a fork a crash left open is
+   judged on the same terms. `tree_actor/live.rs`.
+2. A live landing waits until its fork has ended (`LiveRows::ended`), so its take's one step holds the entry's
+   removal, the fork's end and the verdict, as R19.1 and R19.4 ask. The design did not say who ends the fork.
+3. The service holds a live patch `moved` with no fork when its parent is not the root's settled head at the
+   run; the take re-checks under the lock and decides again on `HeadMoved`. A live landing the referee would
+   judge as not a fast-forward (no fast-forward result) is judged as an at-start landing would be.
+4. `serve-git`'s right is spelled `right = live`, beside `offer` and `barrier`, not `live = true` as the design
+   said: one key for every right.
+5. The chart's git server keeps the `live` right in the repository's config (`agentfs.livePatches`), written at
+   `ensure` from the claim's frozen annotation; neither ClaimSettings nor the volume context carries it, so the
+   repository is its one record. The parent check is that the parent is on the root's line
+   (`merge-base --is-ancestor`), not that it is the head: the head can move between push and take, and the
+   take holds that case `moved`.
+6. The ref watch's URL is `/watch` before the remote's path, and a `404`, `405` or `501` means a remote with no
+   watch, so the client is generic. Its TLS is native-tls under the existing `https` feature: the design named
+   none, and `ci/check-deps.sh` refuses ring and rustls in the default build and TLS in the library.
+7. The kind e2e is step (q) of `ci/e2e-chart-server.sh`, not a new job: it needs the chart's git server that
+   script installs. Its pod writes only an excluded file, because a root that moves on every write never
+   lands a live patch (the design's stated livelock).
+8. The Phase-1 replay of the live call is not built: Phase 1 records patches as out of scope
+   (VERIFYING.md). Kept on the trimmed live-landing page with the home model's two cases.
