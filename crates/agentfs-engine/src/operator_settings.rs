@@ -32,7 +32,11 @@ pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
 
 /// The patch queue's keys tree volumes build whatever their value,
 /// lower-cased: [`OperatorSettings::patches`] reads and checks each.
-const BUILT_PATCH_KEYS: &[&str] = &["agentfs.patchremote", "agentfs.patchfetchtimeout"];
+const BUILT_PATCH_KEYS: &[&str] = &[
+    "agentfs.patchremote",
+    "agentfs.patchfetchtimeout",
+    "agentfs.livepatches",
+];
 
 /// The patch queue's accept rule, built at `cleanMerge` only
 /// ([`OperatorSettings::not_built`]).
@@ -186,6 +190,11 @@ pub struct PatchSettings {
     pub fetch_timeout: Option<std::time::Duration>,
     /// Default `cleanMerge`.
     pub accept: PatchAccept,
+    /// `agentfs.livePatches`: whether the volume takes live patches (ledger
+    /// R19; docs/patches.md, "Live patches"). Default `false`: a live patch
+    /// is held `not_live`, nothing written. The CSI driver writes it from
+    /// the claim's frozen `live-patches` annotation.
+    pub live: bool,
 }
 
 /// The settings `<state>/config` holds, its includes followed. Only
@@ -317,10 +326,21 @@ impl OperatorSettings {
                 ));
             }
         };
+        let live = match self.last("agentfs.livePatches").as_deref() {
+            None => false,
+            Some(value) => parse_bool(value).ok_or_else(|| {
+                bad(
+                    "agentfs.livePatches",
+                    value.to_owned(),
+                    "a git boolean: true or false",
+                )
+            })?,
+        };
         Ok(PatchSettings {
             remote,
             fetch_timeout,
             accept,
+            live,
         })
     }
 
@@ -778,6 +798,16 @@ fn quoted(value: &str) -> String {
 /// `url` is [`OperatorSettings::not_built`]'s to judge); every other
 /// `remote.<n>.<key>` (`fetch`, `push`, `mirror`, ...) and everything else →
 /// Other, `includeif.<c>.path` included (its target is never read).
+/// A git boolean, as `git config --bool` reads one: `true`, `yes`, `on`,
+/// `1` or an empty value; `false`, `no`, `off` or `0`. Case ignored.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "" | "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn classify(key: &str) -> Option<Capability> {
     let key = key.to_ascii_lowercase();
     let remote_variable = key
@@ -1560,6 +1590,28 @@ mod tests {
         assert!(
             matches!(&other, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.patchAccept"),
             "{other:?}"
+        );
+    }
+
+    /// `agentfs.livePatches`: off unless set to a git boolean that is true;
+    /// built (never logged as not built); anything else refused.
+    #[test]
+    fn live_patches_are_off_unless_the_operator_sets_them() {
+        assert!(!settings_of("").patches().unwrap().live);
+        for (value, want) in [
+            ("true", true),
+            ("yes", true),
+            ("false", false),
+            ("0", false),
+        ] {
+            let settings = settings_of(&format!("[agentfs]\n\tlivePatches = {value}\n"));
+            assert_eq!(settings.patches().unwrap().live, want, "{value}");
+            assert!(settings.not_built().is_empty(), "{value}");
+        }
+        let bad = settings_of("[agentfs]\n\tlivePatches = maybe\n").patches();
+        assert!(
+            matches!(&bad, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.livePatches"),
+            "{bad:?}"
         );
     }
 }

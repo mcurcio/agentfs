@@ -14,6 +14,37 @@ use serde::{Deserialize, Serialize};
 use crate::paths::TreeName;
 use crate::replication::CommitId;
 
+/// The trailer key that asks for live landing: `Agentfs-Land: live` on a
+/// patch's tip (ledger R19), and on the Apply step that writes it into its
+/// fork, which the root's take reads.
+pub const LIVE_TRAILER: &str = "Agentfs-Land";
+
+/// [`LIVE_TRAILER`]'s one value.
+pub const LIVE_VALUE: &str = "live";
+
+/// Whether a commit `message` carries `Agentfs-Land: live` among its
+/// trailers (the key case-insensitive, as git reads trailers).
+pub fn is_live(message: &str) -> bool {
+    trailers(message)
+        .any(|(key, value)| key.eq_ignore_ascii_case(LIVE_TRAILER) && value.trim() == LIVE_VALUE)
+}
+
+/// The `Key: value` lines of a message's last paragraph, git's trailer
+/// block, read plainly.
+fn trailers(message: &str) -> impl Iterator<Item = (&str, &str)> {
+    let body = message.trim_end();
+    let last = body.rsplit("\n\n").next().unwrap_or("");
+    let block = if last.lines().all(|line| line.contains(": ")) {
+        last
+    } else {
+        ""
+    };
+    block
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(key, value)| (key.trim(), value))
+}
+
 /// The most paths one patch may change.
 pub const MAX_PATCH_PATHS: usize = 1 << 17;
 
@@ -125,6 +156,11 @@ pub struct InboxPatch {
     /// The tip carries `Agentfs-Barrier: yes`: held, it holds every later
     /// patch until it is replaced or skipped.
     pub barrier: bool,
+    /// The tip carries `Agentfs-Land: live` ([`LIVE_TRAILER`]): a live
+    /// patch, which lands while the volume serves, only as a fast-forward of
+    /// the root from its parent, or is held [`HoldReason::Moved`] (ledger
+    /// R19). Any other patch is an at-start patch.
+    pub live: bool,
     /// It differs from its parent nowhere (`patch submit --skip`).
     pub empty: bool,
     pub unfit: Option<Unfit>,
@@ -158,11 +194,26 @@ pub enum HoldReason {
     /// `agentfs.patchAccept` is `approval` or `command`, which are not built.
     /// Judged again at every run.
     NotJudged,
+    /// A live patch whose parent was not the root's head when its take ran
+    /// (ledger R19.1): nothing written. Final for its tip; the producer
+    /// sends a new one with `--replace N`.
+    Moved,
+    /// A live patch whose parent is the root's head, but whose change cannot
+    /// land as a fast-forward: the crossing rules would take part of it out
+    /// (`paths`, a nested repository's locks the root holds, which its fork's
+    /// start left out). A live patch is never merged, so nothing is written.
+    /// Final for its tip; the producer sends a new one with `--replace N`.
+    NotFastForward,
+    /// A live patch on a volume that takes none: its operator settings do
+    /// not set `agentfs.livePatches` (docs/configuration.md). Nothing is
+    /// written. Final for its tip.
+    NotLive,
 }
 
 impl HoldReason {
     /// As `patch status` and the docs name it: `conflict`, `parent_not_in_history`,
-    /// `merge_commit`, `too_large`, `unsupported`, `not_judged`.
+    /// `merge_commit`, `too_large`, `unsupported`, `not_judged`, `moved`,
+    /// `not_fast_forward`, `not_live`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Conflict => "conflict",
@@ -171,6 +222,9 @@ impl HoldReason {
             Self::TooLarge => "too_large",
             Self::Unsupported => "unsupported",
             Self::NotJudged => "not_judged",
+            Self::Moved => "moved",
+            Self::NotFastForward => "not_fast_forward",
+            Self::NotLive => "not_live",
         }
     }
 }
@@ -186,6 +240,10 @@ pub enum Verdict {
     Held {
         reason: HoldReason,
         paths: Vec<TreeName>,
+        /// For [`HoldReason::Moved`], the root's head the take found; none
+        /// for every other hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<CommitId>,
     },
     /// Behind held barrier `behind`, until its producer replaces or skips
     /// it. Judged again at every run.
@@ -234,13 +292,15 @@ pub struct QueueStop {
 }
 
 /// What one producer may do to a volume's inbox: `offer` a patch, place or
-/// replace a `barrier`. `agentfs serve-git` reads them from its pusher's
-/// rights; the chart's git server gives a producer login `offer` only. What
+/// replace a `barrier`, ask for `live` landing. `agentfs serve-git` reads
+/// them from its pusher's rights; the chart's git server gives a producer
+/// login `offer`, and `live` when its repository allows live landing. What
 /// the inbox's one judge (`agentfs_patches::admit::inbox`) checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProducerRights {
     pub offer: bool,
     pub barrier: bool,
+    pub live: bool,
 }
 
 /// The Patches domain's row, `refs/agentfs/patches`: every patch judged and
@@ -269,6 +329,47 @@ impl PatchesRow {
         serde_json::from_str::<crate::audit::Audited<Self>>(text)
             .map(|row| row.value)
             .map_err(|e| NotARow(e.to_string()))
+    }
+
+    /// Whether patch `number` landed at a tip other than `tip`: a verdict
+    /// of `tip` is then superseded, and never replaces the landing (ledger
+    /// R19: a landed number is never judged again).
+    pub fn superseded(&self, number: PatchNumber, tip: CommitId) -> bool {
+        self.patches.get(&number).is_some_and(|record| {
+            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
+        })
+    }
+
+    /// `event` applied to the row: a judgement replaces its number's record
+    /// and clears the stop, a stop is set, a clear clears it. `false`, the
+    /// row unchanged, for a judgement whose tip is
+    /// [superseded](PatchesRow::superseded). Each writer of the row (a
+    /// run's judgement, a live take's verdict) applies its event to the row
+    /// as the store holds it, under the store's lock, so neither drops the
+    /// other's record.
+    pub fn apply(&mut self, event: &PatchesEvent) -> bool {
+        match event {
+            PatchesEvent::PatchJudged {
+                number,
+                tip,
+                verdict,
+            } => {
+                if self.superseded(*number, *tip) {
+                    return false;
+                }
+                self.patches.insert(
+                    *number,
+                    PatchRecord {
+                        tip: *tip,
+                        verdict: verdict.clone(),
+                    },
+                );
+                self.stopped = None;
+            }
+            PatchesEvent::QueueStopped(stop) => self.stopped = Some(stop.clone()),
+            PatchesEvent::QueueCleared => self.stopped = None,
+        }
+        true
     }
 }
 
@@ -299,4 +400,60 @@ pub enum PatchesEvent {
     /// A run reached its end with no stop while the row held one: the stop
     /// is cleared.
     QueueCleared,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each event applied to the row: a judgement replaces its number's
+    /// record and clears the stop, unless its number landed at another tip
+    /// (R19: `false`, the row unchanged); a stop is set and a clear clears.
+    #[test]
+    fn an_event_applied_keeps_a_landing_of_another_tip() {
+        let one = PatchNumber::FIRST;
+        let (a, b) = (CommitId::from_bytes([1; 20]), CommitId::from_bytes([2; 20]));
+        let mut row = PatchesRow::default();
+        let stop = QueueStop {
+            at: one,
+            reason: StopReason::Gap,
+        };
+        assert!(row.apply(&PatchesEvent::QueueStopped(stop.clone())));
+        assert_eq!(row.stopped, Some(stop));
+        let landed = Verdict::Landed { at: a };
+        assert!(row.apply(&PatchesEvent::PatchJudged {
+            number: one,
+            tip: a,
+            verdict: landed.clone(),
+        }));
+        assert_eq!(row.stopped, None, "a judgement clears the stop");
+        let before = row.clone();
+        assert!(!row.apply(&PatchesEvent::PatchJudged {
+            number: one,
+            tip: b,
+            verdict: Verdict::Skipped,
+        }));
+        assert_eq!(row, before, "the landing is kept");
+        assert!(row.apply(&PatchesEvent::QueueCleared));
+    }
+
+    /// `Agentfs-Land: live` is read from the message's trailer block only,
+    /// the key in any case; a line in the body or another value is not.
+    #[test]
+    fn the_live_trailer_is_read_from_the_trailer_block() {
+        assert!(is_live("subject\n\nAgentfs-Land: live\n"));
+        assert!(is_live(
+            "subject\n\nbody\n\nSigned-off-by: a\nagentfs-land: live"
+        ));
+        assert!(!is_live("subject\n\nAgentfs-Land: later\n"));
+        assert!(!is_live(
+            "subject\n\nAgentfs-Land: live\nsays more\n\nbody\n"
+        ));
+        assert!(!is_live(
+            "Agentfs-Land: live is asked in the body\n\nAnd: x\n"
+        ));
+        assert_eq!(HoldReason::Moved.as_str(), "moved");
+        assert_eq!(HoldReason::NotFastForward.as_str(), "not_fast_forward");
+        assert_eq!(HoldReason::NotLive.as_str(), "not_live");
+    }
 }

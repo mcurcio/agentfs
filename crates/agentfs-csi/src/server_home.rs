@@ -296,6 +296,11 @@ pub struct EnsureRequest {
     pub volume: String,
     pub volume_id: String,
     pub logins: Vec<EnsureLogin>,
+    /// The claim asks for live patches: the repository's producer logins
+    /// get the `live` right ([`agentfs_contracts::identity::LIVE_PATCHES_KEY`]).
+    /// Sent only when true, so a server of an older release refuses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_patches: bool,
 }
 
 /// One login of an ensure request: its user and [`LoginHash`].
@@ -913,11 +918,19 @@ mod tests {
                 user: "u".into(),
                 hash: "h".into(),
             }],
+            live_patches: false,
         };
         assert_eq!(
             serde_json::to_string(&request).unwrap(),
             r#"{"install":"east","path":"east/x.git","role":"home","volume":"v","volumeId":"id","logins":[{"user":"u","hash":"h"}]}"#
         );
+        let live = EnsureRequest {
+            live_patches: true,
+            ..request.clone()
+        };
+        let json = serde_json::to_string(&live).unwrap();
+        assert!(json.ends_with(r#","livePatches":true}"#), "{json}");
+        assert_eq!(serde_json::from_str::<EnsureRequest>(&json).unwrap(), live);
         // No password field exists to send.
         assert!(
             !serde_json::to_string(&request)

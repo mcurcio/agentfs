@@ -3,7 +3,9 @@
 Change a volume's files from outside it: queue a patch, and the volume's
 next start lands it before any view serves the tree. Producers are iac, an
 operator or CI. A patch is landed like a fork's change: the workload's
-edits to the same files are kept unless they touch the same lines. This
+edits to the same files are kept unless they touch the same lines. A
+[live patch](#live-patches), which its producer asks to land now, lands
+while the volume serves, only into the root it was written against. This
 page is what the patch queue does and what it promises. The procedures for
 when it holds or stops are in the runbook
 [the patch queue](runbooks/patch-queue.md); every key is in the
@@ -53,8 +55,9 @@ inbox number. The command:
    `--delete PATH` (`-m` the message, the producer's git identity the
    author), or takes a given commit `TIP` and squashes it onto its merge
    base with the head, keeping its author and message. `--barrier` adds
-   the trailer `Agentfs-Barrier: yes`. A path history keys (a database
-   group's member) is refused;
+   the trailer `Agentfs-Barrier: yes`, and `--live` the trailer
+   `Agentfs-Land: live` ([live patches](#live-patches)). A path history
+   keys (a database group's member) is refused;
 4. pushes to the number one past the highest listed with
    `git push --force-with-lease=<ref>:`, which creates the ref only if it
    does not exist. A submitter that loses a race tries the next number, up
@@ -109,8 +112,9 @@ size in bytes does not bound it.
 
 ## When it runs
 
-Patches land only at a start with nothing attached. They never land while
-a view serves the volume (see [guarantees](guarantees.md)).
+Patches land at a start with nothing attached. Only a
+[live patch](#live-patches) lands while a view serves the volume (see
+[guarantees](guarantees.md)).
 
 - **At boot**: `agentfs mount` and `agentfs host` (which the CSI driver
   starts) run the queue after any integration a crash left open is
@@ -182,6 +186,9 @@ tip: the producer fixes it with `--replace N` or `--skip N`.
 | held `merge_commit` | more than one parent | held |
 | held `too_large` | more than 131,072 paths | held |
 | held `unsupported` | no parent, a path outside the layout or keyed, a mode no file has, an untracked path or a database group's member | held |
+| held `moved` | a [live patch](#live-patches) whose parent was not the root's head when it was taken; the row names the head it found | held, nothing written, the queue goes on |
+| held `not_fast_forward` | a live patch whose parent was the root's head, but whose change is not a fast-forward of it: its fork took a sync at its start (the root held a nested repository's lock, such as `r/.git/index.lock`); the paths that stand between are listed | held, nothing written, the queue goes on |
+| held `not_live` | a live patch on a volume that takes none (`agentfs.livePatches` unset or `false`) | held, nothing written, the queue goes on |
 | held `not_judged` | `agentfs.patchAccept` is `approval` or `command`, which are not built | judged again at every run |
 | waiting | an earlier barrier patch is held | judged again at every run |
 | duplicate | an earlier number holds the same commit | done, nothing written |
@@ -208,12 +215,119 @@ killed after the fork landed and before its verdict was recorded leaves
 it ended; the next run records it landed from history first, so a moved
 ref meets a landed patch. So each patch lands once, whatever the crash.
 
+## Live patches
+
+A live patch is one whose tip carries the trailer `Agentfs-Land: live`
+(`patch submit --live`). Its producer checked it against one root commit,
+its parent, and asks for exactly that tree to reach the files while the
+workload runs: it lands whole, only into a root whose head is its parent,
+as a fast-forward. If the head is anything else, it is held `moved` and
+nothing is written: a compare-and-swap on the root, like
+`git push --force-with-lease`. It is never merged onto a newer head; the
+producer checks again and sends a new one with `--replace N`.
+
+```sh
+agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
+```
+
+- **When.** A served volume runs its queue live each time its inbox
+  changes: a volume with no patch remote, which `serve-git` feeds, watches
+  `<state>/inbox.git` with inotify; any other watches its patch remote's
+  [ref watch](remotes.md#ref-watch), which the CSI chart's git server
+  offers, and fetches its inbox when it moves, off the serving loop. A
+  stop waits for a running fetch, at most `agentfs.patchFetchTimeout`
+  and 5 s, so no fetch writes the state area once the host has stopped;
+  one still running then logs `tree PatchFetchLeft`. A remote that offers no
+  watch (a forge, `ssh://`) leaves its live patches for the next start,
+  and says so once (`tree PatchWatch`). A remote-backed volume's host runs
+  the queue live only while its cache serves; while it is leaving or
+  fenced the patches wait for the next start.
+- **How it lands.** When the root's head is not the patch's parent
+  before anything is made, it is held `moved` at once, no fork made. Else
+  the patch's fork `patch/<n>/<tip>` is made at its parent and its Apply
+  step writes it, as for every patch
+  ([landing a patch](#landing-a-patch)). The root's take then reads the
+  head under the actor's lock and compares it with the parent the Apply
+  commit was written on: the same, a fast-forward; anything else,
+  `moved`. A fork whose start took a sync (the root held a nested
+  repository's lock, such as `r/.git/index.lock`) is held
+  `not_fast_forward`, naming the paths of that sync: landing it would
+  bring more than the producer checked, and `moved` would be false, as
+  the head did not move. The hold is final for that tip; the integrator
+  resubmits (`--replace N`) once the lock is gone. A
+  fast-forward whose head moved after that read is refused at its land
+  (`HeadMoved`) and decided again, which then finds `moved`.
+- **Open files.** A write-open of a file the patch writes, or a pending
+  save of one, holds the landing as for any fork
+  ([takes](trees.md#takes)). A live patch already waiting on one stays
+  waiting when the root moves meanwhile, and is judged once the file
+  closes: its close wakes the take, which then holds it `moved` if the
+  head is no longer its parent, or lands it.
+- **One step.** The landing or the hold is one journal step with its
+  verdict: the queue entry gone, the fork ended, the Patches row's
+  `PatchJudged`. A crash finds a live patch queued, in flight or judged,
+  never part way; one in flight is judged again on the same terms, read
+  from its Apply commit's trailers. The one exception is a fork a crash
+  left before its change was written that then took the root's later
+  lines: it is ended, then held `conflict` in a step of its own, as for
+  every patch.
+- **Replaced in flight.** A patch replaced (`--replace N`) while its
+  earlier tip's fork is in flight waits until that fork is judged; each
+  number is judged once per tip, and a number already landed keeps its
+  landing: a later take of another tip logs `tree LivePatchSuperseded`,
+  and its verdict is neither recorded, nor logged as a verdict, nor
+  counted in `agentfs.patch.live_verdicts`.
+- **Order.** The live run judges patches in number order and passes each
+  with a final verdict. It stops at the first patch that is not live and
+  not yet judged: the live patches behind it wait for the next start,
+  where every patch is judged in order and a live one by the same rule.
+  The stop logs `tree PatchWaiting: patch=<n> behind=<m> reason=at_start`
+  and sets `agentfs.patch.live_waiting` to 1, which the example alert
+  `AgentfsLivePatchWaiting` watches.
+- **Rights.** A pusher needs the `live` right to offer one, and its parent
+  must be on the root's line; otherwise the push is refused whole
+  (`agentfs: push refused: patch <n>: live: this login may not ask for live
+  landing`, or `... its parent <p> is not on the root's line`).
+  `serve-git` gives it to `[agentfsPusher "<name>"]` with `right = live`;
+  the CSI chart's git server to a volume's producer logins when its claim
+  carries `agentfs.mcurcio.github.io/live-patches: "true"`
+  ([csi](csi.md)). The volume itself takes them only when its operator
+  setting `agentfs.livePatches` is `true`
+  ([configuration](configuration.md)), which the CSI driver writes from
+  the same annotation, frozen at the claim's creation; anywhere else a
+  live patch is held `not_live`, whatever the remote let through. Every
+  other volume takes no live patch.
+
+What the workload sees: at one instant between two calls, every file of
+the patch changes at once, each under its own name; no file is ever
+partly written, and a read after the landing returns the new bytes.
+agentfs sends no inotify notice for it, so a workload that reloads by
+itself compares content on its own schedule. A program that reads one
+file in several calls can see a landing between them. An editor that
+writes a temporary file and renames it over the target holds no
+write-open on the target, so a landing can come between its last read
+and its rename; the rename is a later save over the patch's lines and
+wins, and history keeps both, so the producer checks after the landing
+that the root still holds its bytes.
+
+What it gives up:
+
+- **A root that moves often livelocks a live patch.** Each `moved` hold
+  costs the producer a new check; a root that moves faster than that
+  cycle never lands one. `agentfs.patch.live_verdicts` counts the `moved`
+  holds; agentfs does not solve it.
+- **No live landing from a plain remote:** only `serve-git` and the CSI
+  chart's git server wake a served volume.
+- **No merge after the check, by design.**
+
 ## Refs, status and the patch remote
 
 - **Inbox.** `refs/agentfs/<volume>/v0/inbox/<n>` on the patch remote and
   in `<state>/inbox.git`. Nothing deletes an inbox ref.
 - **The queue's row.** `refs/agentfs/patches` in `history.git` holds each
   number's tip and verdict and the run's stop, one row step per verdict.
+  Each step applies its verdict to the row as it stands, so a run's
+  verdict and a live take's, recorded at once, both stay.
   `agentfs patch status [--json]` reads it with no lock and no network,
   with the counts the gauges show (queued, held, blocked). Each mirror
   carries it to its remote as `refs/agentfs/<volume>/v0/rows/patches`, so
@@ -250,13 +364,16 @@ lock and never writes `history.git`.
   the whole push before git keeps any of it: every update must be a create
   of `refs/agentfs/<volume>/v0/inbox/<n>`, or a move of one whose patch has
   not landed, by a pusher with the `offer` right (and `barrier` to offer a
-  barrier or replace one), whose tip reads as a patch: one parent, at most
+  barrier or replace one, and `live` to offer a live patch), whose tip
+  reads as a patch: one parent, at most
   131,072 paths, only `files/` and `dirs/` entries. Otherwise nothing is kept
   and git shows the pusher why (`agentfs: push refused: patch 0000000001:
   merge_commit: a patch has one parent`). A delete or any other ref is
   refused.
-- **Nothing lands on a push.** An admitted patch waits in the inbox for
-  the next run: `agentfs patch apply`, or the next boot.
+- **Nothing lands on a push** but a [live patch](#live-patches), which
+  the served volume, watching its `inbox.git`, runs at once. Every other
+  admitted patch waits in the inbox for the next run: `agentfs patch
+  apply`, or the next boot.
 - **Pushers** are the operator settings' `[agentfsPusher "<name>"]`
   sections, read at every request ([configuration](configuration.md)):
   HTTP Basic with the pusher's name and token, or a bearer token.
@@ -278,16 +395,26 @@ ones, and finds patch `N` for `--replace N` and `--skip N`.
 ## Telemetry
 
 On a tree volume the gauges `agentfs.patch.queue_depth`,
-`agentfs.patch.held` and `agentfs.patch.blocked` (0 or 1) read the boot
-run's counts. Each held patch logs `tree PatchHeld: patch=<n> tip=<t>
-reason=<r>[ paths=<p,...>]`, a stop `tree PatchBlocked: patch=<n>
-reason=gap|failed[: <why>]`, and a failed fetch `tree PatchFetchFailed:
-remote=<r>: <why>`, on stderr. See [telemetry](telemetry.md).
+`agentfs.patch.held` and `agentfs.patch.blocked` (0 or 1) read the last
+run's counts, the boot's or a live run's; `agentfs.patch.live_waiting`
+(0 or 1) is 1 while a live patch waits behind an at-start patch, and the
+counter `agentfs.patch.live_verdicts` counts live verdicts by `verdict`
+(`landed`, `moved`, `not_fast_forward`). Each held patch logs `tree PatchHeld: patch=<n>
+tip=<t> reason=<r>[ paths=<p,...>]`, a stop `tree PatchBlocked:
+patch=<n> reason=gap|failed[: <why>]`, a failed fetch `tree
+PatchFetchFailed: remote=<r>: <why>`, a live patch's take `tree
+LivePatch: patch=<n> tip=<t> landed at=<c>` or `... held moved
+head=<h>`, a live run's stop `tree PatchWaiting: patch=<n> behind=<m>
+reason=at_start`, a remote with no watch `tree PatchWatch: remote=<r>:
+<why>: its live patches land at the next start`, and a failed watch
+`tree PatchWatchFailed: remote=<r>: <why>`, on stderr. See
+[telemetry](telemetry.md).
 
 ## Limits
 
-- Patches do not land while a view serves the volume: a patch queued then
-  waits for the next start.
+- Only a live patch lands while a view serves the volume: any other
+  patch queued then waits for the next start, and so does a live patch
+  behind it.
 - `agentfs.patchAccept` builds only `cleanMerge`. Approvals and the
   `patch-accept` command are not built: under them every patch is held
   `not_judged`, and the key is logged as not built at boot.

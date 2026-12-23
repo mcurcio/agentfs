@@ -59,7 +59,8 @@ use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 
 use crate::claim::{
-    self, ATTRIBUTES, ClaimError, ClaimSettings, EXCLUDE, MIRRORS, PATCH_REMOTE, SQLITE, Source,
+    self, ATTRIBUTES, ClaimError, ClaimSettings, EXCLUDE, LIVE_PATCHES, MIRRORS, PATCH_REMOTE,
+    SQLITE, Source,
 };
 use crate::records::VolumeSettings;
 
@@ -248,6 +249,11 @@ pub struct VolumeParams {
     /// that the namespace has no remote of its own. `None` from a context,
     /// which names remotes only by name.
     pub namespace_remote: Option<RemoteName>,
+    /// The claim's `live-patches` annotation, frozen at CreateVolume: each
+    /// host start writes `agentfs.livePatches` into the volume's settings,
+    /// so the host takes live patches only then (docs/patches.md, "Live
+    /// patches").
+    pub live_patches: bool,
 }
 
 /// The StorageClass parameter that mirrors a claim to the chart's git
@@ -484,11 +490,13 @@ impl VolumeParams {
             patch_remote,
             claim,
             namespace_remote,
+            live_patches: false,
         })
     }
 
     /// From a volume context, which CreateVolume wrote or an operator's
     /// static PV carries: the six keys, each required ([`ClaimError::MissingKey`]),
+    /// and `livePatches` (`"true"` or `"false"`), optional, absent `false`,
     /// `identity` read by the identity's one parser against the CSI handle,
     /// the claim's texts checked as CreateVolume checks them, the whole
     /// within the CSI spec's 4 KiB. `profile` is refused, naming it. Keys
@@ -507,7 +515,8 @@ impl VolumeParams {
         keys.sort();
         for key in keys {
             match key.as_str() {
-                IDENTITY_KEY | MIRRORS | PATCH_REMOTE | EXCLUDE | ATTRIBUTES | SQLITE => {}
+                IDENTITY_KEY | MIRRORS | PATCH_REMOTE | EXCLUDE | ATTRIBUTES | SQLITE
+                | LIVE_PATCHES => {}
                 k if CO_CONTEXT_PREFIXES.iter().any(|p| k.starts_with(p)) => {}
                 other => return Err(ParamError::UnknownAttribute(other.to_owned())),
             }
@@ -534,19 +543,25 @@ impl VolumeParams {
             sqlite: claim::parse_switch(get(SQLITE)?)?,
         };
         claim.check(Source::Context)?;
+        let live_patches = match context.get(LIVE_PATCHES) {
+            None => false,
+            Some(value) => claim::parse_live_switch(value)?,
+        };
         let params = Self {
             identity,
             mirrors,
             patch_remote,
             claim,
             namespace_remote: None,
+            live_patches,
         };
         claim::check_size(&params.to_context())?;
         Ok(params)
     }
 
     /// The volume context CreateVolume returns, which every node call
-    /// carries back: exactly the six keys. It reads back with
+    /// carries back: the six keys, and `livePatches` when the claim asks
+    /// for live patches. It reads back with
     /// [`VolumeParams::from_context`].
     pub fn to_context(&self) -> HashMap<String, String> {
         let mirrors: Vec<&str> = self.mirrors.iter().map(RemoteName::as_str).collect();
@@ -564,6 +579,12 @@ impl VolumeParams {
             (ATTRIBUTES.to_owned(), self.claim.attributes.clone()),
             (SQLITE.to_owned(), self.claim.sqlite.to_string()),
         ])
+        .into_iter()
+        .chain(
+            self.live_patches
+                .then(|| (LIVE_PATCHES.to_owned(), "true".to_owned())),
+        )
+        .collect()
     }
 
     /// What a claim record keeps of the settings, beside the identity.
@@ -577,6 +598,7 @@ impl VolumeParams {
                 .server_mirror
                 .as_ref()
                 .map(|repo| repo.path().to_string()),
+            live_patches: self.live_patches,
         }
     }
 
@@ -1183,6 +1205,35 @@ mod tests {
         assert!(!is_ephemeral(&ctx));
         assert!(is_ephemeral(&map(&[(EPHEMERAL, "true")])));
         assert!(!is_ephemeral(&map(&[(EPHEMERAL, "false")])));
+    }
+
+    /// A claim's live patches ride the volume context as the optional
+    /// `livePatches`, read back, and reach the host's settings: absent
+    /// (every older PV) is `false`, and anything but a switch is refused.
+    #[test]
+    fn live_patches_ride_the_context_and_reach_the_volume_settings() {
+        let mut p = create("pvc-1", &with_meta(&[(HOME_REMOTE, "server")])).unwrap();
+        assert!(
+            !p.to_context().contains_key(LIVE_PATCHES),
+            "absent when off"
+        );
+        p.live_patches = true;
+        let context = p.to_context();
+        assert_eq!(context[LIVE_PATCHES], "true");
+        let read = VolumeParams::from_context(&p.handle(), &context).unwrap();
+        assert!(read.live_patches);
+        assert!(read.settings().live_patches);
+        let mut bad = context.clone();
+        bad.insert(LIVE_PATCHES.into(), "yes".into());
+        assert!(VolumeParams::from_context(&p.handle(), &bad).is_err());
+        assert_eq!(
+            crate::supervisor::volume_config(None, true),
+            "[agentfs]\n\tpatchRemote = none\n\tlivePatches = true\n"
+        );
+        assert_eq!(
+            crate::supervisor::volume_config(None, false),
+            "[agentfs]\n\tpatchRemote = none\n"
+        );
     }
 
     /// `homeRemote` makes a remote-backed class; its identity names the

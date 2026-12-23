@@ -371,7 +371,9 @@ reconcile ends the client).
    `Waiting` and every other failure the stop `failed`.
 
 Each verdict and stop is one row step on `refs/agentfs/patches`
-(`PatchStore::record`) before the next action is asked; a held patch logs
+(`PatchStore::record`, which applies it to the row as the store holds it,
+so a live verdict the take worker recorded during the run is kept, and the
+run's row becomes the store's) before the next action is asked; a held patch logs
 `tree PatchHeld: patch=<n> tip=<t> reason=<r>[ paths=<p,...>]` and a stop
 `tree PatchBlocked: patch=<n> reason=gap|failed[: <why>]`. The answer,
 `QueueRun`, holds the fetch, the verdicts in order, the stop, and `counts`
@@ -387,6 +389,19 @@ The binary's `mount` and `host` call it at boot, after
 at boot; a run that answers an error is one line and never fails the boot
 ([filesystem](filesystem.md)). `agentfs patch apply` calls it on
 `Domains::open`.
+
+`run_patches_live(by, state, settings, fetch)` is one live run, on a volume
+whose views serve ([live patches](../patches.md#live-patches)): the inbox
+fetched when `fetch`, then live patches judged in number order, each taken
+as a keyed fork made at its parent. A live patch whose parent is not the
+root's settled head is held `moved` with no fork. Otherwise the take worker
+lands its fork only as a fast-forward of the root, or holds it `moved`, its
+verdict in the take's own step (the engine's `LiveRows`). The run stops at
+the first at-start patch it has not judged (`QueueRun::waiting`, the two
+patch numbers, nothing recorded) and at a live patch whose take waits for an
+open file (`QueueRun::in_flight`), and runs no root take itself. The
+binary's `mount`, `host` and a home's host call it when the volume's inbox
+changes ([filesystem](filesystem.md)).
 
 `queue_status(state, volume)` reads how the queue stands with no lock and
 no network, as `patch status` does: the row as `history.git` built it

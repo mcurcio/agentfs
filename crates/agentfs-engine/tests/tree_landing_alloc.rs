@@ -341,6 +341,7 @@ impl Volume {
             number: number(n),
             tip: patch.tip,
             author: patch.author.clone(),
+            live: false,
         };
         let (step, apply_fig) = phase(&rec, || {
             session.lock().unwrap().apply(&plan, &source).unwrap()

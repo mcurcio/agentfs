@@ -41,6 +41,7 @@ use agentfs_contracts::host::{
     ServedView, TreeRef, ViewRequest,
 };
 use agentfs_contracts::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
+use agentfs_contracts::replication::Prefix;
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError};
 use agentfs_contracts::views::{MountOptions, ViewError, ViewId};
 use agentfs_contracts::volume::VolumeId;
@@ -269,8 +270,15 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         Ok(staged) => staged,
         Err(code) => return Ok(code),
     };
-    let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches)?;
+    let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches.clone())?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
+    super::inbox_watch::start(
+        state,
+        &Prefix::of(&volume.name),
+        &boot.settings,
+        true,
+        sender.clone(),
+    )?;
     let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(false, volume.name.clone(), volume.id);
     serve_connections(control, sender)?;

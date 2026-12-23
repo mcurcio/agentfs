@@ -90,5 +90,8 @@ pub enum Source {
         number: PatchNumber,
         tip: CommitId,
         author: PatchAuthor,
+        /// A live patch (ledger R19): the Apply's commit carries
+        /// `Agentfs-Land: live`, which the root's take reads.
+        live: bool,
     },
 }

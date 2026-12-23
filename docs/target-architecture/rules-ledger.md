@@ -585,7 +585,7 @@ Which file is kept whole and how the crossing rules read a path is MODEL.md's ru
   `r17_3_a_bare_repositorys_object_deletes_never_cross`, `r17_4_a_new_fork_holds_no_lock`,
   `a_new_fork_copies_no_lock_file`, `f53_a_forks_own_ref_shows_its_own_bytes_until_its_rename_lands`
 
-## 13. Patches and reverts
+## 13. Patches, reverts and live patches
 
 The owner, 2026-12-04, asked with background whether an iac patch and a revert are judged as a fork made at the
 commit they were written against: "ideally, patches are just a kind of a fork" (`OWNER-GUIDANCE.md`). A restore is
@@ -596,7 +596,45 @@ not judged: it writes a commit's files whole on a stopped volume.
   made when the root's head was that commit whose sync was not taken before its save. Owner, 2026-12-04: "ideally,
   patches are just a kind of a fork".
   Tests: `r18_a_change_made_at_an_old_base_keeps_the_agents_lines`,
-  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`
+  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`,
+  `r18_an_at_start_verdict_comes_in_a_row_step_after_its_take`,
+  `r18_a_start_records_a_taken_at_start_patch_from_history`
+
+The owner, 2026-12-23, asked as an absolute requirement how an approved change reaches a running consumer, picked
+"Land live when the bridge asks", which lifts his "No live landing yet" (2026-10-29) for patches an integrator asks to
+land now, and for nothing else (`OWNER-GUIDANCE.md`). The same day he approved the details below with "Yes: details +
+1A, 2A, 3A". A *live patch* is one whose tip carries the trailer `Agentfs-Land: live`; any other patch is an
+*at-start* patch, which lands only at a start, as before.
+
+- **R19** · owner · A live patch lands while the volume serves, whole, only as a fast-forward of the root from its
+  parent: when its take runs and the root's head is its parent, the root's next commit is the patch's own and no line
+  is judged. Otherwise it is held and nothing of it is written. Owner, 2026-12-23, asked as an absolute requirement:
+  "Land live when the bridge asks".
+  Tests: `r19_lands_on_its_parent_as_a_fast_forward`, `r19_a_moved_root_holds_it_and_writes_nothing`,
+  `r19_a_write_open_holds_it_then_its_close_moves_the_root`,
+  `r19_a_rename_over_after_the_landing_replaces_it_and_history_keeps_both`, `random_interleavings_live_patches`
+- **R19.1** · approved · A live patch whose parent is not the root's head when its take runs is held `moved`: one
+  step removes its queue entry, ends its fork and records its verdict, naming the head found. It writes no file and
+  takes no lock, so no write-open holds it back. A take that found the head was the parent and waits for a write-open
+  of its files (R9.1) stays waiting when the root moves meanwhile; the close wakes it, and that take holds it `moved`.
+  Like every hold, it is never judged again for its tip. Owner, 2026-12-23: "Yes: details + 1A, 2A, 3A".
+  Tests: `r19_a_moved_root_holds_it_and_writes_nothing`, `r19_a_head_moved_after_the_decision_is_held_moved`,
+  `r19_a_write_open_holds_it_then_its_close_moves_the_root`,
+  `r19_a_crash_after_a_moved_hold_leaves_one_verdict_no_fork_no_entry`, `r19_a_moved_patch_replaced_on_the_new_head_lands`
+- **R19.2** · approved · The root a live patch expects is its parent, read from its tip, not a separate expected
+  commit: a fork a crash left open is judged again by the same rule, fast-forward only. Owner, 2026-12-23: "Yes:
+  details + 1A, 2A, 3A".
+  Tests: `r19_a_crash_with_the_fork_open_judges_it_again_fast_forward_only`,
+  `r19_a_live_patch_at_a_start_is_judged_by_the_same_rule`
+- **R19.3** · approved · A run judges patches in number order. While the volume serves, the live run stops at the
+  first at-start patch it has not judged: no later patch overtakes it, and the live patches behind it wait for the
+  next start, where each is judged by its own rule. Owner, 2026-12-23: "Yes: details + 1A, 2A, 3A".
+  Tests: `r19_a_live_run_stops_at_an_at_start_patch`
+- **R19.4** · approved · A live patch's verdict is recorded in its take's own step: landed, naming the root's commit,
+  with its entry removed and its fork ended; or held `moved` (R19.1). A crash never finds one of these without the
+  others. Owner, 2026-12-23: "Yes: details + 1A, 2A, 3A".
+  Tests: `r19_a_crash_after_a_live_landing_leaves_it_landed_once`,
+  `r19_a_crash_after_a_moved_hold_leaves_one_verdict_no_fork_no_entry`
 
 ## 14. Homes
 

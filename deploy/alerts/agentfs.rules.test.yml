@@ -319,6 +319,28 @@ tests:
         eval_time: 14m
         exp_samples: []
 
+  # A live patch waiting behind an at-start patch warns at once, and
+  # resolves once a start judged the queue (the gauge back at 0).
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_patch_live_waiting{job="agentfs",instance="pod-0",agentfs_volume="v"}'
+        values: '0x2 1x5 0x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AgentfsLivePatchWaiting
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: AgentfsLivePatchWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, job: agentfs, instance: pod-0, agentfs_volume: v}
+            exp_annotations:
+              summary: "a live patch waits behind an at-start patch (pod-0)"
+              description: "The served volume's live run reached a patch that lands only at a start, so the live patches behind it wait for the volume's next start, where every queued patch is judged in order. Read the PatchWaiting line in the agentfs log for the two patches."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#a-live-patch-waiting
+      - eval_time: 10m
+        alertname: AgentfsLivePatchWaiting
+        exp_alerts: []
+
   # A mirror a host was started without warns at once, by volume, remote
   # and reason, for the host's life; a host started with it resolves it.
   - interval: 1m

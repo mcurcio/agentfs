@@ -6,14 +6,18 @@
 //! It runs in its own container of the server pod, holds no Kubernetes
 //! token, and listens on a Unix socket only nginx reaches ([`serve`]):
 //! `POST /admin/v1/ensure`, `POST /admin/v1/commit` and `POST
-//! /admin/v1/revoke`, each with an install login it checks itself. The operator runs its other commands in that
+//! /admin/v1/revoke`, each with an install login it checks itself, and the
+//! ref watch (`GET /admin/v1/watch/..`, nginx checking the volume's login)
+//! with its notices (`POST /admin/v1/notify`, from the `post-receive`
+//! hook), `crate::server_watch`. The operator runs its other commands in that
 //! container (`list`, `install add`, `install rotate`, `rotate begin`,
 //! `rotate finish`, `resolve`). Its files, under the server's claim
 //! ([`ServerRoot`]):
 //!
 //! - `repos/<install>/<id>.git`: the repositories, served by git
 //!   http-backend; each one's config holds what it is
-//!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`) and its audit
+//!   (`agentfs.volume`, `agentfs.volumeId`, `agentfs.role`, and
+//!   `agentfs.livePatches` when its claim asks for live patches) and its audit
 //!   fields (`agentfs.createdBy`, `agentfs.createdAt`, and
 //!   `agentfs.changedBy`, `agentfs.changedAt` once its logins change), and
 //!   `agentfs.loginsCommitted` once a create's Secret names its logins
@@ -53,7 +57,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use agentfs_contracts::identity::{InstallId, LoginKind, LoginUser, Role, ServerPath};
+use agentfs_contracts::identity::{
+    InstallId, LIVE_PATCHES_KEY, LoginKind, LoginUser, Role, ServerPath,
+};
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::replication::line::{self, LineState};
 use agentfs_contracts::replication::{CommitId, HomeName, Prefix};
@@ -334,6 +340,8 @@ struct Asked {
     role: Role,
     volume: VolumeName,
     logins: Vec<(LoginUser, LoginHash)>,
+    /// Whether its producer logins get the `live` right.
+    live: bool,
 }
 
 /// The time an audit field records.
@@ -389,6 +397,45 @@ impl Admin {
                 String::from_utf8_lossy(&out.stderr).trim()
             )))
         }
+    }
+
+    /// The ref list of `path`'s repository, one `<oid> <ref>` line each in
+    /// ref order: what its watch answers (`crate::server_watch`). None when
+    /// the repository is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] when git fails.
+    pub fn refs(&self, path: &ServerPath) -> Result<Option<String>, AdminError> {
+        let dir = self.root.repo(path);
+        if !dir.join("HEAD").exists() {
+            return Ok(None);
+        }
+        let out = self.git(&dir, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
+        if !out.status.success() {
+            return Err(AdminError::Refused(format!(
+                "git for-each-ref in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    }
+
+    /// Whether the repository gives its producer logins the `live` right
+    /// ([`LIVE_PATCHES_KEY`]).
+    fn live_patches(&self, dir: &Path) -> Result<bool, AdminError> {
+        Ok(self.config(dir, LIVE_PATCHES_KEY)?.as_deref() == Some("true"))
+    }
+
+    /// [`LIVE_PATCHES_KEY`] set to `true`, or removed.
+    fn set_live_patches(&self, dir: &Path, live: bool) -> Result<(), AdminError> {
+        if live {
+            self.git_ok(dir, &["config", LIVE_PATCHES_KEY, "true"])?;
+        } else {
+            self.git_ok(dir, &["config", "--unset-all", LIVE_PATCHES_KEY])?;
+        }
+        Ok(())
     }
 
     /// A key of the repository's config; none when unset.
@@ -585,6 +632,12 @@ impl Admin {
                 });
             }
             committed = self.config(&dir, COMMITTED)?.is_some();
+            // Frozen once its CreateVolume committed: a later ensure (none
+            // runs for a claim whose CreateVolume returned) changes nothing.
+            if !committed && self.live_patches(&dir)? != asked.live {
+                self.set_live_patches(&dir, asked.live)?;
+                self.changed(&dir, install.as_str())?;
+            }
             false
         } else {
             self.create(&asked, &install)?;
@@ -766,6 +819,9 @@ impl Admin {
             ("agentfs.createdAt", now()),
         ] {
             self.git_ok(&tmp, &["config", key, &value])?;
+        }
+        if asked.live {
+            self.set_live_patches(&tmp, true)?;
         }
         fs::rename(&tmp, &dir).map_err(io_error(format!("renaming {tmp_text} in")))?;
         sync_dir(parent)
@@ -1176,6 +1232,7 @@ fn asked(request: &EnsureRequest) -> Result<Asked, String> {
         role,
         volume,
         logins,
+        live: request.live_patches,
     })
 }
 
@@ -1190,8 +1247,10 @@ fn basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_owned(), password.to_owned()))
 }
 
-/// Serves [`Admin::ensure`], [`Admin::commit`] and [`Admin::revoke`] on the
-/// Unix socket `socket` (mode 0660, for nginx's group) until `shutdown`.
+/// Serves [`Admin::ensure`], [`Admin::commit`] and [`Admin::revoke`], and
+/// the ref watch and its notices (`crate::server_watch`), on the Unix
+/// socket `socket` (mode 0660, for nginx's group and the hooks) until
+/// `shutdown`.
 ///
 /// # Errors
 ///
@@ -1201,29 +1260,79 @@ pub async fn serve(
     socket: &Path,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), AdminError> {
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
-    use tokio_stream::StreamExt as _;
+    let listener = bind(socket)?;
+    serve_on(
+        admin,
+        listener,
+        crate::server_watch::Watches::default(),
+        shutdown,
+    )
+    .await
+}
 
+/// The admin socket at `socket`, listening when this returns (a stale
+/// socket file removed first, mode 0660): [`serve_on`] answers on it. Call
+/// inside a Tokio runtime.
+///
+/// # Errors
+///
+/// [`AdminError`] for a socket that cannot be bound or given its mode.
+pub fn bind(socket: &Path) -> Result<AdminListener, AdminError> {
     match fs::remove_file(socket) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             return Err(io_error(format!("removing {}", socket.display()))(e));
         }
         _ => {}
     }
-    let mut listener = agentfs_os::listening_socket::Listener::bind(socket)
+    let listener = agentfs_os::listening_socket::Listener::bind(socket)
         .and_then(agentfs_os::listening_socket::Listener::into_async)
         .map_err(io_error(format!("binding {}", socket.display())))?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o660)).map_err(io_error(format!(
         "setting the mode of {}",
         socket.display()
     )))?;
+    Ok(AdminListener {
+        listener,
+        socket: socket.to_path_buf(),
+    })
+}
+
+/// A bound admin socket ([`bind`]).
+pub struct AdminListener {
+    listener: agentfs_os::listening_socket::AsyncListener,
+    socket: std::path::PathBuf,
+}
+
+/// How long the loop waits after a failed accept (out of descriptors,
+/// say) before it accepts again, so a failure that repeats does not spin.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// [`serve`] on a bound socket with `watches`.
+///
+/// # Errors
+///
+/// None today: a failed accept or connection is logged and serving goes on.
+pub async fn serve_on(
+    admin: Arc<Admin>,
+    listener: AdminListener,
+    watches: crate::server_watch::Watches,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), AdminError> {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio_stream::StreamExt as _;
+
+    let AdminListener {
+        mut listener,
+        socket,
+    } = listener;
     eprintln!(
         "server-admin {} serving {} on {}",
         env!("CARGO_PKG_VERSION"),
         admin.root().0.display(),
         socket.display()
     );
+    let watches = Arc::new(watches);
     tokio::pin!(shutdown);
     loop {
         let stream = tokio::select! {
@@ -1232,14 +1341,20 @@ pub async fn serve(
                 Some(Ok(stream)) => stream,
                 Some(Err(e)) => {
                     eprintln!("server-admin: accept: {e}");
+                    tokio::select! {
+                        () = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                    }
                     continue;
                 }
                 None => return Ok(()),
             },
         };
         let admin = Arc::clone(&admin);
+        let watches = Arc::clone(&watches);
         tokio::spawn(async move {
-            let service = service_fn(move |req| handle(Arc::clone(&admin), req));
+            let service =
+                service_fn(move |req| handle(Arc::clone(&admin), Arc::clone(&watches), req));
             if let Err(e) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
                 .await
@@ -1253,11 +1368,88 @@ pub async fn serve(
 /// The largest request body read.
 const MAX_BODY: usize = 64 * 1024;
 
+/// A watch's or a notice's answer: `text/plain`, with its `ETag` when it
+/// has one.
+fn plain(
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    plain_after(status, etag, body, None)
+}
+
+/// [`plain`], with `Retry-After` when `retry_after` is given.
+fn plain_after(
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+    retry_after: Option<u64>,
+) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut response = hyper::Response::new(http_body_util::Full::new(body.into()));
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain"),
+    );
+    if let Some(etag) = etag.and_then(|e| hyper::header::HeaderValue::from_str(&e).ok()) {
+        response.headers_mut().insert(hyper::header::ETAG, etag);
+    }
+    if let Some(seconds) = retry_after {
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, seconds.into());
+    }
+    response
+}
+
 async fn handle(
     admin: Arc<Admin>,
+    watches: Arc<crate::server_watch::Watches>,
     req: hyper::Request<hyper::body::Incoming>,
 ) -> Result<hyper::Response<http_body_util::Full<hyper::body::Bytes>>, std::convert::Infallible> {
+    use crate::server_watch::{NOTIFY_PATH, WATCH_PREFIX, prefer_wait};
     use http_body_util::BodyExt as _;
+
+    if let Some(repo) = req.uri().path().strip_prefix(WATCH_PREFIX)
+        && req.method() == hyper::Method::GET
+    {
+        let Ok(path) = ServerPath::parse(repo) else {
+            return Ok(plain(404, None, Vec::new()));
+        };
+        let header = |name: hyper::header::HeaderName| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let if_none_match = header(hyper::header::IF_NONE_MATCH);
+        let wait = prefer_wait(header(hyper::header::HeaderName::from_static("prefer")).as_deref());
+        let answer = watches.answer(admin, path, if_none_match, wait).await;
+        return Ok(plain_after(
+            answer.status,
+            answer.etag,
+            answer.body,
+            answer.retry_after,
+        ));
+    }
+    if req.uri().path() == NOTIFY_PATH && req.method() == hyper::Method::POST {
+        let body = match http_body_util::Limited::new(req.into_body(), 1024)
+            .collect()
+            .await
+        {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return Ok(plain(413, None, Vec::new())),
+        };
+        let text = String::from_utf8_lossy(&body);
+        return Ok(match ServerPath::parse(text.trim()) {
+            Ok(path) => {
+                watches.notify(&path);
+                plain(204, None, Vec::new())
+            }
+            Err(_) => plain(400, None, Vec::new()),
+        });
+    }
 
     let respond = |status: u16, body: Vec<u8>| {
         let mut response = hyper::Response::new(http_body_util::Full::new(body.into()));
@@ -1374,11 +1566,62 @@ mod tests {
             volume: "apps.data.pvc-1".into(),
             volume_id: id.0.hyphenated().to_string(),
             logins: logins.hashes().unwrap(),
+            live_patches: false,
         }
     }
 
     fn body(request: &EnsureRequest) -> Vec<u8> {
         serde_json::to_vec(request).unwrap()
+    }
+
+    /// A claim that asks for live patches has its repository say so, at
+    /// its create or at a later ensure before its commit; one that does not
+    /// leaves it unset; once committed, an ensure changes nothing.
+    #[test]
+    fn an_ensure_writes_whether_producers_may_push_live_patches() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        let live = EnsureRequest {
+            live_patches: true,
+            ..request("east", id, &logins)
+        };
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&live)),
+            EnsureResult::Created
+        );
+        let dir = f.admin.root().repo(&path("east", id));
+        assert!(f.admin.live_patches(&dir).unwrap());
+        assert_eq!(
+            f.admin.config(&dir, LIVE_PATCHES_KEY).unwrap().as_deref(),
+            Some("true")
+        );
+        let plain = request("east", id, &logins);
+        assert_eq!(
+            f.admin.ensure(Some(&auth), &body(&plain)),
+            EnsureResult::Exists
+        );
+        assert!(!f.admin.live_patches(&dir).unwrap());
+        // Committed, the right is frozen: a later ensure leaves it.
+        let committing = CommitRequest {
+            install: "east".into(),
+            path: path("east", id).to_string(),
+            logins: logins.hashes().unwrap(),
+        };
+        assert_eq!(
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&committing).unwrap()),
+            CommitResult::Committed
+        );
+        f.admin.ensure(Some(&auth), &body(&live));
+        assert!(!f.admin.live_patches(&dir).unwrap(), "frozen at its commit");
+        let other = claim_id("pvc-2");
+        let theirs = VolumeLogins::generate(other).unwrap();
+        f.admin
+            .ensure(Some(&auth), &body(&request("east", other, &theirs)));
+        let unset = f.admin.root().repo(&path("east", other));
+        assert_eq!(f.admin.config(&unset, LIVE_PATCHES_KEY).unwrap(), None);
     }
 
     #[test]

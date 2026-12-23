@@ -247,7 +247,9 @@ impl InboxRepo {
             seconds: signature.when().seconds(),
             offset_minutes: signature.when().offset_minutes(),
         };
-        let barrier = is_barrier(&String::from_utf8_lossy(commit.message_raw_bytes()));
+        let message = String::from_utf8_lossy(commit.message_raw_bytes()).into_owned();
+        let barrier = is_barrier(&message);
+        let live = agentfs_contracts::patches::is_live(&message);
         let (base, empty, unfit) = match commit.parent_count() {
             0 => (None, false, Some(Unfit::Unsupported { paths: Vec::new() })),
             1 => {
@@ -272,6 +274,7 @@ impl InboxRepo {
             base,
             author,
             barrier,
+            live,
             empty,
             unfit,
         })

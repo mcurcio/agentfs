@@ -23,6 +23,7 @@
 mod command;
 mod home;
 mod host;
+mod inbox_watch;
 mod mountpoint;
 mod serving;
 mod settings;
@@ -88,8 +89,12 @@ const UPGRADE_RUNBOOK: &str = "docs/runbooks/upgrading-the-sidecar.md";
 /// # Errors
 ///
 /// The actor stopped before the gauges could be registered.
-fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Result<VolumeGauges> {
-    let (verification, takes, collisions, volume) = {
+fn observe_volume(
+    meter: &Meter,
+    domains: &Domains,
+    patches: serving::PatchReadings,
+) -> Result<VolumeGauges> {
+    let (verification, takes, collisions, volume, live_verdicts) = {
         let actor = domains
             .sessions()
             .recording()
@@ -100,6 +105,7 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
             actor.take_failures(),
             actor.collisions(),
             actor.identity().name.as_str().to_owned(),
+            actor.live_verdicts(),
         )
     };
     let unverified: UnverifiedGauge = std::sync::Arc::new(move || verification.counts());
@@ -108,13 +114,22 @@ fn observe_volume(meter: &Meter, domains: &Domains, patches: QueueCounts) -> Res
     telemetry::observe_takes(meter, std::sync::Arc::downgrade(&takes));
     let collided: CollisionsGauge = std::sync::Arc::new(move || collisions.counts());
     telemetry::observe_collisions(meter, &volume, std::sync::Arc::downgrade(&collided));
-    let patches: PatchesGauge = std::sync::Arc::new(move || patches);
+    let live: LivePatchesGauge = {
+        let patches = patches.clone();
+        std::sync::Arc::new(move || telemetry::LivePatchReadings {
+            waiting: patches.now().waiting,
+            verdicts: live_verdicts.counts(),
+        })
+    };
+    telemetry::observe_live_patches(meter, std::sync::Arc::downgrade(&live));
+    let patches: PatchesGauge = std::sync::Arc::new(move || patches.now().counts);
     telemetry::observe_patches(meter, std::sync::Arc::downgrade(&patches));
     Ok(VolumeGauges {
         _unverified: unverified,
         _takes: takes,
         _collided: collided,
         _patches: patches,
+        _live: live,
     })
 }
 
@@ -215,7 +230,11 @@ struct VolumeGauges {
     _takes: TakesGauge,
     _collided: CollisionsGauge,
     _patches: PatchesGauge,
+    _live: LivePatchesGauge,
 }
+
+/// What keeps the live patches' figures read.
+type LivePatchesGauge = std::sync::Arc<dyn Fn() -> telemetry::LivePatchReadings + Send + Sync>;
 
 /// What keeps the home's figures (`agentfs.home.*`) read.
 type HomeGauge = std::sync::Arc<dyn Fn() -> telemetry::HomeReadings + Send + Sync>;
@@ -843,7 +862,7 @@ impl Mount {
             Ok(staged) => staged,
             Err(code) => return Ok(code),
         };
-        let _gauges = observe_volume(&self.meter, &staged.domains, staged.patches)?;
+        let _gauges = observe_volume(&self.meter, &staged.domains, staged.patches.clone())?;
         let domains = &mut staged.domains;
         let mut specs = vec![root];
         if let Some(ForkView { mut spec, key }) = fork {
@@ -880,6 +899,9 @@ impl Mount {
         domains.reconcile(&live);
         // Serving's start settles: what the reconcile let go drops there.
         let (mut serving, sender) = Serving::start(staged, state, self.metrics_output.as_deref())?;
+        if let Some(prefix) = serving.prefix() {
+            inbox_watch::start(state, &prefix, &self.settings, true, sender.clone())?;
+        }
         let mut unopened: Vec<ClientId> = Vec::new();
         let mut opened: Vec<(PathBuf, TreeId)> = Vec::new();
         let mut failed = None;

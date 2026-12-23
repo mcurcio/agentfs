@@ -184,7 +184,8 @@ delaying a save, and gets one last push within `--push-grace` at a stop
 | `remote.<name>.proxy` | as `http.proxy`, or empty | `http.proxy` | This remote's HTTP proxy; empty: none ([Proxies](#proxies)) |
 | `http.proxy` | `http://host[:port]` or `host[:port]` | unset: no proxy | The proxy of every remote without its own `proxy` |
 | `agentfs.patchRemote` | a mirrored remote's name, or `none` | the only remote, when exactly one is mirrored; else none | Where each patch run fetches the volume's inbox from (`refs/agentfs/<volume>/v<major>/inbox/*`, into `<state>/inbox.git`; [patches](patches.md)). With none, the patches already in the inbox still run. A name that is no mirrored remote refuses the patch run (logged `tree PatchBlocked`); the volume serves anyway |
-| `agentfs.patchFetchTimeout` | duration, or `0`/`off` | `30s` | How long a boot's patch run (or `agentfs patch apply`) waits for the patch remote to list its inbox; the patches listed are then fetched with no time limit but the stall limits. On timeout or failure it logs `tree PatchFetchFailed` and runs what the inbox holds. `0` or `off` skips the fetch |
+| `agentfs.patchFetchTimeout` | duration, or `0`/`off` | `30s` | How long a patch run's fetch (a boot's, `agentfs patch apply`'s, or a served volume's after its patch remote's ref watch moved) waits for the patch remote to list its inbox; the patches listed are then fetched with no time limit but the stall limits. On timeout or failure it logs `tree PatchFetchFailed` and runs what the inbox holds. A served volume fetches on a thread of its own, one fetch at a time, and runs its queue live once it ends, so a slow remote never holds the loop's other work. `0` or `off` skips the fetch |
+| `agentfs.livePatches` | bool | `false` | Whether the volume takes live patches ([patches](patches.md#live-patches)): `true`, and a patch whose tip carries `Agentfs-Land: live` lands while the volume serves, only as a fast-forward of its parent. Unset or `false`, every live patch is held `not_live` at every run, nothing written, whatever the patch remote let through. The CSI driver writes it into a volume's `volume.config` from its claim's frozen `live-patches` annotation; on any other volume the operator sets it here |
 | `agentfs.patchAccept` | `cleanMerge`, `approval` or `command` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: logged `not built: agentfs.patchaccept (patches)`, and a patch they would accept is held `not_judged`. Any other value refuses the patch run (logged `tree PatchBlocked`) |
 
 A mirrored remote holds the volume's refs under
@@ -752,7 +753,7 @@ sections, and log nothing for them:
 | Key | Type | Default | Meaning and validation |
 |---|---|---|---|
 | `tokenFile` | absolute path | none: required | A file whose contents, trimmed, are the pusher's token; read at each request, compared in constant time. An unreadable or empty file authenticates no one. Keep it outside the mount |
-| `right` | `offer`, `barrier`, `approve` or `integrator`; repeatable | none: fetch only | `offer`: create `refs/agentfs/<volume>/v0/inbox/<n>`, or move one whose patch has not landed, with a tip that reads as a patch (else the push is refused with the queue's reason, such as `merge_commit`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `approve` and `integrator`: accepted, and grant nothing (landing approvals are not built; the queue runs at a boot or `agentfs patch apply`). No right writes any other ref, or deletes one |
+| `right` | `offer`, `barrier`, `live`, `approve` or `integrator`; repeatable | none: fetch only | `offer`: create `refs/agentfs/<volume>/v0/inbox/<n>`, or move one whose patch has not landed, with a tip that reads as a patch (else the push is refused with the queue's reason, such as `merge_commit`). `barrier`: offer a tip carrying `Agentfs-Barrier: yes`, or replace a barrier patch with any tip (with `offer`). `live`: offer a live patch, a tip carrying `Agentfs-Land: live` whose parent is on the root's line (with `offer`; [patches](patches.md#live-patches)); the volume lands it live only when its own `agentfs.livePatches` is `true`, else holds it `not_live`. `approve` and `integrator`: accepted, and grant nothing (landing approvals are not built; the queue runs at a boot or `agentfs patch apply`). No right writes any other ref, or deletes one |
 
 ## Git LFS
 
@@ -1022,13 +1023,18 @@ section. A subcommand with its own subcommands lists them after it.
   it; exit 1, the cache left as it is, when the cache is not settled (it
   may hold what its home lacks); exit 0 when it is removed (`evicted <id>`)
   or there is none (`absent <id>`).
-- `server-hook`: its one subcommand, `pre-receive`, is the hook of the CSI
-  chart's git server (its `homes.gitconfig` names it), hidden from help. It reads the
-  push on stdin, the pusher in `REMOTE_USER` and the repository in
-  `GIT_DIR`, and judges it as the repository's `agentfs.role` and the
-  login's kind say: a writer's by its home or plain rules, a producer's as
-  a patch in the inbox. A refusal prints `agentfs: push refused: <why>`,
-  which git relays, and exits 1.
+- `server-hook`: the hooks of the CSI chart's git server (its
+  `homes.gitconfig` names them), hidden from help.
+- `server-hook` `pre-receive` reads the push on stdin, the pusher in
+  `REMOTE_USER` and the repository in `GIT_DIR`, and judges it as the
+  repository's `agentfs.role` and the login's kind say: a writer's by its
+  home or plain rules, a producer's as a patch in the inbox, a live patch
+  only when the repository's `agentfs.livePatches` is `true`. A refusal
+  prints `agentfs: push refused: <why>`, which git relays, and exits 1.
+- `server-hook` `post-receive` runs once git has moved the refs and sends
+  the admin service one notice naming the repository, which answers the
+  ref watches held on it ([remotes](remotes.md#ref-watch)). It always
+  exits 0: a notice that fails is one line on stderr, and the push stands.
 - `probe`: report what is mounted at a mount point: a live agentfs mount
   (exit 0), a stale one whose daemon died (exit 1, or 0 with
   `--allow-stale`), nothing, or another filesystem (exit 1). It takes no
@@ -1171,6 +1177,8 @@ working directory, which is the caller's, not the view's
 | `--replace N` | | | `patch submit`: replace queued patch N, leased on the tip the remote lists, or fill gap N (a number below the next that the remote does not list), leased on its absence |
 | `--skip N` | | | `patch submit`: replace queued patch N, or fill gap N, with an empty patch, so the queue moves on |
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
+| `--live` | | off | `patch submit`: ask for live landing ([patches](patches.md#live-patches)): the volume lands the patch while it serves, only as a fast-forward of its parent (`--on REV`, else the root's head the remote holds), else holds it `moved`; the commit gets the trailer `Agentfs-Land: live`. The pusher needs the `live` right |
+| `--socket PATH` | | `/run/git-server/admin/admin.sock` | `server-hook post-receive`: the git server's admin socket; with nothing there, no notice is sent |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |
 | `--link linked\|unlinked` | | `linked` | `fork create`: whether the fork delivers back to its source (`agentfs.fork.link`, fixed at create); `unlinked` makes an independent fork, which `fork finish` refuses and which has no `fork status` |
@@ -1346,7 +1354,8 @@ deleted object removes it. A remote object on its own makes no volume
 push anywhere. No `[agentfs]` key (`overlayLimit`,
 `pushInterval`, `patchFetchTimeout`, `patchAccept`, `http.proxy`) can be
 set on a CSI volume: their defaults apply. The plugin writes each volume's
-own `volume.config` (its `agentfs.patchRemote`, always explicit) and
+own `volume.config` (its `agentfs.patchRemote`, always explicit, and
+`agentfs.livePatches = true` when its claim asks for live patches) and
 includes, in order: the chart server's settings (a server home), the
 home's copy, each mirror's, then `volume.config`. The chart's
 git server (the `server.*` values: `enabled`, `install`, `image`,
@@ -1391,10 +1400,13 @@ built.
 | `link` | `linked` | a fork class only (`INVALID_ARGUMENT` in any other): `linked`, a fork that lands in its source. `unlinked` is refused, not built (`INVALID_ARGUMENT`: unlinked forks are not built) |
 | `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
 
-**Claim annotations.** A claim sets what its volume records, and only
-that, by three annotations, read once at CreateVolume (the provisioner's
+**Claim annotations.** A claim sets what its volume records by three
+annotations, and whether it takes live patches by a fourth, read once at
+CreateVolume (the provisioner's
 `--extra-create-metadata` names the claim; the plugin reads it with its
-own token) and frozen into the volume context. The chart's admission
+own token) and frozen: the three into the volume context, `live-patches`
+into the volume's repositories on the chart's git server and the volume
+context's optional `livePatches`. The chart's admission
 policy `agentfs-claim-settings` (`claimAdmission.enabled`) refuses adding,
 editing or removing them once the claim exists; other annotations stay
 free. The driver reads them only when the external-provisioner runs
@@ -1410,12 +1422,14 @@ unknown key under the prefix is refused too.
 | `agentfs.mcurcio.github.io/exclude` | empty | gitignore lines: the volume's `info/exclude` |
 | `agentfs.mcurcio.github.io/attributes` | empty | gitattributes lines, checked as the Rules domain checks `info/attributes` ([recording](recording.md)): the volume's `info/attributes`, after the SQLite lines |
 | `agentfs.mcurcio.github.io/sqlite` | `"true"` | `"true"`: the SQLite lines (agentfs-rules `SQLITE_GROUP_ATTRIBUTES`: `*.db`, `*.sqlite`, `*.sqlite3` and their `-*` siblings as `agentfs.commit=fsync agentfs.group=sqlite`) come first, so databases are database groups; `"false"`: those names are left out (`-agentfs` lines in their place). Anything else is `INVALID_ARGUMENT` |
+| `agentfs.mcurcio.github.io/live-patches` | `"false"` | `"true"`: the volume's producer logins on the chart's git server may push live patches ([patches](patches.md#live-patches)); CreateVolume writes `agentfs.livePatches = true` into each of the volume's repositories there (the server's right to admit one) and `livePatches: "true"` into the volume context, which each host start writes into the volume's `volume.config` as `agentfs.livePatches = true` (the host's right to land one). Only on a class with the chart's git server (`homeRemote: agentfs-server` or `serverMirror: "true"`), else `INVALID_ARGUMENT`; anything but `"true"` or `"false"` is `INVALID_ARGUMENT` |
 
-**Volume context.** CreateVolume answers six keys, and every node call
+**Volume context.** CreateVolume answers six keys, and a seventh,
+`livePatches`, when the claim asks for live patches; every node call
 and the attach step read them back; a static PV's `volumeAttributes`
 carry the same six, every one even when empty (a missing one is
-`INVALID_ARGUMENT`, naming it), its `volumeHandle` the identity's id; any
-other key is refused, and so is `profile`, naming it. All keys and values
+`INVALID_ARGUMENT`, naming it), `livePatches` optional, its `volumeHandle`
+the identity's id; any other key is refused, and so is `profile`, naming it. All keys and values
 together are at most 4096 bytes (the CSI spec's limit), so rule texts of
 about 4 KiB at most: a larger one is `INVALID_ARGUMENT` at CreateVolume.
 
@@ -1425,6 +1439,7 @@ about 4 KiB at most: a larger one is `INVALID_ARGUMENT` at CreateVolume.
 | `patchRemote` | `none`, or the patch remote's name |
 | `exclude`, `attributes` | the claim's own rule texts, as annotated (never composed) |
 | `sqlite` | `true` or `false` |
+| `livePatches` | optional: `true` or `false`, absent `false`; written as `agentfs.livePatches` into the volume's `volume.config` |
 | `identity` | the claim's identity, JSON in one fixed form: `{"version":1,"volume":{"name":<volume name>,"id":<id>},"home":<home>,"serverMirror":null}`, where `<home>` is `{"kind":"node"}`, `{"kind":"remote","remote":<remote>}` or `{"kind":"server","install":<install>,"path":"<install>/<id>.git","role":"home"}`. Its id must be the PV's `volumeHandle`, and a version other than 1 is refused. The admission rules read it by this form |
 
 Every class of the driver must have `reclaimPolicy: Delete`, so that

@@ -93,6 +93,7 @@
   - [Save and take speed](target-architecture/future/save-and-take-speed.md)
   - [Latency and upkeep](target-architecture/future/latency-upkeep.md)
   - [Live landing](target-architecture/future/live-landing.md)
+  - [Files bridge](target-architecture/future/files-bridge.md)
   - [Recovery tooling](target-architecture/future/recovery-tooling.md)
   - [Overlay gaps](target-architecture/future/sandbox-overlay-gaps.md)
   - [Power-loss coverage](target-architecture/future/power-loss-coverage.md)

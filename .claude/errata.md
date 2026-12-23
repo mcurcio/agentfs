@@ -3648,3 +3648,133 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   alone at once. When a release is applied to both DaemonSets, the plugin's new ControllerRevision can be seen
   before the hosts'; the plugin deleted itself and its successor exited on the old keeper running hosts, wedging the
   node. The judge now waits while the hosts DaemonSet's `generation` is above its `observedGeneration`.
+
+## 2026-12-23, live-landing slice 1a (model and ledger)
+
+Against the approved live-landing design (v4) and the model as it stood.
+
+1. The model's check `decided_at_the_upstreams_queue` (`crates/agentfs-model/src/check.rs`) refused a
+   collision whose losing commit came from a patch's keyed fork (`Agentfs-Tree: patch/<n>`): it expected
+   every loser decided at the root to name a fork of the root's own tree list. R18 makes a patch a keyed fork
+   of the root, so the check was wrong, not the rule; it now accepts `patch/<n>` at the root, on a line marked
+   `// excuse: R18` so the ledger's excuse check sees it, and only when `refs/inbox/<n>` exists and names the
+   losing commit (the fix pass of the review of 2026-12-23, P1-2). Found when the first at-start patch lost in a
+   random run.
+2. The design puts `fast_forward_only` on a patch fork's `Landing` entry (git-model §5). The model gives a
+   patch its own entry, `Entry::Patch{n, commit}`, and reads the trailer from the tip at every take, because
+   a patch's take ends in a verdict a fork's landing has not. git-model §5 says so; same rule.
+3. The design keeps an at-start patch's verdict in a row step after its take, as built (patches.md). The
+   model first recorded every verdict, at-start included, in its take's own step, which R19.4 approves for
+   live patches only. Corrected in the fix pass of the review of 2026-12-23 (P1-1): the model's at-start take
+   ends the fork and leaves the queue, its verdict comes in a start's row step (`TreeStep::Record`) read from
+   history, a crash between the two is recovered by the next start before it judges anything else, and
+   `expect_held` checks the verdict in the take's own step for live patches only. git-model §12 says "a live
+   patch's".
+4. VERIFYING.md's tier text said "two of the nested repositories" and "83 of 83" though the seeds file held
+   five nested seeds and the corpus 98 bugs; corrected with the measured figures.
+
+## 2026-12-23, live-landing slice 1b (engine, CLI, git server)
+
+Against the approved live-landing design (v4), as built.
+
+1. The design keeps `fast_forward_only` in a patch fork's Trees row, read from the tip when the fork is made.
+   The engine reads it from the fork's Apply commit (`Agentfs-Source: patch <n> <tip>`, `Agentfs-Land: live`)
+   at every take, as the model does (slice 1a, entry 2): no new row field, and a fork a crash left open is
+   judged on the same terms. `tree_actor/live.rs`.
+2. (Corrected in the fix round.) The take ends a live patch's fork itself: its one journal step holds the
+   entry's removal, the fork's end in the Trees row and the Patches row's verdict (`LiveRows::verdict`), as
+   R19.4 asks; the service ends only the fork's writers and adopts the stored end
+   (`TreesService::adopt_ended`). The earlier build waited for the service to end the fork first, which made
+   the end a step of its own. The design did not say who ends the fork.
+3. (Corrected in the fix round.) The service holds a live patch `moved` with no fork only when no keyed fork
+   of it exists yet; with one, the take judges it, re-checking under the lock and deciding again on
+   `HeadMoved`. A live landing with no fast-forward result is held `not_fast_forward`, never merged (the earlier
+   build judged it as an at-start landing, a merge).
+4. `serve-git`'s right is spelled `right = live`, beside `offer` and `barrier`, not `live = true` as the design
+   said: one key for every right.
+5. The chart's git server keeps the `live` right in the repository's config (`agentfs.livePatches`), written at
+   `ensure` from the claim's frozen annotation; neither ClaimSettings nor the volume context carries it, so the
+   repository is its one record. (Corrected in the fix round: the host has its own record, see the fix round's
+   entry.) The parent check is that the parent is on the root's line (`rev-list --first-parent`; the earlier
+   `merge-base --is-ancestor` also let a merge's second parent through), not that it is the head: the head can move between push and take, and the
+   take holds that case `moved`.
+6. The ref watch's URL is `/watch` before the remote's path, and a `405` or `501` means a remote with no
+   watch, so the client is generic (corrected in the fix round: a `404` is asked again after a backoff, since
+   the chart's server answers it for a repository not made yet). Its TLS is native-tls under the existing `https` feature: the design named
+   none, and `ci/check-deps.sh` refuses ring and rustls in the default build and TLS in the library.
+7. The kind e2e is step (q) of `ci/e2e-chart-server.sh`, not a new job: it needs the chart's git server that
+   script installs. Its pod writes only an excluded file, because a root that moves on every write never
+   lands a live patch (the design's stated livelock).
+8. The Phase-1 replay of the live call is not built: Phase 1 records patches as out of scope
+   (VERIFYING.md). Kept on the trimmed live-landing page with the home model's two cases.
+
+## 2026-12-23, live-landing slice 1b fix round
+
+Deviations left after the fix round on PR 64, none stopping.
+
+1. **Decided (F3; not covered by R19).** A live patch whose fork start took a `Sync` commit (the root held a
+   nested repository's lock such as `r/.git/index.lock`, so `create_at` committed it into the fork) has the
+   root's head as its parent, but its Apply is not a fast-forward of the head. The rules say neither land nor
+   `moved`. Decided as built: held `not_fast_forward`, naming the paths that sync wrote, final for that tip;
+   the integrator resubmits. Landing it would bring bytes the producer never checked; `moved` would be false
+   (the head did not move). This is a design choice, revisable: the coordinator's pick of 2026-12-23, pending
+   the owner's review on PR 64, not an owner answer (so not in OWNER-GUIDANCE.md). docs/patches.md, "Live
+   patches", says so.
+2. **R19.4, one remaining two-step path.** A live patch's fork that a crash left before its change was written,
+   and that then took the root's later lines (`IntegrateError::Moved`), is ended, then held `conflict` in a
+   step of its own, as every patch is. Every other live verdict (landed, moved, not_fast_forward) is one step
+   with the fork's end. docs/patches.md says so.
+3. **No red test for a fast-forward with no result** (F5). With the base equal to the head, `fast_forward`
+   returns `None` only on paths no public call reaches without the nested-lock case, which item 1 already holds
+   by the base check. The hold is built (`decide_landing`, `takes.rs`) and untested.
+4. **The host's own live right.** New operator setting `agentfs.livePatches` (git boolean, default false); a
+   live patch on a volume without it is held `not_live` (a new hold reason). The CSI driver carries it as a
+   seventh, optional volume context key `livePatches` (written only when `true`), from the claim's frozen
+   annotation into `volume.config`. The git server's `pre-receive` check stays. `Admin::ensure` no longer
+   rewrites the repository's `agentfs.livePatches` once the repository is committed (a suspicion from the
+   review: a later ensure of the same volume could flip it).
+5. **The ref watch reads no proxy environment variables.** The brief asked to honour them or state why: every
+   remote's traffic reads its proxy from git's keys only (`agentfs-transport::proxy`, docs/remotes.md
+   "Proxies"), and the watch follows that one rule.
+6. **Watch caps.** 1,024 held watches per admin service (`503` with `Retry-After: 5`), nginx `limit_conn` of 4
+   per login and 16 per repository on `/watch/`. Tested by the admin service's unit tests and `nginx -t`; the
+   nginx limits are not exercised end to end.
+
+## 2026-12-23, live-landing slice 1b narrow check
+
+Four low items from the narrow check on PR 64, fixed.
+
+1. The ref watch honours `Retry-After` on a `503` or `429` (`WatchError::Busy`, at most 60 s); before, a busy
+   answer was a failure on the doubling backoff.
+2. A superseded tip's verdict (its number landed at another tip) is neither counted in
+   `agentfs.patch.live_verdicts` nor logged or reported as a verdict, by the engine's take (`LiveWrites::recorded`)
+   or by the service's run (`PatchRun::superseded`); it logs `tree LivePatchSuperseded` only. The service's check
+   reads the run's row as loaded at the run's start.
+3. The host's stop joins the `inbox-fetch` thread, waiting at most the fetch timeout and 5 s, and no fetch starts
+   after it (`Fetcher::end`).
+4. `Domains::settle_trees`'s `adopt_ended()` is needed: without it a live fork ended by the take worker's step
+   stays open in the Trees domain until the next live run. Covered by
+   `a_live_patch_fork_ended_by_the_take_worker_drops_at_the_next_settle`.
+
+## 2026-12-23, live-landing slice 1b: the Patches row's two writers
+
+The suspicion of the narrow check (item 2 above, "the service's check reads the run's row as loaded at the
+run's start") was real, and wider than the superseded check.
+
+1. **A lost update, confirmed.** `PatchStore::record` took the run's whole `PatchesRow` (`PatchRun`'s copy,
+   loaded at the run's start) and `write_row` replaced the row with it, stamped over the actor's current row;
+   the live take's step (`PatchVerdicts`, the take worker's thread or the run's own `take_until_quiet`) applied
+   its verdict to the row the actor held. Both ran under the actor's lock, but the run wrote a stale copy: a
+   landing recorded between the run's load and its next row step (a verdict of another number, a stop, a clear)
+   was dropped, and the number could then be judged again (R19, P2-1). The run's read-back after its own live
+   takes hid it for numbers the run walks to; a hold `moved` with no fork, `not_live`, a gate's `Decide` or a
+   stop recorded while the worker landed another number lost it. Red test, deterministic at the store port
+   with the real live take: `tree_patches::a_judgement_after_a_live_landing_keeps_the_landing` (agentfs-engine;
+   it failed on the old `record` with patch 1's record `None`). No service-level test drives the worker into
+   that window deterministically: it would need the take gate between the run's load and its step.
+2. **Fixed at the root.** `PatchStore::record(event, by, at)` takes the event, not a row: under the actor's lock
+   it reads the row it holds and applies the event (`PatchesRow::apply`, the one rule both writers use: a
+   judgement replaces its number's record and clears the stop unless the number landed at another tip, a stop
+   is set, a clear clears), and answers the row as stamped, or `None`, no step, for a superseded judgement.
+   The service's `Recorder` then takes the store's row as the run's (`PatchRun::synced`), and a judgement the
+   store found superseded logs `tree LivePatchSuperseded` and is neither reported nor counted.

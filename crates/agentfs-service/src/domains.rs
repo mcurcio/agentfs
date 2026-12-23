@@ -392,6 +392,13 @@ impl Domains {
 
     /// Trees' settle, asking Clients who is attached.
     fn settle_trees(&mut self) -> Result<(), String> {
+        // An end a live patch's take recorded in its own step first, so the
+        // fork it ended drops (R19.4); its `ForkEnded` is dispatched by the
+        // caller's dispatch.
+        self.trees
+            .get_mut()
+            .adopt_ended()
+            .map_err(|e| e.to_string())?;
         let clients = self.clients();
         let settled = self.trees.get_mut().settle(&*clients);
         settled.map(drop).map_err(|e| e.to_string())

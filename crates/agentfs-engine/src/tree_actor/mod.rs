@@ -19,6 +19,7 @@ mod groups;
 mod history;
 mod journal;
 mod lay_out;
+mod live;
 mod meta;
 #[cfg(feature = "oracle")]
 pub mod oracle;
@@ -81,6 +82,7 @@ use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, 
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
+pub use live::{LiveOutcome, LivePatch, LiveRows, LiveWrites};
 
 /// The variable a `failpoints` build of the `agentfs` binary reads a
 /// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
@@ -95,7 +97,9 @@ use journal::{
 };
 pub use meta::{SetTime, Times};
 pub use store_size::StoreSize;
-pub use takes::{CollisionCounts, Collisions, TakeFailureCounts, TakeFailures};
+pub use takes::{
+    CollisionCounts, Collisions, LiveVerdictCounts, LiveVerdicts, TakeFailureCounts, TakeFailures,
+};
 
 /// The histogram diffs this process has run for the line alignments of the
 /// volume whose state area is `root`: the tests' count that the stores run
@@ -531,8 +535,15 @@ pub struct TreeActor {
     waiting_since: BTreeMap<String, Instant>,
     /// Failed takes, kept by queue entry, shared with the gauge.
     take_failures: takes::TakeFailures,
+    /// The store adapter's half of a live patch's take (ledger R19).
+    live: Arc<dyn LiveRows>,
     /// Landings that dropped a fork's save, by tree, shared with the gauge.
     collisions: takes::Collisions,
+    /// The live patches' verdicts recorded since the volume opened.
+    live_verdicts: takes::LiveVerdicts,
+    /// The root's live patches' entries a take found on their parent and
+    /// left waiting for a write-open (R19.1; `TakeInputs::parent_waits`).
+    live_parent_waits: BTreeSet<String>,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -1262,7 +1273,10 @@ impl TreeActor {
             metrics: Metrics::default(),
             waiting_since: BTreeMap::new(),
             take_failures: takes::TakeFailures::default(),
+            live: crate::store::live_rows(),
             collisions: takes::Collisions::default(),
+            live_verdicts: takes::LiveVerdicts::default(),
+            live_parent_waits: BTreeSet::new(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
@@ -1752,6 +1766,7 @@ impl TreeActor {
         self.touched.remove(&fork);
         for (name, _) in &queue {
             self.waiting_since.remove(name);
+            self.live_parent_waits.remove(name);
         }
         self.metrics.queued = self.metrics.queued.saturating_sub(queue.len() as u64);
         // Its untracked area goes with it, built or not (docs/trees.md,
@@ -1870,6 +1885,12 @@ impl TreeActor {
     /// `agentfs.takes.failed` read, without the actor's lock.
     pub fn take_failures(&self) -> TakeFailures {
         self.take_failures.clone()
+    }
+
+    /// The live patches' verdicts recorded since the volume opened: what
+    /// `agentfs.patch.live_verdicts` reads, without the actor's lock.
+    pub fn live_verdicts(&self) -> LiveVerdicts {
+        self.live_verdicts.clone()
     }
 
     /// The volume's landings that dropped a fork's save, by the tree each

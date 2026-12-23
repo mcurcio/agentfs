@@ -3,8 +3,9 @@
 Producers outside a volume (iac, an operator, CI) change its tree through
 history: they queue patches on the volume's remote, and agentfs lands
 them, in order, the next time the volume starts, before any view serves
-the tree. A patch that cannot land whole is held while the rest go on; a
-gap or a failure stops the run. How it works: [patches](../patches.md),
+the tree; a live patch lands while it serves (section 10). A patch that
+cannot land whole is held while the rest go on; a gap or a failure stops
+the run. How it works: [patches](../patches.md),
 [remotes](../remotes.md).
 
 Throughout:
@@ -72,7 +73,8 @@ a new path's directories are made when the patch lands.
 
 At the volume's next start (`agentfs mount`, or the `agentfs host` the CSI
 driver starts at NodePublish), before any view is bound, and by hand with
-the volume stopped:
+the volume stopped; a live patch also while the volume serves (section
+10):
 
 ```sh
 agentfs --state "$STATE" patch apply             # exit 0, 1 (held or stopped) or 75 (held by another process)
@@ -101,7 +103,8 @@ It reads `refs/agentfs/patches` as `history.git` holds it, with no lock
 and no network, so it may trail a running volume's journal. `queued`
 counts inbox patches with no final verdict; `blocked` is a recorded stop.
 The gauges `agentfs.patch.queue_depth`, `agentfs.patch.held` and
-`agentfs.patch.blocked` read the same counts from the boot run.
+`agentfs.patch.blocked` read the same counts from the last run, the
+boot's or a live run's.
 
 ## 4. A patch held
 
@@ -288,3 +291,63 @@ each parent start once after its children finished:
 3. Finish the parent (delete its claim). Its change carries its
    children's.
 
+
+## 10. Live patches
+
+A live patch (`patch submit --live`, the trailer `Agentfs-Land: live`)
+lands while the volume serves, only as a fast-forward of the root from its
+parent ([patches](../patches.md#live-patches)). A served volume runs its
+queue live each time its inbox changes: it watches `$STATE/inbox.git` when
+`serve-git` feeds it, else its patch remote's ref watch
+([remotes](../remotes.md#ref-watch)). The pusher needs the `live` right:
+`right = live` for a `serve-git` pusher; on the CSI chart's git server,
+the claim's `agentfs.mcurcio.github.io/live-patches: "true"`.
+
+### A live patch held moved
+
+`patch <n> held (moved): the root's head was <h>`, or `tree LivePatch:
+patch=<n> tip=<t> held moved head=<h>`. The root's head was not the
+patch's parent when it was taken: a save of the workload, an earlier
+patch or a fork's landing moved it. Nothing of the patch was written, and
+it is never judged again for that tip. Check the change against the
+current head, then replace it:
+
+```sh
+agentfs patch submit --volume $VOL --live --replace <n> --put config/app.yaml=./app.yaml
+```
+
+`--live` builds on the root's head the remote holds, so wait until a
+remote-backed volume's host has staged its last save there. A root that
+moves faster than this cycle never lands a live patch: send it as an
+at-start patch instead (no `--live`), which lands at the next start by the
+fork rules, or quiet the workload's writes to the paths it tracks.
+`agentfs.patch.live_verdicts{verdict="moved"}` counts these holds.
+
+### A live patch waiting
+
+`tree PatchWaiting: patch=<n> behind=<m> reason=at_start`, and
+`agentfs.patch.live_waiting` reads 1 (alert `AgentfsLivePatchWaiting`).
+Patch `<m>` is not live and lands only at a start, and patches are judged
+in number order, so live patch `<n>` and every patch after it wait. Either
+restart the volume, whose start judges the whole queue in order (a live
+patch then by the same fast-forward rule), or `--skip <m>` if patch `<m>`
+should not land. The next live run, at the next change of the inbox, goes
+past it.
+
+### A push refused
+
+| Line | Cause | Fix |
+|---|---|---|
+| `patch <n>: live: this login may not ask for live landing` | The pusher has no `live` right | Give it (`right = live`, or the claim's annotation at its creation: it cannot be added later), or submit without `--live` |
+| `patch <n>: live: its parent <p> is not on the root's line` | The patch was written on a commit the root never had | Build it on `refs/agentfs/$VOL/v0/root` |
+
+### No live run
+
+`tree PatchWatch: remote=<r>: the remote offers no ref watch: its live
+patches land at the next start`: the patch remote is not `serve-git` or
+the CSI chart's git server (a forge, `ssh://`), so a live patch waits for
+the next start like any other. `this build has no TLS for the ref watch`
+says the binary lacks its `https` feature (the image has it). `tree
+PatchWatchFailed: remote=<r>: <why>` repeats with a backoff while the
+remote cannot be reached or refuses the volume's login: fix it as for a
+push ([remotes](../remotes.md)); the next answer runs the queue.

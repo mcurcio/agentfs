@@ -412,6 +412,61 @@ must break one; the rules are H1 to H4 of the
 | I5 | A cache writes only to its identity's home, as its volume | one parser of the identity; a login names its volume, checked at NodePublish; a take refuses a line of another id |
 | I6 | Only a granted pod takes | a take grant is minted only from a Publish or an operator's command; Kubernetes attaches a handle to one node at a time |
 
+### Ref watch
+
+A served volume hears that its patch remote's inbox moved from the
+remote's **ref watch** ([live patches](patches.md#live-patches)). Git's
+smart HTTP has no way to wait for a ref change, so the watch is two HTTP
+standards on a URL of its own: a remote at `https://host/<path>` serves
+it at `https://host/watch/<path>`.
+
+- `GET` answers the remote's ref list, one `<oid> <ref>` line each, with
+  an `ETag`. A request whose `If-None-Match` is the current tag
+  (RFC 9110), with `Prefer: wait=<s>` (RFC 7240), is held until the refs
+  change or the wait ends, then answered `304`. A host asks for 240 s, the
+  most the CSI chart's git server holds a request.
+- The host holds one request at a time per served volume, with the
+  remote's own login (`agentfsCredentials`, only over `https://`), its CA
+  file (`agentfsCAInfo`, else the system's roots) and its proxy. Each
+  request carries the last list's tag, so the watch is level-triggered: a
+  change the server missed is answered by the next request. A change of
+  the inbox refs is one live run, which fetches the inbox first; the first
+  answer is one too, for patches pushed before the watch began.
+- A busy answer (`503` or `429`) logs `tree PatchWatchFailed: remote=<r>:
+  the remote's watch is busy (<status>)[, retry after <n>s]; asked again
+  in <n>s` and is asked again after its `Retry-After` in seconds, at most
+  60 s; with none (or an HTTP date), after the backoff below.
+- A failed request (unreachable, the login refused, any other server
+  error) logs `tree PatchWatchFailed: remote=<r>: <why>; asked again in
+  <n>s` and is asked again after a backoff, 1 s doubled to 60 s; the next
+  request binds the watch again, so a rotated `agentfsCAInfo` is read
+  anew. A `404` (no repository there yet, or a forge with no watch, which
+  the host cannot tell apart) logs `tree PatchWatch: remote=<r>: the
+  remote's watch answered 404 ...` once and is asked again on the same
+  backoff. A remote that answers `405` or `501`, or one that is not
+  `http(s)://`, offers no watch: `tree PatchWatch: remote=<r>: the remote
+  offers no ref watch: its live patches land at the next start`, once.
+- A redirect is never followed (it is a failed request), so the login
+  never goes to another URL, and an `https://` watch never leaves `https`.
+  Like every remote's traffic, the watch reads its proxy from git's keys
+  only, never from proxy environment variables
+  ([proxies](#proxies)).
+- An `https://` watch needs the binary's `https` feature (OpenSSL), which
+  the image builds; without it, the line says `this build has no TLS for
+  the ref watch`.
+
+The CSI chart's git server serves the watch from its admin service behind
+nginx: `/watch/git/<install>/<id>.git` for the volume's writers and
+`/watch/inbox/<install>/<id>.git` for its producers, each checked against
+the same login file as `/git/` and `/inbox/`. Its `post-receive` hook
+wakes every request held on the repository once git has moved the refs;
+a held request takes no git process, and the requests one notice wakes
+share one read of the refs ([helm](helm.md#the-git-server)). It holds at
+most 1,024 requests at once, and nginx at most 4 per login and 16 per
+repository; a request over either is answered `503` (with `Retry-After`
+from the admin service), which the host retries after that wait, else
+after its backoff.
+
 ### The log lines
 
 Until alarms are built for tree volumes, each mirror prints a stderr line
