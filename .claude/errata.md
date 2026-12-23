@@ -3712,12 +3712,14 @@ Against the approved live-landing design (v4), as built.
 
 Deviations left after the fix round on PR 64, none stopping.
 
-1. **Owner question (not covered by R19).** A live patch whose fork start took a `Sync` commit (the root held a
+1. **Decided (F3; not covered by R19).** A live patch whose fork start took a `Sync` commit (the root held a
    nested repository's lock such as `r/.git/index.lock`, so `create_at` committed it into the fork) has the
    root's head as its parent, but its Apply is not a fast-forward of the head. The rules say neither land nor
-   `moved`. Built: held `not_fast_forward`, naming the paths that sync wrote, final for that tip (the producer
-   sends a new one). Landing it would bring bytes the producer never checked; `moved` would be false (the head
-   did not move).
+   `moved`. Decided as built: held `not_fast_forward`, naming the paths that sync wrote, final for that tip;
+   the integrator resubmits. Landing it would bring bytes the producer never checked; `moved` would be false
+   (the head did not move). This is a design choice, revisable: the coordinator's pick of 2026-12-23, pending
+   the owner's review on PR 64, not an owner answer (so not in OWNER-GUIDANCE.md). docs/patches.md, "Live
+   patches", says so.
 2. **R19.4, one remaining two-step path.** A live patch's fork that a crash left before its change was written,
    and that then took the root's later lines (`IntegrateError::Moved`), is ended, then held `conflict` in a
    step of its own, as every patch is. Every other live verdict (landed, moved, not_fast_forward) is one step
@@ -3737,3 +3739,19 @@ Deviations left after the fix round on PR 64, none stopping.
 6. **Watch caps.** 1,024 held watches per admin service (`503` with `Retry-After: 5`), nginx `limit_conn` of 4
    per login and 16 per repository on `/watch/`. Tested by the admin service's unit tests and `nginx -t`; the
    nginx limits are not exercised end to end.
+
+## 2026-12-23, live-landing slice 1b narrow check
+
+Four low items from the narrow check on PR 64, fixed.
+
+1. The ref watch honours `Retry-After` on a `503` or `429` (`WatchError::Busy`, at most 60 s); before, a busy
+   answer was a failure on the doubling backoff.
+2. A superseded tip's verdict (its number landed at another tip) is neither counted in
+   `agentfs.patch.live_verdicts` nor logged or reported as a verdict, by the engine's take (`LiveWrites::recorded`)
+   or by the service's run (`PatchRun::superseded`); it logs `tree LivePatchSuperseded` only. The service's check
+   reads the run's row as loaded at the run's start.
+3. The host's stop joins the `inbox-fetch` thread, waiting at most the fetch timeout and 5 s, and no fetch starts
+   after it (`Fetcher::end`).
+4. `Domains::settle_trees`'s `adopt_ended()` is needed: without it a live fork ended by the take worker's step
+   stays open in the Trees domain until the next live run. Covered by
+   `a_live_patch_fork_ended_by_the_take_worker_drops_at_the_next_settle`.

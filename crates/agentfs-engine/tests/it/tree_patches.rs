@@ -877,8 +877,10 @@ fn a_moved_decision_names_the_head_at_its_land() {
 
 /// A number that landed keeps its `landed` verdict: another tip's take
 /// (held `moved`) never overwrites it, so the admission still refuses a
-/// replacement of the number.
-/// Mutation: let `LiveRows::verdict` overwrite a landed record → red.
+/// replacement of the number, and its skipped verdict is neither counted
+/// nor said as a verdict (it logs `tree LivePatchSuperseded`).
+/// Mutation: let `LiveRows::verdict` overwrite a landed record → red;
+/// count a superseded tip's verdict → red.
 #[test]
 fn another_tips_take_never_overwrites_its_numbers_landing() {
     let dir = tempfile::tempdir().unwrap();
@@ -903,7 +905,11 @@ fn another_tips_take_never_overwrites_its_numbers_landing() {
         "the landed tip's record"
     );
     let counts = v.rec.actor().unwrap().live_verdicts().counts();
-    assert_eq!((counts.landed, counts.moved), (1, 1));
+    assert_eq!(
+        (counts.landed, counts.moved),
+        (1, 0),
+        "the superseded tip is not counted"
+    );
 }
 
 /// R19.4: a take that fails before its step leaves the live patch in

@@ -13,7 +13,8 @@
 //! the repository is not there yet, or a forge serves no watch, which the
 //! caller cannot tell apart, so it asks again later. A `405` or `501`, an
 //! `ssh://` or local remote, is [`WatchError::Unsupported`]: such a
-//! remote offers no watch. A redirect is never followed (the login would
+//! remote offers no watch. A `503` or `429` is [`WatchError::Busy`], with
+//! its `Retry-After` in seconds, at most [`MAX_RETRY_AFTER`]. A redirect is never followed (the login would
 //! go to another URL), and an `https://` watch never leaves `https`. The login is
 //! the remote's own (`agentfsCredentials`), sent only over `https://`;
 //! its certificate is checked against `agentfsCAInfo`, else the system's
@@ -81,10 +82,33 @@ pub enum WatchError {
     /// crate's `https` feature).
     #[error("this build has no TLS for the ref watch (its `https` feature)")]
     NoTls,
+    /// The server is busy: `503` or `429`, with the wait its `Retry-After`
+    /// asks in seconds, at most [`MAX_RETRY_AFTER`] (none for a missing or
+    /// unreadable header, or an HTTP date). The caller asks again after
+    /// that wait, else after its backoff.
+    #[error("the remote's watch is busy ({status}){}", match retry_after {
+        Some(wait) => format!(", retry after {}s", wait.as_secs()),
+        None => String::new(),
+    })]
+    Busy {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
     /// The request failed: the connection, TLS, the login refused, a
     /// server error. The caller asks again after a backoff.
     #[error("{0}")]
     Failed(String),
+}
+
+/// The longest `Retry-After` a busy answer is honoured for: a longer one
+/// waits this long.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// A `Retry-After` header's wait in seconds (RFC 9110), at most
+/// [`MAX_RETRY_AFTER`]; none for an HTTP date or anything unreadable.
+fn retry_after(value: Option<&str>) -> Option<Duration> {
+    let seconds: u64 = value?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
 }
 
 /// The watch's URL of the remote at `url`: `/watch` before its path, its
@@ -195,6 +219,15 @@ impl RefWatch {
             }
             304 => Ok(Watched::Unchanged),
             404 => Err(WatchError::Absent),
+            429 | 503 => Err(WatchError::Busy {
+                status,
+                retry_after: retry_after(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                ),
+            }),
             405 | 501 => Err(WatchError::Unsupported),
             401 | 403 => Err(failed(&format!("the login was refused ({status})"))),
             _ => Err(failed(&format!("answered {status}"))),
@@ -392,6 +425,44 @@ mod tests {
             heads.recv_timeout(Duration::from_millis(500)).is_err(),
             "the redirect was followed"
         );
+    }
+
+    /// A `503` or `429` is busy, with its `Retry-After` in seconds, at most
+    /// a minute; an HTTP date or no header gives none.
+    /// Mutation: read a `503` as `Failed` → red.
+    #[test]
+    fn a_busy_watch_carries_its_retry_after() {
+        let (url, _heads) = server(vec![
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let watch = RefWatch::bind(&spec(&url)).unwrap();
+        let wait = || watch.wait(None, Duration::from_secs(5));
+        assert_eq!(
+            wait(),
+            Err(WatchError::Busy {
+                status: 503,
+                retry_after: Some(Duration::from_secs(7))
+            })
+        );
+        assert_eq!(
+            wait(),
+            Err(WatchError::Busy {
+                status: 429,
+                retry_after: Some(MAX_RETRY_AFTER)
+            })
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                wait(),
+                Err(WatchError::Busy {
+                    status: 503,
+                    retry_after: None
+                })
+            );
+        }
     }
 
     #[test]

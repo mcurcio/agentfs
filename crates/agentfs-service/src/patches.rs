@@ -237,6 +237,7 @@ impl Domains {
                 PatchRun::live(row, patches.clone(), settings.accept)
             },
             store,
+            recording: std::sync::Arc::clone(&recording),
             by: Principal::Launcher(by.launch().launcher().clone()),
             verdicts: Vec::new(),
             stopped: None,
@@ -485,7 +486,6 @@ impl Domains {
                     .head_commit(TreeId::Root)
                     .map_err(|e| failed(format!("reading the root's head: {e}")))?;
                 if head != take.base {
-                    count_moved(&recording, take, head);
                     return Ok(Taken::Verdict(moved(head)));
                 }
             }
@@ -504,11 +504,9 @@ impl Domains {
             }
             if let Taken::Verdict(Verdict::Held {
                 reason: HoldReason::Moved,
-                head: Some(head),
                 ..
             }) = &taken
             {
-                count_moved(&recording, take, *head);
                 return Ok(taken);
             }
             // Its take waits for an open file: in flight, the take worker
@@ -618,13 +616,15 @@ fn held(reason: HoldReason, paths: Vec<TreeName>) -> Verdict {
 
 /// A live patch's `moved` hold the run records itself, counted with the
 /// takes' (`agentfs.patch.live_verdicts`).
-fn count_moved(recording: &agentfs_engine::tree_actor::Recording, take: &Take, head: CommitId) {
+fn count_moved(
+    recording: &agentfs_engine::tree_actor::Recording,
+    number: PatchNumber,
+    tip: CommitId,
+    head: CommitId,
+) {
     if let Ok(actor) = recording.actor() {
         actor.live_verdicts().count(
-            agentfs_engine::tree_actor::LivePatch {
-                number: take.number,
-                tip: take.tip,
-            },
+            agentfs_engine::tree_actor::LivePatch { number, tip },
             &agentfs_engine::tree_actor::LiveOutcome::Moved { head },
         );
     }
@@ -644,6 +644,7 @@ fn moved(head: CommitId) -> Verdict {
 struct Recorder {
     run: PatchRun,
     store: TreeStore,
+    recording: std::sync::Arc<agentfs_engine::tree_actor::Recording>,
     by: Principal,
     verdicts: Vec<(PatchNumber, Verdict)>,
     stopped: Option<QueueStop>,
@@ -683,11 +684,29 @@ impl Recorder {
         tip: CommitId,
         verdict: Verdict,
     ) -> Result<(), ServiceError> {
+        // A superseded tip (its number landed at another tip): its verdict
+        // is not recorded, so it is neither reported nor counted.
+        if self.run.superseded(number, tip) {
+            eprintln!(
+                "tree LivePatchSuperseded: patch={number} tip={tip}: the number landed at \
+                 another tip; its verdict is kept"
+            );
+            let _ = self.run.judged(number, tip, verdict);
+            return Ok(());
+        }
         let (row, event) = self.run.judged(number, tip, verdict.clone());
         if let Some(row) = row {
             self.record(at, row, &event)?;
         }
         report(&event);
+        if let Verdict::Held {
+            reason: HoldReason::Moved,
+            head: Some(head),
+            ..
+        } = &verdict
+        {
+            count_moved(&self.recording, number, tip, *head);
+        }
         self.verdicts.push((number, verdict));
         Ok(())
     }

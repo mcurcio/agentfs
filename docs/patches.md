@@ -234,7 +234,10 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   changes: a volume with no patch remote, which `serve-git` feeds, watches
   `<state>/inbox.git` with inotify; any other watches its patch remote's
   [ref watch](remotes.md#ref-watch), which the CSI chart's git server
-  offers, and fetches its inbox when it moves. A remote that offers no
+  offers, and fetches its inbox when it moves, off the serving loop. A
+  stop waits for a running fetch, at most `agentfs.patchFetchTimeout`
+  and 5 s, so no fetch writes the state area once the host has stopped;
+  one still running then logs `tree PatchFetchLeft`. A remote that offers no
   watch (a forge, `ssh://`) leaves its live patches for the next start,
   and says so once (`tree PatchWatch`). A remote-backed volume's host runs
   the queue live only while its cache serves; while it is leaving or
@@ -247,8 +250,11 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   head under the actor's lock and compares it with the parent the Apply
   commit was written on: the same, a fast-forward; anything else,
   `moved`. A fork whose start took a sync (the root held a nested
-  repository's lock) is held `not_fast_forward`, naming the paths of
-  that sync: landing it would bring more than the producer checked. A
+  repository's lock, such as `r/.git/index.lock`) is held
+  `not_fast_forward`, naming the paths of that sync: landing it would
+  bring more than the producer checked, and `moved` would be false, as
+  the head did not move. The hold is final for that tip; the integrator
+  resubmits (`--replace N`) once the lock is gone. A
   fast-forward whose head moved after that read is refused at its land
   (`HeadMoved`) and decided again, which then finds `moved`.
 - **Open files.** A write-open of a file the patch writes, or a pending
@@ -268,8 +274,9 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
 - **Replaced in flight.** A patch replaced (`--replace N`) while its
   earlier tip's fork is in flight waits until that fork is judged; each
   number is judged once per tip, and a number already landed keeps its
-  landing (`tree LivePatchSuperseded` when a later take of another tip
-  would have written over it).
+  landing: a later take of another tip logs `tree LivePatchSuperseded`,
+  and its verdict is neither recorded, nor logged as a verdict, nor
+  counted in `agentfs.patch.live_verdicts`.
 - **Order.** The live run judges patches in number order and passes each
   with a final verdict. It stops at the first patch that is not live and
   not yet judged: the live patches behind it wait for the next start,

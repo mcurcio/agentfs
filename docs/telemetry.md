@@ -309,10 +309,13 @@ A tree volume's patch queue logs on stderr, not as alarms
 reason=<r>[ paths=<p,...>]` for each patch held, `tree PatchBlocked:
 patch=<n> reason=gap|failed[: <why>]` when a run stops (and `tree
 PatchBlocked: the queue did not run: <why>` at a boot whose run could not
-start), and `tree PatchFetchFailed: remote=<r>: <why>` for a failed
-fetch. A live patch's take logs `tree LivePatch: patch=<n> tip=<t>
+start), `tree PatchFetchFailed: remote=<r>: <why>` for a failed
+fetch, and `tree PatchFetchLeft` for a fetch still running when a stop
+stopped waiting for it. A live patch's take logs `tree LivePatch: patch=<n> tip=<t>
 landed at=<c>` or `tree LivePatch: patch=<n> tip=<t> held moved
-head=<h>`, a live run that stops at an at-start patch `tree PatchWaiting:
+head=<h>` (a superseded tip, whose number landed at another tip, logs
+only `tree LivePatchSuperseded` and is not counted), a live run that
+stops at an at-start patch `tree PatchWaiting:
 patch=<n> behind=<m> reason=at_start`, a patch remote that offers no ref
 watch `tree PatchWatch: remote=<r>: <why>: its live patches land at the
 next start`, once, and a failed watch request `tree PatchWatchFailed:

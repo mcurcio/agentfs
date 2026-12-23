@@ -1194,6 +1194,34 @@ fn a_live_patch_replaced_in_flight_is_judged_once() {
     assert_eq!((counts.landed, counts.moved), (1, 0));
 }
 
+/// R19.4: a live patch's fork that its take ended in its own step (the
+/// take worker's, after the open file closed) drops at the next settle,
+/// with no live run between: the settle adopts the end the store holds.
+/// Mutation: drop `adopt_ended()` from `Domains::settle_trees` → red (the
+/// fork stays open in the Trees domain until a live run adopts it).
+#[test]
+fn a_live_patch_fork_ended_by_the_take_worker_drops_at_the_next_settle() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let (mut domains, agent) = served(&v);
+    let a = write_open(&agent, "a");
+    let one = live(&inbox, heads[0], &[("a", PATCHED)]);
+    queue(&inbox, 1, one);
+    let run = live_run(&mut domains, &v);
+    assert_eq!(run.in_flight, Some(number(1)), "{run:?}");
+    let key = fork_key(number(1), one);
+    assert_eq!(domains.keyed(&key).unwrap().1, ForkPhase::Open);
+    agent.close(a).unwrap();
+    let record = wait_for_record(&mut domains, &v, 1, |_| true).expect("a verdict");
+    assert!(
+        matches!(record.verdict, Verdict::Landed { .. }),
+        "{record:?}"
+    );
+    domains.settle();
+    assert_eq!(domains.keyed(&key).unwrap().1, ForkPhase::Dropped);
+}
+
 /// The live verdicts the take worker and the run counted.
 fn live_counts(domains: &Domains) -> agentfs_engine::tree_actor::LiveVerdictCounts {
     domains

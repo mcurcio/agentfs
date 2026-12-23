@@ -726,7 +726,9 @@ ended; a head that moved, at the decision or at the land (`HeadMoved`,
 decided again), holds it `moved`, nothing written. Either way the take's one
 step removes the entry and carries the Patches row's verdict, which the
 store adapter writes through the `LiveRows` port (`ended`, `verdict`).
-`TreeActor::live_verdicts()` counts both outcomes since the actor started.
+`TreeActor::live_verdicts()` counts the verdicts recorded since the actor
+started; a superseded tip's (its number landed at another tip), which
+`LiveWrites::recorded` says is not recorded, is not counted.
 
 ### The domains' store
 

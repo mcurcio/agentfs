@@ -129,9 +129,12 @@ remote's path (`watch_url`), with the remote's login, CA and proxy.
 `Prefer: wait=<s>`, at most `MAX_WAIT`, 240 s) and answers `Changed` with the
 ref list and its new tag, or `Unchanged`. `WatchError::Unsupported` is a
 remote with no watch (not `http(s)://`, or `405`, `501`), `Absent` a `404`
-(no repository there yet, or a forge with no watch), `NoTls` an `https://`
-remote in a build without the `https` feature, `Failed` anything else; the
-caller retries `Absent` and `Failed` after a backoff. A login is never sent
+(no repository there yet, or a forge with no watch), `Busy` a `503` or
+`429` with its `Retry-After` in seconds (at most `MAX_RETRY_AFTER`, 60 s;
+none for an HTTP date or no header), `NoTls` an `https://` remote in a
+build without the `https` feature, `Failed` anything else; the caller
+retries `Busy` after its `Retry-After`, and `Absent`, `Failed` and a `Busy`
+with none after a backoff. A login is never sent
 over `http://`, a redirect is never followed, and an `https://` watch never
 leaves `https`.
 The watch is `ureq`, blocking, one request at a time.

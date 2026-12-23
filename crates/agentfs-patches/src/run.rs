@@ -262,9 +262,7 @@ impl PatchRun {
             tip,
             verdict: verdict.clone(),
         };
-        if self.row.patches.get(&number).is_some_and(|record| {
-            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
-        }) {
+        if self.superseded(number, tip) {
             return (None, event);
         }
         let record = PatchRecord {
@@ -276,6 +274,15 @@ impl PatchRun {
         self.row.patches.insert(number, record);
         self.row.stopped = None;
         ((!unchanged).then(|| self.row.clone()), event)
+    }
+
+    /// Whether patch `number` landed at a tip other than `tip`: a verdict
+    /// of `tip` is then superseded, never recorded ([`PatchRun::judged`]
+    /// keeps the landing), and neither counted nor reported as a verdict.
+    pub fn superseded(&self, number: PatchNumber, tip: CommitId) -> bool {
+        self.row.patches.get(&number).is_some_and(|record| {
+            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
+        })
     }
 
     /// Patch `number`'s verdict at `tip` folded into the run's row as
@@ -1012,6 +1019,9 @@ mod tests {
             paths: Vec::new(),
             head: Some(commit(0xCC)),
         };
+        assert!(run.superseded(number(1), commit(1)), "another tip landed");
+        assert!(!run.superseded(number(1), commit(2)), "the landed tip");
+        assert!(!run.superseded(number(2), commit(1)), "no record");
         let (row, _) = run.judged(number(1), commit(1), moved);
         assert!(row.is_none(), "nothing recorded");
         assert_eq!(run.row().patches[&number(1)].tip, commit(2));

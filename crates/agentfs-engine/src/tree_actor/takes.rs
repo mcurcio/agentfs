@@ -816,8 +816,8 @@ impl Collisions {
 
 /// The live patches' verdicts (ledger R19) recorded since the volume opened,
 /// shared with the counter `agentfs.patch.live_verdicts`, which reads them
-/// without the actor's lock. Each take that records one counts it and
-/// writes `tree LivePatch: patch=<n> tip=<t> landed at=<c>` or `... held
+/// without the actor's lock. Each take that records one counts it (a
+/// superseded tip's, whose verdict is not recorded, is not) and writes `tree LivePatch: patch=<n> tip=<t> landed at=<c>` or `... held
 /// moved head=<h>` to stderr; the service counts the holds it records
 /// itself ([`LiveVerdicts::count`]).
 #[derive(Clone, Debug, Default)]
@@ -1125,11 +1125,13 @@ impl TreeActor {
         }
         // A live patch's verdict and its fork's end, in the take's own step
         // (R19.4).
-        let rows = match &live {
-            Some((patch, outcome)) => self.live.clone().verdict(self, source, *patch, outcome)?,
-            None => Vec::new(),
+        let (rows, counted) = match live {
+            Some((patch, outcome)) => {
+                let writes = self.live.clone().verdict(self, source, patch, &outcome)?;
+                (writes.rows, writes.recorded.then_some((patch, outcome)))
+            }
+            None => (Vec::new(), None),
         };
-        let counted = live;
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.

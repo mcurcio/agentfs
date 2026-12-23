@@ -81,7 +81,7 @@ use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, 
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
-pub use live::{LiveOutcome, LivePatch, LiveRows};
+pub use live::{LiveOutcome, LivePatch, LiveRows, LiveWrites};
 
 /// The variable a `failpoints` build of the `agentfs` binary reads a
 /// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the

@@ -32,12 +32,23 @@ pub enum LiveOutcome {
     NotFastForward { paths: Vec<String> },
 }
 
+/// The rows a live patch's take writes, and whether they record its
+/// verdict.
+#[derive(Debug, Default)]
+pub struct LiveWrites {
+    pub rows: Vec<RowWrite>,
+    /// False for a superseded tip (its number landed at another tip): its
+    /// verdict is not recorded, so it is neither counted nor said.
+    pub recorded: bool,
+}
+
 /// The store adapter's half of a live patch's take.
 pub trait LiveRows: Send + Sync {
     /// The rows the take's step writes (R19.4): the Patches row with
     /// `patch`'s verdict for `outcome`, and the end of its fork `fork`
     /// while that is open. A number that landed keeps its `landed` verdict:
-    /// no other tip's verdict replaces it.
+    /// no other tip's verdict replaces it, and [`LiveWrites::recorded`] is
+    /// false.
     ///
     /// # Errors
     ///
@@ -48,5 +59,5 @@ pub trait LiveRows: Send + Sync {
         fork: TreeId,
         patch: LivePatch,
         outcome: &LiveOutcome,
-    ) -> Result<Vec<RowWrite>>;
+    ) -> Result<LiveWrites>;
 }

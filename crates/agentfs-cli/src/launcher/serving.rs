@@ -344,36 +344,82 @@ pub(super) struct Serving<T> {
 /// a take's trigger); a change heard while one runs fetches once more
 /// after it. Each fetch ends in [`Trigger::Inbox`] with no fetch, and the
 /// loop runs the queue live then.
+/// At the host's stop ([`Fetcher::end`]) no fetch starts again, and a running
+/// one is waited for, at most its fetch timeout and [`FETCH_END_SLACK`], so
+/// no git fetch writes the state area once the host has stopped.
 #[derive(Default)]
 struct Fetcher {
-    /// (a fetch runs, another is asked after it).
-    state: Mutex<(bool, bool)>,
+    /// (a fetch runs, another is asked after it, the host stopped).
+    state: Mutex<(bool, bool, bool)>,
+    /// The running thread and its fetch's timeout.
+    thread: Mutex<Option<(std::thread::JoinHandle<()>, Duration)>>,
 }
+
+/// How much longer than its fetch timeout a stop waits for a running fetch:
+/// the git child's end after its timeout.
+const FETCH_END_SLACK: Duration = Duration::from_secs(5);
 
 impl Fetcher {
     /// Asks for a fetch: `true` when the caller is to start the thread (no
-    /// fetch runs), `false` when the running one will fetch again.
+    /// fetch runs), `false` when the running one will fetch again, or the
+    /// host has stopped.
     fn ask(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.0 {
+        if state.2 {
+            false
+        } else if state.0 {
             state.1 = true;
             false
         } else {
-            *state = (true, false);
+            *state = (true, false, false);
             true
         }
     }
 
-    /// A fetch ended: `true` when another was asked meanwhile (the thread
-    /// fetches again), else the thread ends.
+    /// A fetch ended: `true` when another was asked meanwhile and the host
+    /// has not stopped (the thread fetches again), else the thread ends.
     fn again(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.1 {
+        if state.1 && !state.2 {
             state.1 = false;
             true
         } else {
             state.0 = false;
+            state.1 = false;
             false
+        }
+    }
+
+    /// The thread [`Fetcher::ask`] had started, whose fetches each end
+    /// within `timeout`.
+    fn started(&self, thread: std::thread::JoinHandle<()>, timeout: Duration) {
+        *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some((thread, timeout));
+    }
+
+    /// The host stops: no fetch starts again, and a running one is joined,
+    /// waited for at most its timeout and [`FETCH_END_SLACK`]; one still
+    /// running then is logged (`tree PatchFetchLeft`).
+    fn end(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).2 = true;
+        let Some((thread, timeout)) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + timeout + FETCH_END_SLACK;
+        while !thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
+        } else {
+            eprintln!(
+                "tree PatchFetchLeft: the inbox's fetch did not end within {}s of the stop",
+                (timeout + FETCH_END_SLACK).as_secs()
+            );
         }
     }
 }
@@ -472,6 +518,7 @@ impl<T: Send + 'static> Serving<T> {
             self.sender.clone(),
             self.state.clone(),
         );
+        let timeout = settings.fetch_timeout.unwrap_or_default();
         let started = std::thread::Builder::new()
             .name("inbox-fetch".into())
             .spawn(move || {
@@ -486,12 +533,15 @@ impl<T: Send + 'static> Serving<T> {
                     }
                 }
             });
-        if let Err(e) = started {
-            eprintln!(
-                "tree PatchFetchFailed: starting the fetch: {e}; the queue runs with what the inbox holds"
-            );
-            self.fetcher.again();
-            self.run_live(false);
+        match started {
+            Ok(thread) => self.fetcher.started(thread, timeout),
+            Err(e) => {
+                eprintln!(
+                    "tree PatchFetchFailed: starting the fetch: {e}; the queue runs with what the inbox holds"
+                );
+                self.fetcher.again();
+                self.run_live(false);
+            }
         }
     }
 
@@ -944,6 +994,7 @@ impl<T> Serving<T> {
     /// An end that failed is logged (`tree AbandonIncomplete`): the lease is
     /// then free only once each git child has exited.
     pub(super) fn abandon(self) -> usize {
+        self.fetcher.end();
         let Serving {
             held,
             host,
@@ -983,6 +1034,7 @@ impl<T> Serving<T> {
     ///
     /// A worker's failure, or the actor's stop.
     pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
+        self.fetcher.end();
         let Serving { held, host, .. } = self;
         let waited = match host {
             Some(host) => host.wait().context("serving tree views"),
@@ -1010,5 +1062,29 @@ mod tests {
         assert!(fetcher.again(), "once more");
         assert!(!fetcher.again(), "then the thread ends");
         assert!(fetcher.ask(), "a later change starts a thread again");
+    }
+
+    /// The host's stop waits for a running fetch, so no git fetch writes
+    /// the state area after it; no fetch starts after it.
+    /// Mutation: leave the thread detached in `Fetcher::end` → red.
+    #[test]
+    fn the_stop_waits_for_a_running_fetch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let fetcher = Arc::new(Fetcher::default());
+        assert!(fetcher.ask());
+        let done = Arc::new(AtomicBool::new(false));
+        let (running, finished) = (Arc::clone(&fetcher), Arc::clone(&done));
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            finished.store(true, Ordering::SeqCst);
+            assert!(!running.again(), "no fetch again after the stop");
+        });
+        assert!(!fetcher.ask(), "asked again while it runs");
+        fetcher.started(thread, Duration::from_secs(5));
+        fetcher.end();
+        assert!(done.load(Ordering::SeqCst), "the stop waited for the fetch");
+        assert!(!fetcher.ask(), "no fetch starts after the stop");
     }
 }

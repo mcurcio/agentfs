@@ -432,8 +432,12 @@ it at `https://host/watch/<path>`.
   change the server missed is answered by the next request. A change of
   the inbox refs is one live run, which fetches the inbox first; the first
   answer is one too, for patches pushed before the watch began.
-- A failed request (unreachable, the login refused, a server error, a
-  `503`) logs `tree PatchWatchFailed: remote=<r>: <why>; asked again in
+- A busy answer (`503` or `429`) logs `tree PatchWatchFailed: remote=<r>:
+  the remote's watch is busy (<status>)[, retry after <n>s]; asked again
+  in <n>s` and is asked again after its `Retry-After` in seconds, at most
+  60 s; with none (or an HTTP date), after the backoff below.
+- A failed request (unreachable, the login refused, any other server
+  error) logs `tree PatchWatchFailed: remote=<r>: <why>; asked again in
   <n>s` and is asked again after a backoff, 1 s doubled to 60 s; the next
   request binds the watch again, so a rotated `agentfsCAInfo` is read
   anew. A `404` (no repository there yet, or a forge with no watch, which
@@ -460,7 +464,8 @@ a held request takes no git process, and the requests one notice wakes
 share one read of the refs ([helm](helm.md#the-git-server)). It holds at
 most 1,024 requests at once, and nginx at most 4 per login and 16 per
 repository; a request over either is answered `503` (with `Retry-After`
-from the admin service), which the host retries after its backoff.
+from the admin service), which the host retries after that wait, else
+after its backoff.
 
 ### The log lines
 

@@ -157,7 +157,8 @@ fn is_ref(name: Option<&str>) -> bool {
 
 /// The ref watch of `remote`, until the loop's channel closes or the
 /// remote offers none: a trigger that fetches at the first answer and at
-/// each change of the inbox refs under `prefix`. A failed request, or a
+/// each change of the inbox refs under `prefix`. A busy answer is asked
+/// again after its `Retry-After`, else the backoff. A failed request, or a
 /// `404` (no repository there yet), is asked again after a backoff, the
 /// watch bound again first, so a rotated `agentfsCAInfo` is read anew.
 fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<Trigger<T>>) {
@@ -213,6 +214,17 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(BACKOFF_CAP);
             }
+            Err(e @ WatchError::Busy { retry_after, .. }) => {
+                let pause = busy_pause(retry_after, backoff);
+                eprintln!(
+                    "tree PatchWatchFailed: remote={name}: {e}; asked again in {}s",
+                    pause.as_secs()
+                );
+                std::thread::sleep(pause);
+                if retry_after.is_none() {
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                }
+            }
             Err(WatchError::Failed(why)) => {
                 eprintln!(
                     "tree PatchWatchFailed: remote={name}: {why}; asked again in {}s",
@@ -225,6 +237,13 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
             }
         }
     }
+}
+
+/// How long a busy answer waits before the watch asks again: its
+/// `Retry-After` (at most a minute, `ref_watch::MAX_RETRY_AFTER`), else the
+/// backoff.
+fn busy_pause(retry_after: Option<Duration>, backoff: Duration) -> Duration {
+    retry_after.unwrap_or(backoff)
 }
 
 /// The line of a remote whose inbox is not watched.
@@ -329,6 +348,23 @@ mod tests {
             triggers.recv_timeout(Duration::from_secs(10)).unwrap(),
             Trigger::Inbox { fetch: true }
         ));
+    }
+
+    /// A busy answer waits its `Retry-After`, longer or shorter than the
+    /// backoff; with none, the backoff.
+    /// Mutation: ignore `Retry-After` → red.
+    #[test]
+    fn a_busy_watch_waits_its_retry_after() {
+        let backoff = Duration::from_secs(4);
+        assert_eq!(
+            busy_pause(Some(Duration::from_secs(5)), backoff),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            busy_pause(Some(Duration::from_secs(1)), backoff),
+            Duration::from_secs(1)
+        );
+        assert_eq!(busy_pause(None, backoff), backoff);
     }
 
     #[test]

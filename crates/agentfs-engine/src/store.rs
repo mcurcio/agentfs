@@ -32,8 +32,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::tree_actor::{
-    self, Chain, LiveOutcome, LivePatch, LiveRows, Recording, RowDomain, RowEvent, RowWrite,
-    TreeActor,
+    self, Chain, LiveOutcome, LivePatch, LiveRows, LiveWrites, Recording, RowDomain, RowEvent,
+    RowWrite, TreeActor,
 };
 
 /// The kinds of the events on a fork's Trees chain.
@@ -660,7 +660,7 @@ impl LiveRows for PatchVerdicts {
         fork: TreeId,
         patch: LivePatch,
         outcome: &LiveOutcome,
-    ) -> Result<Vec<RowWrite>, tree_actor::Error> {
+    ) -> Result<LiveWrites, tree_actor::Error> {
         let verdict = match outcome {
             LiveOutcome::Landed { at } => Verdict::Landed { at: *at },
             LiveOutcome::Moved { head } => Verdict::Held {
@@ -710,7 +710,10 @@ impl LiveRows for PatchVerdicts {
                  its verdict is kept",
                 patch.number, patch.tip
             );
-            return Ok(writes);
+            return Ok(LiveWrites {
+                rows: writes,
+                recorded: false,
+            });
         }
         row.patches.insert(
             patch.number,
@@ -727,7 +730,10 @@ impl LiveRows for PatchVerdicts {
             verdict,
         })?;
         writes.push(row_write(Chain::Patches, &audited, event, &by, &at)?);
-        Ok(writes)
+        Ok(LiveWrites {
+            rows: writes,
+            recorded: true,
+        })
     }
 }
 
