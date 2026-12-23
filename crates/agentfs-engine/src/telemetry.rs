@@ -34,6 +34,8 @@ mod names {
     pub const PATCH_QUEUE_DEPTH: &str = "agentfs.patch.queue_depth";
     pub const PATCH_HELD: &str = "agentfs.patch.held";
     pub const PATCH_BLOCKED: &str = "agentfs.patch.blocked";
+    pub const PATCH_LIVE_WAITING: &str = "agentfs.patch.live_waiting";
+    pub const PATCH_LIVE_VERDICTS: &str = "agentfs.patch.live_verdicts";
     pub const HOME_UNSETTLED_AGE: &str = "agentfs.home.unsettled_age";
     pub const HOME_FENCED_SAVES: &str = "agentfs.home.fenced_saves";
     pub const HOME_STOPS_REFUSED: &str = "agentfs.home.stops_refused";
@@ -468,6 +470,50 @@ pub fn observe_patches(meter: &Meter, counts: Weak<dyn Fn() -> QueueCounts + Sen
         .with_callback(move |observer| {
             if let Some(counts) = blocked.upgrade() {
                 observer.observe(u64::from(counts().blocked), &[]);
+            }
+        })
+        .build();
+}
+
+/// What a served tree volume's live patches read (docs/patches.md, "Live
+/// patches"): whether a live patch waits behind an at-start patch, and the
+/// live verdicts recorded since the volume opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LivePatchReadings {
+    pub waiting: bool,
+    pub verdicts: crate::tree_actor::LiveVerdictCounts,
+}
+
+/// Registers a served tree volume's live patches on `meter` (ledger R19),
+/// read from `read` at each collection while it lives:
+/// `agentfs.patch.live_waiting` (gauge, 0 or 1), 1 while the last live run
+/// stopped at an at-start patch with a live patch behind it, and
+/// `agentfs.patch.live_verdicts` (counter, unit `{patch}`), the live
+/// verdicts recorded since the volume opened, by `verdict` (`landed`,
+/// `moved`). Zero included. Call once per served volume.
+pub fn observe_live_patches(
+    meter: &Meter,
+    read: Weak<dyn Fn() -> LivePatchReadings + Send + Sync>,
+) {
+    let verdicts = read.clone();
+    meter
+        .u64_observable_gauge(names::PATCH_LIVE_WAITING)
+        .with_description("Whether a live patch waits behind an at-start patch")
+        .with_callback(move |observer| {
+            if let Some(read) = read.upgrade() {
+                observer.observe(u64::from(read().waiting), &[]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter(names::PATCH_LIVE_VERDICTS)
+        .with_unit("{patch}")
+        .with_description("Live patches judged since the volume opened, by verdict")
+        .with_callback(move |observer| {
+            if let Some(read) = verdicts.upgrade() {
+                let counts = read().verdicts;
+                observer.observe(counts.landed, &[KeyValue::new("verdict", "landed")]);
+                observer.observe(counts.moved, &[KeyValue::new("verdict", "moved")]);
             }
         })
         .build();

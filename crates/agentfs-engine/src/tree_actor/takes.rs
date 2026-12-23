@@ -736,6 +736,52 @@ impl Collisions {
     }
 }
 
+/// The live patches' verdicts (ledger R19) recorded since the volume opened,
+/// shared with the counter `agentfs.patch.live_verdicts`, which reads them
+/// without the actor's lock. Each take that records one counts it and
+/// writes `tree LivePatch: patch=<n> tip=<t> landed at=<c>` or `... held
+/// moved head=<h>` to stderr; the service counts the holds it records
+/// itself ([`LiveVerdicts::count`]).
+#[derive(Clone, Debug, Default)]
+pub struct LiveVerdicts {
+    inner: Arc<Mutex<LiveVerdictCounts>>,
+}
+
+/// What [`LiveVerdicts::counts`] answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveVerdictCounts {
+    pub landed: u64,
+    pub moved: u64,
+}
+
+impl LiveVerdicts {
+    /// The live verdicts so far.
+    pub fn counts(&self) -> LiveVerdictCounts {
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one live verdict and says it.
+    pub fn count(&self, patch: LivePatch, outcome: LiveOutcome) {
+        let mut counts = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match outcome {
+            LiveOutcome::Landed { at } => {
+                counts.landed = counts.landed.saturating_add(1);
+                eprintln!(
+                    "tree LivePatch: patch={} tip={} landed at={at}",
+                    patch.number, patch.tip
+                );
+            }
+            LiveOutcome::Moved { head } => {
+                counts.moved = counts.moved.saturating_add(1);
+                eprintln!(
+                    "tree LivePatch: patch={} tip={} held moved head={head}",
+                    patch.number, patch.tip
+                );
+            }
+        }
+    }
+}
+
 impl TreeActor {
     /// Whether `tree`'s queue holds an entry, as the journal's records name it.
     pub(in crate::tree_actor) fn queue_holds(&self, tree: TreeId) -> bool {
@@ -990,6 +1036,7 @@ impl TreeActor {
             Some((patch, outcome)) => self.live.clone().verdict(self, patch, outcome)?,
             None => Vec::new(),
         };
+        let counted = live;
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
@@ -1046,6 +1093,9 @@ impl TreeActor {
         self.after_step();
         if let Some(collided) = collided {
             self.collisions.collided(&collided);
+        }
+        if let Some((patch, outcome)) = counted {
+            self.live_verdicts.count(patch, outcome);
         }
         Ok(event)
     }

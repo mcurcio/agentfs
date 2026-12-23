@@ -95,7 +95,9 @@ use journal::{
     Change, Entry, Journal, PointerChange, Replay, RowRecord, SaveOutcome, Target, fold,
 };
 pub use meta::{SetTime, Times};
-pub use takes::{CollisionCounts, Collisions, TakeFailureCounts, TakeFailures};
+pub use takes::{
+    CollisionCounts, Collisions, LiveVerdictCounts, LiveVerdicts, TakeFailureCounts, TakeFailures,
+};
 
 /// The histogram diffs this process has run for the line alignments of the
 /// volume whose state area is `root`: the tests' count that the stores run
@@ -535,6 +537,8 @@ pub struct TreeActor {
     live: Arc<dyn LiveRows>,
     /// Landings that dropped a fork's save, by tree, shared with the gauge.
     collisions: takes::Collisions,
+    /// The live patches' verdicts recorded since the volume opened.
+    live_verdicts: takes::LiveVerdicts,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -1266,6 +1270,7 @@ impl TreeActor {
             take_failures: takes::TakeFailures::default(),
             live: crate::store::live_rows(),
             collisions: takes::Collisions::default(),
+            live_verdicts: takes::LiveVerdicts::default(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
@@ -1863,6 +1868,12 @@ impl TreeActor {
     /// `agentfs.takes.failed` read, without the actor's lock.
     pub fn take_failures(&self) -> TakeFailures {
         self.take_failures.clone()
+    }
+
+    /// The live patches' verdicts recorded since the volume opened: what
+    /// `agentfs.patch.live_verdicts` reads, without the actor's lock.
+    pub fn live_verdicts(&self) -> LiveVerdicts {
+        self.live_verdicts.clone()
     }
 
     /// The volume's landings that dropped a fork's save, by the tree each

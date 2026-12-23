@@ -435,6 +435,7 @@ impl Domains {
                 .head_commit(TreeId::Root)
                 .map_err(|e| failed(format!("reading the root's head: {e}")))?;
             if head != take.base {
+                count_moved(&recording, take, head);
                 return Ok(Taken::Verdict(moved(head)));
             }
         }
@@ -452,9 +453,11 @@ impl Domains {
             }
             if let Taken::Verdict(Verdict::Held {
                 reason: HoldReason::Moved,
+                head: Some(head),
                 ..
             }) = &taken
             {
+                count_moved(&recording, take, *head);
                 return Ok(taken);
             }
             // Its take waits for an open file: in flight, the take worker
@@ -559,6 +562,20 @@ fn held(reason: HoldReason, paths: Vec<TreeName>) -> Verdict {
         reason,
         paths,
         head: None,
+    }
+}
+
+/// A live patch's `moved` hold the run records itself, counted with the
+/// takes' (`agentfs.patch.live_verdicts`).
+fn count_moved(recording: &agentfs_engine::tree_actor::Recording, take: &Take, head: CommitId) {
+    if let Ok(actor) = recording.actor() {
+        actor.live_verdicts().count(
+            agentfs_engine::tree_actor::LivePatch {
+                number: take.number,
+                tip: take.tip,
+            },
+            agentfs_engine::tree_actor::LiveOutcome::Moved { head },
+        );
     }
 }
 

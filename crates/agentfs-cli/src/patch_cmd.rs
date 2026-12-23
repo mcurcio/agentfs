@@ -49,6 +49,8 @@ use crate::pod_args::PodArgs;
 
 /// The trailer that makes a patch a barrier.
 const BARRIER: &str = "Agentfs-Barrier: yes";
+/// The trailer that makes a patch live (ledger R19).
+const LIVE: &str = "Agentfs-Land: live";
 
 /// How many inbox numbers `patch submit` tries when other submitters take
 /// the next one first.
@@ -131,6 +133,13 @@ pub struct SubmitArgs {
     /// (the `Agentfs-Barrier: yes` trailer).
     #[arg(long)]
     barrier: bool,
+    /// Make the patch live (the `Agentfs-Land: live` trailer): a served
+    /// volume lands it while it serves, only as a fast-forward of the root
+    /// from its parent (the commit it is built on: --on REV, else the root's
+    /// head; for TIP, its merge base with that), or holds it `moved`. The
+    /// producer needs the `live` right.
+    #[arg(long)]
+    live: bool,
     /// Replace queued patch N, leased on what the remote lists, or fill gap
     /// N (a number below the next that the remote does not list).
     #[arg(long, value_name = "N")]
@@ -487,9 +496,9 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
     };
     let tip = if args.skip.is_some() {
         let tree = producer.git(&["rev-parse", &format!("{base}^{{tree}}")], None, b"")?;
-        let message = with_barrier(
+        let message = with_trailers(
             &format!("skip patch {}", args.skip.unwrap_or_default()),
-            args.barrier,
+            &args,
         );
         producer.git(
             &["commit-tree", &tree, "-p", &base, "-F", "-"],
@@ -497,7 +506,7 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
             message.as_bytes(),
         )?
     } else if let Some(tip) = &args.tip {
-        squash(&producer, tip, &base, args.barrier)?
+        squash(&producer, tip, &base, &args)?
     } else {
         if args.puts.is_empty() && args.deletes.is_empty() && args.dir.is_none() {
             bail!("nothing to submit: give TIP, --put/--delete, --dir or --skip N");
@@ -605,22 +614,50 @@ fn redacted(text: &str) -> String {
     out
 }
 
+/// `message` with the trailers `args` asks for: `--barrier`'s, `--live`'s.
+fn with_trailers(message: &str, args: &SubmitArgs) -> String {
+    with_live(&with_barrier(message, args.barrier), args.live)
+}
+
 /// `message` with the barrier trailer when `barrier` and it lacks one.
 fn with_barrier(message: &str, barrier: bool) -> String {
+    with_trailer(message, BARRIER, barrier)
+}
+
+/// `message` with the live trailer when `live` and it lacks one.
+fn with_live(message: &str, live: bool) -> String {
+    with_trailer(message, LIVE, live)
+}
+
+/// `message` with the trailer line `trailer` when `add` and it lacks one: in
+/// its last paragraph when that holds trailers only (git reads trailers
+/// there alone), else in a paragraph of its own.
+fn with_trailer(message: &str, trailer: &str, add: bool) -> String {
     let message = message.trim_end();
-    if !barrier
+    if !add
         || message
             .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case(BARRIER))
+            .any(|line| line.trim().eq_ignore_ascii_case(trailer))
     {
         return format!("{message}\n");
     }
-    format!("{message}\n\n{BARRIER}\n")
+    let last = message.rsplit("\n\n").next().unwrap_or("");
+    let trailers = message.contains("\n\n")
+        && !last.is_empty()
+        && last.lines().all(|line| {
+            line.split_once(": ")
+                .is_some_and(|(key, _)| !key.is_empty() && !key.contains(' '))
+        });
+    if trailers {
+        format!("{message}\n{trailer}\n")
+    } else {
+        format!("{message}\n\n{trailer}\n")
+    }
 }
 
 /// `tip`'s tree as one commit on its merge base with `head`, its author
 /// and message kept.
-fn squash(producer: &Producer, tip: &str, head: &str, barrier: bool) -> Result<String> {
+fn squash(producer: &Producer, tip: &str, head: &str, args: &SubmitArgs) -> Result<String> {
     let tip = producer.commit(tip)?;
     let base = producer
         .git(&["merge-base", &tip, head], None, b"")
@@ -652,7 +689,7 @@ fn squash(producer: &Producer, tip: &str, head: &str, barrier: bool) -> Result<S
     let mut child = command.spawn().context("running git")?;
     if let Some(mut input) = child.stdin.take() {
         input
-            .write_all(with_barrier(&message, barrier).as_bytes())
+            .write_all(with_trailers(&message, args).as_bytes())
             .context("writing to git")?;
     }
     let out = child.wait_with_output().context("running git")?;
@@ -737,7 +774,7 @@ fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) ->
 /// The index `index` written as one commit on `base`, with `args`' message.
 fn commit(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) -> Result<String> {
     let tree = producer.git(&["write-tree"], Some(index), b"")?;
-    let message = with_barrier(&args.message, args.barrier);
+    let message = with_trailers(&args.message, args);
     producer.git(
         &["commit-tree", &tree, "-p", base, "-F", "-"],
         None,
@@ -890,6 +927,16 @@ mod tests {
             with_barrier("one\n\nAgentfs-Barrier: yes\n", true),
             "one\n\nAgentfs-Barrier: yes\n"
         );
+        // The live trailer joins the barrier's block, so git reads both.
+        assert_eq!(
+            with_live(&with_barrier("one", true), true),
+            "one\n\nAgentfs-Barrier: yes\nAgentfs-Land: live\n"
+        );
+        assert_eq!(
+            with_live("one\n\ntwo words\n", true),
+            "one\n\ntwo words\n\nAgentfs-Land: live\n"
+        );
+        assert!(agentfs_contracts::patches::is_live(&with_live("one", true)));
     }
 
     #[test]
