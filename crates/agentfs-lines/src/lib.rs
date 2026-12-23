@@ -19,8 +19,6 @@
 //! ancestors retained; a line's identity is independent of a filesystem object's
 //! identity.
 
-#[cfg(feature = "io")]
-use agentfs_align::Started;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -36,6 +34,8 @@ use std::path::Path;
 use std::process::Command;
 
 pub use agentfs_align::Hunk;
+#[cfg(feature = "io")]
+use agentfs_align::Started;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
