@@ -1068,7 +1068,7 @@ g "$PRODUCER5" --git-dir "$PG" push -q "$(inbox_url "$REPO5")" "$stale:refs/agen
 moved() {
   local said # captured first: grep closing a pipe would fail it (pipefail)
   said=$(plugin_log 2>/dev/null)
-  grep -qF "patch 2 held (moved): the root's head was $landed" <<<"$said"
+  grep -qF "patch 0000000002 held (moved): the root's head was $landed" <<<"$said"
 }
 until_ok 120 "the stale live patch is held moved, naming the head it found" moved
 assert_eq v2 "$(ka exec live-writer -- cat /data/config.txt)" "and changes nothing"
