@@ -308,6 +308,7 @@ version = "0.1.0"
 dependencies = [
  "agentfs-align",
  "git2",
+ "libc",
  "libgit2-sys",
  "tempfile",
 ]

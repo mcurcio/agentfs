@@ -36,6 +36,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use agentfs_git::git_child::GitChild;
 use rustix::process::{Pid, Signal, WaitIdOptions};
 
 /// How long past the push grace a shutdown (the recording engine's
@@ -177,7 +178,7 @@ impl PushStop {
             .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = {
+        let (mut child, group) = {
             let mut state = self.lock();
             if state.cancelled {
                 state.stopped = true;
@@ -186,15 +187,15 @@ impl PushStop {
             // Started under the lock, so a cancel either refuses it or
             // finds it registered.
             let child = command.spawn()?;
-            state.children.push((Pid::from_child(&child), local));
+            let group = Pid::from_child(&child);
+            state.children.push((group, local));
             if local && state.phase == PushPhase::Attempting {
                 state.phase = PushPhase::Updating;
             }
-            child
+            (GitChild::new(child, &command), group)
         };
-        let group = Pid::from_child(&child);
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let stdout = child.take_stdout();
+        let stderr = child.take_stderr();
         let errors = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut stderr) = stderr {
@@ -307,6 +308,22 @@ mod tests {
         stop.end_attempt();
         assert_eq!(stop.cancel(), PushPhase::Idle);
         assert!(stop.enter(true).is_err(), "cancelled: nothing is sent");
+    }
+
+    /// A remote's git is counted under its command, one that fails too.
+    #[test]
+    fn a_child_is_counted_under_its_git_command() {
+        use agentfs_git::git_child::{GitCommand, runs};
+        let count = || {
+            let found = runs().into_iter().find(|(c, _)| *c == GitCommand::LsRemote);
+            found.unwrap().1.count
+        };
+        let before = count();
+        let mut command = Command::new("git");
+        command.args(["ls-remote", "/nonexistent"]);
+        let out = PushStop::default().run(command, false).unwrap();
+        assert!(!out.status.success());
+        assert!(count() > before);
     }
 
     #[test]

@@ -26,8 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
+use std::process::ChildStdin;
 
+use agentfs_git::git_child::GitChild;
 use git2::Oid;
 
 use super::built::BuildError;
@@ -111,7 +112,7 @@ pub(in crate::tree_actor) struct CommitSpec<'a> {
 }
 
 pub(in crate::tree_actor) struct Feed {
-    child: Child,
+    child: GitChild,
     stdin: Option<BufWriter<ChildStdin>>,
     next: u64,
     marks: PathBuf,
@@ -163,7 +164,7 @@ impl Feed {
         lock.push(".lock");
         let _ = fs::remove_file(PathBuf::from(lock));
         let mut child = repo.fast_import(marks).map_err(packer)?;
-        let stdin = child.stdin.take().map(BufWriter::new);
+        let stdin = child.take_stdin().map(BufWriter::new);
         Ok(Self {
             child,
             stdin,
@@ -276,7 +277,7 @@ impl Feed {
             out.flush().map_err(packer)?;
         }
         let mut stderr = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
+        if let Some(mut err) = self.child.take_stderr() {
             let _ = err.read_to_string(&mut stderr);
         }
         let status = self.child.wait().map_err(packer)?;

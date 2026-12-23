@@ -157,12 +157,17 @@ pub enum Op {
     Flush,
     Release,
     Readdir,
+    Setattr,
+    Unlink,
+    Rename,
+    /// FSYNC and FSYNCDIR.
+    Fsync,
     /// Every other request.
     Other,
 }
 
 /// How many kinds [`Op`] has.
-pub const OP_COUNT: usize = 10;
+pub const OP_COUNT: usize = 14;
 
 impl Op {
     const ALL: [Self; OP_COUNT] = [
@@ -175,10 +180,14 @@ impl Op {
         Self::Flush,
         Self::Release,
         Self::Readdir,
+        Self::Setattr,
+        Self::Unlink,
+        Self::Rename,
+        Self::Fsync,
         Self::Other,
     ];
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Lookup => "lookup",
             Self::Getattr => "getattr",
@@ -189,6 +198,10 @@ impl Op {
             Self::Flush => "flush",
             Self::Release => "release",
             Self::Readdir => "readdir",
+            Self::Setattr => "setattr",
+            Self::Unlink => "unlink",
+            Self::Rename => "rename",
+            Self::Fsync => "fsync",
             Self::Other => "other",
         }
     }
@@ -220,6 +233,10 @@ pub struct Requests {
     pub flush: Latency,
     pub release: Latency,
     pub readdir: Latency,
+    pub setattr: Latency,
+    pub unlink: Latency,
+    pub rename: Latency,
+    pub fsync: Latency,
     pub other: Latency,
 }
 
@@ -249,6 +266,10 @@ impl Requests {
                 Op::Flush => self.flush,
                 Op::Release => self.release,
                 Op::Readdir => self.readdir,
+                Op::Setattr => self.setattr,
+                Op::Unlink => self.unlink,
+                Op::Rename => self.rename,
+                Op::Fsync => self.fsync,
                 Op::Other => self.other,
             };
             (op.as_str(), latency)
@@ -460,6 +481,32 @@ pub fn request(op: Op) -> Request {
     }
 }
 
+impl Request {
+    /// The same request until its reply is sent, which can be later than the
+    /// handler's return and on another thread: hold it with the reply.
+    pub fn answer(&self) -> Answer {
+        Answer {
+            op: self.op,
+            started: self.started,
+        }
+    }
+}
+
+/// A FUSE request whose reply is not sent yet: recorded in
+/// `agentfs.request.duration` when dropped. Measurement only.
+#[must_use = "a request is timed until its answer is dropped"]
+#[derive(Debug)]
+pub struct Answer {
+    op: Op,
+    started: Instant,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        crate::telemetry::answered(self.op, self.started.elapsed());
+    }
+}
+
 impl Drop for Request {
     fn drop(&mut self) {
         REQUESTS[self.op as usize].add(nanos_since(self.started));
@@ -534,6 +581,10 @@ impl Stages {
                     flush: op(Op::Flush),
                     release: op(Op::Release),
                     readdir: op(Op::Readdir),
+                    setattr: op(Op::Setattr),
+                    unlink: op(Op::Unlink),
+                    rename: op(Op::Rename),
+                    fsync: op(Op::Fsync),
                     other: op(Op::Other),
                 }
             },

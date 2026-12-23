@@ -810,8 +810,9 @@ the binary's `mount` and `host` included. The signal names are in
 
 | Call | When | Instruments |
 |---|---|---|
-| `observe_process(&meter, &not_built)` | Once per process | `agentfs.not_built`, the latency figures, the work by stage (`agentfs.stage.*`), `agentfs.object.writes`, `agentfs.git.children` and `agentfs.process.resident_memory` |
+| `observe_process(&meter, &not_built)` | Once per process | `agentfs.not_built`, the latency figures, the work by stage (`agentfs.stage.*`), `agentfs.object.writes`, the Git children and their cost by command (`agentfs.git.*`), `agentfs.process.resident_memory`, `agentfs.process.written`, and the histogram `agentfs.request.duration`, which the first call's meter keeps |
 | `observe_history(&meter, lag)` | Once per volume, before its patch queue runs | `agentfs.history.lag`, `.unbuilt`, `.unbuilt_age`, `.overlay`, from the actor's `history_lag()`, which keeps nothing of the volume alive |
+| `observe_store(&meter, size)` | Once per volume | `agentfs.store.size`, `.packs`, `.objects`, from the actor's `store_size()`, which keeps nothing of the volume alive |
 | `observe_unverified(&meter, counts)` | Once per served volume | `agentfs.history.unverified` |
 | `observe_takes(&meter, counts)` | Once per served volume | `agentfs.takes.failing`, `agentfs.takes.failed` |
 | `observe_patches(&meter, counts)` | Once per served volume | `agentfs.patch.queue_depth`, `agentfs.patch.held`, `agentfs.patch.blocked` (0 or 1), from a `QueueCounts` (`QueueRun::counts`) |
