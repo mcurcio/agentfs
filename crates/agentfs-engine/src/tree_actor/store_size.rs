@@ -1,5 +1,6 @@
-//! What a tree volume's history and journal take on disk ([`StoreSize`]).
-//! Measurements only, read from the files' sizes.
+//! The lengths of the files a tree volume's history and journal have now
+//! ([`StoreSize`]): a file deleted while something holds it open keeps its
+//! space on the disk and is not here. Measurements only.
 
 use std::io;
 use std::path::Path;

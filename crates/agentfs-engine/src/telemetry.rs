@@ -80,8 +80,8 @@ mod names {
 /// Bucket boundaries of `agentfs.request.duration`, in seconds: from an
 /// answer out of memory to one held at the lag gate for minutes.
 const REQUEST_DURATION_BOUNDARIES: [f64; 16] = [
-    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 5.0, 15.0,
-    60.0, 300.0,
+    0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 60.0,
+    300.0,
 ];
 
 /// `agentfs.request.duration`, once [`observe_process`] has made it: a
@@ -305,8 +305,8 @@ pub fn observe_history(meter: &Meter, lag: impl Fn() -> Option<Lag> + Send + Syn
     }
 }
 
-/// Registers what a tree volume's history and journal take on disk on
-/// `meter`, read from `size` at each collection until it answers none:
+/// Registers the lengths of the files a tree volume's history and journal
+/// have now on `meter`, read from `size` at each collection until it answers none:
 /// `agentfs.store.size` (gauge, unit `By`) by `part` (`packs`,
 /// `pack_indexes`, `multi_pack_index`, `journal`), `agentfs.store.packs`
 /// (gauge, unit `{pack}`) and `agentfs.store.objects` (gauge, unit
@@ -318,7 +318,9 @@ pub fn observe_store(meter: &Meter, size: impl Fn() -> Option<StoreSize> + Send 
     meter
         .u64_observable_gauge(names::STORE_SIZE)
         .with_unit("By")
-        .with_description("Bytes a tree volume's history and journal hold on disk, by part")
+        .with_description(
+            "Length of the files a tree volume's history and journal have now, by part",
+        )
         .with_callback(move |observer| {
             if let Some(size) = size() {
                 for (part, bytes) in [

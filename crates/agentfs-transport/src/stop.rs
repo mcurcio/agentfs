@@ -310,6 +310,22 @@ mod tests {
         assert!(stop.enter(true).is_err(), "cancelled: nothing is sent");
     }
 
+    /// A remote's git is counted under its command, one that fails too.
+    #[test]
+    fn a_child_is_counted_under_its_git_command() {
+        use agentfs_git::git_child::{GitCommand, runs};
+        let count = || {
+            let found = runs().into_iter().find(|(c, _)| *c == GitCommand::LsRemote);
+            found.unwrap().1.count
+        };
+        let before = count();
+        let mut command = Command::new("git");
+        command.args(["ls-remote", "/nonexistent"]);
+        let out = PushStop::default().run(command, false).unwrap();
+        assert!(!out.status.success());
+        assert!(count() > before);
+    }
+
     #[test]
     fn a_network_push_is_never_waited_for() {
         let stop = PushStop::default();

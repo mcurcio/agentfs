@@ -286,6 +286,15 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
+- **What git costs, how long requests take and how big the store is.** Tree
+  volumes export each `git` command's runs, time, processor time and bytes
+  written (`agentfs.git.runs`, `.time`, `.cpu_time`, `.written`), the
+  process's bytes written (`agentfs.process.written`), a histogram of each
+  FUSE request until its reply (`agentfs.request.duration`), and
+  `agentfs.store.size`, `.packs` and `.objects`. `setattr`, `unlink`,
+  `rename` and `fsync` are now ops of their own in the `agentfs.request*`
+  figures, so `other` is smaller than before (docs/telemetry.md).
+
 - **A hung host and a stalled landing say why.** A remote-backed volume's
   host exports its phase (`agentfs.host.phase_age`) and each step it waits
   for (`agentfs.host.step_age`), and prints `tree HomePhase` at each change.

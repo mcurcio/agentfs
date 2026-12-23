@@ -197,7 +197,7 @@ impl GitChild {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         drop(self.child.stdin.take());
         if !self.counted {
-            if let Ok(usage) = agentfs_os::child_usage::of_exited(self.child.id()) {
+            if let Ok(usage) = crate::child_usage::of_exited(self.child.id()) {
                 let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
                 let total = &TOTALS[self.command as usize];
                 let add = |figure: &AtomicU64, by| figure.fetch_add(by, Ordering::Relaxed);
@@ -327,5 +327,22 @@ mod tests {
         assert_eq!(after.count - before.count, 2);
         assert!(after.time - before.time >= Duration::from_millis(50));
         assert!(after.cpu > before.cpu);
+    }
+
+    /// The bytes a child writes to a disk are added to its command's.
+    #[test]
+    fn a_childs_bytes_are_added_to_its_command() {
+        let of = |command| runs().into_iter().find(|(c, _)| *c == command).unwrap().1;
+        // Beside the test program: a temporary directory may be in memory.
+        let program = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "head -c 1048576 /dev/zero > file; exit 0"])
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let before = of(GitCommand::Log).written;
+        GitChild::new(child, &git(&["log"])).wait().unwrap();
+        assert!(of(GitCommand::Log).written - before >= 1 << 20);
     }
 }

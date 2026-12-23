@@ -455,7 +455,9 @@ fn requests_are_measured_by_op_at_the_fuse_edge() {
     let Some(v) = Volume::new() else { return };
     let metrics = v.p("metrics.json");
     let root = v.root().display().to_string();
-    let script = format!("echo x > {root}/a && cat {root}/a >/dev/null && ls {root} >/dev/null");
+    let script = format!(
+        "echo x > {root}/a && cat {root}/a >/dev/null && ls {root} >/dev/null && chmod 600 {root}/a && sync {root}/a && mv {root}/a {root}/b && rm {root}/b"
+    );
     let out = v.mount(&[
         "--metrics-output",
         metrics.to_str().unwrap(),
@@ -469,7 +471,8 @@ fn requests_are_measured_by_op_at_the_fuse_edge() {
         serde_json::from_slice(&std::fs::read(&metrics).unwrap()).unwrap();
     let stages = &file["stages"];
     for op in [
-        "lookup", "getattr", "create", "write", "flush", "release", "read", "readdir",
+        "lookup", "getattr", "create", "write", "flush", "release", "read", "readdir", "setattr",
+        "fsync", "rename", "unlink",
     ] {
         let op_figure = &stages["requests"][op];
         let count = op_figure["count"].as_u64().unwrap();

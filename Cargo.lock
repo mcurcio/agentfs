@@ -307,8 +307,8 @@ name = "agentfs-git"
 version = "0.1.0"
 dependencies = [
  "agentfs-align",
- "agentfs-os",
  "git2",
+ "libc",
  "libgit2-sys",
  "tempfile",
 ]

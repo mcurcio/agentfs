@@ -228,8 +228,9 @@ impl Drop for InheritedLock {
 /// Returns once the child `pid` has exited, leaving it unreaped (`waitid`
 /// on a pidfd with `WNOWAIT`): its process id stays its own until the
 /// caller reaps it ([`Child::wait`]), so a signal sent through its
-/// [`Child`] meanwhile cannot reach another process. The one wait without
-/// a reap: [`InheritedLock::end_children`] makes it on each child, and the
+/// [`Child`] meanwhile cannot reach another process. The wait without a
+/// reap that reads nothing (`agentfs-git` has the one that reads what a git
+/// used): [`InheritedLock::end_children`] makes it on each child, and the
 /// tree engine's repack on its git before it reaps it. The caller
 /// guarantees `pid` is a child of this process that nothing reaps before
 /// this returns.

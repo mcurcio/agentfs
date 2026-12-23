@@ -6,6 +6,7 @@
 //! choices", says why each runs where it does. Nothing here knows a volume,
 //! a tree's layout or a recording rule.
 
+mod child_usage;
 pub mod git_child;
 pub mod git_cli;
 #[cfg(feature = "libgit2")]

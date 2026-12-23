@@ -174,7 +174,6 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the operating-system leaves' overview |
 | `allocator.rs` | The process's allocator settings, one home: `limit_arenas` caps glibc's malloc arenas (`M_ARENA_MAX`), called first thing by each binary, never by the library |
-| `child_usage.rs` | What an exited child used (processor time, bytes written), read before it is reaped: the one home of the raw `waitid` that returns it |
 | `confined.rs` | `openat2`-confined access to a directory tree (`Dir`, and the resolution flags `RESOLVE` and `proc_path` that agentfs-fuse's `backing.rs` shares), for restores, the recording engine's reads of the backing tree and the tree engine's untracked areas |
 | `file_lock.rs` | `FileLock`, the one way agentfs takes an advisory file lock (`flock`, shared or exclusive, waiting or not), unlocked before its file is closed so a child process still sharing the file cannot hold it on; `clippy.toml` disallows the lock calls elsewhere. With the `test-util` feature, the lock tests' shared helper |
 | `fsutil.rs` | Small filesystem helpers: atomic JSON state files under `<state>/meta`, fsyncing a directory, making directories durably, and a file's bytes reflinked or copied, shared by the recording engine, the tree engine and agentfs-csi |
@@ -188,6 +187,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | Module | Role |
 |---|---|
 | `lib.rs` | Crate root: git as both engines use it, and the remote timeouts libgit2 and the `git` program share |
+| `child_usage.rs` | What an exited child used (processor time, bytes written), read before it is reaped: the one home of the raw `waitid` that returns it |
 | `git_child.rs` | `GitChild`, a running `git` whose time, processor time and bytes written are counted under its command (`GitCommand`) when it is waited for: the tree engine's children, the repack's and the remotes' |
 | `git_cli.rs` | Running the `git` program on a state area's git directory, in an environment of its own: the one home for both engines' repacks and the patch merge; every repack's memory bounds (`PACK_CONFIG`); `counted`, the one site that starts the tree engine's Git children, and their count |
 | `setup.rs` | The `libgit2` feature (on by default; the transport turns it off): the process's one libgit2 setup (`init`): fsync, cleared config search paths and home directory, and the remote timeouts; `clippy.toml` disallows every libgit2 option setter elsewhere |

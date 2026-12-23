@@ -111,7 +111,7 @@ SDK and the exporter.
 | `agentfs.git.cpu_time` | counter (seconds), by `command` | Processor seconds they used |
 | `agentfs.git.written` | counter (bytes), by `command` | Bytes they wrote to disk |
 | `agentfs.process.written` | counter (bytes) | Bytes the process wrote to disk, its ended children's included |
-| `agentfs.store.size` | gauge (bytes), by `part` | What a tree volume's history and journal hold on disk: `packs`, `pack_indexes` (each pack's own), `multi_pack_index` (the one index over every pack) and `journal` |
+| `agentfs.store.size` | gauge (bytes), by `part` | The lengths of the files a tree volume's history and journal have now: `packs`, `pack_indexes` (each pack's own), `multi_pack_index` (the one index over every pack) and `journal` ([below](#what-git-costs)) |
 | `agentfs.store.packs` | gauge (`{pack}`) | Packs its history is kept in |
 | `agentfs.store.objects` | gauge (`{object}`) | Objects its multi-pack index names; no point with no index |
 | `agentfs.process.resident_memory` | gauge (bytes) | The process's resident memory (`VmRSS`), its `git` children not included: one volume's under the CSI driver |
@@ -137,15 +137,17 @@ SDK and the exporter.
 | `agentfs.gate.wait.longest` | gauge, by `cause` | Seconds of the longest wait at the lag gate, since the process started |
 | `agentfs.request.time` | counter, by `op` | Seconds the tree views spent answering FUSE requests, by op (`lookup`, `getattr`, `open`, `create`, `read`, `write`, `flush`, `release`, `readdir`, `setattr`, `unlink` (with `rmdir`), `rename`, `fsync` (with `fsyncdir`), `other`) |
 | `agentfs.requests` | counter, by `op` | FUSE requests the tree views answered |
-| `agentfs.request.duration` | histogram (seconds), by `op` | Each FUSE request until its reply is sent, a wait for the lag gate or the disk included: what the workload waits ([below](#the-volume-lock)) |
+| `agentfs.request.duration` | histogram (seconds), by `op` | Each FUSE request from its handler's start until its reply is sent, a wait for the lag gate or the disk included; not its wait for the view's thread ([below](#the-volume-lock)) |
 | `agentfs.request.longest` | gauge, by `op` | Seconds of the longest FUSE request of each op, since the process started |
 
-Metric attributes are short and low-cardinality: `trigger`, `remote`, `kind`, `cause`, `op`,
+Metric attributes are short and low-cardinality: `trigger`, `remote`, `kind`, `cause`, `op`, `command`,
 `phase`, `blocked`, `step`,
 `reason` (a refusal label, a push failure kind or a sandbox overlay
 refusal), `stage` (`record` or
 `commit` for refused paths, `git`, `lfs` or `queue` for push failures) and `part`
-(`git`, `journal`, `pending`, `lfs`, `meta`, `tmp_layer`). Paths never become metric
+(`git`, `journal`, `pending`, `lfs`, `meta`, `tmp_layer` of
+`agentfs.state.bytes`; `packs`, `pack_indexes`, `multi_pack_index`, `journal`
+of `agentfs.store.size`). Paths never become metric
 attributes. Span and log attributes are namespaced `agentfs.*`.
 
 `agentfs.state.bytes` is the apparent size (the sum of file lengths) of each
@@ -259,6 +261,12 @@ whole process, so what it holds above the sum of `agentfs.git.written` is
 agentfs's own writes: the journal, checkouts and the untracked area. A
 program's peak memory is not reported: the kernel's figure starts at the
 memory of the process that started it.
+
+`agentfs.store.size` sums the files listed now, which can be less than the
+disk holds: a deleted pack or journal segment that something still has open
+keeps its space until it is let go, at the latest at the volume's stop.
+Loose objects, a pack being written, the untracked areas and the remotes'
+repositories are not in it. Compare it with the filesystem's own usage.
 
 ### A host's phase and step
 

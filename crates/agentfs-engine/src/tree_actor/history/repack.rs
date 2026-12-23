@@ -2067,6 +2067,10 @@ exec git "$@""#;
         assert!(index_path(&git_dir).exists());
         drop(v);
         midx_verify(&git_dir);
+        // As many objects as the index lists ids, 20 bytes each.
+        let index = std::fs::read(index_path(&git_dir)).unwrap();
+        let ids = chunk(&index, b"OIDL").unwrap();
+        assert_eq!(indexed_objects(&git_dir), Some((ids.end - ids.start) / 20));
         fsck(&git_dir, "after the runs");
         assert_eq!(read_reachable(&git_dir), reachable);
         assert!(all_objects(&git_dir).is_superset(&objects));
