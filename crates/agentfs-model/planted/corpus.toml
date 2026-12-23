@@ -1115,3 +1115,127 @@ find = '''
             && !self.line_reaches(n, &tip)'''
 replace = '''
             && (true || !self.line_reaches(n, &tip))'''
+
+# Rule 19 (live patches, the owner, 2026-12-23) and its approved details R19.1 to R19.4.
+
+[[bug]]
+id = "live_lands_when_the_root_moved"
+rule = "R19"
+seeds = 64
+find = '''
+                if self.port.fast_forward_only(&commit) && parent != ours {'''
+replace = '''
+                if false && self.port.fast_forward_only(&commit) && parent != ours {'''
+
+[[bug]]
+id = "live_lands_on_a_parent_the_head_descends_from"
+rule = "R19.2"
+seeds = 64
+find = '''
+                if self.port.fast_forward_only(&commit) && parent != ours {'''
+replace = '''
+                if self.port.fast_forward_only(&commit) && !self.port.is_ancestor(&parent, &ours) {'''
+
+[[bug]]
+id = "live_checks_the_tip_not_the_parent"
+rule = "R19.2"
+seeds = 64
+find = '''
+                if self.port.fast_forward_only(&commit) && parent != ours {'''
+replace = '''
+                if self.port.fast_forward_only(&commit) && commit != ours {'''
+
+[[bug]]
+id = "moved_leaves_the_entry_queued"
+rule = "R19.1"
+seeds = 64
+find = '''
+                    q.remove(*index);'''
+replace = '''
+                    let _ = index;'''
+
+[[bug]]
+id = "moved_records_no_verdict_in_its_step"
+rule = "R19.1"
+seeds = 64
+find = '''
+        patches::write_verdict(&self.repo, n, &Verdict::Moved(head.clone()));'''
+replace = '''
+        let _ = &head;'''
+
+[[bug]]
+id = "moved_leaves_the_fork_open"
+rule = "R19.1"
+seeds = 64
+find = '''
+        let head = self.head(TreeId::ROOT);
+        self.update_ref(&["-d", &patches::fork_ref(n)]);'''
+replace = '''
+        let head = self.head(TreeId::ROOT);'''
+
+[[bug]]
+id = "landing_records_no_verdict_in_its_step"
+rule = "R19.4"
+seeds = 64
+find = '''
+        patches::write_verdict(&self.repo, n, &v);'''
+replace = '''
+        let _ = v;'''
+
+[[bug]]
+id = "landed_verdict_names_the_parent"
+rule = "R19.4"
+seeds = 64
+find = '''
+            Verdict::Landed(self.head(TreeId::ROOT))'''
+replace = '''
+            Verdict::Landed(self.first_parent(tip))'''
+
+[[bug]]
+id = "verdict_recorded_before_the_landing"
+rule = "R19.4"
+seeds = 64
+find = '''
+                    Choice::Wait { .. } => None,'''
+replace = '''
+                    Choice::Wait { seq, .. } => {
+                        if let Some((_, Entry::Patch { n, commit })) = self
+                            .queues
+                            .numbered(*t)
+                            .into_iter()
+                            .find(|(m, _)| *m == seq)
+                        {
+                            patches::write_verdict(&self.repo, n, &Verdict::Landed(commit));
+                        }
+                        None
+                    }'''
+
+[[bug]]
+id = "live_run_overtakes_an_at_start_patch"
+rule = "R19.3"
+seeds = 64
+find = '''
+            .find(|n| !refs.verdicts.contains_key(n))?;'''
+replace = '''
+            .find(|n| {
+                !refs.verdicts.contains_key(n)
+                    && (self.booting || self.fast_forward_only(&refs.inbox[n]))
+            })?;'''
+
+[[bug]]
+id = "at_start_patch_lands_while_serving"
+rule = "R19.3"
+seeds = 64
+find = '''
+        self.fast_forward_only(&refs.inbox[&n]).then_some(n)'''
+replace = '''
+        Some(n)'''
+
+[[bug]]
+id = "judged_patch_applied_again"
+rule = "R19"
+seeds = 64
+find = '''
+            .find(|n| !refs.verdicts.contains_key(n))?;'''
+replace = '''
+            .find(|n| !refs.forks.contains_key(n))?;'''

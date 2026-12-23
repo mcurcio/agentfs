@@ -3648,3 +3648,22 @@ Not a stop. Recorded so the orchestrator can accept these or re-cut the pages.
   alone at once. When a release is applied to both DaemonSets, the plugin's new ControllerRevision can be seen
   before the hosts'; the plugin deleted itself and its successor exited on the old keeper running hosts, wedging the
   node. The judge now waits while the hosts DaemonSet's `generation` is above its `observedGeneration`.
+
+## 2026-12-23, live-landing slice 1a (model and ledger)
+
+Against the approved live-landing design (v4) and the model as it stood.
+
+1. The model's check `decided_at_the_upstreams_queue` (`crates/agentfs-model/src/check.rs`) refused a
+   collision whose losing commit came from a patch's keyed fork (`Agentfs-Tree: patch/<n>`): it expected
+   every loser decided at the root to name a fork of the root's own tree list. R18 makes a patch a keyed fork
+   of the root, so the check was wrong, not the rule; it now accepts `patch/<n>` at the root. Found when the
+   first at-start patch lost in a random run.
+2. The design puts `fast_forward_only` on a patch fork's `Landing` entry (git-model §5). The model gives a
+   patch its own entry, `Entry::Patch{n, commit}`, and reads the trailer from the tip at every take, because
+   a patch's take ends in a verdict a fork's landing has not. git-model §5 says so; same rule.
+3. The design keeps an at-start patch's verdict in a row step after its take (the engine's recovery today).
+   The model records every verdict, at-start included, in its take's own step, so its `expect_held` checks
+   one rule for both. Left to the follow-up the design names ("one rule for both"); an open question for the
+   owner in the slice's report.
+4. VERIFYING.md's tier text said "two of the nested repositories" and "83 of 83" though the seeds file held
+   five nested seeds and the corpus 98 bugs; corrected with the measured figures.

@@ -52,6 +52,7 @@ pub mod groups;
 pub mod home;
 pub mod mirror;
 pub mod nested;
+pub mod patches;
 pub mod program;
 pub mod queue;
 pub mod recording;

@@ -475,7 +475,7 @@ upstream's head and the start commit, so the fork holds the same files, object
 numbers and line versions a fork made when the root's head was that commit
 would hold. Its landing is judged by the ordinary rules: a fork made at `B` and
 saved decides as a fork made when the head was `B` whose sync was not taken
-before its save ([R18](target-architecture/rules-ledger.md#13-patches-and-reverts)).
+before its save ([R18](target-architecture/rules-ledger.md#13-patches-reverts-and-live-patches)).
 
 Every fork's start, `create` and `create_at` alike, leaves out each path a
 nested repository's crossing rules never carry (a lock, a temporary object;

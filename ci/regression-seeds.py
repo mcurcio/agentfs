@@ -15,8 +15,9 @@ seeds of _phase1_scope reach (lib.rs's `mountable`: one fork before any call, no
 both appends and writes at an offset), so that real mounts replay seeds too. The `rounds`
 line is the same over random_interleavings_rounds and _rounds_phase1_scope, and the `groups`
 line over the database groups generator, random_interleavings_groups (MODEL.md, rule 16),
-and the `nested` line over the nested repositories generator, random_interleavings_nested
-(rule 17).
+the `nested` line over the nested repositories generator, random_interleavings_nested
+(rule 17), and the `live` line over the live patches generator,
+random_interleavings_live_patches (rules 18 and 19; --must-live keeps seeds of its own).
 A cover of counters keeps every tally floor of the tests met, since each floor is a counter
 above 0. --only measures some of the lines, each its own cover, so a change
 to one generator need not run the others.
@@ -36,6 +37,7 @@ RANDOM = ["full_lineage", "adjacent_lines", "phase1_scope"]
 ROUNDS = ["rounds", "rounds_phase1_scope"]
 GROUPS = ["groups"]
 NESTED = ["nested"]
+LIVE = ["live_patches"]
 
 
 def binary():
@@ -96,10 +98,11 @@ def main():
     ap.add_argument("--work", required=True, type=pathlib.Path)
     ap.add_argument("--must", default="", help="random seeds to keep, comma separated")
     ap.add_argument("--must-groups", default="", help="groups seeds to keep, comma separated")
+    ap.add_argument("--must-live", default="", help="live seeds to keep, comma separated")
     ap.add_argument("--seeds", type=int, default=64)
     ap.add_argument("--rounds", type=int, default=16)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
-    ap.add_argument("--only", default="random,rounds,groups,nested", help="the lines to measure")
+    ap.add_argument("--only", default="random,rounds,groups,nested,live", help="the lines to measure")
     args = ap.parse_args()
     only = set(args.only.split(","))
     args.work.mkdir(parents=True, exist_ok=True)
@@ -110,6 +113,7 @@ def main():
     jobs += [(t, s) for t in ROUNDS for s in range(1, args.rounds + 1) if "rounds" in only]
     jobs += [(t, s) for t in GROUPS for s in range(1, args.seeds + 1) if "groups" in only]
     jobs += [(t, s) for t in NESTED for s in range(1, args.seeds + 1) if "nested" in only]
+    jobs += [(t, s) for t in LIVE for s in range(1, args.seeds + 1) if "live" in only]
     runs, mounts = {}, {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for test, seed, counters, mounted in pool.map(lambda j: run(bin, args.work, *j), jobs):
@@ -135,6 +139,10 @@ def main():
     if "nested" in only:
         nested = cover(runs, NESTED, range(1, args.seeds + 1), set())
         print("nested " + " ".join(map(str, sorted(nested))))
+    if "live" in only:
+        live = cover(runs, LIVE, range(1, args.seeds + 1),
+                     {int(s) for s in args.must_live.split(",") if s})
+        print("live " + " ".join(map(str, sorted(live))))
 
 
 if __name__ == "__main__":

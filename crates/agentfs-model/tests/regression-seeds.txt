@@ -32,3 +32,10 @@ groups 2 4 6 12 14 36
 # that keeps the fork's file only while its name is undecided from one that keeps it while
 # any version of it is.
 nested 3 21 24 46 62
+# The `live` line (MODEL.md, rule 19) was measured the same way, a cover of the run's tally
+# counters at seeds 1..64 on 2026-12-23 by `ci/regression-seeds.py --only live`, over
+# random_interleavings_live_patches: live patches landed and held `moved` (one while a file
+# was open), a live landing that waited, at-start patches landed and held `conflict`, a live
+# run stopped at an at-start patch, and starts with a patch in flight. Every planted bug of
+# rule 19 is caught by a scenario, so no seed is kept for one.
+live 1 2 7 33

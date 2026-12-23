@@ -23,8 +23,16 @@ struct Meta {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Q {
-    Landing { from: TreeId, commit: String },
+    Landing {
+        from: TreeId,
+        commit: String,
+    },
     Sync,
+    /// A patch's keyed fork landing in the root (rules 18 and 19), queued when
+    /// its fork's ref appears.
+    Patch {
+        commit: String,
+    },
 }
 
 #[derive(Default)]
@@ -45,6 +53,9 @@ struct Ledger {
     at_next: BTreeMap<TreeId, usize>,
     landings_seen: usize,
     takes: usize,
+    /// The patch forks (`refs/heads/patch/<n>`) and verdicts (`refs/patches/<n>`) seen.
+    patch_forks: BTreeSet<String>,
+    verdicts: BTreeSet<String>,
 }
 
 thread_local! {
@@ -144,8 +155,16 @@ pub fn observe(w: &World) -> Result<(), String> {
         l.refs = refs.clone();
         let mut heads = BTreeMap::new();
         let mut collisions = BTreeMap::new();
+        let mut inbox = BTreeMap::new();
         for line in refs.lines() {
             let (oid, r) = line.split_once(' ').expect("ref line");
+            if let Some(n) = r.strip_prefix("refs/inbox/") {
+                inbox.insert(n.to_string(), oid.to_string());
+            }
+            // A patch's keyed fork appears: its landing is queued in the root.
+            if r.starts_with("refs/heads/patch/") && l.patch_forks.insert(r.to_string()) {
+                l.queues.entry(TreeId::ROOT).or_default().push(Q::Patch { commit: oid.to_string() });
+            }
             if let Some(b) = r.strip_prefix("refs/heads/") {
                 if b == root || b.starts_with("fork/") {
                     heads.insert(b.to_string(), oid.to_string());
@@ -153,6 +172,28 @@ pub fn observe(w: &World) -> Result<(), String> {
             } else if r.starts_with("refs/collisions/") {
                 collisions.insert(r.to_string(), oid.to_string());
             }
+        }
+        // A patch held `moved` (rule 19) took its entry and wrote nothing.
+        for line in refs.lines() {
+            let (oid, r) = line.split_once(' ').expect("ref line");
+            let Some(n) = r.strip_prefix("refs/patches/") else {
+                continue;
+            };
+            if !l.verdicts.insert(r.to_string()) {
+                continue;
+            }
+            if !git(&l.repo, &["cat-file", "-p", oid]).starts_with("held moved ") {
+                continue;
+            }
+            let tip = inbox.get(n).cloned().unwrap_or_default();
+            let q = l.queues.get(&TreeId::ROOT).cloned().unwrap_or_default();
+            let done = l.done.entry(TreeId::ROOT).or_default();
+            let Some(i) = (0..q.len())
+                .find(|i| !done.contains(i) && q[*i] == Q::Patch { commit: tip.clone() })
+            else {
+                return Err(format!("ledger: patch {n} held moved, but its landing was never queued"));
+            };
+            done.insert(i);
         }
         let all: BTreeSet<String> = w.all_commits().into_iter().collect();
         let new: BTreeSet<String> = all.difference(&l.seen).cloned().collect();
@@ -199,7 +240,14 @@ pub fn observe(w: &World) -> Result<(), String> {
                 let below = tree_of_name(&root, &m.tree).is_some_and(|t| {
                     t != x && w.upstream_of(t).is_some() && w.upstream(t).contains(&x)
                 });
-                if below {
+                // A patch's fast-forward into the root (rule 19): its commit on
+                // the root's head before.
+                let patch = x == TreeId::ROOT
+                    && m.tree.starts_with("patch/")
+                    && m.stored.first() == old.as_ref();
+                if patch {
+                    ff = Some(c.clone());
+                } else if below {
                     ff = Some(c.clone());
                     queued.push(c.clone());
                 }
@@ -291,29 +339,38 @@ pub fn observe(w: &World) -> Result<(), String> {
                     let limit = (*l.at_next.get(&x).unwrap_or(&q.len())).min(q.len());
                     let done = l.done.get(&x).cloned().unwrap_or_default();
                     let open: Vec<usize> = (0..limit)
-                        .filter(|i| !done.contains(i) && matches!(q[*i], Q::Landing { .. }))
+                        .filter(|i| {
+                            !done.contains(i) && matches!(q[*i], Q::Landing { .. } | Q::Patch { .. })
+                        })
                         .collect();
                     let named = if before.is_none() {
                         Some(r.clone())
                     } else {
                         l.meta(&r).stored.get(1).cloned()
                     };
-                    let start = open.iter().copied().find(
-                        |i| matches!(&q[*i], Q::Landing { commit, .. } if Some(commit) == named.as_ref()),
-                    );
+                    let start = open.iter().copied().find(|i| {
+                        matches!(&q[*i], Q::Landing { commit, .. } | Q::Patch { commit }
+                            if Some(commit) == named.as_ref())
+                    });
                     let Some(i) = start else {
                         return Err(format!("ledger: a landing into {x:?} ({r:.7}) of nothing queued"));
                     };
-                    let Some(Q::Landing { from, commit }) = q.get(i).cloned() else {
-                        unreachable!("a landing entry");
+                    let (from, commit) = match q.get(i).cloned() {
+                        Some(Q::Landing { from, commit }) => (Some(from), commit),
+                        Some(Q::Patch { commit }) => (None, commit),
+                        _ => unreachable!("a landing entry"),
                     };
-                    // One fork's entries keep their order (P1).
-                    if let Some(j) = open
-                        .iter()
-                        .find(|j| **j < i && matches!(&q[**j], Q::Landing { from: g, .. } if *g == from))
-                    {
+                    // One fork's entries keep their order (P1), and the patches'.
+                    if let Some(j) = open.iter().find(|j| {
+                        **j < i
+                            && match (&q[**j], from) {
+                                (Q::Landing { from: g, .. }, Some(f)) => *g == f,
+                                (Q::Patch { .. }, None) => true,
+                                _ => false,
+                            }
+                    }) {
                         return Err(format!(
-                            "ledger: {x:?} took {commit:.7} of f{from} ahead of its earlier entry {j}"
+                            "ledger: {x:?} took {commit:.7} of {from:?} ahead of its earlier entry {j}"
                         ));
                     }
                     l.done.entry(x).or_default().insert(i);

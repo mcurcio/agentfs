@@ -40,6 +40,7 @@ use crate::entries::{self, Entries, Meta, Raw, Writes};
 use crate::git::{git, git_in, try_git};
 use crate::groups::{self, Groups};
 use crate::nested::{self, Crossing};
+use crate::patches::{self, Verdict};
 use crate::program;
 pub use crate::program::LineEdit;
 use crate::queue::{
@@ -329,6 +330,14 @@ pub enum TreeStep {
     /// those to close (rule 9).
     Next(TreeId),
     Drop(TreeId),
+    /// Rules 18 and 19, the patch run's next step: the next patch in number
+    /// order is taken as a keyed fork made at its parent ([`World::apply_patch`]),
+    /// its landing queued in the root. At a start, once the root's queue is
+    /// drained, any patch; while the root serves, only a live one, and none
+    /// past an earlier at-start patch: the live run stops there.
+    Apply,
+    /// The start's patch run is done: the root serves again ([`World::boot`]).
+    Serve,
 }
 
 /// Tree history's notice that a tree's head moved (system.md's `TreeMoved`,
@@ -570,6 +579,11 @@ pub struct World {
     run_name: OnceCell<String>,
     /// Rule 16: every tree's members, their opens, and the group calls made.
     groups: Groups,
+    /// Rules 18 and 19: the next patch number a producer gives.
+    next_patch: u32,
+    /// A start's patch run is going on: at-start patches may land, and no
+    /// client calls (rules 18 and 19). False while the root serves.
+    booting: bool,
 }
 
 /// The trailer naming the open a save came from (git-model.md §3).
@@ -652,6 +666,8 @@ impl World {
             records: RefCell::new(BTreeMap::new()),
             run_name: OnceCell::new(),
             groups: Groups::default(),
+            next_patch: 1,
+            booting: false,
         };
         let files = PATHS
             .iter()
@@ -1154,6 +1170,11 @@ impl World {
     /// The writer a commit names.
     pub fn writer_of_commit(&self, c: &str) -> String {
         self.trailer(c, "Agentfs-Writer")
+    }
+
+    /// Commit `c`'s trailer `key`, its value only (one line).
+    pub fn trailer_of(&self, c: &str, key: &str) -> String {
+        self.trailer(c, key)
     }
 
     pub(crate) fn trailer(&self, c: &str, key: &str) -> String {
@@ -2763,6 +2784,148 @@ impl World {
         !git(&self.repo, &["rev-list", "--all", &grep]).is_empty()
     }
 
+    // ── patches (rules 18 and 19) ────────────────────────────────────────
+
+    /// A producer pushes patch `n` to the volume's inbox: one commit on
+    /// `parent`, a commit of the root's line, by the patch's own writer `p<n>`,
+    /// writing line `slot` of file `f` over the version `parent` holds there; a
+    /// live one asks for live landing (`Agentfs-Land: live`, rule 19). Nothing
+    /// of it is in any tree. Returns its number and the version it writes; none
+    /// if `f` has no live line `slot` at `parent`.
+    pub fn submit_patch(
+        &mut self,
+        parent: &str,
+        live: bool,
+        f: &str,
+        slot: usize,
+    ) -> Option<(u32, String)> {
+        let mut c = self.file(parent, f);
+        c.name.live().then_some(())?;
+        let old = c.live().nth(slot)?.clone();
+        let i = c.lines.iter().position(|l| l.id == old.id)?;
+        // As a program's write of the line would: its newline kept, or none
+        // on a partial last line.
+        let nl = if old.text().is_some_and(|t| t.ends_with('\n')) {
+            "\n"
+        } else {
+            ""
+        };
+        let n = self.next_patch;
+        self.next_patch += 1;
+        let writer = format!("p{n}");
+        let token = format!("{writer}.1");
+        c.lines[i] = Line {
+            id: token.clone(),
+            line: old.line.clone(),
+            over: Some(old.id.clone()),
+            state: content::State::Live(format!("{token}{nl}")),
+        };
+        let tree = self.tree_with(Some(parent), &BTreeMap::from([(f.to_string(), c)]));
+        let mut msg = message(
+            &format!("Apply by {writer}"),
+            &writer,
+            "Apply",
+            &format!("patch/{n}"),
+        );
+        msg.push_str(&format!("Agentfs-Source: patch {n}\n"));
+        if live {
+            msg.push_str(&format!("{}: live\n", patches::LAND));
+        }
+        let tip = self.commit_message(&[parent], &tree, &msg);
+        self.update_ref(&[&patches::inbox_ref(n), &tip]);
+        self.note(format!(
+            "producer queues patch {n} ({}) on {parent:.7}: {f} line {slot} = {token}",
+            if live { "live" } else { "at start" }
+        ));
+        self.trace_call(out_of_scope("patch"));
+        Some((n, token))
+    }
+
+    /// Rules 18 and 19, the patch run's next patch: the lowest number with no
+    /// verdict, if none is in flight (its keyed fork made, its landing queued).
+    /// At a start, once the root's queue is drained (what is queued lands first,
+    /// so the root is the tree's state), any patch. While the root serves, a live
+    /// one only: the live run stops at the first at-start patch, and no later
+    /// patch overtakes it.
+    pub fn next_patch_to_apply(&self) -> Option<u32> {
+        let refs = patches::Refs::now(&self.repo);
+        if !refs.forks.is_empty() || self.queues.patch_queued(TreeId::ROOT) {
+            return None;
+        }
+        let n = refs
+            .inbox
+            .keys()
+            .copied()
+            .find(|n| !refs.verdicts.contains_key(n))?;
+        if self.booting {
+            return (self.queues.len(TreeId::ROOT) == 0).then_some(n);
+        }
+        self.fast_forward_only(&refs.inbox[&n]).then_some(n)
+    }
+
+    /// Patch `n` taken as a keyed fork of the root made at its parent (R18): its
+    /// branch holds the tip, whose first parent is that parent, and its landing
+    /// is queued in the root. The fork has no view and no client.
+    pub fn apply_patch(&mut self, n: u32) {
+        let tip = git(&self.repo, &["rev-parse", &patches::inbox_ref(n)]);
+        self.update_ref(&[&patches::fork_ref(n), &tip]);
+        self.queues.queue_patch(TreeId::ROOT, n, &tip);
+        self.note(format!(
+            "patch {n}: fork made at its parent, its landing queued"
+        ));
+        self.trace_call(out_of_scope("patch"));
+    }
+
+    /// Rule 19, a live patch's take found the root's head is not its parent:
+    /// held `moved`, in this one step its entry left the queue, its fork ends and
+    /// its verdict names the head found. Nothing is written to the root.
+    fn hold_moved(&mut self, n: u32, tip: &str) {
+        let head = self.head(TreeId::ROOT);
+        self.update_ref(&["-d", &patches::fork_ref(n)]);
+        patches::write_verdict(&self.repo, n, &Verdict::Moved(head.clone()));
+        self.note(format!(
+            "patch {n} ({tip:.7}) held moved: the root's head is {head:.7}, not its parent"
+        ));
+    }
+
+    /// Rules 18 and 19, a patch's landing in the root: a live one is a
+    /// fast-forward from its parent (its precondition held); an at-start one is
+    /// judged whole as a fork made at its parent. In this one step its fork ends
+    /// and its verdict is recorded: landed, naming the root's commit that brought
+    /// it, or held `conflict` when its change lost.
+    fn land_patch(&mut self, n: u32, tip: &str, m: Merged) {
+        let won = m.collisions.is_empty();
+        self.land(TreeId::ROOT, &format!("patch {n}"), tip, m);
+        self.update_ref(&["-d", &patches::fork_ref(n)]);
+        let v = if won {
+            Verdict::Landed(self.head(TreeId::ROOT))
+        } else {
+            Verdict::Conflict
+        };
+        patches::write_verdict(&self.repo, n, &v);
+    }
+
+    /// A restart's patch run begins (patches.md, "When it runs"): what is queued
+    /// in the root lands first, then the inbox is judged in number order, at-start
+    /// and live patches alike, before the root serves again ([`TreeStep::Serve`]).
+    /// No client calls meanwhile.
+    pub fn boot(&mut self) {
+        self.booting = true;
+        self.note("start: the patch run begins".into());
+    }
+
+    /// Every agentfs process dies ([`World::crash`]) and the volume starts again
+    /// with its patch run ([`World::boot`]).
+    pub fn start(&mut self) {
+        self.crash();
+        self.boot();
+    }
+
+    /// Whether a start's patch run is going on.
+    pub fn booting(&self) -> bool {
+        self.booting
+    }
+
     // ── steps ────────────────────────────────────────────────────────────
 
     /// Every tree step that can act now: a take in each live tree whose queue
@@ -2781,6 +2944,11 @@ impl World {
                 .filter(|f| self.droppable(**f))
                 .map(|f| TreeStep::Drop(*f)),
         );
+        if self.next_patch_to_apply().is_some() {
+            out.push(TreeStep::Apply);
+        } else if self.booting && self.queues.len(TreeId::ROOT) == 0 {
+            out.push(TreeStep::Serve);
+        }
         out
     }
 
@@ -2801,7 +2969,7 @@ impl World {
                         self.prefix_syncs += 1;
                         Some(take)
                     }
-                    Choice::Take { take, .. } => Some(take),
+                    Choice::Take { take, .. } | Choice::Hold { take, .. } => Some(take),
                 };
                 let mut taken = 0;
                 if let Some(take) = take {
@@ -2815,6 +2983,17 @@ impl World {
             TreeStep::Drop(f) => {
                 self.trace_call(out_of_scope("drop"));
                 self.drop_fork(*f);
+                0
+            }
+            TreeStep::Apply => {
+                let n = self.next_patch_to_apply().expect("a patch to apply");
+                self.apply_patch(n);
+                0
+            }
+            TreeStep::Serve => {
+                assert!(self.booting, "serve only after a start");
+                self.booting = false;
+                self.note("the start's patch run is done: the root serves".into());
                 0
             }
         }
@@ -2855,6 +3034,10 @@ impl World {
                 take.seq.unwrap_or_default(),
                 take.files
             ),
+            Choice::Hold { take, .. } => format!(
+                "{t:?} holds entry {} moved, locking nothing",
+                take.seq.unwrap_or_default()
+            ),
         };
         self.note(s);
     }
@@ -2889,8 +3072,21 @@ impl World {
             }
             Take::Landing { from, commit, plan } => {
                 queue::held(t, &plan.files, &take.files);
-                self.land(t, *from, commit, plan.clone());
+                self.land(t, &format!("f{from}"), commit, plan.clone());
             }
+            Take::Patch {
+                n,
+                commit,
+                plan: Some(plan),
+            } => {
+                queue::held(t, &plan.files, &take.files);
+                self.land_patch(*n, commit, plan.clone());
+            }
+            Take::Patch {
+                n,
+                commit,
+                plan: None,
+            } => self.hold_moved(*n, commit),
         }
         self.wake(t);
     }
@@ -2936,7 +3132,7 @@ impl World {
     /// ([`World::judge`]): the upstream's line wins a collision, and the
     /// change that lost it applies nothing. `m`: the take planned on `x`'s
     /// current head.
-    fn land(&mut self, x: TreeId, from: TreeId, tip: &str, m: Merged) {
+    fn land(&mut self, x: TreeId, from: &str, tip: &str, m: Merged) {
         let ours = self.head(x);
         let base = self.first_parent(tip);
         // R17.3 and R17.4: only what crosses enters the upstream.
@@ -2944,7 +3140,7 @@ impl World {
         let carried: Vec<&str> = incoming.iter().map(|i| i.version.id.as_str()).collect();
         let won = m.collisions.is_empty();
         self.note(format!(
-            "landing f{from}'s {tip:.7} into {x:?} carries {carried:?}; won: {won}"
+            "landing {from}'s {tip:.7} into {x:?} carries {carried:?}; won: {won}"
         ));
         for i in &incoming {
             self.entered.push((x, i.edit()));
@@ -2957,9 +3153,7 @@ impl World {
             self.set_head(x, tip, Vec::new());
             self.fast_forwards += 1;
             self.landed(x, &ours, tip, tip, won);
-            self.note(format!(
-                "landed f{from}'s {tip:.7} into {x:?}: fast-forward"
-            ));
+            self.note(format!("landed {from}'s {tip:.7} into {x:?}: fast-forward"));
             self.moved(x, true);
             return;
         }
@@ -2975,7 +3169,7 @@ impl World {
         );
         let refs = self.record(x, Direction::Landing, &m, &decisions, &ours, &new);
         self.landed(x, &ours, &new, tip, won);
-        self.note(format!("landed f{from}'s {tip:.7} into {x:?}"));
+        self.note(format!("landed {from}'s {tip:.7} into {x:?}"));
         self.set_head(x, &new, refs);
         self.moved(x, true);
     }
@@ -3799,6 +3993,10 @@ impl Keys for World {
 
     fn first_parent(&self, c: &str) -> String {
         World::first_parent(self, c)
+    }
+
+    fn fast_forward_only(&self, c: &str) -> bool {
+        self.trailer(c, patches::LAND) == "live"
     }
 
     fn delivery_keys(&self, ours: &str, c: &str, tree: Option<&str>) -> BTreeSet<String> {

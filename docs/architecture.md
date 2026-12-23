@@ -516,6 +516,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `home/check.rs` | The home protocol's invariants I1 to I6 and liveness, read from the home's refs and the records after every step |
 | `home/kube.rs` | Kubernetes' attach-detach as the home protocol sees it: one attachment per handle, a detach after an OK unpublish or a forced one of an unhealthy node |
 | `world/points.rs` | Database groups' calls on a tree (rule 16): each member call, the point it makes and at which moment, and a take's write of a group into a tree |
+| `patches.rs` | Producer patches (rules 18 and 19): the refs a patch's states live in (its inbox ref, its keyed fork, its verdict), the verdicts and the live trailer, read from git |
 | `nested.rs` | Nested repositories (rule 17): which files are kept whole, which git directory a path is in (a `.git` or a bare repository), and how its files cross between a fork and its upstream |
 | `content.rs` | File content as a sequence of lines, each a version of a line identity |
 | `program.rs` | A program's line edits as the byte calls a program makes |
@@ -524,6 +525,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `check.rs` | The invariants, read back from the repository and the trees after every step |
 | `check/lineage.rs` | What each version was written over, read from the version records in git, the checks' oracle |
 | `check/points.rs` | Rule 16's invariants (G1 to G4, the group's lock), judged by the checks' own member oracle fed by the group calls as made |
+| `check/held.rs` | Rule 19's invariants (`expect_held`): every patch in its inbox, in flight or judged, the verdicts in number order and unchanged, and across each step a verdict recorded only in the step that took its entry, a live patch landed only as a fast-forward from its parent or held `moved` on an unchanged root |
 | `digest.rs` | A run's outcome as one digest, read only from git |
 | `calls.rs` | The calls a test makes of a tree system, shared by the model and the real system, recorded with what each tree showed |
 | `bin/phase1-oracle.rs` | Fixed phase 1 mounted conformance cases driven by the model, written as JSON |

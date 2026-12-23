@@ -31,6 +31,7 @@ transaction back (§9, §12), as A13 and R5.3's pick say. `refs/txn-start/<id>` 
 | 2026-11-03 | "i think i would assume main wins. because if sandbox forked from main and then main moved forward, the sandbox is working from an out-of-date copy. so even though its history can be preserved for posterity, i think the updated main should win in a conflict." (replaces "the incoming change wins", 2026-11-02) |
 | 2026-11-02 | On transactions: "Frozen snapshot was my intention, yes. That's why I said “new branch” earlier."; "If “landing” is essentially a continuous “checkout” into the working directory, then a transaction starting effectively creates a new index —maybe even an implicit branch in the local history — and adding files to the transactions only adds them to the staging index." |
 | 2026-11-03 | "the sandbox commits could be squashed to one changeset (if they are the naive simple commits) and merged into upstream as one unit. if its a smarter integration that is creating transactions, it might be best to leave the transaction commits as they are"; "every sandbox commit stays stored ... that makes sense, because thats basically the design we want" |
+| 2026-12-23 | Asked as an absolute requirement how an approved change reaches a running consumer: "Land live when the bridge asks" (a live patch, §5 and §7; lifts "No live landing yet", 2026-10-29, for patches an integrator asks to land now); the same day: "Yes: details + 1A, 2A, 3A" |
 | 2026-11-03 | "yes, \"losing\" patches should still be part of the history. i want to know who changed what when" (replaces, for losing changes, A4: "A fork whose branches are rejected and never land in the main branch will inevitably be lost, and that's acceptable") |
 | 2026-11-03 | "if the program saves after the sync has landed, then arguably the sandbox was the last writer and its change should take effect. wouldnt the upstream then detect the shared lineage and allow the sandbox to \"win\"?" |
 | 2026-11-03 | On saves: "if we're trying to emulate a traditional linux filesystem, then wouldnt this depend on how the write occurred? Like an append vs a write? I dont think that agentfs should try to do anything beyond record the actions through the filesystem" |
@@ -311,6 +312,18 @@ Each tree has one queue (rule 2). Two kinds of entry go in, in the order they ha
 |---|---|---|
 | `Landing{fork, commit}` | a child fork's branch moves by a save, a landing or a transaction commit | §7's referee: per line, each change whole |
 | `Sync` | the tree's upstream moves | §8's sync; it reads the upstream's head when taken, not when queued |
+| `Patch{n, commit}` (the root only) | a run takes producer patch `n` (R18): its keyed fork `patch/<n>` is made at the patch's parent | §7's referee, as a fork's landing; a live patch (R19) only as a fast-forward from its parent, or held `moved` |
+
+**Patches** (ledger R18, R19). A producer's patch is a commit on a commit of the root's line, pushed to the volume's
+inbox. A run takes the patches in number order, one at a time, each as a keyed fork made at its parent whose landing
+queues in the root. A patch whose tip carries the trailer `Agentfs-Land: live` is a live patch: the live run takes it
+while the volume serves, and stops at the first patch that is not live (R19.3); every other patch waits for a start,
+whose run comes after the root's queue drains. The take of a live patch reads the root's head: if it is the patch's
+parent, the root fast-forwards to the patch's own commit; otherwise the take holds it `moved`: it deletes the entry,
+ends the fork and records the verdict naming the head it found, in one step that writes nothing and locks nothing
+(R19.1). The parent is read from the tip at every take, so a fork a crash left open is judged again on the same terms
+(R19.2). Each verdict is recorded in its take's own step (R19.4). In the model the verdict is a blob at
+`refs/patches/<n>` (`landed <c>`, `held moved <h>`, `held conflict`), the inbox `refs/inbox/<n>`.
 
 The queue fixes the order; git fixes which line is newer. No clock is read (`r2_no_clock_commit_dates_decide_nothing`).
 git's range walks (`rev-list A --not B`) stop early by commit date, so the referee reads ancestry only: `merge-base
@@ -454,6 +467,11 @@ order and that the first commit it held back names an open file. No P3: every ca
 is writing its file, judged by the harness's own record (`Oracle::no_wait_on_waiting`), and
 `r9_cooperating_programs_never_deadlock` is finding 24's test, passing.
 
+**A take that holds** (R19.1). A live patch's take whose root moved off its parent ends as a hold, `moved`: the step
+removes its entry, ends its fork and records its verdict. It writes no file, so it takes no lock and waits for none: an
+open file in the root never holds it back. A live patch that does fast-forward writes its files and locks them like
+any landing (R9.1), so it waits while one of them is open for writing (`r19_a_write_open_holds_it_then_its_close_moves_the_root`).
+
 ### Members and pieces (rule 16, R16 and R16.3)
 
 A member is not saved at close and has no line map: its open writes the file itself, so every open of it, in any
@@ -474,7 +492,9 @@ member, or a member and a `-shm`, and a link of or onto a member, fail with `EXD
 ## 7. Landing: the referee, per line, each change whole
 
 When the upstream's queue takes a landing, each incoming version meets the upstream's version of the same line
-identity (below). Five cases, each read from git, in this order:
+identity (below). A live patch's landing (R19) never reaches the cases: its take first compares the root's head with the
+patch's parent, fast-forwards to the patch's commit when they are equal and holds it `moved` otherwise (§5), so it never
+collides and never merges (R19.2). Five cases, each read from git, in this order:
 
 | Case | Read from git | Result |
 |---|---|---|
@@ -960,7 +980,7 @@ copy after the built-log entry is logged, and the next batch rebuilds the refs w
 | Step | Its one journal record | On restart |
 |---|---|---|
 | save | the close's calls by reference and its outcome; the branch, the landing entry at the upstream, a sync entry at each child; names the open it closes | build what is not built; the move and its entries are one record, or neither happened |
-| queue take | the decision (head move, changed files and names, collisions); the branch, the entry deleted, the entries the move causes, the collision ref | the entry is still there only if the take has no record: take it again; collision refs are named by the losing commit, so a rerun makes the same names |
+| queue take | the decision (head move, changed files and names, collisions); the branch, the entry deleted, the entries the move causes, the collision ref; for a patch's landing, its fork's end and its verdict (R19.4); for a `moved` hold, only the entry deleted, the fork's end and the verdict (R19.1) | the entry is still there only if the take has no record: take it again; collision refs are named by the losing commit, so a rerun makes the same names; a patch is in its inbox, in flight or judged, never part way, and one in flight is judged again by its own rule (R19.2) |
 | transaction begin, commit, rollback | not built | every `txn/*` branch is deleted, its index dropped and its deferred calls applied: a crash rolls back every open transaction (A13; R5.3's pick, §9). A commit's ref transaction either happened (the branch is gone, the transaction ended) or did not (rolled back) |
 | fork create | the branch and its upstream, and the fork's row (its event commit on `refs/agentfs/trees/fork/<n>`) | `config` is rewritten from the journal before any git command; a dropped fork is not built; the branch and the row are one record, or neither happened |
 | rows alone | each row's chain and its event commit | each chain's row is read from its built tip's `row.json`, then the records after the built point replayed; the event commits not built are built |
@@ -1060,6 +1080,7 @@ policy of this revision included. Every check runs after every step, in every sc
 | G7: in every tree, a group with no member open is recorded: its members are its head's point (principle 1, §3, §12) | `group_recorded` | `r16_a_first_file_then_a_kill_is_recorded_at_recovery`, `random_interleavings_groups` |
 | G8: no point while the `-journal` is in use but the two exceptions, one point after the call that ends a transaction (R16.1, §3) | `group_one_point_per_transaction` | `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`, `r16_1_exclusive_locking_makes_one_point_per_transaction`, `random_interleavings_groups` |
 | A take writes no group with a member open in its tree (R16.3, §6); a group lands, syncs and loses whole, its loss's versions in git (R16.2, §7) | `group_locks`, `upstream_wins` | `r16_3_a_landing_of_a_group_waits_for_its_last_member_to_close`, `r16_3_a_sync_of_a_group_waits_for_the_forks_member_to_close`, `r16_2_both_changed_the_upstreams_group_wins_whole` |
+| Every patch is in its inbox, in flight or judged, never part way; verdicts never change and come in number order; a verdict is recorded in the step that took its entry; a live patch lands only as the root's move from its parent to its commit, or is held `moved` naming the head it found, the root unchanged; an at-start patch is judged only at a start (R18, R19) | `expect_held`, `interleavings.rs` `oracle_patches` | the `r19_*` scenarios, `random_interleavings_live_patches` |
 | No clock decides anything | canonical text compare (`digest.rs`) | `r2_no_clock_commit_dates_decide_nothing`, `random_interleavings_commit_dates_decide_nothing` |
 
 Ignored (open findings): `finding_43_a_sync_hides_a_line_the_fork_deleted_in_a_lost_save`, `finding_1_git_merge_base_on_crossing_merges`, `random_interleavings_git_merge_base`,
@@ -1163,8 +1184,10 @@ base older than the head at close (§6); hard links past the first, a line
 moved between files, names that are not UTF-8, devices, FIFOs, sockets and extended attributes, path `truncate(2)` and
 `mmap`; directories, metadata and links in the random runs (only scenarios make them), in or beside a transaction,
 and a sync that would put an upstream's entry under a directory the fork's undecided change removed (the model stops
-loudly); binary files beyond NUL bytes (the model's bytes are ASCII); approvals and landing timing;
-integrator patches; restarts beyond the crash's journal replay, and the actor (§3, §12); space limits; history truncation; views, rules, commit window;
+loudly); binary files beyond NUL bytes (the model's bytes are ASCII); approvals and when a fork's landings run;
+for patches (R18, R19), `--replace` of a held patch, the integrator's ref watch and its `live` right, producer logins,
+and patches on a remote-backed volume's home (the inbox is a ref the model writes; the recorded traces mark the patch
+call out of scope); restarts beyond the crash's journal replay, and the actor (§3, §12); space limits; history truncation; views, rules, commit window;
 for database groups, pieces (the model keeps a member whole), reading a super-journal (one is recorded, never read), a clean stop's point, reads of a member,
 a Rules change mid-life (a group whose name another form holds), a kill inside a point, and groups under git's own merge (rule 16 runs per line only).
 

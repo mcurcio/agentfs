@@ -44,12 +44,12 @@ runs only when asked for.
 
 - **The regression tier** is every scenario (each past finding's regression test among them), and the random runs at
   the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs,
-  six of the rounds, six of the database groups (rule 16) and two of the nested repositories (rule 17), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
+  six of the rounds, six of the database groups (rule 16), five of the nested repositories (rule 17) and four of the live patches (rule 19), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
   reach every behaviour counter of the run's tally that any seed of the sweep reaches (so every tally floor holds on
   them), the mountable phase 1 seeds among them reach every counter the sweep's mountable seeds reach (so real mounts
   replay seeds too), and they keep the seed that catches the planted corpus's one bug no scenario catches. On this
-  tier the planted corpus is caught whole, 83 of 83, and `matrix.tsv` reproduces.
-- **The full sweep** is the random runs, the groups and the nested repositories at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
+  tier the planted corpus is caught whole, 110 of 110, and `matrix.tsv` reproduces.
+- **The full sweep** is the random runs, the groups, the nested repositories and the live patches at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
   `AGENTFS_MODEL_SEEDS=N` for 1..N, or `ci/model-digest.sh check --all` (500 seeds), or `run.py --sweep`, or a
   manual run of `phase-1.yml` (the conformance job records the sweep, and the library replays the phase 1
   generators at seeds 1 to 500 in four shards).
@@ -59,7 +59,7 @@ runs only when asked for.
 | The model's tests, `cargo nextest run --locked -p agentfs-model` | 114 s | 1390 s (`AGENTFS_MODEL_SWEEP=1`; the groups alone 538 s) |
 | The digest, `ci/model-digest.sh check` | 96 s (the scenarios, then thirteen seeds) | `check --all`: about 3227 s |
 | The library's replay of the recorded traces, in CI | 140 s (77 scenario and 25 seed traces; 94 and 25 since rules 13 to 15) | 834 s (74 and 94) |
-| The planted corpus, `run.py` | 650 s, 52 of 52 caught | 590 s (`--sweep`, before rule 16) |
+| The planted corpus, `run.py` | 1746 s, 110 of 110 caught (2026-12-23, four jobs) | 590 s (`--sweep`, before rule 16) |
 | The home replay, `cargo nextest run --locked -p agentfs-conformance --test home` | 111 s (thirteen seeds in one process, then the six scenarios and two hand traces) | none: `AGENTFS_MODEL_SEED=<n>` replays one seed |
 | CI's `phase-1` conformance job | 448 s, on every pull request and push | 1400 s, and about 80 minutes with the shards, on a manual run |
 
@@ -504,6 +504,9 @@ What a replay decides, each reported rather than hidden:
   the model's scaled byte trigger (24 bytes) as theirs (`Upkeep::point_after`; a mount's `AGENTFS_POINT_AFTER`).
   Every `groups` seed ends its forks (`drop`), so no seed of that generator is in scope; the root scenarios of rule
   16 are.
+  Patches (rules 18 and 19) are out: a producer's patch, its run's `TreeStep::Apply` and a start's `TreeStep::Serve`
+  are recorded as out of scope (`patch`), so no `live` seed and no `r19_*` scenario is a trace. Their replay on the
+  library and on real mounts comes with the engine's live patch (the live-landing design page).
 - **A take.** A take is one atomic step, at `take_next`, in the model as in the real system (the owner, 2026-11-08,
   finding 49: "Without any other information, B sounds reasonable. Obviously atomic operations are more reliable"): it
   chooses its entry, locks its keys and writes, with no call in between. So the trace is the order the calls ran in, a
