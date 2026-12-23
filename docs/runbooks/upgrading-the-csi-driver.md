@@ -137,6 +137,66 @@ in [Upgrade](#upgrade).
    use), and uncordon it. The new keeper is of the plugin's release, and
    the plugin opens every recorded view again.
 
+## To the producer Secret
+
+A release before the producer Secret kept both of a volume's logins on the
+chart's git server in one Secret, `agentfs-home-<pv>`: the writer's as
+`username` and `password`, the producer's as `producerUsername` and
+`producerPassword`. This release keeps the producer's in its own Secret,
+`agentfs-producer-<pv>` (`username` and `password`), so a producer's account
+can be granted the producer login without the writer's
+([csi.md](../csi.md#15-remote-backed-volumes), "Patches on the server").
+Volumes, their repositories, their logins and their PVs are untouched: no
+login changes and nothing is rebound.
+
+1. **Upgrade as above.** Install the new chart. The server's commit now
+   removes only logins of the kinds it names, so upgrade the server with
+   the nodes (the chart does both).
+2. **Each volume gets its producer Secret at its next publish.** A node
+   plugin of this release, handed an `agentfs-home-<pv>` that holds
+   `producerUsername`, creates `agentfs-producer-<pv>` with that login and
+   logs `Secret agentfs-producer-<pv> made with the producer login its
+   older Secret held`. It needs the PV of the volume's handle, whose
+   `nodePublishSecretRef` names `agentfs-home-<pv>`. A failure is logged
+   (`its producer Secret was not made`) and the publish goes on; the next
+   publish tries again. A volume whose pod keeps running gets it at its
+   next restart.
+3. **A volume not published since, or one you want now:** copy the login
+   by hand (with `PV` the PV's name, as the Secret names it):
+
+   ```sh
+   S=agentfs-home-$PV
+   get() { kubectl -n agentfs-csi get secret "$S" -o jsonpath="{.data.$1}" | base64 -d; }
+   kubectl -n agentfs-csi create secret generic "agentfs-producer-$PV" \
+     --from-literal=username="$(get producerUsername)" \
+     --from-literal=password="$(get producerPassword)"
+   kubectl -n agentfs-csi annotate secret "agentfs-producer-$PV" \
+     agentfs.mcurcio.github.io/repository="$(kubectl -n agentfs-csi get secret "$S" \
+       -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')"
+   kubectl -n agentfs-csi label secret "agentfs-producer-$PV" app.kubernetes.io/managed-by=agentfs-csi
+   ```
+
+4. **Point each producer at the new Secret.** A producer that read
+   `producerUsername` and `producerPassword` from `agentfs-home-<pv>`
+   reads `username` and `password` from `agentfs-producer-<pv>`; narrow its
+   account's Role to `get` on that Secret by `resourceNames`.
+5. **Then take the producer login out of the writer's Secret.** Once
+   `agentfs-producer-<pv>` exists and no producer reads the old keys:
+
+   ```sh
+   kubectl -n agentfs-csi patch secret "agentfs-home-$PV" --type json -p \
+     '[{"op":"remove","path":"/data/producerUsername"},{"op":"remove","path":"/data/producerPassword"}]'
+   ```
+
+   Until then the old keys are harmless: whoever reads `agentfs-home-<pv>`
+   holds the writer login already. Removing them also ends step 2's check
+   at each publish.
+
+CI lays a volume out as the older release did (its producer login in
+`agentfs-home-<pv>`, no producer Secret) and checks that its next publish
+makes the producer Secret with the same login, which then reaches the
+volume's inbox (`ci/e2e-chart-server.sh`, step l).
+
 ## To remote objects
 
 A release before remote objects kept every remote in the ConfigMap

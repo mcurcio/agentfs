@@ -339,11 +339,14 @@ chart, and off by default.
   The install login may only ensure repositories of its install with the
   hashes of new logins, and revoke their logins; it never reads a login.
   Each volume's logins, a writer and a producer, random, reach its one
-  repository and live in the Secret `agentfs-home-<pv>`, written by the
-  node plugin at CreateVolume ([csi](csi.md#15-remote-backed-volumes)); the
-  server holds only their hashes. Logins are rotated by generation
+  repository and live in two Secrets written by the node plugin at
+  CreateVolume ([csi](csi.md#15-remote-backed-volumes)): the writer's in
+  `agentfs-home-<pv>`, the producer's in `agentfs-producer-<pv>`, so a
+  producer's account can be granted `get` on its one Secret by
+  `resourceNames` without the writer login. The server holds only their
+  hashes. Logins are rotated by generation
   ([runbook](runbooks/home-server.md#rotating-a-volumes-login)). An
-  admission policy lets the node plugin create only Secrets of that name,
+  admission policy lets the node plugin create only Secrets of those names,
   and the server only its two objects.
 - **Network.** `server.networkPolicy.enabled` (on by default) adds a
   NetworkPolicy that admits connections to the server's pod only from the

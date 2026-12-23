@@ -19,8 +19,10 @@
 #      the CA in ConfigMap agentfs-git-server-ca verifies it;
 #   c. a claim gets a repository <install>/<id>.git (<id> its identity's id,
 #      the PV's handle) and a Secret agentfs-home-<pv> whose writer login
-#      <id>-writer.1 reaches it; the login file on the node is 0600; the
-#      pod's write reaches the server after its leaving;
+#      <id>-writer.1, alone in it, reaches it, and a Secret
+#      agentfs-producer-<pv> holding the producer login <id>-producer.1
+#      alone; the login file on the node is 0600; the pod's write reaches
+#      the server after its leaving;
 #   c2. a server mirror (serverMirror: "true", class agentfs-server-mirror):
 #      a node-homed claim's pod's write reaches its plain repository
 #      <install>/<id>.git with the writer login of its Secret;
@@ -46,8 +48,8 @@
 #      settings leave the node with it, and its cache stays there, settled;
 #   h. a deleted claim: DeleteVolume revokes its logins (refused at once)
 #      and keeps its repository and Secret, and the plugin's eviction
-#      watch removes the volume's settled cache; ensure with the Secret's
-#      hashes gives them back, a commit (/admin/v1/commit through nginx)
+#      watch removes the volume's settled cache; ensure with the two
+#      Secrets' hashes gives them back, a commit (/admin/v1/commit through nginx)
 #      keeps the install login from adding another, and a static PV of the same identity
 #      attaches the kept volume to a new claim whose pod reads the write;
 #   i. a new default certificate is published and a new claim is made
@@ -56,7 +58,7 @@
 #   j. admission: a class without its secret parameters is refused (the
 #      shared class, its parameters from charts/agentfs-common, was
 #      admitted at the install), and the node plugin's account may create
-#      no Secret but a home's;
+#      no Secret but a volume's login Secret naming its repository;
 #   k. a second install (`install add`): its login creates only under its
 #      own name, with the hash of a login made here, and that login
 #      reaches nothing of the first's; `install rotate` refuses its old
@@ -66,8 +68,11 @@
 #      serves with generation 2 from the Secret, generation 1 then
 #      refused; many blobs, more than server.producerMaxBytes together,
 #      land in one stage of the writer's; a producer's patch, pushed to
-#      /inbox with the volume's producer login, lands with the restarted
-#      pod's stage, and the producer may not write the root;
+#      /inbox with the login of agentfs-producer-<pv> alone (no writer
+#      login in it), lands with the restarted pod's stage, and the producer
+#      may not write the root; a volume of an older release (its producer
+#      login in agentfs-home-<pv>, no agentfs-producer-<pv>) gets its
+#      producer Secret, with the same login, at its next publish;
 #   m. the NetworkPolicy: on by default, admitting the node plugin alone
 #      (every step above runs through it); a pod outside the
 #      chart cannot connect to the server until it is one of
@@ -205,6 +210,10 @@ secret_login() { # secret
   user=$(kd get secret "$1" -o jsonpath='{.data.username}' | base64 -d)
   pass=$(kd get secret "$1" -o jsonpath='{.data.password}' | base64 -d)
   printf '%s:%s' "$user" "$pass"
+}
+# A Secret's keys, sorted, on one line.
+secret_keys() { # secret
+  kd get secret "$1" -o json | jq -r '.data | keys | sort | join(" ")'
 }
 # git over the port-forward, by the Service's name, trusting the CA.
 g() { # login git-args...
@@ -478,6 +487,12 @@ LOGIN1=$(secret_login "agentfs-home-$PV1")
 assert_eq "$ID1-writer.1" "${LOGIN1%%:*}" "Secret agentfs-home-$PV1 holds the volume's writer login"
 assert_eq "$REPO1.git" "$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
   "and names its repository"
+assert_eq "password username" "$(secret_keys "agentfs-home-$PV1")" "and holds the writer login alone"
+PRODUCER1=$(secret_login "agentfs-producer-$PV1")
+assert_eq "$ID1-producer.1" "${PRODUCER1%%:*}" "Secret agentfs-producer-$PV1 holds the volume's producer login"
+assert_eq "password username" "$(secret_keys "agentfs-producer-$PV1")" "and it alone: no writer login"
+assert_eq "$REPO1.git" "$(kd get secret "agentfs-producer-$PV1" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/repository}')" \
+  "and names its repository"
 kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the server has no repository $REPO1.git"
 pass "the server has the repository $REPO1.git"
 assert_eq 600 "$(kd exec "$(plugin)" -c agentfs-csi -- stat -c %a "$NODE_STATE/logins/$ID1")" \
@@ -664,12 +679,14 @@ until_ok 120 "the plugin's eviction watch evicts the deleted volume's settled ca
 kept_line() { plugin_log | grep -F "kept volume $ID1 on agentfs-server: repository $REPO1.git kept, its logins revoked"; }
 until_ok 30 "the plugin logs the volume kept on agentfs-server, its logins revoked" kept_line
 kd get secret "agentfs-home-$PV1" >/dev/null || fail "the claim's deletion removed its Secret"
+kd get secret "agentfs-producer-$PV1" >/dev/null || fail "the claim's deletion removed its producer Secret"
 kd exec "$SERVER-0" -c admin -- test -d "/srv/git/repos/$REPO1.git" || fail "the claim's deletion removed its repository"
-pass "the deleted claim's repository and Secret are kept"
+pass "the deleted claim's repository and Secrets are kept"
 refused "the deleted claim's login is revoked" g "$LOGIN1" ls-remote "$(repo_url "$REPO1")"
-# The kept volume attached again: its Secret's logins given back to the
+refused "and its producer login" g "$PRODUCER1" ls-remote "$(inbox_url "$REPO1")"
+# The kept volume attached again: its Secrets' logins given back to the
 # server (ensure with their hashes), then a static PV of the same identity.
-PRODUCER1="$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV1" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+PRODUCER1=$(secret_login "agentfs-producer-$PV1")
 said=$(ensure "$INSTALL_LOGIN" "$INSTALL" "$REPO1.git" "$VOL1" "$ID1" "$(logins_json "$LOGIN1" "$PRODUCER1")")
 assert_eq 200 "${said%% *}" "ensure with the kept Secret's hashes gives its logins back"
 [ -n "$(remote_ref "$LOGIN1" "$REPO1" "refs/agentfs/$VOL1/v0/root")" ] || fail "the given-back login does not read the repository"
@@ -766,6 +783,8 @@ refused "the node plugin's account may not create another Secret" \
   kd create secret generic not-a-home --from-literal=a=b "${AS_NODE[@]}"
 refused "nor a home's Secret that names no repository" \
   kd create secret generic agentfs-home-pvc-x --from-literal=username=a --from-literal=password=b "${AS_NODE[@]}"
+refused "nor a producer's Secret that names no repository" \
+  kd create secret generic agentfs-producer-pvc-x --from-literal=username=a --from-literal=password=b "${AS_NODE[@]}"
 
 step "(k) a second install"
 EAST=$(kd exec "$SERVER-0" -c admin -- agentfs-csi server-admin install add east)
@@ -812,8 +831,11 @@ g "$NEW2" --git-dir "$WORK/read.git" fetch -q "$(repo_url "$REPO2")" "refs/agent
 blobs=$(git --git-dir "$WORK/read.git" ls-tree -r --name-only refs/read files)
 assert_eq 64 "$(grep -c '/blobs/[0-9]*\.bin$' <<<"$blobs" || true)" "the server holds all 64 blobs"
 # A producer's patch, built with plain git on the root and pushed to the
-# inbox with the volume's producer login.
-PRODUCER2="$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV2" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+# inbox with the volume's producer login, read from its producer Secret
+# alone: what an integrator granted `get` on that one Secret holds.
+assert_eq "password username" "$(secret_keys "agentfs-producer-$PV2")" "the producer Secret holds no writer login"
+PRODUCER2=$(secret_login "agentfs-producer-$PV2")
+assert_eq "$ID2-producer.1" "${PRODUCER2%%:*}" "its login is volume 2's producer"
 refused "the producer login is refused on the writers' location" g "$PRODUCER2" ls-remote "$(repo_url "$REPO2")"
 PG="$WORK/producer.git"
 rm -rf "$PG"
@@ -833,10 +855,23 @@ refused "a producer may not write the root" \
 g "$PRODUCER2" --git-dir "$PG" push -q "$(inbox_url "$REPO2")" "$patch:refs/agentfs/$VOL2/v0/inbox/0000000001" ||
   fail "the producer's patch was refused"
 pass "the producer's patch is queued in the inbox"
+# Volume 2 laid out as a release before the producer Secret left it (the
+# upgrade's case, docs/runbooks/upgrading-the-csi-driver.md): its producer
+# login beside the writer's in agentfs-home-<pv>, and no producer Secret.
+kd patch secret "agentfs-home-$PV2" --type merge \
+  -p "{\"stringData\":{\"producerUsername\":\"${PRODUCER2%%:*}\",\"producerPassword\":\"${PRODUCER2#*:}\"}}"
+kd delete secret "agentfs-producer-$PV2"
 # The restarted pod: generation 2 from the Secret, the patch landed by
 # its lay-out, before its view opens.
 pod two
 assert_eq patched "$(ka exec two-writer -- cat /data/patched.txt)" "the restarted pod reads the producer's patch"
+until_ok 60 "the publish of the older layout makes agentfs-producer-$PV2" kd get secret "agentfs-producer-$PV2"
+assert_eq "$PRODUCER2" "$(secret_login "agentfs-producer-$PV2")" "with the producer login the older Secret held"
+assert_eq "password username" "$(secret_keys "agentfs-producer-$PV2")" "and it alone"
+upgraded_line() { plugin_log | grep -F "Secret agentfs-producer-$PV2 made with the producer login its older Secret held"; }
+until_ok 30 "the plugin logs the producer Secret it made" upgraded_line
+g "$PRODUCER2" ls-remote "$(inbox_url "$REPO2")" >/dev/null || fail "the upgraded producer Secret's login does not reach the inbox"
+pass "the upgraded producer Secret's login reaches the inbox"
 assert_eq 64 "$(ka exec two-writer -- ls /data/blobs | wc -l)" "and the 64 blobs"
 until_ok 60 "rotate finish completes once the restarted pod moved the line" finish2
 refused "generation 1's login is removed" g "$LOGIN2" ls-remote "$(repo_url "$REPO2")"
@@ -1010,7 +1045,7 @@ VOL5=$(pv_identity "$PV5" .volume.name)
 ID5=$(handle_of "$PV5")
 REPO5=$INSTALL/$ID5
 LOGIN5=$(secret_login "agentfs-home-$PV5")
-PRODUCER5="$(kd get secret "agentfs-home-$PV5" -o jsonpath='{.data.producerUsername}' | base64 -d):$(kd get secret "agentfs-home-$PV5" -o jsonpath='{.data.producerPassword}' | base64 -d)"
+PRODUCER5=$(secret_login "agentfs-producer-$PV5")
 assert_eq true "$(kd exec "$SERVER-0" -c admin -- git --git-dir "/srv/git/repos/$REPO5.git" config --get agentfs.livePatches)" \
   "the claim's repository gives its producers the live right"
 LIVE_UID=$(ka get pod live-writer -o jsonpath='{.metadata.uid}')

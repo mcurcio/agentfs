@@ -35,7 +35,7 @@ use agentfs_contracts::volume::VolumeHome;
 
 use crate::params::{ParamError, VolumeContext, VolumeParams, is_ephemeral, pod_context};
 use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord, ClaimState};
-use crate::server_home::Login;
+use crate::server_home::{Login, producer_secret_name, secret_name};
 use crate::supervisor::{Supervisor, ViewSpec};
 use crate::volume::check_capability;
 
@@ -125,6 +125,27 @@ fn claim(handle: &str, context: &HashMap<String, String>) -> Result<NodeClaim, E
     }
 }
 
+/// The `<pv>` of the login Secret `agentfs-home-<pv>` that this driver's
+/// PersistentVolume of handle `handle`, among `pvs`, names
+/// (`nodePublishSecretRef`): the PV's own name for a PV CreateVolume made,
+/// the kept PV's for a kept volume bound again. The producer Secret is
+/// `agentfs-producer-<pv>` beside it. None when no PV of the handle names
+/// such a Secret. Pure: the upgrade's one decision of which Secrets a
+/// publish is of.
+pub(crate) fn pv_of_handle(pvs: &[serde_json::Value], handle: &str) -> Option<String> {
+    pvs.iter().find_map(|pv| {
+        let csi = pv.get("spec")?.get("csi")?;
+        if csi.get("driver")?.as_str()? != crate::DRIVER_NAME
+            || csi.get("volumeHandle")?.as_str()? != handle
+        {
+            return None;
+        }
+        let secret = csi.get("nodePublishSecretRef")?.get("name")?.as_str()?;
+        let pv = secret.strip_prefix(crate::server_home::SECRET_PREFIX)?;
+        (!pv.is_empty() && secret == secret_name(pv)).then(|| pv.to_owned())
+    })
+}
+
 impl NodeService {
     /// For a volume homed or mirrored on the chart's git server
     /// (`serverMirror`), the volume's writer login as the kubelet
@@ -162,6 +183,71 @@ impl NodeService {
             }
         }
         self.supervisor.store_login(handle, &login)
+    }
+
+    /// For a volume a release before the producer Secret made, whose
+    /// `agentfs-home-<pv>` the kubelet brought with the producer login
+    /// beside the writer's ([`Login::older_producer`]): the producer
+    /// Secret `agentfs-producer-<pv>` created with it, once, as CreateVolume
+    /// makes it for a new volume. Its `<pv>`, which the call does not
+    /// carry, is the one the PV of the handle names in its login Secret
+    /// ([`pv_of_handle`]).
+    /// An extra: a failure is logged, the publish goes on, and the next
+    /// publish tries again. Nothing for a Secret with no producer login, or
+    /// one of another volume or kind.
+    async fn give_producer_secret(
+        &self,
+        handle: &str,
+        params: &VolumeParams,
+        secrets: &HashMap<String, String>,
+    ) {
+        let Some(producer) = Login::older_producer(secrets) else {
+            return;
+        };
+        match producer.user() {
+            Ok(user) if user.volume == params.id() && user.kind == LoginKind::Producer => {}
+            _ => {
+                eprintln!(
+                    "volume {handle}: its Secret's producerUsername {:?} is not a producer of \
+                     volume {handle}; no producer Secret made from it",
+                    producer.username
+                );
+                return;
+            }
+        }
+        let Some(repository) = crate::controller::server_repos(&params.identity)
+            .first()
+            .map(|repo| repo.path().to_string())
+        else {
+            return;
+        };
+        let namespace = self.supervisor.config().plugin.namespace.clone();
+        let made = async {
+            let kube = crate::kube::Kube::in_cluster().map_err(|e| e.to_string())?;
+            let (pvs, _) = kube
+                .list("/api/v1/persistentvolumes")
+                .await
+                .map_err(|e| e.to_string())?;
+            let pv = pv_of_handle(&pvs, handle).ok_or_else(|| {
+                format!("no PV of this driver names volume {handle} and an agentfs-home Secret")
+            })?;
+            let name = producer_secret_name(&pv);
+            crate::controller::create_login_secret(&namespace, &name, &repository, Some(&producer))
+                .await
+                .map(|made| (name, made))
+                .map_err(|e| e.to_string())
+        };
+        match made.await {
+            Ok((name, crate::kube::Made::Created)) => eprintln!(
+                "volume {handle}: Secret {name} made with the producer login its older Secret \
+                 held (docs/runbooks/upgrading-the-csi-driver.md)"
+            ),
+            Ok((_, crate::kube::Made::AlreadyExists)) => {}
+            Err(why) => eprintln!(
+                "volume {handle}: its Secret holds the producer login of an older release, and \
+                 its producer Secret was not made: {why}; the next publish tries again"
+            ),
+        }
     }
 
     /// The view NodePublish opens: the claim's own volume, or a fork
@@ -389,6 +475,8 @@ impl Node for NodeService {
         let claim = claim(&handle, &req.volume_context)?;
         if let Some(params) = claim.params() {
             self.store_server_login(&handle, params, &req.secrets)?;
+            self.give_producer_secret(&handle, params, &req.secrets)
+                .await;
         }
         let (volume, tree) = self.resolve(&handle, &claim).await?;
         self.supervisor
@@ -439,5 +527,49 @@ impl Node for NodeService {
             node_id,
             max_volumes_per_node: 0,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pv_of_handle;
+    use serde_json::json;
+
+    fn pv(name: &str, driver: &str, handle: &str, secret: Option<&str>) -> serde_json::Value {
+        let mut csi = json!({"driver": driver, "volumeHandle": handle});
+        if let Some(secret) = secret {
+            csi["nodePublishSecretRef"] = json!({"name": secret, "namespace": "agentfs-csi"});
+        }
+        json!({"metadata": {"name": name}, "spec": {"csi": csi}})
+    }
+
+    /// The upgrade names a volume's producer Secret after the login Secret
+    /// the PV of its handle names, of this driver only.
+    ///
+    /// Mutation: take another driver's PV, or the PV's own name over its
+    /// Secret's → red.
+    #[test]
+    fn a_publish_is_of_the_secret_its_handles_pv_names() {
+        let driver = crate::DRIVER_NAME;
+        let pvs = [
+            pv(
+                "pvc-other",
+                "other.example",
+                "h",
+                Some("agentfs-home-pvc-other"),
+            ),
+            pv("pvc-none", driver, "h", None),
+            pv("pvc-odd", driver, "h", Some("somebody-else")),
+            pv("pvc-1", driver, "h", Some("agentfs-home-pvc-1")),
+            pv("pvc-1-again", driver, "g", Some("agentfs-home-pvc-0")),
+        ];
+        assert_eq!(pv_of_handle(&pvs, "h").as_deref(), Some("pvc-1"));
+        assert_eq!(
+            pv_of_handle(&pvs, "g").as_deref(),
+            Some("pvc-0"),
+            "a kept volume bound again keeps its Secrets' name"
+        );
+        assert_eq!(pv_of_handle(&pvs, "f"), None);
+        assert_eq!(pv_of_handle(&pvs[..3], "h"), None);
     }
 }

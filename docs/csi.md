@@ -914,8 +914,9 @@ through each remote's own grant and as below for the chart's git server.
 
 With the chart's git server as a home (`homeServer`), the node plugin's
 `agentfs-csi` also gets Role `agentfs-csi-home` in the driver namespace:
-`create` on secrets, to write each new volume's login, and `get` on the one
-Secret `agentfs-git-server-install`. It never reads a volume's Secret:
+`create` on secrets, to write each new volume's two login Secrets, and
+`get` on the one Secret `agentfs-git-server-install`. It never reads a
+volume's Secret:
 CreateVolume asks whether one exists with a dry-run create
 (`dryRun=All`, the Secret's name and annotations without its data), which
 needs only `create`. The server's own account has Role
@@ -978,7 +979,7 @@ anyone who holds a login:
 | Who | Holds | Can |
 |---|---|---|
 | a volume's host | the volume's writer login, from `agentfs-home-<pv>`, in a file under the node state (0600) while the volume is on the node | fetch and push its one repository, `/git/<install>/<id>.git`, as the repository's role admits |
-| a patch producer | the volume's producer login, from the same Secret (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes`; the hook refuses every other ref. It can also fetch the whole repository, every ref included: the server does not filter what a producer's fetch lists |
+| a patch producer | the volume's producer login, from its own Secret `agentfs-producer-<pv>`, which holds no writer login (never written on a node) | push only `inbox/<n>` of the volume, through `/inbox/<install>/<id>.git`, bounded by `server.producerMaxBytes`; the hook refuses every other ref. It can also fetch the whole repository, every ref included: the server does not filter what a producer's fetch lists |
 | the node plugin | the install login, read from `agentfs-git-server-install` at each CreateVolume and DeleteVolume and never stored | ensure a repository of its install with the hashes of new logins (beside the logins it holds until a create commits them, never after), commit a repository's logins, and revoke them. It fetches and pushes nothing itself, but adding a login to a volume not yet committed, or revoking a volume's logins and ensuring its own, gives it that volume's writer login: it is as strong as every writer login of its install, and every node's plugin account can read it |
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
 | the server's `admin` | the logins' hashes, never a password | answer `ensure`, `commit` and `revoke` on a unix socket |
@@ -1013,8 +1014,8 @@ chart's setup takes only the install it added itself, never one that
 certificate against the CA ConfigMap; the server does not answer plain HTTP.
 Admission policies hold what RBAC cannot scope: `agentfs-home-class` (a
 class on the server names the two logins exactly), `agentfs-home-secrets`
-(the node plugin creates only an Opaque `agentfs-home-<pv>` annotated with
-its repository), and the PV rules in `agentfs-provisioner` (above). The node
+(the node plugin creates only an Opaque `agentfs-home-<pv>` or
+`agentfs-producer-<pv>` annotated with its repository), and the PV rules in `agentfs-provisioner` (above). The node
 plugin cannot `get` those Secrets (its only reads are the remote objects
 its grants name): CreateVolume learns whether a volume's Secret exists by a
 dry-run create, never by reading it. A NetworkPolicy,
@@ -1475,14 +1476,20 @@ own ([helm](helm.md#the-git-server)). The repository's role is `home`: its
    makes new logins of the next generation and asks again;
 5. runs `agentfs init --home agentfs-server --volume-id <id>` with the
    writer login, as for any home;
-6. creates the Secret `agentfs-home-<pv>` with both logins (`username` and
-   `password`, `producerUsername` and `producerPassword`), annotated with
-   its repository: the create's last write to the Kubernetes API;
-7. commits the Secret's logins on the server (`/admin/v1/commit`): the
-   server removes every other login it holds for the repository, and from
-   then on adds none (`Committed`, 409) until a revoke. A seal (a commit
-   naming none) also stops the adds, but removes nothing, so this commit
-   removes the others even when another create's seal came first.
+6. creates the Secret `agentfs-producer-<pv>` with the producer login
+   (`username` and `password`), annotated with its repository. One that
+   exists is an earlier attempt's, whose producer login the server holds:
+   it is kept;
+7. creates the Secret `agentfs-home-<pv>` with the writer login alone
+   (`username` and `password`), annotated with its repository: the
+   create's last write to the Kubernetes API;
+8. commits the Secrets' logins on the server (`/admin/v1/commit`): the
+   writer's, and the producer's when step 6 made its Secret. The server
+   removes every other login of each kind the commit names, keeps every
+   login of a kind it names none of, and from then on adds none
+   (`Committed`, 409) until a revoke. A seal (a commit naming none) also
+   stops the adds, but removes nothing, so this commit removes the others
+   even when another create's seal came first.
 
 The server, not a lock, keeps the Secret and the server in step, and no
 Secret is read. The start lock is the node's own, so two node plugins can
@@ -1505,25 +1512,37 @@ repository whose id is another volume's is refused (`FailedPrecondition`),
 as are a wrong or old install login, a path of another install, and logins
 committed whose Secret is gone. An unreachable server, or a fault on its
 side (HTTP 500), is `Unavailable`, and retried. At NodePublish the kubelet hands
-the driver the volume's Secret: the driver refuses one whose `username` is
+the driver the volume's writer Secret: the driver refuses one whose `username` is
 not the writer of the claim's volume id, stores the writer login under the
 node state (0600), and names it, with the server's URL and CA, in a
 settings file each host of the volume includes before its own settings. The
-producer login is never written on a node. Both files go with the claim's
+producer login is never written on a node. A writer Secret that a release
+before the producer Secret made also holds the producer login
+(`producerUsername` and `producerPassword`): NodePublish then creates
+`agentfs-producer-<pv>` with it, once, beside the `agentfs-home-<pv>` the
+PV of the volume's handle names
+([upgrading](runbooks/upgrading-the-csi-driver.md)). Both files go with the claim's
 record once its cache leaves the node.
 
 **Patches on the server.** A class that names no `patchRemote` takes the
 home as its volumes' patch remote ([configuration](configuration.md#tree-volumes-the-operator-settings-file),
 `agentfs.patchRemote`): the patch queue reads `inbox/*` from the home while
 it lays the cache out, and its verdicts move with the stage. A producer
-pushes a patch with the producer login from the volume's Secret to
+pushes a patch with the producer login from the volume's producer Secret,
+`agentfs-producer-<pv>` in the driver's namespace, to
 `https://<server>/inbox/<install>/<id>.git`, the inbox's own location: a
 push there may only add `inbox/<n>`, judged as `serve-git` judges one
 ([patches](patches.md)), and is bounded by `server.producerMaxBytes`. A claim is seeded from data that already exists the same way: a Job
 that mounts the data runs `agentfs patch submit --dir` against that inbox
 with the producer login and the claim's rules, and the volume's next start
 lands it as one change ([a patch from a directory](patches.md#a-patch-from-a-directory));
-`server.producerMaxBytes` must hold the seed's packed size.
+`server.producerMaxBytes` must hold the seed's packed size. A producer's
+account is given its one volume's login with a Role in the driver's
+namespace granting `get` on `agentfs-producer-<pv>` by `resourceNames`
+(and on the CA ConfigMap `agentfs-git-server-ca`): it reads no writer
+login, since the writer's is only in `agentfs-home-<pv>`. A Secret cannot
+be limited by key in Kubernetes, which is why the two logins are two
+Secrets.
 
 **A mirror on the server.** A class with `serverMirror: "true"` (and a home
 that is not the server: a node or a defined remote) gives each claim a
@@ -1540,7 +1559,7 @@ patches from it. Its hook admits the prefix's refs created or moved
 forward. The class carries the same four secret parameters (§5).
 
 Deleting a claim revokes its logins on the server, which uncommits them,
-and keeps the repository and its Secret.
+and keeps the repository and its two Secrets.
 **A recreated claim** gets a new PV, so a new volume: it never reaches the
 old history by itself. To attach a kept volume, follow
 [home-server.md](runbooks/home-server.md#attaching-a-kept-volume). Two

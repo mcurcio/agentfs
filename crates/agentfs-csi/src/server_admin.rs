@@ -43,7 +43,9 @@
 //! adds (each attempt's logins of its own generation, a held user never
 //! overwritten), so whichever create's Secret the Kubernetes API makes,
 //! the server holds its logins. That create's commit then removes every
-//! other attempt's, and from then on ensure adds none; so does a seal, by a
+//! other attempt's of each kind it names (a create that found a producer
+//! Secret an earlier attempt made names only its writer, so every producer
+//! login stays), and from then on ensure adds none; so does a seal, by a
 //! create that found the Secret made, which removes nothing and leaves the
 //! removal to the Secret's own commit, whichever comes first. Only a revoke
 //! (the claim deleted) uncommits. At the server's start, before it serves, the setup
@@ -699,9 +701,10 @@ impl Admin {
 
     /// The answer to one commit request ([`CommitRequest`]): every login it
     /// names must be held with its hash, and the logins are committed. The
-    /// first commit that names logins (the Secret's) removes every other
-    /// login, even after a seal; a seal, and any commit after that first,
-    /// removes nothing.
+    /// first commit that names logins (the Secrets') removes every other
+    /// login of each kind it names, even after a seal, and keeps every
+    /// login of a kind it names none of; a seal, and any commit after that
+    /// first, removes nothing.
     pub fn commit(&self, authorization: Option<&str>, body: &[u8]) -> CommitResult {
         match self.try_commit(authorization, body) {
             Ok(result) => result,
@@ -759,7 +762,9 @@ impl Admin {
                     return Ok(CommitResult::NotHeld { user: name });
                 }
             }
-            if done || named.is_empty() {
+            // A kind the commit names no login of keeps every login: a
+            // producer Secret an earlier attempt made holds one of them.
+            if done || !named.iter().any(|(u, _)| u.kind == kind) {
                 continue;
             }
             let mine: LoginLines = lines
@@ -1804,6 +1809,65 @@ mod tests {
             "a revoked repository takes its kept Secret's logins back"
         );
         assert_eq!(users().len(), 2);
+    }
+
+    /// A commit that names only a writer (its create found the producer
+    /// Secret an earlier attempt made) removes the other writers and keeps
+    /// every producer, so the producer Secret's login stays valid.
+    ///
+    /// Mutation: prune every kind at a commit that names logins → red.
+    #[test]
+    fn a_commit_keeps_every_login_of_a_kind_it_names_none_of() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let p = path("east", id);
+        let first = VolumeLogins::generate(id).unwrap();
+        let second = VolumeLogins::generate_at(id, 2).unwrap();
+        for (logins, answer) in [
+            (&first, EnsureResult::Created),
+            (&second, EnsureResult::Exists),
+        ] {
+            assert_eq!(
+                f.admin
+                    .ensure(Some(&auth), &body(&request("east", id, logins))),
+                answer
+            );
+        }
+        let writer_only = CommitRequest {
+            install: "east".into(),
+            path: p.to_string(),
+            logins: second
+                .hashes()
+                .unwrap()
+                .into_iter()
+                .filter(|l| l.user == second.writer.username)
+                .collect(),
+        };
+        assert_eq!(
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&writer_only).unwrap()),
+            CommitResult::Committed
+        );
+        let held = |kind| -> Vec<String> {
+            read_logins(&f.admin.root().login_file(&p, kind))
+                .unwrap()
+                .into_iter()
+                .map(|(user, _)| user)
+                .collect()
+        };
+        assert_eq!(
+            held(LoginKind::Writer),
+            std::slice::from_ref(&second.writer.username)
+        );
+        assert_eq!(
+            held(LoginKind::Producer),
+            [
+                first.producer.username.clone(),
+                second.producer.username.clone()
+            ],
+            "no producer named, none removed"
+        );
     }
 
     /// A seal that comes before the Secret's own commit (two creates racing,

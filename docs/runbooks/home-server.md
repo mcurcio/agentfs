@@ -3,8 +3,9 @@
 The chart's git server (`server.enabled`, [helm](../helm.md#the-git-server))
 keeps each remote-backed volume of a class with `homeRemote: agentfs-server`
 in a repository of its own, `<install>/<id>.git`, `<id>` the volume's id,
-with two logins of its own, a writer and a producer, in the Secret
-`agentfs-home-<pv>` ([csi](../csi.md#15-remote-backed-volumes)). A class
+with two logins of its own, each in a Secret of its own in the driver's
+namespace: the writer's in `agentfs-home-<pv>`, the producer's in
+`agentfs-producer-<pv>` ([csi](../csi.md#15-remote-backed-volumes)). A class
 with `serverMirror: "true"` gets the same for each claim's mirror. This page
 covers what an operator does by hand: reading what the server holds,
 attaching or removing a kept volume, logins, saves left under `fenced/` and
@@ -34,14 +35,14 @@ repository whose logins were revoked (its claim deleted) lists none.
 
 ## Attaching a kept volume
 
-Deleting a claim keeps its repository and Secret and revokes its logins on
+Deleting a claim keeps its repository and Secrets and revokes its logins on
 the server. A claim made again gets a new PV, so a new, empty volume. To
-give a claim the kept history, give the kept Secret's logins back to the
+give a claim the kept history, give the kept Secrets' logins back to the
 server, then bind the claim to a static PV that names the kept volume. Set,
 for the kept volume and the claim to make:
 
 ```sh
-PV=pvc-...                 # the old PV's name: its Secret is agentfs-home-$PV
+PV=pvc-...                 # the old PV's name: its Secrets are agentfs-home-$PV and agentfs-producer-$PV
 MIRRORS=                   # the class's mirrors, sorted, comma-separated (empty for none)
 PATCH_REMOTE=agentfs-server  # the class's patchRemote (its default here: the home)
 EXCLUDE= ATTRIBUTES=       # the old claim's exclude and attributes annotations (empty for none)
@@ -66,9 +67,9 @@ echo "$REPO $ID $NAME"
 ```
 
 **Give the logins back.** The server keeps only each login's hash, so the
-Secret is the one copy of the passwords, and no CSI call reads it. Send the
+Secrets are the one copy of the passwords, and no CSI call reads them. Send the
 server, with the install login (the Secret `agentfs-git-server-install`), an
-ensure of the repository naming the volume, its id and the Secret's two
+ensure of the repository naming the volume, its id and the two Secrets'
 users, each with its password's hash: nginx's `{SSHA}`, SHA-1 of the
 password and an 8-byte salt, then the salt, the salt the first 8 bytes of
 SHA-256 of `agentfs login salt` and the password. From a pod the server's
@@ -80,13 +81,13 @@ secret() { kubectl -n agentfs-csi get secret "$1" -o jsonpath="{.data.$2}" | bas
 ssha() { python3 -c 'import base64, hashlib, sys
 p = sys.argv[1].encode(); salt = hashlib.sha256(b"agentfs login salt" + p).digest()[:8]
 print("{SSHA}" + base64.b64encode(hashlib.sha1(p + salt).digest() + salt).decode())' "$1"; }
-S=agentfs-home-$PV
+S=agentfs-home-$PV P=agentfs-producer-$PV
 curl -sS --cacert ca.crt \
   -u "$(secret agentfs-git-server-install username):$(secret agentfs-git-server-install password)" \
   -H 'content-type: application/json' --data "{\"install\":\"$INSTALL\",\"path\":\"$REPO\",\
 \"role\":\"home\",\"volume\":\"$NAME\",\"volumeId\":\"$ID\",\"logins\":[\
 {\"user\":\"$(secret "$S" username)\",\"hash\":\"$(ssha "$(secret "$S" password)")\"},\
-{\"user\":\"$(secret "$S" producerUsername)\",\"hash\":\"$(ssha "$(secret "$S" producerPassword)")\"}]}" \
+{\"user\":\"$(secret "$P" username)\",\"hash\":\"$(ssha "$(secret "$P" password)")\"}]}" \
   https://agentfs-git-server.agentfs-csi.svc:8443/admin/v1/ensure
 ```
 
@@ -102,12 +103,16 @@ curl -sS --cacert ca.crt \
   -u "$(secret agentfs-git-server-install username):$(secret agentfs-git-server-install password)" \
   -H 'content-type: application/json' --data "{\"install\":\"$INSTALL\",\"path\":\"$REPO\",\"logins\":[\
 {\"user\":\"$(secret "$S" username)\",\"hash\":\"$(ssha "$(secret "$S" password)")\"},\
-{\"user\":\"$(secret "$S" producerUsername)\",\"hash\":\"$(ssha "$(secret "$S" producerPassword)")\"}]}" \
+{\"user\":\"$(secret "$P" username)\",\"hash\":\"$(ssha "$(secret "$P" password)")\"}]}" \
   https://agentfs-git-server.agentfs-csi.svc:8443/admin/v1/commit
 ```
 
 It answers 200 (`committed`), having removed every other login of the
-repository. A lost Secret cannot be
+repository. A volume of a release before the producer Secret that was
+never published since keeps its producer login in `agentfs-home-$PV`
+(`producerUsername` and `producerPassword`): make its producer Secret
+first ([upgrading](upgrading-the-csi-driver.md#to-the-producer-secret)).
+A lost Secret cannot be
 given back, since no password is kept anywhere else: give the volume new
 logins by rotating them (below), with `rotate begin` for each kind.
 
@@ -168,7 +173,7 @@ Once its history is no longer wanted, and no PV names it (with `PV`,
 kubectl -n agentfs-csi exec agentfs-git-server-0 -c admin -- \
   rm -rf "/srv/git/repos/$INSTALL/$ID.git" \
     "/srv/git/logins/$INSTALL/$ID.writer" "/srv/git/logins/$INSTALL/$ID.producer"
-kubectl -n agentfs-csi delete secret "agentfs-home-$PV"
+kubectl -n agentfs-csi delete secret "agentfs-home-$PV" "agentfs-producer-$PV"
 ```
 
 This deletes history: copy the repository elsewhere first if in doubt.
@@ -188,9 +193,9 @@ kubectl -n agentfs-csi patch secret "agentfs-home-$PV" --type merge -p "{\"strin
 rm -f /tmp/login
 ```
 
-For the producer's login use `--kind producer` and the Secret's keys
-`producerUsername` and `producerPassword`, and give the new login to the
-producer. A writer's new login reaches a pod only at its next NodePublish:
+For the producer's login use `--kind producer` and the producer's Secret,
+`agentfs-producer-$PV`, with the same keys `username` and `password`; a
+producer that reads that Secret takes the new login at its next read. A writer's new login reaches a pod only at its next NodePublish:
 restart the volume's workload (a planned move, as for any restart). Then
 finish:
 
@@ -209,20 +214,23 @@ a server mirror's.
 ## A create's leftover logins
 
 `admin list` can show a volume's repository holding more logins of a kind
-than its Secret names (`<id>-writer.1` and `<id>-writer.2`, say). Each
+than its Secrets name (`<id>-writer.1` and `<id>-writer.2`, say). Each
 attempt of a CreateVolume adds its own generation of logins, and the
-attempt that made the Secret removes the others when it commits them
+attempt that made the Secrets removes the others when it commits them
 ([csi](../csi.md#15-remote-backed-volumes)). A create that stopped
-between the Secret and its commit leaves them (its node plugin stopped,
+between the Secrets and its commit leaves them (its node plugin stopped,
 the Secret's create answered with no reply, or the commit failed on one of
 two repositories): logins whose passwords no one holds, since a failed
-attempt never wrote them anywhere. The Secret's
-own logins work. To remove the others, read which generation the Secret
-names, then rotate that kind as above: `rotate finish` keeps only the
-newest.
+attempt never wrote them anywhere. A create that found the producer
+Secret an earlier attempt made keeps every producer login, its own among
+them, so the producer Secret may name an older generation than the newest
+held. The Secrets' own logins work. To remove the others, read which
+generation each Secret names, then rotate that kind as above: the new
+login goes into the Secret, and `rotate finish` keeps only it.
 
 ```sh
 kubectl -n agentfs-csi get secret "agentfs-home-$PV" -o jsonpath='{.data.username}' | base64 -d
+kubectl -n agentfs-csi get secret "agentfs-producer-$PV" -o jsonpath='{.data.username}' | base64 -d
 ```
 
 **A create refused with "logins committed ... their Secret is gone".** The

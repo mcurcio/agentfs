@@ -8,8 +8,10 @@
 //! that reach only it: a writer and a producer
 //! ([`agentfs_contracts::identity::LoginUser`], `<id>-<kind>.<generation>`).
 //! Each login's password is 256 random bits ([`Login::generate`]), made once
-//! by the provisioner, kept only in the volume's Secret
-//! `agentfs-home-<pv>` ([`VolumeLogins`]); the server holds its hash
+//! by the provisioner, kept only in the volume's two Secrets, the writer's
+//! `agentfs-home-<pv>` and the producer's `agentfs-producer-<pv>`
+//! ([`VolumeLogins`]), so a producer can be given its login without the
+//! writer's; the server holds its hash
 //! ([`LoginHash`]), one `{SSHA}` line per user in its nginx login file
 //! ([`htpasswd_line`]). The admin service (`crate::server_admin`) answers
 //! [`EnsureRequest`] with an [`EnsureResult`], [`CommitRequest`] with a
@@ -28,9 +30,18 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 
-/// The prefix of each volume's Secret, `agentfs-home-<pv>`, in the
+/// The prefix of each volume's writer Secret, `agentfs-home-<pv>`, in the
 /// driver's namespace.
 pub const SECRET_PREFIX: &str = "agentfs-home-";
+
+/// The prefix of each volume's producer Secret, `agentfs-producer-<pv>`, in
+/// the driver's namespace.
+pub const PRODUCER_SECRET_PREFIX: &str = "agentfs-producer-";
+
+/// The keys a release before the producer Secret kept the producer login
+/// under in `agentfs-home-<pv>`: read only to give such a volume its
+/// producer Secret ([`Login::older_producer`]).
+pub const OLDER_PRODUCER_KEYS: [&str; 2] = ["producerUsername", "producerPassword"];
 
 /// The Secret, in the driver's namespace, that holds the install login
 /// (`username`, `password`): csi-provisioner hands it to CreateVolume and
@@ -65,6 +76,13 @@ pub fn repo_url(server: &str, path: &ServerPath) -> String {
 /// rules are tested against it.
 pub fn secret_name(pv: &str) -> String {
     format!("{SECRET_PREFIX}{pv}")
+}
+
+/// A volume's producer Secret: `agentfs-producer-<pv>`, holding the
+/// producer login alone (`username`, `password`), so an integrator's
+/// account can be given `get` on it by name without the writer login.
+pub fn producer_secret_name(pv: &str) -> String {
+    format!("{PRODUCER_SECRET_PREFIX}{pv}")
 }
 
 /// A login: basic auth's username and password.
@@ -122,14 +140,34 @@ impl Login {
         format!("username={}\npassword={}\n", self.username, self.password)
     }
 
-    /// A login from a CSI call's secrets (`username`, `password`); none
-    /// when either is missing or empty.
+    /// A login from a CSI call's secrets, or a login Secret's data
+    /// (`username`, `password`); none when either is missing or empty.
     pub fn from_secrets(secrets: &HashMap<String, String>) -> Option<Self> {
         let get = |key: &str| secrets.get(key).filter(|v| !v.is_empty()).cloned();
         Some(Self {
             username: get("username")?,
             password: get("password")?,
         })
+    }
+
+    /// The producer login a release before the producer Secret kept in
+    /// `agentfs-home-<pv>` ([`OLDER_PRODUCER_KEYS`]); none when either key
+    /// is missing or empty, as in every Secret this release makes.
+    pub fn older_producer(secrets: &HashMap<String, String>) -> Option<Self> {
+        let [user, password] = OLDER_PRODUCER_KEYS;
+        let get = |key: &str| secrets.get(key).filter(|v| !v.is_empty()).cloned();
+        Some(Self {
+            username: get(user)?,
+            password: get(password)?,
+        })
+    }
+
+    /// The login as a login Secret's data: `username` and `password`.
+    pub fn to_secret(&self) -> HashMap<String, String> {
+        HashMap::from([
+            ("username".to_owned(), self.username.clone()),
+            ("password".to_owned(), self.password.clone()),
+        ])
     }
 }
 
@@ -180,7 +218,9 @@ pub fn htpasswd_line(user: &LoginUser, hash: &LoginHash) -> String {
     format!("{user}:{}\n", hash.as_str())
 }
 
-/// A volume's two logins, as its Secret holds them.
+/// A volume's two logins: the writer's, kept in `agentfs-home-<pv>`, and
+/// the producer's, kept in `agentfs-producer-<pv>` (each
+/// [`Login::to_secret`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeLogins {
     pub writer: Login,
@@ -213,39 +253,6 @@ impl VolumeLogins {
             writer: Login::generate(user(LoginKind::Writer))?,
             producer: Login::generate(user(LoginKind::Producer))?,
         })
-    }
-
-    /// The logins of a volume's Secret (`username`, `password`,
-    /// `producerUsername`, `producerPassword`); none when a key is missing
-    /// or empty.
-    pub fn from_secret(data: &HashMap<String, String>) -> Option<Self> {
-        let get = |key: &str| data.get(key).filter(|v| !v.is_empty()).cloned();
-        Some(Self {
-            writer: Login {
-                username: get("username")?,
-                password: get("password")?,
-            },
-            producer: Login {
-                username: get("producerUsername")?,
-                password: get("producerPassword")?,
-            },
-        })
-    }
-
-    /// The Secret's data ([`VolumeLogins::from_secret`]).
-    pub fn to_secret(&self) -> HashMap<String, String> {
-        HashMap::from([
-            ("username".to_owned(), self.writer.username.clone()),
-            ("password".to_owned(), self.writer.password.clone()),
-            (
-                "producerUsername".to_owned(),
-                self.producer.username.clone(),
-            ),
-            (
-                "producerPassword".to_owned(),
-                self.producer.password.clone(),
-            ),
-        ])
     }
 
     /// The one volume both logins name, each of its own kind.
@@ -842,10 +849,11 @@ mod tests {
     fn volume_logins_name_one_volume_each_of_its_kind() {
         let logins = VolumeLogins::generate(id(1)).unwrap();
         assert_eq!(logins.volume(), Ok(id(1)));
-        assert_eq!(
-            VolumeLogins::from_secret(&logins.to_secret()),
-            Some(logins.clone())
-        );
+        // Each Secret holds its one login, under the same two keys.
+        for login in [&logins.writer, &logins.producer] {
+            assert_eq!(Login::from_secrets(&login.to_secret()), Some(login.clone()));
+            assert_eq!(login.to_secret().len(), 2);
+        }
         let other = VolumeLogins::generate(id(2)).unwrap();
         let crossed = VolumeLogins {
             writer: logins.writer.clone(),
@@ -857,13 +865,32 @@ mod tests {
             producer: logins.writer.clone(),
         };
         assert!(swapped.volume().is_err());
-        let mut missing = logins.to_secret();
-        missing.remove("producerPassword");
-        assert_eq!(VolumeLogins::from_secret(&missing), None);
+        let mut missing = logins.writer.to_secret();
+        missing.remove("password");
+        assert_eq!(Login::from_secrets(&missing), None);
         let hashes = logins.hashes().unwrap();
         assert_eq!(hashes.len(), 2);
         assert_eq!(hashes[0].user, logins.writer.username);
         assert_eq!(hashes[0].hash, LoginHash::of(&logins.writer).as_str());
+    }
+
+    #[test]
+    fn an_older_releases_secret_names_its_producer_login() {
+        let logins = VolumeLogins::generate(id(1)).unwrap();
+        // This release's writer Secret holds no producer login.
+        assert_eq!(Login::older_producer(&logins.writer.to_secret()), None);
+        // An older release's held both, the producer's under its own keys.
+        let mut older = logins.writer.to_secret();
+        older.insert("producerUsername".into(), logins.producer.username.clone());
+        older.insert("producerPassword".into(), logins.producer.password.clone());
+        assert_eq!(Login::older_producer(&older), Some(logins.producer.clone()));
+        assert_eq!(Login::from_secrets(&older), Some(logins.writer.clone()));
+        older.insert("producerPassword".into(), String::new());
+        assert_eq!(Login::older_producer(&older), None);
+        assert_eq!(
+            producer_secret_name("pvc-0b1c"),
+            "agentfs-producer-pvc-0b1c"
+        );
     }
 
     #[test]
