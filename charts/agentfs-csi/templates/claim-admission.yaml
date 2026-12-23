@@ -1,6 +1,7 @@
 {{- if .Values.claimAdmission.enabled }}
 # A claim's agentfs.mcurcio.github.io/ annotations are read once, at
-# CreateVolume, and frozen into its PV (docs/csi.md "Who can change what"):
+# CreateVolume, and frozen into its PV, or for live-patches into its
+# repositories on the chart's git server (docs/csi.md "Who can change what"):
 # no edit, addition or removal after the claim is made, so the claim never
 # says what its volume does not do.
 apiVersion: admissionregistration.k8s.io/v1

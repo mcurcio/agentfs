@@ -530,6 +530,11 @@ Details worth knowing before you script them:
   <error>`; the boot goes on, and the run's counts are what the patch
   gauges read. Each `merge=` line of the operator's `info/attributes` is
   logged as not built.
+- While a view serves, `mount`, `host` and a home's host run the live
+  queue (`run_patches_live`) each time the volume's inbox changes: with no
+  patch remote, by inotify on `<state>/inbox.git`; with one, by its ref
+  watch, fetching first (`launcher/inbox_watch.rs`; [live
+  patches](../patches.md#live-patches)). A run logs as the boot's does.
 - `patch apply [--no-fetch]` runs the queue on a stopped tree volume
   (`Domains::open`, as the launcher `integrator`) and prints one line per
   fetched patch, verdict, stop and the counts. Exit 0; 1 when this run held

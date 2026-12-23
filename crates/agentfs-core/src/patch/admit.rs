@@ -54,6 +54,10 @@ pub enum Right {
     Barrier,
     /// Ask the volume to apply its queue (`POST /agentfs/apply`).
     Integrator,
+    /// Offer a live patch (`Agentfs-Land: live`, with [`Right::Offer`]): a
+    /// tree volume's `serve-git` lands it while the volume serves, only as
+    /// a fast-forward of the root from its parent (ledger R19).
+    Live,
 }
 
 impl Right {
@@ -64,13 +68,20 @@ impl Right {
             Self::Approve => "approve",
             Self::Barrier => "barrier",
             Self::Integrator => "integrator",
+            Self::Live => "live",
         }
     }
 
     fn parse(value: &str) -> Option<Self> {
-        [Self::Offer, Self::Approve, Self::Barrier, Self::Integrator]
-            .into_iter()
-            .find(|r| r.as_str() == value.trim())
+        [
+            Self::Offer,
+            Self::Approve,
+            Self::Barrier,
+            Self::Integrator,
+            Self::Live,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == value.trim())
     }
 }
 
@@ -98,7 +109,7 @@ impl Pusher {
 
 /// `[agentfsPusher "<name>"]` sections of the volume's config, sorted by
 /// name. A section needs `tokenFile` (an absolute path); each `right` is
-/// one of `offer`, `approve`, `barrier`, `integrator`.
+/// one of `offer`, `approve`, `barrier`, `integrator`, `live`.
 pub fn pushers(config: &git2::Config) -> Result<Vec<Pusher>, ConfigError> {
     let mut names = config::subsections(config, PUSHER_SECTION, "tokenFile")?;
     names.extend(config::subsections(config, PUSHER_SECTION, "right")?);
@@ -114,7 +125,7 @@ pub fn pushers(config: &git2::Config) -> Result<Vec<Pusher>, ConfigError> {
             let right = Right::parse(&value).ok_or_else(|| ConfigError::BadChoice {
                 key: key.clone(),
                 value: value.clone(),
-                allowed: "offer, approve, barrier, integrator",
+                allowed: "offer, approve, barrier, integrator, live",
             })?;
             rights.insert(right);
         }

@@ -552,6 +552,10 @@ pub(super) enum Change {
         source: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         groups: Vec<PointGroup>,
+        /// A live patch's Apply: its commit carries `Agentfs-Land: live`
+        /// (ledger R19), so the root's take lands it only as a fast-forward.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
     },
     /// Rows alone: no branch moves.
     Rows,

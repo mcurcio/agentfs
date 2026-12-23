@@ -106,8 +106,9 @@ impl Domains {
     /// [`IntegrateError::Moved`], nothing written and the fork left open.
     /// A key another launcher's fork holds is
     /// [`IntegrateError::KeyTaken`], nothing written. Then the client
-    /// detached, the key ended (the fork drops at the next
-    /// settle), the root's queue taken until quiet again, and the outcome
+    /// detached, the key ended (the fork drops at the next settle; a live
+    /// patch's fork is ended by the root's take that records its verdict,
+    /// ledger R19.4), the root's queue taken until quiet again, and the outcome
     /// read. A key whose fork has ended answers that fork's outcome and
     /// records nothing; an ended fork that holds no Apply answers
     /// [`Integrated::Unchanged`] (its Apply wrote nothing). An integrator's
@@ -128,6 +129,7 @@ impl Domains {
         source: &Source,
     ) -> Result<Integrated, IntegrateError> {
         self.take_until_quiet()?;
+        self.adopt_ended();
         let recording = self.recording();
         let integrator = by.launch().launcher();
         if let Some(facts) = self.trees.get_mut().keyed(&key)
@@ -173,10 +175,16 @@ impl Domains {
                     .map_err(tree_actor::Error::Io)?;
             }
         }
-        self.end_integration(by, &key, fork).map_err(|e| match e {
-            Ended::Client(e) => IntegrateError::Client(e),
-            Ended::Trees(e) => IntegrateError::Trees(e),
-        })?;
+        // A live patch's fork is ended by the root's take, in the one step
+        // that records its verdict (R19.4): only its writer ends here.
+        if matches!(source, Source::Patch { live: true, .. }) {
+            self.end_writers(by, fork)?;
+        } else {
+            self.end_integration(by, &key, fork).map_err(|e| match e {
+                Ended::Client(e) => IntegrateError::Client(e),
+                Ended::Trees(e) => IntegrateError::Trees(e),
+            })?;
+        }
         let quiet = self.take_until_quiet();
         let outcome = recording.outcome(fork, base)?;
         Ok(match (quiet, outcome) {
@@ -299,6 +307,17 @@ impl Domains {
         Ok(finished)
     }
 
+    /// Trees takes in the forks a live patch's take ended in its own step
+    /// (`TreesService::adopt_ended`), each with `ForkEnded` dispatched. A
+    /// failure is logged: the next call asks again.
+    pub(crate) fn adopt_ended(&mut self) {
+        let adopted = self.trees.get_mut().adopt_ended();
+        if let Err(e) = adopted {
+            eprintln!("tree SettleFailed: {e}");
+        }
+        self.dispatch();
+    }
+
     /// The volume served.
     pub(crate) fn recording(&self) -> Arc<Recording> {
         Arc::clone(self.sessions().recording())
@@ -338,6 +357,7 @@ impl Domains {
         key: &ForkKey,
         fork: TreeId,
     ) -> Result<(), Ended> {
+        self.adopt_ended();
         self.end_writers(by, fork).map_err(Ended::Client)?;
         let ended = self.trees.get_mut().end_keyed(key, by.launch(), &self.at);
         self.dispatch();

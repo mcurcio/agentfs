@@ -28,6 +28,10 @@ pub(crate) trait Keys {
     fn is_ancestor(&self, a: &str, b: &str) -> bool;
     /// Commit `c`'s first parent.
     fn first_parent(&self, c: &str) -> String;
+    /// Rule 19: whether patch tip `c` asks for live landing, read from its
+    /// trailer in git (the fork's row records it at the fork's create, so a
+    /// fork a crash left open is judged again on the same terms).
+    fn fast_forward_only(&self, c: &str) -> bool;
     /// Lock keys delivering upstream commit `c` (its sync's tree `tree`) into a fork at
     /// `ours` writes, finding 38's changed line maps included: the world reads line
     /// content so queue and locks never does.
@@ -54,6 +58,9 @@ pub enum Entry {
     /// The upstream moved: bring its current decided version into this fork
     /// (a sync carries the upstream's current version, never a stale one).
     Sync,
+    /// Patch `n`'s keyed fork, made at its parent, to land in the root (rules 18
+    /// and 19): its one change, the tip `commit`.
+    Patch { n: u32, commit: String },
 }
 
 /// Where a queue entry comes from: its order is kept per source (P1).
@@ -63,6 +70,8 @@ pub enum Source {
     Upstream,
     /// A landing of a child fork's commit.
     Child(TreeId),
+    /// A patch's landing: patches are judged one at a time, in number order.
+    Patch,
 }
 
 impl Entry {
@@ -70,6 +79,7 @@ impl Entry {
         match self {
             Entry::Landing { from, .. } => Source::Child(*from),
             Entry::Sync => Source::Upstream,
+            Entry::Patch { .. } => Source::Patch,
         }
     }
 }
@@ -112,6 +122,13 @@ pub enum Take<P> {
         commit: String,
         plan: P,
     },
+    /// Patch `n`'s tip and its planned landing; none for rule 19's `moved`
+    /// hold, which writes nothing.
+    Patch {
+        n: u32,
+        commit: String,
+        plan: Option<P>,
+    },
 }
 
 /// Rule 9: what one take locked in its tree and wrote there, in one step.
@@ -151,6 +168,10 @@ pub(crate) enum Choice<P> {
     },
     /// The entry at `index` leaves the queue, written this step.
     Take { index: usize, take: TakeRecord<P> },
+    /// Rule 19: a live patch whose parent is not the tree's head is held
+    /// `moved`: its entry at `index` leaves the queue in this one step, which
+    /// ends its fork and records its verdict, writes no file and locks nothing.
+    Hold { index: usize, take: TakeRecord<P> },
 }
 
 /// What a prefix sync (P2) delivers now: the upstream's commit it goes up
@@ -303,7 +324,33 @@ impl Queues {
                 qd.remove(*index);
                 self.queues.insert(t, qd);
             }
+            Choice::Hold { index, .. } => {
+                if let Some(q) = self.queues.get_mut(&t) {
+                    q.remove(*index);
+                }
+            }
         }
+    }
+
+    /// Rule 19's run: patch `n`'s keyed fork is made, its landing queued in the root
+    /// (`t`) behind what is queued there.
+    pub(crate) fn queue_patch(&mut self, t: TreeId, n: u32, commit: &str) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.queues.entry(t).or_default().push_back((
+            seq,
+            Entry::Patch {
+                n,
+                commit: commit.to_string(),
+            },
+        ));
+    }
+
+    /// Whether a patch's landing is queued in `t`.
+    pub(crate) fn patch_queued(&self, t: TreeId) -> bool {
+        self.entries(t)
+            .iter()
+            .any(|e| matches!(e, Entry::Patch { .. }))
     }
 
     /// A close or a client's death in `t`: each waiting entry there none of
@@ -394,7 +441,9 @@ impl<K: Keys + ?Sized> Locks<'_, K> {
     /// The files queue entry `e` of `t` may touch, before it is planned.
     fn hint(&self, t: TreeId, e: &Entry) -> BTreeSet<String> {
         match e {
-            Entry::Landing { commit, .. } => self.port.touches_of(commit),
+            Entry::Landing { commit, .. } | Entry::Patch { commit, .. } => {
+                self.port.touches_of(commit)
+            }
             Entry::Sync => match self.port.upstream_of(t) {
                 Some(up) => self
                     .port
@@ -478,6 +527,37 @@ impl<K: Keys + Plans + ?Sized> Locks<'_, K> {
                 let (plan, written) = self.port.plan(&ours, &commit);
                 let files = self.touched(&commit, written);
                 (Take::Landing { from, commit, plan }, files)
+            }
+            Entry::Patch { n, commit } => {
+                // Rule 19: a live patch lands only as a fast-forward of the
+                // tree from its parent. Its precondition runs before any lock:
+                // a head that is not its parent holds it `moved` at once, and
+                // no file is written or waited for.
+                let parent = self.port.first_parent(&commit);
+                if self.port.fast_forward_only(&commit) && parent != ours {
+                    return Choice::Hold {
+                        index: i,
+                        take: TakeRecord {
+                            files: BTreeSet::new(),
+                            take: Take::Patch {
+                                n,
+                                commit,
+                                plan: None,
+                            },
+                            seq: Some(seq),
+                        },
+                    };
+                }
+                let (plan, written) = self.port.plan(&ours, &commit);
+                let files = self.touched(&commit, written);
+                (
+                    Take::Patch {
+                        n,
+                        commit,
+                        plan: Some(plan),
+                    },
+                    files,
+                )
             }
         };
         let open: BTreeSet<String> = self
@@ -635,6 +715,10 @@ mod tests {
 
         fn first_parent(&self, c: &str) -> String {
             self.parent[c].clone()
+        }
+
+        fn fast_forward_only(&self, _c: &str) -> bool {
+            false
         }
 
         fn delivery_keys(&self, _ours: &str, c: &str, _tree: Option<&str>) -> BTreeSet<String> {

@@ -6,6 +6,7 @@
 //! [`Checked`]: the world does not know it is checked, and the checker reads
 //! the world, the mirror and git but writes none of them.
 
+mod held;
 mod lineage;
 mod points;
 
@@ -73,7 +74,9 @@ impl Checked {
     /// collision refs (read from git, both sides).
     pub fn step_checked(&mut self, s: &Step) -> Result<usize, String> {
         let before = named("step_checked", before_step(&self.service, s))?;
+        let patches = held::before(&self.service);
         let taken = self.service.step(s);
+        named("expect_held", held::step(&self.service, s, patches))?;
         if *s == Step::Push
             && let Some(r) = lagging(&self.service)
         {
@@ -161,6 +164,8 @@ struct Checker {
     d1_held: BTreeSet<String>,
     /// Rule 16: the members as the workload's calls left them, the checks' own.
     members: points::Oracle,
+    /// Rules 18 and 19: the patch refs at the last check.
+    patches: crate::patches::Refs,
 }
 
 /// How many of each of the world's records the checks have read.
@@ -192,6 +197,11 @@ impl Checker {
         let discards = self.grepped.0 != w.discarded.len();
         let refs = lineage::refs(w.repo());
         named("transactions_frozen", self.transactions_frozen(w, &refs))?;
+        if refs.contains(" refs/inbox/") {
+            let now = crate::patches::Refs::read(w.repo(), &refs);
+            named("expect_held", held::whole(w, &now, &self.patches))?;
+            self.patches = now;
+        }
         if self.refs_seen.as_ref() != Some(&refs) || discards {
             let all = w.all_commits();
             named("one_writer", self.one_writer(w, &all))?;
@@ -434,7 +444,12 @@ fn after_step(w: &World, b: Before, taken: usize) -> Result<usize, String> {
     }
     // Rule 9, read from git: a landing locks every file its change touches, a
     // losing change's included (not only what its plan writes).
-    if let Take::Landing { commit: c, .. } = &take.take
+    if let Take::Landing { commit: c, .. }
+    | Take::Patch {
+        commit: c,
+        plan: Some(_),
+        ..
+    } = &take.take
         && let Some(p) = change_files(w, c).difference(&take.files).next()
     {
         return Err(format!(
@@ -601,7 +616,8 @@ fn locks(w: &World) -> Result<(), String> {
             // The same for a waiting landing: it locks every file its
             // change touches, read from git.
             let q = w.queue_numbered(*t);
-            if let Some((_, e @ Entry::Landing { .. })) = q.iter().find(|(m, _)| m == n)
+            if let Some((_, e @ (Entry::Landing { .. } | Entry::Patch { .. }))) =
+                q.iter().find(|(m, _)| m == n)
                 && let Some(p) = entry_files(w, *t, e).difference(&x.files).next()
             {
                 return Err(format!(
@@ -659,7 +675,7 @@ pub fn p1_first(w: &World, t: TreeId) -> Option<usize> {
 /// and its upstream's head differ in.
 pub fn entry_files(w: &World, t: TreeId, e: &Entry) -> BTreeSet<String> {
     match (e, w.upstream_of(t)) {
-        (Entry::Landing { commit, .. }, _) => change_files(w, commit),
+        (Entry::Landing { commit, .. } | Entry::Patch { commit, .. }, _) => change_files(w, commit),
         (Entry::Sync, Some(u)) => {
             let (ours, up) = (w.head(t), w.head(u));
             lock_keys(w, &ours, &up)
@@ -1538,10 +1554,22 @@ fn decided_at_the_upstreams_queue(w: &World, c: &Collision) -> bool {
     match c.direction {
         Direction::Landing => {
             cause == "Landing"
-                && from
+                && (from
                     .strip_prefix("fork/")
                     .and_then(|f| f.parse::<u32>().ok())
                     .is_some_and(|f| w.upstream(TreeId::new(f))[1..].contains(&c.tree))
+                    // excuse: R18 a patch is a keyed fork of the root: its loser is the tip its inbox ref names
+                    || (c.tree == TreeId::ROOT
+                        && from
+                            .strip_prefix("patch/")
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .map(|n| {
+                                let r = crate::patches::inbox_ref(n);
+                                try_git(w.repo(), &["rev-parse", "--verify", "-q", &r], None)
+                            })
+                            .is_some_and(|o| {
+                                o.code == 0 && o.stdout.trim() == c.loser
+                            })))
         }
         Direction::Transaction => {
             cause.starts_with("Transaction ")

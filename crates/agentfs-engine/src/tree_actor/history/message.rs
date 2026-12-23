@@ -102,6 +102,8 @@ pub(in crate::tree_actor) enum Message<'a> {
         tree: TreeId,
         event: EventNumber,
         source: &'a str,
+        /// A live patch's: `Agentfs-Land: live` after the source.
+        live: bool,
     },
     /// "Landing by {writer}": `landed` is the queued commit's writer and pod context, read by
     /// [`writer_at`] (git-model §3). `Agentfs-Collisions` when any.
@@ -232,7 +234,16 @@ impl Message<'_> {
             Self::Direct {
                 open: Some(open), ..
             } => message.push_str(&format!("{OPEN}{open}\n")),
-            Self::Apply { source, .. } => message.push_str(&format!("{SOURCE}{source}\n")),
+            Self::Apply { source, live, .. } => {
+                message.push_str(&format!("{SOURCE}{source}\n"));
+                if *live {
+                    message.push_str(&format!(
+                        "{}: {}\n",
+                        agentfs_contracts::patches::LIVE_TRAILER,
+                        agentfs_contracts::patches::LIVE_VALUE
+                    ));
+                }
+            }
             Self::Landing { collisions, .. } if !collisions.is_empty() => message.push_str(
                 &format!("{COLLISIONS}{}\n", serde_json::to_string(collisions)?),
             ),
@@ -308,6 +319,35 @@ pub(in crate::tree_actor) fn tree_of(message: &[u8]) -> Result<Option<TreeId>> {
         .and_then(|mut lines| lines.find_map(|l| l.strip_prefix(TREE)))
         .map(|text| Ok(text.parse()?))
         .transpose()
+}
+
+/// The live patch a commit is the Apply of: its `Agentfs-Source: patch <n>
+/// <tip>` when it also carries `Agentfs-Land: live` (ledger R19); none for
+/// any other commit, or a message that is not UTF-8.
+pub(in crate::tree_actor) fn live_patch(
+    message: &[u8],
+) -> Option<(
+    agentfs_contracts::patches::PatchNumber,
+    agentfs_contracts::replication::CommitId,
+)> {
+    use agentfs_contracts::patches::{LIVE_TRAILER, LIVE_VALUE};
+    let all: Vec<&str> = lines(message)?.collect();
+    let live = all.iter().any(|line| {
+        line.split_once(": ").is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case(LIVE_TRAILER) && value.trim() == LIVE_VALUE
+        })
+    });
+    if !live {
+        return None;
+    }
+    let source = all.iter().find_map(|line| line.strip_prefix(SOURCE))?;
+    let mut words = source.split(' ');
+    match (words.next(), words.next(), words.next(), words.next()) {
+        (Some("patch"), Some(number), Some(tip), None) => {
+            Some((number.parse().ok()?, tip.parse().ok()?))
+        }
+        _ => None,
+    }
 }
 
 /// A row commit's event: its `Agentfs-Kind` and pod trailers; `None` for a

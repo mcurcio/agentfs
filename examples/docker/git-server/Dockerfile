@@ -9,8 +9,9 @@
 # A git remote, not a forge: no web UI. `serve-homes` is the CSI chart's
 # home of remote-backed volumes: HTTPS only, one repository per volume
 # with its writers' and producers' logins, agentfs's pre-receive hook
-# judging each push (nginx-homes.conf, homes.gitconfig, fsck.gitconfig,
-# hooks/pre-receive). The hook is the `agentfs` binary, copied from the
+# judging each push and its post-receive hook waking the ref watches
+# (nginx-homes.conf, homes.gitconfig, fsck.gitconfig, hooks/). The hooks
+# are the `agentfs` binary, copied from the
 # agentfs image AGENTFS_IMAGE names, which every build must pass: the
 # agentfs image of the same commit or release (image.yml builds both from
 # one commit; compose.remote.yaml passes the image its agentfs runs). It
@@ -33,7 +34,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=agentfs /usr/local/bin/agentfs /usr/local/bin/agentfs
 COPY nginx.conf nginx-homes.conf homes.gitconfig fsck.gitconfig /etc/git-server/
-COPY hooks/pre-receive /etc/git-server/hooks/pre-receive
+COPY hooks/pre-receive hooks/post-receive /etc/git-server/hooks/
 RUN agentfs --version \
  && test "$(git --version)" = "git version $(sed -n '1s/^# git //p' /etc/git-server/fsck.gitconfig)"
 COPY entrypoint.sh /usr/local/bin/git-server

@@ -80,10 +80,31 @@ pub fn server_pre_receive(
         }
         LoginKind::Producer => {
             let row = quarantine.row(&prefix, repo.role)?;
-            let mut reader = Scratch::reader(git_dir, quarantine.dirs(), &prefix);
+            let root = quarantine
+                .read(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{}^{{commit}}", prefix.carried(CarriedRef::Root).as_str()),
+                ])?
+                .map(|root| root.parse::<CommitId>())
+                .transpose()
+                .map_err(|e| refused(format!("the root: {e}")))?;
+            let mut reader = Scratch::reader(git_dir, quarantine.dirs(), &prefix).with_root(root);
+            // `live` only where the repository allows live landing: the
+            // claim's `live-patches` annotation, written at its ensure.
             let rights = ProducerRights {
                 offer: true,
                 barrier: false,
+                live: quarantine
+                    .read(&[
+                        "config",
+                        "--bool",
+                        "--get",
+                        agentfs_contracts::identity::LIVE_PATCHES_KEY,
+                    ])?
+                    .as_deref()
+                    == Some("true"),
             };
             agentfs_patches::admit::inbox(&prefix, &updates, rights, &row, &mut reader)
                 .map_err(|refusal| refused(refusal.to_string()))
@@ -120,7 +141,12 @@ pub fn inbox_pre_receive(
     let mut dirs: Vec<PathBuf> = quarantine_dirs(&inbox);
     dirs.push(inbox.join("objects"));
     dirs.push(state.join("history.git").join("objects"));
-    let mut reader = Scratch::reader(&state.join("serve-git"), dirs, &prefix);
+    let root_ref = prefix.carried(CarriedRef::Root);
+    let root = agentfs_engine::inbox::producer_refs(state, &prefix)
+        .map_err(|e| refused(format!("reading the root: {e}")))?
+        .into_iter()
+        .find_map(|(name, tip)| (name == root_ref).then_some(tip));
+    let mut reader = Scratch::reader(&state.join("serve-git"), dirs, &prefix).with_root(root);
     agentfs_patches::admit::inbox(&prefix, &updates, rights, &row, &mut reader)
         .map_err(|refusal| refused(refusal.to_string()))
 }
@@ -336,6 +362,9 @@ struct Scratch {
     dirs: Vec<PathBuf>,
     prefix: Prefix,
     made: Option<PathBuf>,
+    /// The root's head the repository holds: a live patch's parent must be
+    /// in its history.
+    root: Option<CommitId>,
 }
 
 impl Scratch {
@@ -345,7 +374,13 @@ impl Scratch {
             dirs,
             prefix: prefix.clone(),
             made: None,
+            root: None,
         }
+    }
+
+    fn with_root(mut self, root: Option<CommitId>) -> Self {
+        self.root = root;
+        self
     }
 
     fn path(&mut self) -> Result<&Path, String> {
@@ -383,12 +418,88 @@ impl PatchReader for Scratch {
             .read_patch(number, tip)
             .map_err(|e| e.to_string())
     }
+
+    /// On the root's line: the root's head or a first-parent ancestor of
+    /// it (no root yet: nothing is). A commit reached only through a merge's
+    /// second parent, such as a fork's own commit landed by a merge, is not:
+    /// nothing could land a live patch made on it.
+    fn on_root_line(&mut self, commit: CommitId) -> Result<bool, String> {
+        let Some(root) = self.root else {
+            return Ok(false);
+        };
+        if root == commit {
+            return Ok(true);
+        }
+        let path = self.path()?.to_owned();
+        let git = git_cli::find_git().ok_or("the git program is missing")?;
+        let out = git_cli::command(&git, &path)
+            .args(["rev-list", "--first-parent", &root.to_string()])
+            .output()
+            .map_err(|e| format!("running git: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git rev-list: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let commit = commit.to_string();
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line == commit))
+    }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(dir) = &self.made {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The root's line is its first-parent chain: a merge's second parent
+    /// is in the root's history but not on its line.
+    #[test]
+    fn a_merges_second_parent_is_not_on_the_root_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("w");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let a = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "-b", "side"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let b = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "main"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let c = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        let m = git(&work, &["rev-parse", "HEAD"]);
+        let prefix = Prefix::of(&agentfs_contracts::name::VolumeName::parse("v").unwrap());
+        let id = |s: &str| s.parse::<CommitId>().unwrap();
+        let mut scratch = Scratch::reader(
+            &dir.path().join("scratch"),
+            vec![work.join(".git").join("objects")],
+            &prefix,
+        )
+        .with_root(Some(id(&m)));
+        for (commit, on) in [(&m, true), (&c, true), (&a, true), (&b, false)] {
+            assert_eq!(scratch.on_root_line(id(commit)).unwrap(), on, "{commit}");
         }
     }
 }

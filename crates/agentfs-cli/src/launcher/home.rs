@@ -21,6 +21,7 @@ use std::sync::Arc;
 use agentfs_contracts::caps::{IntegratorCap, LaunchCap, LaunchScope, Minter, PublishCap};
 use agentfs_contracts::name::{Label, LauncherId, RemoteName, VolumeName};
 use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::replication::Prefix;
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::write_includes;
@@ -148,6 +149,13 @@ pub(super) fn host(
             .ok()
             .map(|gauges| Box::new(gauges) as Box<dyn std::any::Any>)
     });
+    super::inbox_watch::start(
+        &state,
+        &Prefix::of(&identity.name),
+        &boot.settings,
+        false,
+        sender.clone(),
+    )?;
     let home = HomeServing::new(host, by, boot.settings, state, observe, observe_history);
     let mut serving = Serving::home(home, sender.clone(), triggers);
     let _files = super::observe_open_files(otel.meter(), serving.open_files());

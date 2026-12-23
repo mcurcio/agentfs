@@ -11,7 +11,7 @@
 //! barrier is added or replaced only by one that may place barriers.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString as _};
 
 use agentfs_contracts::patches::{
     HoldReason, InboxPatch, MAX_PATCH_PATHS, PatchNumber, PatchesRow, ProducerRights, Unfit,
@@ -28,6 +28,15 @@ pub trait PatchReader {
     ///
     /// Why `tip` cannot be read as a commit.
     fn read_patch(&mut self, number: PatchNumber, tip: CommitId) -> Result<InboxPatch, String>;
+
+    /// Whether `commit` is on the root's line the repository holds (the
+    /// root's head or a first-parent ancestor of it): a live patch's parent
+    /// must be, or nothing could land it (ledger R19).
+    ///
+    /// # Errors
+    ///
+    /// Why the root's line cannot be read.
+    fn on_root_line(&mut self, commit: CommitId) -> Result<bool, String>;
 }
 
 /// Why a producer's push is refused whole.
@@ -47,6 +56,10 @@ pub enum InboxRefusal {
     NoOffer { number: PatchNumber },
     /// `may not offer or replace barrier patch <n> (the barrier right is needed)`
     NoBarrier { number: PatchNumber },
+    /// `patch <n>: live: this login may not ask for live landing`
+    NoLive { number: PatchNumber },
+    /// `patch <n>: live: its parent <p> is not on the root's line`
+    LiveParent { number: PatchNumber, parent: String },
 }
 
 /// The refusal's line, which git relays to the producer: each variant's
@@ -80,6 +93,14 @@ impl core::fmt::Display for InboxRefusal {
                 f,
                 "may not offer or replace barrier patch {number} (the barrier right is needed)"
             ),
+            Self::NoLive { number } => write!(
+                f,
+                "patch {number}: live: this login may not ask for live landing"
+            ),
+            Self::LiveParent { number, parent } => write!(
+                f,
+                "patch {number}: live: its parent {parent} is not on the root's line"
+            ),
         }
     }
 }
@@ -109,7 +130,8 @@ fn unfit_reason(unfit: &Unfit) -> String {
 
 /// A producer's push to the inbox under `prefix`, judged whole against the
 /// verdicts in `row` (the volume's Patches row: a landed number is never used
-/// again).
+/// again). A live patch (`Agentfs-Land: live`) needs the `live` right, and
+/// its parent on the root's line.
 ///
 /// # Errors
 ///
@@ -163,6 +185,23 @@ pub fn inbox(
         if (patch.barrier || replaces_barrier) && !rights.barrier {
             return Err(InboxRefusal::NoBarrier { number });
         }
+        if patch.live {
+            if !rights.live {
+                return Err(InboxRefusal::NoLive { number });
+            }
+            // An invariant: a fit patch has its one parent.
+            if let Some(parent) = patch.base {
+                let known = reader
+                    .on_root_line(parent)
+                    .map_err(|why| InboxRefusal::Unreadable { number, why })?;
+                if !known {
+                    return Err(InboxRefusal::LiveParent {
+                        number,
+                        parent: parent.to_string(),
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -190,6 +229,10 @@ mod tests {
                 None => Err(format!("no commit {tip}")),
             }
         }
+
+        fn on_root_line(&mut self, commit: CommitId) -> Result<bool, String> {
+            Ok(commit == id(100))
+        }
     }
 
     fn id(n: u8) -> CommitId {
@@ -208,6 +251,7 @@ mod tests {
                 offset_minutes: 0,
             },
             barrier,
+            live: false,
             empty: false,
             unfit,
         }
@@ -228,10 +272,12 @@ mod tests {
     const PRODUCER: ProducerRights = ProducerRights {
         offer: true,
         barrier: false,
+        live: false,
     };
     const BOTH: ProducerRights = ProducerRights {
         offer: true,
         barrier: true,
+        live: false,
     };
 
     /// Every refusal `serve-git`'s judge made, each named, and what it
@@ -301,6 +347,7 @@ mod tests {
                 ProducerRights {
                     offer: false,
                     barrier: true,
+                    live: false,
                 },
                 InboxRefusal::NoOffer { number: n1 },
             ),
@@ -363,6 +410,64 @@ mod tests {
                 "patch 0000000001: {}: a patch has one parent",
                 HoldReason::MergeCommit.as_str()
             )
+        );
+    }
+
+    /// A live patch needs the `live` right, and a parent on the root's line.
+    /// Mutation: drop the live right's check → red.
+    #[test]
+    fn a_live_patch_needs_the_live_right_and_its_parent_on_the_line() {
+        let live = |tip: u8, base: u8| InboxPatch {
+            live: true,
+            base: Some(id(base)),
+            ..patch(tip, false, None)
+        };
+        let mut tips = Tips(BTreeMap::from([
+            (id(5), Ok(live(5, 100))),
+            (id(6), Ok(live(6, 7))),
+        ]));
+        let row = PatchesRow::default();
+        let n1 = PatchNumber::FIRST;
+        let with_live = ProducerRights {
+            live: true,
+            ..PRODUCER
+        };
+        assert_eq!(
+            inbox(
+                &prefix(),
+                &[at(1, None, Some(5))],
+                PRODUCER,
+                &row,
+                &mut tips
+            ),
+            Err(InboxRefusal::NoLive { number: n1 })
+        );
+        assert_eq!(
+            inbox(
+                &prefix(),
+                &[at(1, None, Some(5))],
+                with_live,
+                &row,
+                &mut tips
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            inbox(
+                &prefix(),
+                &[at(1, None, Some(6))],
+                with_live,
+                &row,
+                &mut tips
+            ),
+            Err(InboxRefusal::LiveParent {
+                number: n1,
+                parent: id(7).to_string()
+            })
+        );
+        assert_eq!(
+            InboxRefusal::NoLive { number: n1 }.to_string(),
+            "patch 0000000001: live: this login may not ask for live landing"
         );
     }
 }

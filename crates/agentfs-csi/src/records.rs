@@ -51,6 +51,10 @@ pub struct VolumeSettings {
     /// start as the remote `agentfs-server`; `None`: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_mirror: Option<String>,
+    /// Whether it takes live patches (its claim's frozen `live-patches`
+    /// annotation): written as `agentfs.livePatches` at each host start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_patches: bool,
 }
 
 /// What a claim is.
@@ -348,6 +352,7 @@ mod tests {
             patch_remote: None,
             claim: ClaimSettings::default(),
             server_mirror: None,
+            live_patches: false,
         }
     }
 

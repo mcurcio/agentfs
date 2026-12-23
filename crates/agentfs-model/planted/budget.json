@@ -1,10 +1,9 @@
 {
   "corpus": {
     "jobs": 4,
-    "note": "the sum of each bug's seconds over 4 jobs, measured in five --only passes run directly (no docker), not one pass",
-    "pass_seconds": 1423,
-    "slowest_bug": "lose_only_over_a_held_version",
-    "slowest_bug_seconds": 307
+    "pass_seconds": 1715,
+    "slowest_bug": "sync_overwrites_r",
+    "slowest_bug_seconds": 317
   },
   "digest": {
     "full_seconds": 3227,

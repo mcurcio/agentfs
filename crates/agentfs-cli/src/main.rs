@@ -226,10 +226,11 @@ enum Command {
     /// PersistentVolume is gone). Exit 0 evicted or no cache, 1 not settled
     /// (left as it is), 75 while a host holds the cache.
     Evict(evict_cmd::EvictArgs),
-    /// The chart's git server's hook (`pre-receive`), which git runs in a
-    /// volume's repository: it reads the login from `REMOTE_USER` and the
-    /// repository's volume and role from its config, and needs no state
-    /// area.
+    /// The chart's git server's hooks (`pre-receive`, `post-receive`), which
+    /// git runs in a volume's repository: `pre-receive` reads the login from
+    /// `REMOTE_USER` and the repository's volume and role from its config;
+    /// `post-receive` wakes the repository's ref watches. Neither needs a
+    /// state area.
     #[command(hide = true)]
     ServerHook {
         #[command(subcommand)]
@@ -334,6 +335,15 @@ enum ServerHookCommand {
     /// `pre-receive`: admit the whole push by its login and the
     /// repository's role, or refuse it (exit 1, the reason on stderr).
     PreReceive,
+    /// `post-receive`: once git has moved the refs, one notice to the admin
+    /// service, which answers the repository's held ref watches. Always
+    /// exits 0: a notice that fails never fails the push.
+    PostReceive {
+        /// The admin service's Unix socket. With none there, no notice is
+        /// sent.
+        #[arg(long, default_value = server_hook::ADMIN_SOCKET)]
+        socket: PathBuf,
+    },
 }
 
 /// `serve-git`'s git hook, run by `git receive-pack` in the inbox.
@@ -636,6 +646,13 @@ fn real_main() -> Result<ExitCode> {
             let git_dir =
                 std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
             return server_hook::pre_receive(&git_dir);
+        }
+        Command::ServerHook {
+            hook: ServerHookCommand::PostReceive { socket },
+        } => {
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            return Ok(server_hook::post_receive(&git_dir, &socket));
         }
         Command::Push {
             remotes,

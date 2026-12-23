@@ -278,6 +278,42 @@ fn the_patch_queue_is_observed_zero_included() {
     assert_eq!(metrics.gauge_u64(names::PATCH_BLOCKED, &[]), Some(1));
 }
 
+/// The live patches' gauge and counter, zero included, as they are then.
+#[test]
+fn live_patches_are_observed_zero_included() {
+    let metrics = MetricReader::new();
+    let readings = Arc::new(std::sync::Mutex::new(LivePatchReadings::default()));
+    let read = Arc::clone(&readings);
+    let gauge: Arc<dyn Fn() -> LivePatchReadings + Send + Sync> =
+        Arc::new(move || *read.lock().unwrap());
+    observe_live_patches(&metrics.meter(scope()), Arc::downgrade(&gauge));
+    assert_eq!(metrics.gauge_u64(names::PATCH_LIVE_WAITING, &[]), Some(0));
+    assert_eq!(
+        metrics.sum(names::PATCH_LIVE_VERDICTS, &[("verdict", "moved")]),
+        Some(0)
+    );
+    *readings.lock().unwrap() = LivePatchReadings {
+        waiting: true,
+        verdicts: crate::tree_actor::LiveVerdictCounts {
+            landed: 2,
+            moved: 1,
+            not_fast_forward: 3,
+        },
+    };
+    assert_eq!(metrics.gauge_u64(names::PATCH_LIVE_WAITING, &[]), Some(1));
+    assert_eq!(
+        metrics.sum(names::PATCH_LIVE_VERDICTS, &[("verdict", "landed")]),
+        Some(2)
+    );
+    assert_eq!(
+        metrics.sum(
+            names::PATCH_LIVE_VERDICTS,
+            &[("verdict", "not_fast_forward")]
+        ),
+        Some(3)
+    );
+}
+
 /// History's lag figures are observed at every collection, zeros included,
 /// as they are then; none once the volume is gone, whose store they never
 /// keep open.

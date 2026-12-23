@@ -79,9 +79,11 @@ SDK and the exporter.
 | `agentfs.not_built` | gauge, by `capability` | Operator settings a tree volume has configured whose capability it does not build in full yet: `alarms` (a mirrored remote: its pushes run, and their failures are stderr lines, never alarms; [remotes](remotes.md#the-log-lines)), `push`, `patches`, `lfs` or `other`; no point for a capability with none ([engine](library/engine.md#operator-settings)) |
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
-| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included. On a tree volume (`mount`, `host`): the inbox's patches with no final verdict after the boot run |
+| `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included. On a tree volume (`mount`, `host`): the inbox's patches with no final verdict after the last run, the boot's or a live run's |
 | `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the boot run stopped (a gap or a failure) or could not run |
-| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the boot run |
+| `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the last run |
+| `agentfs.patch.live_waiting` | gauge | A served tree volume's: 1 while its last live run stopped at an at-start patch with a live patch behind it, which waits for the next start ([patches](patches.md#live-patches)); 0 otherwise, observed from the start. Alert `AgentfsLivePatchWaiting` |
+| `agentfs.patch.live_verdicts` | counter (`{patch}`), by `verdict` | A served tree volume's live patches judged since the process started: `landed` (a fast-forward of the root), `moved` (held, the root's head was not the patch's parent) and `not_fast_forward` (held, its fork took a sync at its start), zero included |
 | `agentfs.state.bytes` | gauge | Size of the state area by part; part `tmp_layer` is the sandbox overlay's tmp files |
 | `agentfs.telemetry.export_failures` | counter, per signal | Telemetry exports (traces, metrics, logs) that failed; counted by the binary, exported once metrics get through |
 | `agentfs.front.round_trip` | histogram, by request | A front's round trip to the history service (`record`, `tracked`, `ping`), in seconds |
@@ -307,8 +309,18 @@ A tree volume's patch queue logs on stderr, not as alarms
 reason=<r>[ paths=<p,...>]` for each patch held, `tree PatchBlocked:
 patch=<n> reason=gap|failed[: <why>]` when a run stops (and `tree
 PatchBlocked: the queue did not run: <why>` at a boot whose run could not
-start), and `tree PatchFetchFailed: remote=<r>: <why>` for a failed
-fetch. The gauges above carry the counts.
+start), `tree PatchFetchFailed: remote=<r>: <why>` for a failed
+fetch, and `tree PatchFetchLeft` for a fetch still running when a stop
+stopped waiting for it. A live patch's take logs `tree LivePatch: patch=<n> tip=<t>
+landed at=<c>` or `tree LivePatch: patch=<n> tip=<t> held moved
+head=<h>` (a superseded tip, whose number landed at another tip, logs
+only `tree LivePatchSuperseded` and is not counted), a live run that
+stops at an at-start patch `tree PatchWaiting:
+patch=<n> behind=<m> reason=at_start`, a patch remote that offers no ref
+watch `tree PatchWatch: remote=<r>: <why>: its live patches land at the
+next start`, once, and a failed watch request `tree PatchWatchFailed:
+remote=<r>: <why>; asked again in <n>s`
+([remotes](remotes.md#ref-watch)). The gauges above carry the counts.
 
 ## Events
 

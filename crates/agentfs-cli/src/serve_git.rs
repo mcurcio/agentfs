@@ -586,6 +586,7 @@ fn admit_push(state: &Path, input: &str) -> Result<(), String> {
     let rights = ProducerRights {
         offer: pusher.rights.contains(&Right::Offer),
         barrier: pusher.rights.contains(&Right::Barrier),
+        live: pusher.rights.contains(&Right::Live),
     };
     agentfs_service::inbox_pre_receive(state, rights, input).map_err(|why| why.to_string())
 }

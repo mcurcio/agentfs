@@ -227,6 +227,18 @@ spec:
               A patch could not be applied at mount, so it and the patches after
               it wait for their producer. The volume mounted anyway.
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#4-a-blocked-queue
+        - alert: AgentfsLivePatchWaiting
+          expr: agentfs_patch_live_waiting > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "a live patch waits behind an at-start patch ({{ $labels.instance }})"
+            description: >-
+              The served volume's live run reached a patch that lands only at a
+              start, so the live patches behind it wait for the volume's next
+              start, where every queued patch is judged in order. Read the
+              PatchWaiting line in the agentfs log for the two patches.
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#a-live-patch-waiting
     - name: agentfs-operations
       rules:
         - alert: AgentfsNotBuilt

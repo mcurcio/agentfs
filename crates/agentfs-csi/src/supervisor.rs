@@ -570,10 +570,16 @@ fn open_refused(view: &ViewSpec, refusal: Refusal) -> Error {
 }
 
 /// `agentfs.patchRemote` as a volume's own settings, `volume.config`:
-/// always explicit, so the engine's "the only remote" rule never applies.
-pub fn volume_config(patch_remote: Option<&RemoteName>) -> String {
+/// always explicit, so the engine's "the only remote" rule never applies;
+/// and `agentfs.livePatches = true` when its claim asked for live patches.
+pub fn volume_config(patch_remote: Option<&RemoteName>, live_patches: bool) -> String {
     let value = patch_remote.map_or(NO_PATCH_REMOTE, RemoteName::as_str);
-    format!("[agentfs]\n\tpatchRemote = {value}\n")
+    let live = if live_patches {
+        "\tlivePatches = true\n"
+    } else {
+        ""
+    };
+    format!("[agentfs]\n\tpatchRemote = {value}\n{live}")
 }
 
 /// What a host starts with, from its claim record: its includes in order
@@ -1592,7 +1598,10 @@ impl Supervisor {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let settings = dir.join("volume.config");
-        write_whole(&settings, &volume_config(params.patch_remote.as_ref()))?;
+        write_whole(
+            &settings,
+            &volume_config(params.patch_remote.as_ref(), params.live_patches),
+        )?;
         let includes: Vec<PathBuf> = first
             .into_iter()
             .chain(definitions)
@@ -1775,7 +1784,10 @@ impl Supervisor {
         }
         includes.extend(definitions);
         let config = layout.volume_settings(volume);
-        write_whole(&config, &volume_config(settings.patch_remote.as_ref()))?;
+        write_whole(
+            &config,
+            &volume_config(settings.patch_remote.as_ref(), settings.live_patches),
+        )?;
         includes.push(config);
         let rules = layout.rules_dir(volume);
         let exclude = rules.join("exclude");

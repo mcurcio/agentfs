@@ -284,15 +284,30 @@ chart, and off by default.
     sets `core.fsync committed`, `core.sharedRepository group` and
     `core.logAllRefUpdates always` (the reflog names the login of each
     update), checks every pushed object with fsck (every message id ignored
-    but `hasDotgit`), and runs one `pre-receive` hook, `agentfs server-hook
-    pre-receive`, which judges each push whole by its login and the
-    repository's role and refuses every deletion ([csi](csi.md#10-security)).
+    but `hasDotgit`), and runs two hooks: `pre-receive` (`agentfs
+    server-hook pre-receive`), which judges each push whole by its login and
+    the repository's role and refuses every deletion
+    ([csi](csi.md#10-security)), and `post-receive` (`agentfs server-hook
+    post-receive`), which wakes the repository's held ref watches once git
+    has moved its refs.
     The image takes the `agentfs` binary from the agentfs image named by
     its build argument `AGENTFS_IMAGE`.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
     65532: it creates repositories and holds their logins' hashes, on a unix
     socket that nginx serves at `/admin/v1/ensure`, `/admin/v1/commit` and
-    `/admin/v1/revoke` to the install login.
+    `/admin/v1/revoke` to the install login. It also serves each
+    repository's [ref watch](remotes.md#ref-watch), which nginx proxies at
+    `/watch/git/<install>/<id>.git` to the volume's writers and
+    `/watch/inbox/<install>/<id>.git` to its producers, checked against the
+    same login files as `/git/` and `/inbox/`: a request is held there, up
+    to 240 s, until the `post-receive` hook's notice says the refs moved, so
+    a held watch takes no git process. At most 1,024 are held at once, 4 per
+    login and 16 per repository (nginx's `limit_conn`); one more is answered
+    `503`. A repository whose claim carries
+    `agentfs.mcurcio.github.io/live-patches: "true"` holds
+    `agentfs.livePatches = true` in its config, written at CreateVolume's
+    ensure, and its `pre-receive` admits a live patch from its producers
+    ([patches](patches.md#live-patches)); every other refuses one.
   The Service serves it at
   `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
   8443 by default). It does not answer plain HTTP.

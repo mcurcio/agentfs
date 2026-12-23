@@ -1,0 +1,8 @@
+#!/bin/sh
+# The chart's git server's second hook (homes.gitconfig; docs/remotes.md
+# "Ref watch"): once git has moved the refs, agentfs sends the admin
+# service one notice naming the repository, which answers the ref watches
+# held on it (`agentfs server-hook post-receive`). A notice that fails is
+# logged and never fails the push: the watch reads the refs again at its
+# next request.
+exec agentfs server-hook post-receive

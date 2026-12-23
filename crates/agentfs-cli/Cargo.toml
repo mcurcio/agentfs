@@ -99,9 +99,10 @@ agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 socket2 = "0.6.5"
 
 [features]
-# The recording engine's pushes to https:// remotes (links OpenSSL). Tree
-# volumes reach every remote through the `git` program and need no feature.
-https = ["agentfs-core/https"]
+# The recording engine's pushes to https:// remotes and the ref watch of a
+# tree volume's https:// patch remote (links OpenSSL). Tree volumes reach
+# every remote through the `git` program and need no feature for that.
+https = ["agentfs-core/https", "agentfs-transport/https"]
 # The recording engine's pushes to ssh:// and scp-like remotes (agentfs's
 # russh transport with ring; no OpenSSL). Tree volumes use OpenSSH.
 ssh = ["agentfs-core/ssh"]

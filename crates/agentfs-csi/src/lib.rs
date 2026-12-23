@@ -54,5 +54,6 @@ pub mod server;
 pub mod server_admin;
 pub mod server_home;
 pub mod server_setup;
+pub mod server_watch;
 pub mod supervisor;
 pub mod volume;

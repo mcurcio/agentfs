@@ -396,6 +396,7 @@ pub async fn create_on_server<O: ServerOps>(
     install: &Login,
     identity: &ClaimIdentity,
     pv: &str,
+    live_patches: bool,
 ) -> Result<(), Error> {
     let id = identity.volume.id;
     let repos = server_repos(identity);
@@ -418,7 +419,7 @@ pub async fn create_on_server<O: ServerOps>(
                 id.0.hyphenated()
             ))
         })?;
-        match ensure_repos(ops, install, identity, &repos, &hashes).await? {
+        match ensure_repos(ops, install, identity, &repos, &hashes, live_patches).await? {
             Ensured::Held => break logins,
             Ensured::Taken { user } => {
                 let taken = LoginUser::parse(&user).map_err(|e| {
@@ -494,6 +495,7 @@ async fn ensure_repos<O: ServerOps>(
     identity: &ClaimIdentity,
     repos: &[&ServerRepo],
     hashes: &[EnsureLogin],
+    live_patches: bool,
 ) -> Result<Ensured, Error> {
     for repo in repos {
         let path = repo.path();
@@ -504,6 +506,7 @@ async fn ensure_repos<O: ServerOps>(
             volume: identity.volume.name.as_str().to_owned(),
             volume_id: identity.volume.id.0.hyphenated().to_string(),
             logins: hashes.to_vec(),
+            live_patches,
         };
         let answer = ops
             .ensure(install, &request)
@@ -969,6 +972,17 @@ impl ControllerService {
                 ClaimSettings::default()
             }
         };
+        let live_patches = match &claim {
+            Some(claim) => claim::live_patches(&claim.annotations).map_err(claim_error)?,
+            None => false,
+        };
+        if live_patches && !is_server_class(&req.parameters) {
+            return Err(Error::InvalidArgument(format!(
+                "{}: live patches need the chart's git server (homeRemote: agentfs-server, or \
+                 serverMirror: \"true\"), whose ref watch and producer logins carry them",
+                claim::LIVE_PATCHES_ANNOTATION
+            )));
+        }
         let install = if is_server_class(&req.parameters) {
             Some(
                 install_login(&req.secrets)?
@@ -978,13 +992,14 @@ impl ControllerService {
             None
         };
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
-        let params = VolumeParams::from_create(
+        let mut params = VolumeParams::from_create(
             &req.name,
             &req.parameters,
             install.as_ref().map(|i| &i.1),
             settings,
         )
         .map_err(invalid)?;
+        params.live_patches = live_patches;
         claim::check_size(&params.to_context()).map_err(claim_error)?;
         self.check_remotes(req, &params).await?;
         let handle = params.handle();
@@ -992,7 +1007,13 @@ impl ControllerService {
         let capacity_bytes = capacity(req)?;
         if params.is_remote() {
             return self
-                .create_on_home(req, &params, capacity_bytes, install.map(|i| i.0))
+                .create_on_home(
+                    req,
+                    &params,
+                    capacity_bytes,
+                    install.map(|i| i.0),
+                    live_patches,
+                )
                 .await;
         }
         check_accessible(req, node_id)?;
@@ -1016,7 +1037,7 @@ impl ControllerService {
         if existing(layout, handle, capacity_bytes, &claim)? {
             return Ok(response(capacity_bytes));
         }
-        self.mirror_on_server(req, &params, install.map(|i| i.0))
+        self.mirror_on_server(req, &params, install.map(|i| i.0), live_patches)
             .await?;
         self.supervisor.ensure(handle, &params).await?;
         records::store_claim(
@@ -1045,6 +1066,7 @@ impl ControllerService {
         req: &CreateVolumeRequest,
         params: &VolumeParams,
         install: Option<Login>,
+        live_patches: bool,
     ) -> Result<(), Error> {
         if params.identity.server_mirror.is_none() {
             return Ok(());
@@ -1057,7 +1079,7 @@ impl ControllerService {
             handle: &handle,
             params: Some(params),
         };
-        create_on_server(&ops, &install, &params.identity, &req.name).await
+        create_on_server(&ops, &install, &params.identity, &req.name, live_patches).await
     }
 
     /// CreateVolume of a remote-backed class (`homeRemote`): only
@@ -1074,6 +1096,7 @@ impl ControllerService {
         params: &VolumeParams,
         capacity_bytes: i64,
         install: Option<Login>,
+        live_patches: bool,
     ) -> Result<CreateVolumeResponse, Error> {
         for cap in &req.volume_capabilities {
             if volume::check_capability(cap)? != Mode::SingleNodeSingleWriter {
@@ -1103,7 +1126,8 @@ impl ControllerService {
                         made.0.hyphenated()
                     )));
                 }
-                self.mirror_on_server(req, params, install).await?;
+                self.mirror_on_server(req, params, install, live_patches)
+                    .await?;
             }
             VolumeHome::Server(_) => {
                 let install = install
@@ -1113,7 +1137,7 @@ impl ControllerService {
                     handle: &handle,
                     params: Some(params),
                 };
-                create_on_server(&ops, &install, &params.identity, &req.name).await?;
+                create_on_server(&ops, &install, &params.identity, &req.name, live_patches).await?;
             }
         }
         let home = params
@@ -1751,7 +1775,7 @@ mod tests {
         let id = identity.volume.id.0.hyphenated().to_string();
         let fake = Fake::new(Ok(EnsureResult::Created));
         assert_eq!(
-            create_on_server(&fake, &install(), &identity, "pvc-1").await,
+            create_on_server(&fake, &install(), &identity, "pvc-1", false).await,
             Ok(())
         );
         assert_eq!(
@@ -1778,7 +1802,7 @@ mod tests {
         for answer in [EnsureResult::Created, EnsureResult::Exists] {
             let fake = Fake::new(Ok(answer));
             assert_eq!(
-                create_on_server(&fake, &install(), &identity, "pvc-1").await,
+                create_on_server(&fake, &install(), &identity, "pvc-1", false).await,
                 Ok(())
             );
             assert_eq!(fake.calls(), made);
@@ -1790,7 +1814,7 @@ mod tests {
             EnsureResult::BadRequest { why: "w".into() },
         ] {
             let fake = Fake::new(Ok(answer.clone()));
-            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1", false).await;
             assert!(
                 matches!(result, Err(Error::FailedPrecondition(_))),
                 "{answer:?}: {result:?}"
@@ -1802,7 +1826,7 @@ mod tests {
             Ok(EnsureResult::Failed { why: "w".into() }),
         ] {
             let fake = Fake::new(answer);
-            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1", false).await;
             assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
             assert_eq!(fake.calls(), cut(&made, 3));
         }
@@ -1817,7 +1841,7 @@ mod tests {
         let mut paths = Vec::new();
         for pv in ["pvc-1", "pvc-2"] {
             let fake = Fake::new(Ok(EnsureResult::Created));
-            create_on_server(&fake, &install(), &server_claim(pv), pv)
+            create_on_server(&fake, &install(), &server_claim(pv), pv, false)
                 .await
                 .unwrap();
             paths.push(
@@ -1846,7 +1870,7 @@ mod tests {
         let mut fake = Fake::new(Ok(EnsureResult::Exists));
         fake.exists = true;
         assert_eq!(
-            create_on_server(&fake, &install(), &identity, "pvc-1").await,
+            create_on_server(&fake, &install(), &identity, "pvc-1", false).await,
             Ok(())
         );
         assert_eq!(
@@ -1870,7 +1894,7 @@ mod tests {
         let identity = server_claim("pvc-1");
         let fake = Fake::new(Ok(EnsureResult::Exists));
         *fake.init_failures.lock().unwrap() = 1;
-        let failed = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+        let failed = create_on_server(&fake, &install(), &identity, "pvc-1", false).await;
         assert!(
             matches!(failed, Err(Error::FailedPrecondition(_))),
             "{failed:?}"
@@ -1880,7 +1904,7 @@ mod tests {
             !first.iter().any(|call| call.starts_with("secret")),
             "no Secret after a failed init: {first:?}"
         );
-        create_on_server(&fake, &install(), &identity, "pvc-1")
+        create_on_server(&fake, &install(), &identity, "pvc-1", false)
             .await
             .unwrap();
         let hashes = fake.hashes();
@@ -1903,13 +1927,13 @@ mod tests {
         let identity = server_claim("pvc-1");
         let id = identity.volume.id.0.hyphenated().to_string();
         let fake = Fake::new(Ok(EnsureResult::Created));
-        create_on_server(&fake, &install(), &identity, "pvc-1")
+        create_on_server(&fake, &install(), &identity, "pvc-1", false)
             .await
             .unwrap();
         assert_eq!(fake.calls(), made(&identity, "pvc-1"));
         let mut fake = Fake::new(Ok(EnsureResult::Created));
         fake.made = Made::AlreadyExists;
-        let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+        let result = create_on_server(&fake, &install(), &identity, "pvc-1", false).await;
         assert_eq!(result, Ok(()));
         let calls = fake.calls();
         assert_eq!(calls[calls.len() - 2], format!("commit east/{id}.git 0"));
@@ -2132,11 +2156,14 @@ mod tests {
             ..Node::plain(&admin, &install, &secrets)
         };
         let (first_a, first_b) = bounded(async {
-            tokio::join!(create_on_server(&a, &install, &identity, "pvc-1"), async {
-                let made = create_on_server(&b, &install, &identity, "pvc-1").await;
-                b_done.notify_one();
-                made
-            })
+            tokio::join!(
+                create_on_server(&a, &install, &identity, "pvc-1", false),
+                async {
+                    let made = create_on_server(&b, &install, &identity, "pvc-1", false).await;
+                    b_done.notify_one();
+                    made
+                }
+            )
         })
         .await;
         assert_eq!(first_b, Ok(()), "B made the Secret");
@@ -2151,7 +2178,7 @@ mod tests {
             ..a
         };
         assert_eq!(
-            create_on_server(&retry, &install, &identity, "pvc-1").await,
+            create_on_server(&retry, &install, &identity, "pvc-1", false).await,
             Ok(())
         );
         let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
@@ -2262,8 +2289,8 @@ mod tests {
         };
         let (made_a, made_b) = bounded(async {
             tokio::join!(
-                create_on_server(&a, &install, &identity, "pvc-1"),
-                create_on_server(&b, &install, &identity, "pvc-1")
+                create_on_server(&a, &install, &identity, "pvc-1", false),
+                create_on_server(&b, &install, &identity, "pvc-1", false)
             )
         })
         .await;
@@ -2292,12 +2319,12 @@ mod tests {
         let hashes = logins.hashes().unwrap();
         let repos = server_repos(&identity);
         assert!(matches!(
-            ensure_repos(&stopped, &install, &identity, &repos, &hashes).await,
+            ensure_repos(&stopped, &install, &identity, &repos, &hashes, false).await,
             Ok(Ensured::Held)
         ));
         let node = Node::plain(&admin, &install, &secrets);
         assert_eq!(
-            create_on_server(&node, &install, &identity, "pvc-1").await,
+            create_on_server(&node, &install, &identity, "pvc-1", false).await,
             Ok(())
         );
         let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
@@ -2324,11 +2351,14 @@ mod tests {
         };
         let b = Node::plain(&admin, &install, &secrets);
         let (made_a, made_b) = bounded(async {
-            tokio::join!(create_on_server(&a, &install, &identity, "pvc-1"), async {
-                let made = create_on_server(&b, &install, &identity, "pvc-1").await;
-                b_done.notify_one();
-                made
-            })
+            tokio::join!(
+                create_on_server(&a, &install, &identity, "pvc-1", false),
+                async {
+                    let made = create_on_server(&b, &install, &identity, "pvc-1", false).await;
+                    b_done.notify_one();
+                    made
+                }
+            )
         })
         .await;
         assert_eq!(made_b, Ok(()));
@@ -2340,7 +2370,7 @@ mod tests {
         only_the_secrets(&admin, &path, &secrets, "pvc-1");
         secrets.lock().unwrap().clear();
         let c = Node::plain(&admin, &install, &secrets);
-        let made_c = create_on_server(&c, &install, &identity, "pvc-1").await;
+        let made_c = create_on_server(&c, &install, &identity, "pvc-1", false).await;
         assert!(
             matches!(&made_c, Err(Error::FailedPrecondition(why)) if why.contains("is gone")),
             "{made_c:?}"
@@ -2364,7 +2394,7 @@ mod tests {
         ] {
             let mut fake = Fake::new(Ok(EnsureResult::Created));
             fake.commit = answer.clone();
-            let result = create_on_server(&fake, &install(), &identity, "pvc-1").await;
+            let result = create_on_server(&fake, &install(), &identity, "pvc-1", false).await;
             if precondition {
                 assert!(
                     matches!(result, Err(Error::FailedPrecondition(_))),

@@ -75,6 +75,39 @@ where
         self.drop_ended()
     }
 
+    /// Takes in each end a step outside this domain recorded: every fork
+    /// held open here whose stored row is `Ended` is ended here too, with
+    /// `ForkEnded` (a live patch's take ends its fork in its own step,
+    /// docs/patches.md, "Live patches"). Reads the store only while a keyed
+    /// fork is open. Answers the forks it ended.
+    ///
+    /// # Errors
+    ///
+    /// The store's load.
+    pub fn adopt_ended(&mut self) -> Result<Vec<ForkId>, StoreError> {
+        let open_keyed = self
+            .forks
+            .values()
+            .any(|facts| facts.phase == ForkPhase::Open && facts.key.is_some());
+        if !open_keyed {
+            return Ok(Vec::new());
+        }
+        let mut ended = Vec::new();
+        for row in self.store.load()? {
+            let fork = row.value.fork;
+            if row.value.phase == ForkPhase::Ended
+                && let Some(facts) = self.forks.get_mut(&fork)
+                && facts.phase == ForkPhase::Open
+            {
+                facts.phase = ForkPhase::Ended;
+                self.events
+                    .publish(Event::Trees(TreesEvent::ForkEnded(fork)));
+                ended.push(fork);
+            }
+        }
+        Ok(ended)
+    }
+
     /// Asks the store to drop every ended fork: the store is the one judge of
     /// whether anything holds it (`Refused`: the next settle asks again).
     fn drop_ended(&mut self) -> Result<Vec<ForkId>, StoreError> {
@@ -541,6 +574,29 @@ mod tests {
         assert_eq!(
             trees.create_at(key("revert-1"), commit(1), &integrator(), &pod()),
             Err(TreeError::Ended)
+        );
+    }
+
+    /// An end a step outside the domain recorded (a live patch's take) is
+    /// taken in: the fork ends here with `ForkEnded`, once.
+    #[test]
+    fn an_end_recorded_outside_the_domain_is_adopted_once() {
+        let mut trees = trees();
+        trees.store.line.insert(commit(1));
+        let fork = trees
+            .create_at(key("patch/1/a"), commit(1), &integrator(), &pod())
+            .unwrap();
+        trees.store.phase(fork, ForkPhase::Ended).unwrap();
+        assert_eq!(trees.facts(fork).unwrap().phase, ForkPhase::Open);
+        assert_eq!(trees.adopt_ended(), Ok(vec![fork]));
+        assert_eq!(trees.facts(fork).unwrap().phase, ForkPhase::Ended);
+        assert_eq!(trees.adopt_ended(), Ok(Vec::new()));
+        assert_eq!(
+            trees.events.0,
+            [
+                trees_event(TreesEvent::ForkCreated(fork)),
+                trees_event(TreesEvent::ForkEnded(fork))
+            ]
         );
     }
 
