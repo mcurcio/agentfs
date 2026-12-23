@@ -115,7 +115,7 @@ SDK and the exporter.
 | `agentfs.process.written` | counter (bytes) | Bytes the process wrote to disk, its ended children's included |
 | `agentfs.store.size` | gauge (bytes), by `part` | The lengths of the files a tree volume's history and journal have now: `packs`, `pack_indexes` (each pack's own), `multi_pack_index` (the one index over every pack) and `journal` ([below](#what-git-costs)) |
 | `agentfs.store.packs` | gauge (`{pack}`) | Packs its history is kept in |
-| `agentfs.store.objects` | gauge (`{object}`) | Objects its multi-pack index names; no point with no index |
+| `agentfs.store.objects` | gauge (`{object}`) | Objects its multi-pack index names; no point with no index, which a new volume has from its first repack ([trees](trees.md#history-trails-the-files)) |
 | `agentfs.process.resident_memory` | gauge (bytes) | The process's resident memory (`VmRSS`), its `git` children not included: one volume's under the CSI driver |
 | `agentfs.host.open_files` | gauge (`{file}`) | Files open now across every view of a view host (`agentfs host`): counted at each open that returns a handle and each release of one ([csi](csi.md)) |
 | `agentfs.host.quiet` | counter (`{moment}`) | Times a view host's open files fell to zero since it started: how often nothing on its volume was in use, the moments its node could switch to a new release ([csi](csi.md)) |

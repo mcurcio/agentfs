@@ -1,9 +1,9 @@
 //! The tree history's repack, a task of its own (docs/trees.md, "History
 //! trails the files"). Each batch the builder installs is one pack, and a
-//! read's cost grows with the pack count, so at each built event the task
-//! rolls the small packs up, one run at a time, with the memory bounds of
-//! every repack ([`agentfs_git::git_cli::PACK_CONFIG`]). It runs
-//! beside `git fast-import`, as a git server repacks beside receive-pack,
+//! read's cost grows with the pack count, so once enough small packs wait
+//! ([`due`]) the task rolls them up at a built event, one run at a time, with
+//! the memory bounds of every repack
+//! ([`agentfs_git::git_cli::PACK_CONFIG`]). It runs beside `git fast-import`, as a git server repacks beside receive-pack,
 //! never blocking the builder and never stopping it. Only a built
 //! event starts a run ([`History::wait_batch_end`]), not a failed batch or a
 //! wake; events that come while a run is in progress are one more run after
@@ -19,6 +19,9 @@
 //!    them ([`roll_up`]), by size, and written into one new pack by `git
 //!    pack-objects --stdin-packs`, the call `git repack --geometric` makes:
 //!    whole packs, every object, reachable or not. Nothing is deleted.
+//!    Few and small ones wait for more ([`due`]): git writes the whole
+//!    index again, every object of the history in it, both after a roll-up
+//!    and at its expiry, however small the packs it rolled up.
 //! 3. `git multi-pack-index write --preferred-pack=<the new pack>`: the
 //!    index finds every object the new pack holds there, so the packs it
 //!    rolled up hold none the index finds, and step 1 of a later run
@@ -74,7 +77,10 @@
 //! (`core.fsync=pack,pack-metadata`), so a batch whose pack is rolled up is
 //! as durable as one that is not (history/feed.rs).
 //!
-//! **Costs.** The packs a roll-up superseded stay on disk until a built
+//! **Costs.** Packs wait for a roll-up, fewer than [`REPACK_FROM`] and under
+//! [`REPACK_BYTES`] together: a lookup may look in each, and the versions of
+//! a file in them are whole, not deltas of one another, which only a roll-up
+//! makes them. The packs a roll-up superseded stay on disk until a built
 //! event after it, so an idle volume keeps them until its next save or
 //! start. The volume's own libgit2 handles keep every pack they opened
 //! mapped, so a deleted pack's space comes back only when they let it go,
@@ -215,6 +221,22 @@ impl BatchEvents for History {
 /// journal, so a roll-up never fills the disk (a recording failure).
 const ROOM: u64 = 2;
 
+/// The fewest packs a roll-up takes ([`Upkeep::repack_from`]'s default):
+/// the pack count git's own automatic repack waits for (`gc.autoPackLimit`).
+/// Each roll-up costs two writes of an index that names every object of the
+/// history, about 28 bytes an object, so a volume of 800,000 objects writes
+/// 44 MB a roll-up: at a roll-up a save, nearly all it writes.
+///
+/// [`Upkeep::repack_from`]: crate::tree_actor::Upkeep::repack_from
+pub(in crate::tree_actor) const REPACK_FROM: usize = 50;
+
+/// The bytes of waiting packs a roll-up is due at, however few they are:
+/// 64 MiB, as the journal's compaction. Each batch holds a changed file's
+/// version whole, so without it fifty saves of a large file would wait as
+/// fifty copies; and past it the index writes of a roll-up cost no more than
+/// the packs' own did, up to a million objects.
+const REPACK_BYTES: u64 = 64 << 20;
+
 /// Why one run failed: the task logs it and tries again at the next event.
 #[derive(Debug, thiserror::Error)]
 enum TaskError {
@@ -255,7 +277,8 @@ enum Ran<T> {
 impl Repacker {
     /// Starts the task on its own thread (`tree-repack`): it waits on
     /// History's batch ends ([`History::wait_batch_end`]) and repacks
-    /// `git_dir` after each built one, until History stops.
+    /// `git_dir` after a built one once a roll-up would take `from` packs,
+    /// until History stops.
     ///
     /// # Errors
     ///
@@ -264,6 +287,7 @@ impl Repacker {
         history: History,
         git_dir: PathBuf,
         lease: Arc<InheritedLock>,
+        from: usize,
     ) -> io::Result<Self> {
         let child = Arc::new(Mutex::new(Slot::default()));
         // Before the volume is served: an index left naming a pack an
@@ -280,7 +304,7 @@ impl Repacker {
         let slot = Arc::clone(&child);
         let thread = std::thread::Builder::new()
             .name("tree-repack".into())
-            .spawn(move || run(&history, &git_dir, &slot, &lease, memory))?;
+            .spawn(move || run(&history, &git_dir, &slot, &lease, from, memory))?;
         Ok(Self { thread, child })
     }
 
@@ -321,6 +345,7 @@ fn run<E: BatchEvents>(
     git_dir: &Path,
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
+    from: usize,
     mut memory: Memory,
 ) {
     let pack_dir = git_dir.join("objects").join("pack");
@@ -347,7 +372,7 @@ fn run<E: BatchEvents>(
         if seen.built > answered {
             answered = seen.built;
             if ran.is_ok() {
-                ran = run_once(&program(git_dir), git_dir, slot, lease, &mut memory);
+                ran = run_once(&program(git_dir), git_dir, slot, lease, from, &mut memory);
                 started = true;
             }
         }
@@ -383,9 +408,10 @@ fn run_once(
     git_dir: &Path,
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
+    from: usize,
     memory: &mut Memory,
 ) -> Result<Ran<()>, TaskError> {
-    let ran = steps(git, git_dir, slot, lease, memory);
+    let ran = steps(git, git_dir, slot, lease, from, memory);
     if let Err(error) = &ran
         && !matches!(error, TaskError::NoRoom { .. })
     {
@@ -400,6 +426,7 @@ fn steps(
     git_dir: &Path,
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
+    from: usize,
     memory: &mut Memory,
 ) -> Result<Ran<()>, TaskError> {
     match memory.midx {
@@ -432,7 +459,7 @@ fn steps(
                 }
                 memory.midx = Midx::Trusted { pending: false };
             }
-            match roll_up_once(git, git_dir, slot, lease, &mut memory.rolled)? {
+            match roll_up_once(git, git_dir, slot, lease, from, &mut memory.rolled)? {
                 Ran::Done(rolled) => memory.midx = Midx::Trusted { pending: rolled },
                 Ran::Stopped => return Ok(Ran::Stopped),
             }
@@ -678,15 +705,26 @@ fn roll_up(sizes: &[u64]) -> usize {
     if split < 2 { 0 } else { split }
 }
 
-/// One roll-up of `git_dir`'s store, of the packs [`roll_up`] picks: true
-/// when it wrote a pack and made the multi-pack index prefer it, so the
-/// packs it rolled up expire at a later run. The pack written, if any, is
-/// `rolled`, even when the index write after it fails.
+/// Whether a roll-up of the packs [`roll_up`] picked, their sizes `picked`,
+/// is worth its index writes now: they are `from` or more, or
+/// [`REPACK_BYTES`] together. The packs not picked are a progression, each
+/// at least twice the one before it, so while roll-ups succeed the store
+/// holds fewer than `from` packs and the logarithm of its size, beside
+/// those built during a roll-up and those awaiting their expiry.
+fn due(picked: &[u64], from: usize) -> bool {
+    !picked.is_empty() && (picked.len() >= from || picked.iter().sum::<u64>() >= REPACK_BYTES)
+}
+
+/// One roll-up of `git_dir`'s store, of the packs [`roll_up`] picks, once
+/// [`due`]: true when it wrote a pack and made the multi-pack index prefer
+/// it, so the packs it rolled up expire at a later run. The pack written, if
+/// any, is `rolled`, even when the index write after it fails.
 fn roll_up_once(
     git: &Path,
     git_dir: &Path,
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
+    from: usize,
     rolled: &mut Option<String>,
 ) -> Result<Ran<bool>, TaskError> {
     let _timer = Timer::start(Which::Repack);
@@ -696,7 +734,7 @@ fn roll_up_once(
     by_size.sort();
     let sizes: Vec<u64> = by_size.iter().map(|(size, _)| *size).collect();
     let n = roll_up(&sizes);
-    if n == 0 {
+    if !due(&sizes[..n], from) {
         return Ok(Ran::Done(false));
     }
     let size: u64 = sizes[..n].iter().sum();
@@ -877,9 +915,11 @@ pub(in crate::tree_actor) mod tests {
     use git2::{ObjectType, Oid, Repository};
 
     use super::*;
-    use crate::tree_actor::TreeActor;
     use crate::tree_actor::history::built::BuiltSnapshot;
-    use crate::tree_actor::test_support::{ATTRS, new_actor, reopen, rowless_fork, writer};
+    use crate::tree_actor::test_support::{
+        ATTRS, new_actor, new_actor_with, reopen, rowless_fork, writer,
+    };
+    use crate::tree_actor::{TreeActor, Upkeep};
     use agentfs_contracts::TreeId;
     use agentfs_os::file_lock::{FileLock, Mode};
 
@@ -888,6 +928,22 @@ pub(in crate::tree_actor) mod tests {
 
     /// The free bytes the task sees when the git directory holds this file.
     pub(in crate::tree_actor) const FREE: &str = "repack-free";
+
+    /// A roll-up of any two packs or more: what a run does is tested on a
+    /// few packs, and when it is due apart
+    /// ([`a_roll_up_waits_for_enough_packs`]).
+    const EAGER: usize = 2;
+
+    /// A new volume whose task rolls up at [`EAGER`].
+    fn eager_actor(dir: &Path) -> TreeActor {
+        new_actor_with(
+            dir,
+            Upkeep {
+                repack_from: EAGER,
+                ..Upkeep::default()
+            },
+        )
+    }
 
     /// How long a step that should not block may take before the test fails.
     const HANG_GUARD: Duration = Duration::from_secs(120);
@@ -1128,7 +1184,7 @@ exec git "$@""#;
         slot: &Mutex<Slot>,
         lease: &InheritedLock,
     ) -> Result<Ran<bool>, TaskError> {
-        roll_up_once(git, git_dir, slot, lease, &mut None)
+        roll_up_once(git, git_dir, slot, lease, EAGER, &mut None)
     }
 
     /// A lease of a test's own, over an unnamed temporary file.
@@ -1168,6 +1224,102 @@ exec git "$@""#;
         assert_eq!(roll_up(&[3, 3, 10]), 3);
         // A broken progression in the middle takes everything below it.
         assert_eq!(roll_up(&[1, 2, 3, 100, 1000]), 3);
+    }
+
+    /// A roll-up is due at a count of packs or at their bytes together,
+    /// whichever comes first, and never of none.
+    #[test]
+    fn a_roll_up_is_due_by_count_or_by_bytes() {
+        assert!(!due(&[], 0));
+        assert!(!due(&[1; REPACK_FROM - 1], REPACK_FROM));
+        assert!(due(&[1; REPACK_FROM], REPACK_FROM));
+        assert!(!due(&[1, REPACK_BYTES - 2], REPACK_FROM));
+        assert!(due(&[1, REPACK_BYTES - 1], REPACK_FROM));
+    }
+
+    /// Fifty saves of a large file do not wait as fifty copies: their bytes
+    /// roll them up well before their count would.
+    #[test]
+    fn a_large_files_saves_do_not_pile_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join("history.git");
+        let mut v = new_actor(tmp.path());
+        script(&git_dir.join(WRAPPER), LOG);
+        // Bytes zlib cannot shrink, in lines, so each save is its size.
+        let mut state = 1_u64;
+        let mut bytes: Vec<u8> = (0..8 << 20)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        let w = writer("w");
+        for i in 0..12_u8 {
+            bytes[0] = i;
+            let create = (i == 0).then_some(ATTRS);
+            let h = v.write_open(TreeId::Root, "big", &w, create).unwrap();
+            v.truncate(h, 0).unwrap();
+            v.write(h, 0, &bytes, false).unwrap();
+            v.close(h).unwrap();
+            v.settle().unwrap();
+        }
+        drop(v);
+        assert!(ran(&git_dir, "pack-objects") >= 1, "no roll-up by bytes");
+        git_reads_everything(&git_dir, "after the roll-up");
+        fsck(&git_dir, "after the stop");
+    }
+
+    /// A run rolls up only once a roll-up would take `from` packs: with one
+    /// fewer it runs no git and writes nothing.
+    #[test]
+    fn a_roll_up_waits_for_enough_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        let waiting = picked(&git_dir).len();
+        let before = entries(&git_dir);
+        let logged = git_dir.join(WRAPPER);
+        script(&logged, LOG);
+        let slot = Mutex::new(Slot::default());
+        let lease = lease();
+        let mut memory = Memory::default();
+        let mut once = |from| {
+            let done = run_once(&logged, &git_dir, &slot, &lease, from, &mut memory).unwrap();
+            assert_eq!(done, Ran::Done(()));
+        };
+        once(waiting + 1);
+        assert_eq!(ran(&git_dir, ""), 0);
+        let mut now = entries(&git_dir);
+        assert_eq!(now, before, "a roll-up came early");
+        once(waiting);
+        assert_eq!(ran(&git_dir, "pack-objects"), 1);
+        now = entries(&git_dir);
+        assert!(now.is_superset(&before) && now.len() > before.len());
+    }
+
+    /// A volume served as every volume is, over many saves: a roll-up once
+    /// in many, not one a save, and the pack count stays bounded.
+    #[test]
+    fn roll_ups_are_few_and_the_packs_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join("history.git");
+        let mut v = new_actor(tmp.path());
+        script(&git_dir.join(WRAPPER), LOG);
+        let saves = 4 * REPACK_FROM;
+        batches(&mut v, 0, saves);
+        drop(v);
+        let rolled = ran(&git_dir, "pack-objects");
+        assert!(
+            (1..=saves / 20).contains(&rolled),
+            "{rolled} roll-ups in {saves} saves"
+        );
+        // Those waiting, those a last roll-up superseded, and the
+        // progression above them.
+        let packs = listed(&git_dir).len();
+        assert!(packs < 2 * REPACK_FROM + 8, "{packs} packs");
+        git_reads_everything(&git_dir, "after the roll-ups");
+        fsck(&git_dir, "after the stop");
     }
 
     /// E1: 64 batches are 64 packs; one roll-up writes one more and deletes
@@ -1366,7 +1518,7 @@ exec git "$@""#;
     fn a_stop_kills_a_held_roll_up() {
         let tmp = tempfile::tempdir().unwrap();
         let git_dir = tmp.path().join("history.git");
-        let mut v = new_actor(tmp.path());
+        let mut v = eager_actor(tmp.path());
         script(&git_dir.join(WRAPPER), SKIP);
         batches(&mut v, 0, 8);
         let objects = all_objects(&git_dir);
@@ -1510,7 +1662,7 @@ exec git "$@""#;
     fn batches_beside_the_task_never_fail() {
         let tmp = tempfile::tempdir().unwrap();
         let git_dir = tmp.path().join("history.git");
-        let mut v = new_actor(tmp.path());
+        let mut v = eager_actor(tmp.path());
         batches(&mut v, 0, 100);
         let reachable = read_reachable(&git_dir);
         drop(v);
@@ -1534,7 +1686,7 @@ exec git "$@""#;
     fn forks_beside_the_task_keep_every_object() {
         let tmp = tempfile::tempdir().unwrap();
         let git_dir = tmp.path().join("history.git");
-        let mut v = new_actor(tmp.path());
+        let mut v = eager_actor(tmp.path());
         let w = writer("w");
         let put = |v: &mut TreeActor, tree: TreeId, path: &str, bytes: &[u8]| {
             let create = v.node(tree, path).is_err();
@@ -1770,7 +1922,7 @@ exec git "$@""#;
         };
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&script, &git_dir, &slot, &lease, Memory::default());
+        run(&script, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(script.ends.lock().unwrap().2, 4);
         assert_eq!(read_reachable(&git_dir), reachable);
         git_reads_everything(&git_dir, "after the expiry");
@@ -1837,7 +1989,7 @@ exec git "$@""#;
         let counts = Counts::new(&[(1, 1)], &[]);
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        run(&counts, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(ran(&git_dir, "pack-objects"), 1);
     }
 
@@ -1858,7 +2010,7 @@ exec git "$@""#;
             Some((2, Box::new(move || std::fs::remove_file(free).unwrap())));
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        run(&counts, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(ran(&git_dir, "pack-objects"), 1);
         assert_eq!(ran(&git_dir, " expire"), 0);
     }
@@ -1873,7 +2025,7 @@ exec git "$@""#;
         let counts = Counts::new(&[(0, 0), (2, 2)], &[(1, 1)]);
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&counts, &git_dir, &slot, &lease, Memory::default());
+        run(&counts, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(ran(&git_dir, "pack-objects"), 1);
         assert_eq!(ran(&git_dir, " expire"), 0);
     }
@@ -1907,7 +2059,7 @@ exec git "$@""#;
         };
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&script, &git_dir, &slot, &lease, Memory::default());
+        run(&script, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(script.ends.lock().unwrap().2, 3);
         assert_eq!(read_reachable(&git_dir), reachable);
         fsck(&git_dir, "after the sweep");
@@ -1942,7 +2094,7 @@ exec git "$@""#;
         ));
         let slot = Mutex::new(Slot::default());
         let lease = lease();
-        run(&script, &git_dir, &slot, &lease, Memory::default());
+        run(&script, &git_dir, &slot, &lease, EAGER, Memory::default());
         assert_eq!(script.ends.lock().unwrap().2, 4);
     }
 
@@ -1958,7 +2110,7 @@ exec git "$@""#;
         let slot = Mutex::new(Slot::default());
         let lease = lease();
         let mut memory = Memory::default();
-        let error = run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap_err();
+        let error = run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap_err();
         assert!(
             matches!(error, TaskError::NoRoom { free: 1000, .. }),
             "{error}"
@@ -1967,7 +2119,7 @@ exec git "$@""#;
         assert_eq!(entries(&git_dir), before, "a roll-up without room wrote");
         std::fs::remove_file(git_dir.join(FREE)).unwrap();
         assert_eq!(
-            run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap(),
+            run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap(),
             Ran::Done(())
         );
         assert_eq!(memory.midx, Midx::Trusted { pending: true });
@@ -2031,7 +2183,7 @@ exec git "$@""#;
         let lease = lease();
         let mut memory = Memory::default();
         assert_eq!(
-            run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap(),
+            run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap(),
             Ran::Done(())
         );
         assert_eq!(memory.midx, Midx::Trusted { pending: true });
@@ -2042,7 +2194,7 @@ exec git "$@""#;
 
         let full = tmp.path().join("full-git");
         script(&full, EXPIRY_FULL);
-        run_once(&full, &git_dir, &slot, &lease, &mut memory).unwrap_err();
+        run_once(&full, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap_err();
         assert!(
             !listed(&git_dir).is_superset(&before),
             "the expiry deleted packs before it failed"
@@ -2059,7 +2211,7 @@ exec git "$@""#;
         let reachable = read_reachable(&git_dir);
         for _ in 0..4 {
             assert_eq!(
-                run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap(),
+                run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap(),
                 Ran::Done(())
             );
             git_reads_everything(&git_dir, "after a run");
@@ -2096,7 +2248,7 @@ exec git "$@""#;
         let slot = Mutex::new(Slot::default());
         let lease = lease();
         let mut memory = Memory::default();
-        run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap_err();
+        run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap_err();
         assert_eq!(memory.midx, Midx::InDoubt);
         assert!(!lock.exists(), "the stale lock is kept");
         let roll_up = memory.rolled.clone().expect("the roll-up's pack is known");
@@ -2113,7 +2265,7 @@ exec git "$@""#;
         // The rewrite, then the expiry (and maybe a roll-up).
         for _ in 0..2 {
             assert_eq!(
-                run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap(),
+                run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap(),
                 Ran::Done(())
             );
         }
@@ -2124,7 +2276,7 @@ exec git "$@""#;
             "the roll-up's inputs are left: {left:?}"
         );
         assert_eq!(
-            run_once(git, &git_dir, &slot, &lease, &mut memory).unwrap(),
+            run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap(),
             Ran::Done(())
         );
         midx_verify(&git_dir);

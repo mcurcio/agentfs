@@ -265,6 +265,8 @@ impl Mounted {
                 agentfs_engine::tree_actor::POINT_AFTER_VAR,
                 agentfs_model::groups::POINT_AFTER.to_string(),
             )
+            // The repack beside the trace's few batches, as in the library.
+            .env(agentfs_engine::tree_actor::REPACK_FROM_VAR, "2")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| io_fail("mount log", &e))?)
             .stderr(log);

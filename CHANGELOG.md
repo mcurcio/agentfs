@@ -12,6 +12,13 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A tree volume no longer rewrites its whole history index at nearly every
+  save.** The history's repack ran as soon as two small packs waited, and each
+  run made git write the index over every object twice. On a volume of 70,000
+  files that was 44 MB of disk writes for a save of a few bytes. The repack now
+  waits for 50 packs, as git's own automatic repack does, or for 64 MiB of
+  them, so versions of a large file take more disk between repacks ([trees](docs/trees.md#history-trails-the-files)).
+
 - **A database's first create could fail `ENOENT` with its file made.** A
   tree view numbered an untracked file or a group member by its backing
   file, and forgot an unlinked name only after the unlink returned. A file

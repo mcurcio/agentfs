@@ -143,6 +143,7 @@ build](#test-builds)'s; `TreeStateArea` creates in every build.
 | `segment_bytes` | 64 MiB | The next frame starts a new segment once the current one has a record and the frame would take it past this |
 | `compact_from` | 64 MiB | The floor of compaction's due length. Unread with a gate |
 | `point_after` | 64 MiB (`agentfs_forms`'s `POINT_AFTER`) | A group's byte trigger: a point before the write that takes the bytes written to its members since its last point past this. Another value is a test's parameter: the model's replay sets its own (24 bytes), on the library and, through a test build's `AGENTFS_POINT_AFTER` ([configuration](../configuration.md)), on mounts |
+| `repack_from` | 50 | The fewest packs a roll-up of the history's small packs takes, unless they are 64 MiB together ([trees](../trees.md#history-trails-the-files)). Another value is a test's parameter, on mounts through a test build's `AGENTFS_REPACK_FROM` ([configuration](../configuration.md)) |
 | `gate` | none | Crate-private, set by `Upkeep::gated`. A `CompactGate`: the compactor then compacts at every built event, and calls `at(gap)` at each of a compaction's five gaps (`Gap`), with no lock held. `Err` fails the compaction there |
 
 In a [test build](#test-builds), `Upkeep::gated(gate)` is one frame per
@@ -868,7 +869,7 @@ its build would (`ok   library features`). With it:
 - Present only with it: `TreeActor::{create, open}`, `Recording::{create,
   open, kill}` (`kill`: every call answers `Stopped` and the drop makes no
   stop's point and no clean stop's mark, as a kill leaves a volume), `TreeGit::{open, init}`,
-  `Upkeep::gated`, `tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR}`, `ChannelGate` and
+  `Upkeep::gated`, `tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR, REPACK_FROM_VAR}`, `ChannelGate` and
   `Gap`, `TreeGit::head`, and `tree_git::run_git_from(dir)`, which points
   every git the engine starts as a lease holder at `dir` (its `PATH` and
   `GIT_EXEC_PATH`), once per process.

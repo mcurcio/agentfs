@@ -37,6 +37,9 @@ notrun() { printf 'NOTRUN\t%s\tsetup\t%s\n' "$fs" "$*" | tee -a "$results" >&2; 
 # The compaction marks park the mount's compactor through AGENTFS_COMPACT_GATE,
 # which only a failpoints build reads.
 [ "$leg" = groups ] || "$AGENTFS_BIN" --version | grep failpoints >/dev/null || notrun 'agentfs is not a failpoints build'
+# The same build rolls up any two packs, so the few saves here run the repack
+# (its renames, index writes and deletes) between the marks.
+export AGENTFS_REPACK_FROM=2
 for cmd in dmsetup losetup blockdev mount umount fusermount3 git python3 modprobe "mkfs.$fs"; do command -v "$cmd" >/dev/null || notrun "missing $cmd"; done
 for mod in dm_log_writes dm_snapshot; do modprobe "$mod" || notrun "missing kernel module $mod"; done
 suffix=$$

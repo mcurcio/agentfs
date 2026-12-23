@@ -44,8 +44,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use agentfs_contracts::TreeId;
-use agentfs_engine::tree_actor::{Took, TreeActor};
-use trees::{ATTRS, new_actor, reopen, writer};
+use agentfs_engine::tree_actor::{Took, TreeActor, Upkeep};
+use trees::{ATTRS, new_actor, new_actor_with, reopen, writer};
 
 #[path = "support/trees.rs"]
 mod trees;
@@ -492,7 +492,10 @@ fn put(v: &mut TreeActor, path: &str, bytes: &[u8]) {
 /// read; then `verify_flagged` on the closed volume (`for-each-ref`).
 /// Returns every git reported and every fork.
 fn a_volumes_life(watch: &mut Watch, state: &Path) -> (Vec<Started>, Vec<Fork>) {
-    let mut v = new_actor(state);
+    // Any two packs roll up, so three saves run the repack.
+    let mut upkeep = Upkeep::default();
+    upkeep.repack_from = 2;
+    let mut v = new_actor_with(state, upkeep);
     put(&mut v, "a", b"one\ntwo\nthree\n");
     v.settle().unwrap();
     put(&mut v, "a", b"one\n2\nthree\n");

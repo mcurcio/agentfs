@@ -195,7 +195,7 @@ fn git_children_and_the_stores_size_are_observed() {
     let mut actor = new_actor(&state);
     observe_store(&metrics.meter(scope()), actor.store_size());
     // Each settled save is a pack of its own; the repack, which runs beside
-    // them, writes its first index within a few.
+    // them, writes its first index once enough wait.
     let written = [("command", "multi-pack-index write")];
     for i in 0.. {
         assert!(i < 200, "no repack in {i} saves");
