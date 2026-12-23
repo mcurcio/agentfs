@@ -36,6 +36,12 @@ defaults:
 
 env:
   HELM_VERSION: v3.22.1
+  # crane, go-containerregistry's registry client
+  # (https://github.com/google/go-containerregistry/releases/tag/v0.22.1):
+  # the SHA-256 is the release's checksums.txt line for its Linux x86_64
+  # archive.
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
 
 jobs:
   # From main: <version>-main.<image.yml's run number>, its CSI chart's
@@ -47,7 +53,10 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The publish step gives itself 20 minutes (its deadline below); the
+    # steps before it take well under a minute, so 25 leaves a slow GHCR
+    # to end the run in an ::error::, not a cancel.
+    timeout-minutes: 25
     permissions:
       actions: read
       contents: read
@@ -134,43 +143,238 @@ jobs:
               exit 1
             }
           done
-      - name: package and push
+      - name: install crane
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          dir=$RUNNER_TEMP/crane
+          mkdir -p "$dir"
+          curl -fsSL --retry 4 --retry-all-errors -o "$dir/crane.tar.gz" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "$CRANE_SHA256  $dir/crane.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$dir/crane.tar.gz" -C "$dir" crane
+          echo "$dir" >>"$GITHUB_PATH"
+          "$dir/crane" version
+      # helm's push cannot write a tag on GHCR: helm 3.22.1's ORAS (oras-go
+      # 2.6.2) PUTs the manifest by digest, then reads it back by digest to
+      # tag it, and GHCR answers that read "not found", so the tag is never
+      # written (oras-project/oras-go#1946, not yet in a helm release). So
+      # helm pushes each chart to a registry on the runner, where the read
+      # back works, and crane copies it to GHCR with one manifest PUT by tag
+      # and no read back (docs/helm.md, "Publishing").
+      - name: stage, copy and verify
         if: steps.gate.outputs.publish == 'true'
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
           VERSION: ${{ steps.gate.outputs.version }}
           APP: ${{ steps.gate.outputs.app }}
+          REGISTRY: ghcr.io/mcurcio/charts
         run: |
-          echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
-          # Both workflows ending together start two runs that both pass
-          # the gate; the second finds the version published and keeps it.
-          if helm show chart oci://ghcr.io/mcurcio/charts/agentfs-csi --version "$VERSION" >/dev/null 2>&1; then
-            echo "::notice::agentfs-csi $VERSION is already published"
-            exit 0
-          fi
-          mkdir dist
+          set -u
+          charts=(agentfs-sidecar agentfs-remote agentfs-csi)
+          stage=127.0.0.1:5000/charts
+          errors=$(mktemp)
+          # Every crane call is bounded: 60 s each (timeout's exit 124), and
+          # none runs past this step's 20-minute deadline. Without the
+          # deadline the retries below, each call taking nearly its 60 s,
+          # add up to about 73 minutes: per chart a lookup's 4 tries of a
+          # digest and a tag list (494 s), a copy's 4 tries (268 s) and its
+          # wait to resolve (122 s), three times, then the three lookups
+          # that verify (1,482 s). With it a retry starts only if its wait
+          # ends before the deadline, and the last call is cut at it, so the
+          # step ends in an ::error:: by 20 minutes and a second.
+          deadline=$((SECONDS + 1200))
+          crane_bin=$(command -v crane)
+          crane() {
+            local left=$((deadline - SECONDS))
+            [ "$left" -gt 0 ] || left=1
+            timeout "$((left < 60 ? left : 60))" "$crane_bin" "$@"
+          }
+          # Whether a retry after $1 s would start past the deadline.
+          late() { [ $((SECONDS + $1)) -ge "$deadline" ]; }
+          # The staging registry runs for the whole step: not bounded.
+          "$crane_bin" registry serve --address 127.0.0.1:5000 2>"$RUNNER_TEMP/stage.log" &
+          stage_pid=$!
+          trap 'kill "$stage_pid" 2>/dev/null || true' EXIT
+          # Up when /v2/ answers; a server that died (its port taken, say)
+          # fails the step with its log.
+          for _ in $(seq 50); do
+            curl -fsS -o /dev/null http://127.0.0.1:5000/v2/ 2>/dev/null && break
+            kill -0 "$stage_pid" 2>/dev/null || {
+              echo "::error::the staging registry exited: $(cat "$RUNNER_TEMP/stage.log")"
+              exit 1
+            }
+            sleep 0.2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:5000/v2/ || {
+            echo "::error::the staging registry did not answer in 10s: $(cat "$RUNNER_TEMP/stage.log")"
+            exit 1
+          }
+          echo "$TOKEN" | crane auth login "${REGISTRY%%/*}" -u "$ACTOR" --password-stdin
+
+          # The last error crane printed: its `Error: ` line, the registry's
+          # own code (MANIFEST_UNKNOWN, DENIED, ...) or status in it.
+          crane_error() { sed -n 's/^Error: //p' "$errors" | sed -n '$p'; }
+
+          # Whether $REGISTRY/$1:$VERSION exists: 0 with found_digest set if
+          # it does, 1 only when the registry says the tag is not there
+          # (MANIFEST_UNKNOWN, or a bare 404), or that the repository is new:
+          # NAME_UNKNOWN for the tag and for the repository's tag list both.
+          # Any other answer (a 5xx with or without a registry error body,
+          # a timeout, a rate limit, sign-in, the network, a NAME_UNKNOWN
+          # the tag list contradicts) is no answer: it is asked again after
+          # 2, 4 and 8 s, then the step fails. Copying on no answer could
+          # move a published tag to a new digest.
+          lookup() {
+            local ref=$REGISTRY/$1:$VERSION try=1 wait=2 err rc
+            found_digest=
+            while :; do
+              if found_digest=$(crane digest "$ref" 2>"$errors"); then
+                [[ $found_digest =~ ^sha256:[0-9a-f]{64}$ ]] && return 0
+                err="crane digest printed '$found_digest'"
+              else
+                rc=$?
+                err=$(crane_error)
+                [ "$rc" -ne 124 ] || err="crane digest timed out${err:+: $err}"
+                case "$rc:$err" in
+                124:*) ;;
+                *MANIFEST_UNKNOWN* | *"status code 404"*) return 1 ;;
+                *NAME_UNKNOWN*)
+                  if crane ls "$REGISTRY/$1" >/dev/null 2>"$errors"; then
+                    err="$err, but the repository lists tags"
+                  else
+                    rc=$?
+                    [ "$rc" -ne 124 ] && [[ $(crane_error) == *NAME_UNKNOWN* ]] && return 1
+                    if [ "$rc" -eq 124 ]; then
+                      err="$err, and its tag list timed out"
+                    else
+                      err="$err, but its tag list answered: $(crane_error)"
+                    fi
+                  fi
+                  ;;
+                esac
+              fi
+              if [ "$try" -ge 4 ] || late "$wait"; then
+                cat "$errors" >&2
+                late "$wait" && err="$err; the step's deadline is near"
+                echo "::error::looking up $ref failed $try times; nothing copied: $err"
+                exit 1
+              fi
+              echo "::warning::looking up $ref failed (attempt $try of 4); asking again in ${wait}s: $err"
+              sleep "$wait"
+              try=$((try + 1)) wait=$((wait * 2))
+            done
+          }
+
+          # Copies the staged chart $1 to $REGISTRY: one manifest PUT by tag.
+          # crane retries a 5xx or a 429 itself (go-containerregistry's
+          # transport); what still fails is tried again only when it is
+          # transient, after 4, 8 and 16 s: a timeout, a 5xx (a bare one
+          # reads "status code 5xx"; one with a registry error body reads
+          # only its code, UNKNOWN or UNAVAILABLE, matched as a whole code
+          # so MANIFEST_UNKNOWN and NAME_UNKNOWN are not), BLOB_UNKNOWN,
+          # BLOB_UPLOAD_INVALID, a rate limit. Copying the same bytes again
+          # cannot move the tag to another digest. Any other failure
+          # (DENIED, UNAUTHORIZED, a manifest refused) fails the step at once.
+          copy() {
+            local from=$stage/$1:$VERSION to=$REGISTRY/$1:$VERSION try=1 wait=4 err rc
+            while :; do
+              crane copy "$from" "$to" 2>"$errors" && return 0
+              rc=$?
+              err=$(crane_error)
+              [ "$rc" -ne 124 ] || err="crane copy timed out${err:+: $err}"
+              case "$rc:$err" in
+              124:* | *"status code 5"[0-9][0-9]* | *": UNKNOWN: "* | *": UNAVAILABLE: "* | *BLOB_UNKNOWN* | \
+                *BLOB_UPLOAD_INVALID* | *TOOMANYREQUESTS* | *"status code 429"*) ;;
+              *)
+                cat "$errors" >&2
+                echo "::error::copying $1 $VERSION to $REGISTRY failed: $err"
+                exit 1
+                ;;
+              esac
+              if [ "$try" -ge 4 ] || late "$wait"; then
+                cat "$errors" >&2
+                late "$wait" && err="$err; the step's deadline is near"
+                echo "::error::copying $1 $VERSION to $REGISTRY failed $try times: $err"
+                exit 1
+              fi
+              echo "::warning::copying $1 $VERSION to $REGISTRY failed (attempt $try of 4); trying again in ${wait}s: $err"
+              sleep "$wait"
+              try=$((try + 1)) wait=$((wait * 2))
+            done
+          }
+
+          # Waits up to 60 s for $REGISTRY/$1:$VERSION to resolve to $2: a
+          # registry can answer "not found" for a manifest it has just
+          # accepted. Another digest there fails the step at once.
+          resolves() {
+            local ref=$REGISTRY/$1:$VERSION got end=$((SECONDS + 60))
+            while :; do
+              if got=$(crane digest "$ref" 2>"$errors"); then
+                [ "$got" = "$2" ] && return 0
+                cat "$errors" >&2
+                echo "::error::$ref resolves to $got, not the $2 copied"
+                exit 1
+              fi
+              if [ "$SECONDS" -ge "$end" ] || late 2; then
+                cat "$errors" >&2
+                echo "::error::$ref did not resolve to $2 within 60s: $(crane_error)"
+                exit 1
+              fi
+              sleep 2
+            done
+          }
+
+          # Packaged once and staged: the digest copied is the staged one.
           # agentfs-csi and agentfs-remote bundle charts/agentfs-common, the
           # library linked at their charts/agentfs-common: it is not
           # published on its own.
-          helm package charts/agentfs-csi --version "$VERSION" --app-version "$APP" -d dist
-          helm package charts/agentfs-sidecar --version "$VERSION" -d dist
-          helm package charts/agentfs-remote --version "$VERSION" -d dist
-          {
-            echo "### Published"
-            echo
-          } >>"$GITHUB_STEP_SUMMARY"
-          for chart in dist/*.tgz; do
-            # A refused push prints helm's own error and status before the
-            # step fails: under -e a failing assignment would end the shell
-            # before its output is shown.
-            status=0
-            out=$(helm push "$chart" oci://ghcr.io/mcurcio/charts 2>&1) || status=$?
-            echo "$out"
-            if [ "$status" -ne 0 ]; then
-              echo "::error::helm push of $(basename "$chart") exited $status: ${out//$'\n'/ }"
-              exit "$status"
+          mkdir dist
+          declare -A digest how
+          for name in "${charts[@]}"; do
+            if [ "$name" = agentfs-csi ]; then
+              helm package "charts/$name" --version "$VERSION" --app-version "$APP" -d dist
+            else
+              helm package "charts/$name" --version "$VERSION" -d dist
             fi
-            digest=$(sed -n 's/^Digest: //p' <<<"$out")
-            echo "- \`$(basename "$chart" .tgz)\`, digest \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+            helm push "dist/$name-$VERSION.tgz" "oci://$stage" --plain-http
+            digest[$name]=$(crane digest "$stage/$name:$VERSION")
           done
+
+          # Each chart on its own, in order, each copied and resolving before
+          # the next starts: a chart already at $VERSION is kept, so a re-run
+          # finishes a run that failed part way. agentfs-csi goes last: it
+          # and agentfs-remote are installed at one version (docs/helm.md),
+          # so once agentfs-csi is there the other two are.
+          for name in "${charts[@]}"; do
+            if lookup "$name"; then
+              echo "::notice::$name $VERSION is already published at $found_digest: kept"
+              digest[$name]=$found_digest how[$name]="already published, kept"
+              continue
+            fi
+            copy "$name"
+            resolves "$name" "${digest[$name]}"
+            echo "::notice::$name $VERSION copied: ${digest[$name]}"
+            how[$name]=copied
+          done
+
+          # Every chart at the digest this run copied or kept, then the
+          # announcement: a version is released only when it says published.
+          for name in "${charts[@]}"; do
+            lookup "$name" || {
+              echo "::error::$name $VERSION is not in $REGISTRY after its copy: not published"
+              exit 1
+            }
+            [ "$found_digest" = "${digest[$name]}" ] || {
+              echo "::error::$name $VERSION is at $found_digest, not ${digest[$name]}: not published"
+              exit 1
+            }
+          done
+          {
+            echo "### $VERSION published"
+            echo
+            for name in "${charts[@]}"; do
+              echo "- \`$REGISTRY/$name:$VERSION\`, digest \`${digest[$name]}\` (${how[$name]})"
+            done
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "$VERSION published"
