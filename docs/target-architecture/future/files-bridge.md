@@ -62,8 +62,8 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
 
   Requests apply one at a time.
 - **Landed is not live.** An optional live probe, an HTTP GET whose JSON names the version the workload loaded and
-  whether its last reload succeeded, lets the bridge comment "live" or "landed, not live: <error>". With no probe it
-  says "landed; not confirmed live".
+  whether its last reload succeeded, lets the bridge comment `live` or `landed, not live: <error>`. With no probe it
+  says `landed; not confirmed live`.
 
 ## Settings and rights
 
