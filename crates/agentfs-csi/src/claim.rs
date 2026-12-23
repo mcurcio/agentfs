@@ -9,6 +9,10 @@
 //! | `agentfs.mcurcio.github.io/attributes` | `attributes` | gitattributes lines, after the SQLite lines: `info/attributes` |
 //! | `agentfs.mcurcio.github.io/sqlite` | `sqlite` | `"true"` (default): the SQLite lines ([`SQLITE_GROUP_ATTRIBUTES`]) first; `"false"`: those names left out (`-agentfs`) |
 //!
+//! A fourth, `agentfs.mcurcio.github.io/live-patches` ([`live_patches`]),
+//! sets no recording: CreateVolume writes it into the volume's
+//! repositories on the chart's git server, and no context key holds it.
+//!
 //! None of them is git-config: nothing in a claim names a remote, a login
 //! or a limit. Where history goes is the class's alone (the StorageClass's
 //! `homeRemote`, `mirrors` and `patchRemote`, from the remote objects:
@@ -27,6 +31,10 @@ pub const EXCLUDE_ANNOTATION: &str = "agentfs.mcurcio.github.io/exclude";
 pub const ATTRIBUTES_ANNOTATION: &str = "agentfs.mcurcio.github.io/attributes";
 /// The SQLite switch.
 pub const SQLITE_ANNOTATION: &str = "agentfs.mcurcio.github.io/sqlite";
+/// The live patches switch: not a recording setting, so not in
+/// [`ClaimSettings`]; CreateVolume writes it into the volume's
+/// repositories on the chart's git server ([`live_patches`]).
+pub const LIVE_PATCHES_ANNOTATION: &str = "agentfs.mcurcio.github.io/live-patches";
 
 /// The volume context's keys beside `identity`.
 pub const MIRRORS: &str = "mirrors";
@@ -78,8 +86,11 @@ pub enum ClaimError {
         annotation: &'static str,
         error: RulesError,
     },
-    #[error("{SQLITE_ANNOTATION} {value:?}: expected \"true\" or \"false\"")]
-    BadSwitch { value: String },
+    #[error("{annotation} {value:?}: expected \"true\" or \"false\"")]
+    BadSwitch {
+        annotation: &'static str,
+        value: String,
+    },
     #[error(
         "the volume context is {bytes} bytes, over the CSI spec's limit of {CONTEXT_LIMIT} bytes \
          for all its keys and values: shorten the claim's {EXCLUDE_ANNOTATION} and \
@@ -99,7 +110,7 @@ pub enum ClaimError {
     MissingKey { key: &'static str },
     #[error(
         "unknown claim annotation {key:?} (known: {EXCLUDE_ANNOTATION}, {ATTRIBUTES_ANNOTATION}, \
-         {SQLITE_ANNOTATION})"
+         {SQLITE_ANNOTATION}, {LIVE_PATCHES_ANNOTATION})"
     )]
     UnknownAnnotation { key: String },
 }
@@ -131,13 +142,33 @@ impl Default for ClaimSettings {
 
 /// The `sqlite` switch's text.
 pub fn parse_switch(value: &str) -> Result<bool, ClaimError> {
+    switch(SQLITE_ANNOTATION, value)
+}
+
+/// A switch annotation's text: `"true"` or `"false"`.
+fn switch(annotation: &'static str, value: &str) -> Result<bool, ClaimError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
         other => Err(ClaimError::BadSwitch {
+            annotation,
             value: other.to_owned(),
         }),
     }
+}
+
+/// Whether a claim asks for live patches ([`LIVE_PATCHES_ANNOTATION`],
+/// default `"false"`; docs/patches.md, "Live patches"): its volume's
+/// producer logins on the chart's git server may push a patch that lands
+/// while the volume is served.
+///
+/// # Errors
+///
+/// [`ClaimError::BadSwitch`].
+pub fn live_patches(annotations: &BTreeMap<String, String>) -> Result<bool, ClaimError> {
+    annotations
+        .get(LIVE_PATCHES_ANNOTATION)
+        .map_or(Ok(false), |value| switch(LIVE_PATCHES_ANNOTATION, value))
 }
 
 impl ClaimSettings {
@@ -155,6 +186,7 @@ impl ClaimSettings {
                 EXCLUDE_ANNOTATION => settings.exclude = value.clone(),
                 ATTRIBUTES_ANNOTATION => settings.attributes = value.clone(),
                 SQLITE_ANNOTATION => settings.sqlite = parse_switch(value)?,
+                LIVE_PATCHES_ANNOTATION => {}
                 k if k.starts_with(ANNOTATION_PREFIX) => {
                     return Err(ClaimError::UnknownAnnotation { key: k.to_owned() });
                 }
@@ -304,10 +336,29 @@ mod tests {
             assert_eq!(
                 e,
                 ClaimError::BadSwitch {
+                    annotation: SQLITE_ANNOTATION,
                     value: value.into()
                 }
             );
         }
+    }
+
+    #[test]
+    fn live_patches_are_a_switch_beside_the_settings() {
+        assert!(!live_patches(&BTreeMap::new()).unwrap());
+        let on = annotations(&[(LIVE_PATCHES_ANNOTATION, "true")]);
+        assert!(live_patches(&on).unwrap());
+        assert_eq!(
+            ClaimSettings::from_annotations(&on).unwrap(),
+            ClaimSettings::default()
+        );
+        assert_eq!(
+            live_patches(&annotations(&[(LIVE_PATCHES_ANNOTATION, "yes")])).unwrap_err(),
+            ClaimError::BadSwitch {
+                annotation: LIVE_PATCHES_ANNOTATION,
+                value: "yes".into()
+            }
+        );
     }
 
     #[test]

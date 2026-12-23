@@ -4,6 +4,8 @@
 	# agentfs's pre-receive (hooks/pre-receive) judges each push whole by
 	# its login and the repository's role, and refuses every deletion:
 	# receive.denyDeletes guards only refs/heads/, never a volume's refs.
+	# Its post-receive (hooks/post-receive) wakes the repository's ref
+	# watches.
 	hooksPath = /etc/git-server/hooks
 	# Loose objects are synced before a ref names them (entrypoint.sh).
 	fsync = committed

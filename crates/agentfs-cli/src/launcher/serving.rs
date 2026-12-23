@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use agentfs_contracts::caps::IntegratorCap;
@@ -32,8 +32,8 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, OpenFiles, ViewHost};
 use agentfs_service::{
-    CredentialUnderView, Domains, HomeEvent, HomeHost, HomeTurn, HostWork, Launcher, ServiceError,
-    TakeEvent, Unstaged,
+    CredentialUnderView, Domains, HomeEvent, HomeHost, HomeTurn, HostWork, Launcher, QueueRun,
+    ServiceError, TakeEvent, Unstaged,
 };
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -52,6 +52,11 @@ pub(super) enum Trigger<T> {
     /// The service's take worker landed a take, or failed one
     /// (`TakeEvent::Landed`, `TakeEvent::Failed`).
     Took,
+    /// The volume's inbox may have changed (`super::inbox_watch`): the queue
+    /// runs live, its inbox fetched first when `fetch`.
+    Inbox {
+        fetch: bool,
+    },
     Stop,
     Own(T),
 }
@@ -59,11 +64,58 @@ pub(super) enum Trigger<T> {
 /// A volume staged and its domains restored, before its view host starts.
 pub(super) struct Staged<T> {
     pub(super) domains: Domains,
-    /// How the patch queue stood after the boot's run: what the patch
-    /// gauges read until the next boot.
-    pub(super) patches: QueueCounts,
+    /// How the patch queue stands, from the boot's run on: what the patch
+    /// gauges read.
+    pub(super) patches: PatchReadings,
+    /// What its live runs act as and read.
+    live: LiveQueue,
     pub(super) sender: mpsc::Sender<Trigger<T>>,
     triggers: mpsc::Receiver<Trigger<T>>,
+}
+
+/// How the patch queue stands, as its last run left it: what the patch
+/// gauges read (`agentfs.patch.*`, docs/telemetry.md), shared by the loop
+/// that runs the queue and the gauges that read it.
+#[derive(Clone, Default)]
+pub(super) struct PatchReadings(Arc<Mutex<PatchesNow>>);
+
+/// What [`PatchReadings`] holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PatchesNow {
+    pub(super) counts: QueueCounts,
+    /// The last live run stopped at an at-start patch with a live patch
+    /// behind it (ledger R19.3).
+    pub(super) waiting: bool,
+}
+
+impl PatchReadings {
+    pub(super) fn now(&self) -> PatchesNow {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A start's run: its counts, and nothing waiting.
+    pub(super) fn started(&self, counts: QueueCounts) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = PatchesNow {
+            counts,
+            waiting: false,
+        };
+    }
+
+    /// A live run's counts and whether a live patch waits.
+    fn live(&self, run: &QueueRun) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = PatchesNow {
+            counts: run.counts,
+            waiting: run.waiting.is_some(),
+        };
+    }
+}
+
+/// What a node-homed volume's live runs act as and read: the integrator of
+/// its boot, and the operator settings read at boot. A remote-backed
+/// host's are its [`HomeServing`]'s.
+struct LiveQueue {
+    by: IntegratorCap,
+    settings: OperatorSettings,
 }
 
 /// Installs the stop on SIGTERM and SIGINT, then stages the volume as
@@ -118,10 +170,15 @@ fn stage_with<T: Send + 'static>(
     if let Err(e) = domains.finish_integrations(by) {
         eprintln!("tree IntegrationFailed: {e}");
     }
-    let patches = crate::patch_cmd::at_boot(&mut domains, by, state, settings);
+    let patches = PatchReadings::default();
+    patches.started(crate::patch_cmd::at_boot(&mut domains, by, state, settings));
     Ok(Ok(Staged {
         domains,
         patches,
+        live: LiveQueue {
+            by: by.clone(),
+            settings: settings.clone(),
+        },
         sender,
         triggers,
     }))
@@ -187,8 +244,6 @@ pub(super) struct HomeServing {
     pub(super) ended: bool,
     /// The volume's gauges, once its domains are staged.
     pub(super) gauges: Option<Box<dyn std::any::Any>>,
-    /// How the patch queue stood after the lay-out's run.
-    patches: QueueCounts,
     /// Registers the volume's gauges on staged domains.
     observe: Observe,
     /// Registers history's lag, taken at the first turn that leaves the
@@ -200,7 +255,7 @@ pub(super) struct HomeServing {
 pub(super) type ObserveHistory = Box<dyn FnOnce(&Domains)>;
 
 /// Registers a staged volume's gauges, kept while the returned handle lives.
-pub(super) type Observe = Box<dyn Fn(&Domains, QueueCounts) -> Option<Box<dyn std::any::Any>>>;
+pub(super) type Observe = Box<dyn Fn(&Domains, PatchReadings) -> Option<Box<dyn std::any::Any>>>;
 
 impl HomeServing {
     pub(super) fn new(
@@ -219,7 +274,6 @@ impl HomeServing {
             closing: false,
             ended: false,
             gauges: None,
-            patches: QueueCounts::default(),
             observe,
             observe_history: Some(observe_history),
         }
@@ -274,6 +328,13 @@ pub(super) struct Serving<T> {
     failed: Option<anyhow::Error>,
     /// Files open across every view of every view host it starts.
     files: Arc<OpenFiles>,
+    /// How the patch queue stands: what the patch gauges read.
+    patches: PatchReadings,
+    /// A node-homed volume's live runs' integrator and settings.
+    live: Option<LiveQueue>,
+    /// The last live run left a live patch's take in flight: the next
+    /// landing or failed take runs the queue live again.
+    rerun: bool,
 }
 
 impl<T: Send + 'static> Serving<T> {
@@ -294,11 +355,14 @@ impl<T: Send + 'static> Serving<T> {
     ) -> Result<(Self, mpsc::Sender<Trigger<T>>)> {
         let Staged {
             domains,
+            patches,
+            live,
             sender,
             triggers,
-            ..
         } = staged;
         let mut serving = Self::new(Held::Volume(domains), sender.clone(), triggers, state);
+        serving.patches = patches;
+        serving.live = Some(live);
         serving.metrics_output = metrics_output.map(Path::to_path_buf);
         serving.start_views()?;
         Ok((serving, sender))
@@ -333,6 +397,50 @@ impl<T: Send + 'static> Serving<T> {
             metrics_output: None,
             failed: None,
             files: Arc::default(),
+            patches: PatchReadings::default(),
+            live: None,
+            rerun: false,
+        }
+    }
+
+    /// The volume's ref prefix; none while no domains are staged or once
+    /// the actor stopped.
+    pub(super) fn prefix(&mut self) -> Option<agentfs_contracts::replication::Prefix> {
+        let actor = self.staged()?.sessions().recording().actor().ok()?;
+        Some(agentfs_contracts::replication::Prefix::of(
+            &actor.identity().name,
+        ))
+    }
+
+    /// One live run of the queue (docs/patches.md, "Live patches"), its
+    /// inbox fetched first when `fetch`: only while views are served and no
+    /// stop was asked; a remote-backed host's cache that is leaving or
+    /// fenced leaves its inbox for the next start. A run that leaves a live
+    /// patch's take in flight runs again at the next landing or failed
+    /// take.
+    fn run_live(&mut self, fetch: bool) {
+        if self.stop_asked || !self.serves() {
+            return;
+        }
+        let state = self.state.clone();
+        let run = match (&mut self.held, &self.live) {
+            (Held::Volume(domains), Some(live)) => {
+                crate::patch_cmd::live_run(domains, &live.by, &state, &live.settings, fetch)
+            }
+            (Held::Volume(_), None) => None,
+            (Held::Home(home), _) => {
+                let (by, settings) = (home.by.clone(), home.settings.clone());
+                match home.host.domains() {
+                    Some(domains) => {
+                        crate::patch_cmd::live_run(domains, &by, &state, &settings, fetch)
+                    }
+                    None => None,
+                }
+            }
+        };
+        if let Some(run) = run {
+            self.patches.live(&run);
+            self.rerun = run.in_flight.is_some();
         }
     }
 
@@ -385,6 +493,7 @@ impl<T: Send + 'static> Serving<T> {
     /// The host's refusal or failure (it ends: the next host resumes from
     /// its record), or the view host's start.
     pub(super) fn home_turn(&mut self, driver: &mut impl Driver<T>, turn: HomeTurn) -> Result<()> {
+        let served = self.serves();
         let mut work: std::collections::VecDeque<HostWork> = turn.work.into();
         self.home_mut().ended |= turn.ended;
         self.home_mut().history_staged();
@@ -399,15 +508,16 @@ impl<T: Send + 'static> Serving<T> {
                     if let Err(e) = domains.finish_integrations(&home.by) {
                         eprintln!("tree IntegrationFailed: {e}");
                     }
-                    home.patches =
+                    let counts =
                         crate::patch_cmd::at_boot(domains, &home.by, &home.state, &home.settings);
+                    self.patches.started(counts);
                     HomeEvent::PatchesRun
                 }
                 HostWork::OpenViews => {
                     if self.host.is_none() {
                         self.start_views()?;
+                        let patches = self.patches.clone();
                         let home = self.home_mut();
-                        let patches = home.patches;
                         if let Some(domains) = home.host.domains() {
                             let gauges = (home.observe)(domains, patches);
                             home.gauges = gauges;
@@ -427,6 +537,11 @@ impl<T: Send + 'static> Serving<T> {
             work.extend(turn.work);
         }
         driver.serving_changed(self);
+        // Patches pushed while the cache was not serving: its live queue
+        // runs once it serves.
+        if !served && self.serves() {
+            self.run_live(true);
+        }
         self.home_views_closed(driver)
     }
 
@@ -495,9 +610,13 @@ impl<T: Send + 'static> Serving<T> {
                     if let Some(domains) = self.staged() {
                         domains.settle();
                     }
+                    if std::mem::take(&mut self.rerun) {
+                        self.run_live(false);
+                    }
                     self.fork_ended(driver)?;
                     self.home_views_closed(driver)?;
                 }
+                Trigger::Inbox { fetch } => self.run_live(fetch),
                 Trigger::Home(event) => {
                     let turn = self.home_mut().host.on(event)?;
                     self.home_turn(driver, turn)?;

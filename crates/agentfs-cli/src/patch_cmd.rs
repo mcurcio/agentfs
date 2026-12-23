@@ -236,6 +236,43 @@ pub(crate) fn at_boot(
     }
 }
 
+/// One live run of the queue of a served volume (docs/patches.md, "Live
+/// patches"), its inbox fetched first when `fetch`, as `by`: its lines
+/// logged as a start's are, a quiet run saying nothing, and a live patch
+/// waiting behind an at-start patch logged by the service (`tree
+/// PatchWaiting`). None when the settings refuse the run or its row could
+/// not be read (logged `tree PatchBlocked`): the volume serves on.
+pub(crate) fn live_run(
+    domains: &mut Domains,
+    by: &IntegratorCap,
+    state: &Path,
+    settings: &OperatorSettings,
+    fetch: bool,
+) -> Option<QueueRun> {
+    let settings = match settings.patches() {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("tree PatchBlocked: the live queue did not run: {e}");
+            return None;
+        }
+    };
+    match domains.run_patches_live(by, state, &settings, fetch) {
+        Ok(run) => {
+            let fetched = matches!(&run.fetch, Fetch::Fetched(f) if !f.updated.is_empty());
+            if fetched || !run.verdicts.is_empty() || run.stopped.is_some() {
+                for line in run_lines(&run) {
+                    eprintln!("{line}");
+                }
+            }
+            Some(run)
+        }
+        Err(e) => {
+            eprintln!("tree PatchBlocked: the live queue did not run: {e}");
+            None
+        }
+    }
+}
+
 /// Each `merge=<driver>` in the operator's `info/attributes`, logged as
 /// not built: a patch lands by the fork rules, never through a merge
 /// driver.

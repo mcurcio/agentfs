@@ -28,12 +28,6 @@ use agentfs_git::git_cli;
 use agentfs_patches::admit::PatchReader;
 use agentfs_replication::admit::{self, PushedObjects};
 
-/// The server repository's config key that gives its producer logins the
-/// `live` right (ledger R19): `true` when the claim carries
-/// `agentfs.mcurcio.github.io/live-patches: "true"`, written by the admin at
-/// the volume's ensure.
-pub const LIVE_KEY: &str = "agentfs.livePatches";
-
 /// Why a push is refused whole: the line git relays to the pusher.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -103,7 +97,12 @@ pub fn server_pre_receive(
                 offer: true,
                 barrier: false,
                 live: quarantine
-                    .read(&["config", "--bool", "--get", LIVE_KEY])?
+                    .read(&[
+                        "config",
+                        "--bool",
+                        "--get",
+                        agentfs_contracts::identity::LIVE_PATCHES_KEY,
+                    ])?
                     .as_deref()
                     == Some("true"),
             };

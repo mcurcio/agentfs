@@ -445,10 +445,13 @@ dependencies = [
  "agentfs-test-home",
  "base64 0.23.1",
  "rustix",
+ "rustls",
+ "rustls-native-certs",
  "sha1_smol",
  "sha2",
  "tempfile",
  "thiserror",
+ "ureq",
  "uuid",
 ]
 
@@ -4359,6 +4362,7 @@ dependencies = [
  "log",
  "native-tls",
  "percent-encoding",
+ "rustls",
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",

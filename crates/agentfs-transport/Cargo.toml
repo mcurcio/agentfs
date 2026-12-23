@@ -28,6 +28,12 @@ sha1_smol = "1"
 # SHA-256 fingerprints of host keys; pure Rust.
 sha2 = "0.11"
 thiserror = "2.0.21"
+# The ref watch (ref_watch.rs): one blocking HTTPS request at a time,
+# rustls on ring with the remote's CA file or the system's roots; no
+# OpenSSL, no tokio.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 # The volume id in a remote commit's trailer (`owner_of`).
 uuid = { version = "1", default-features = false, features = ["std"] }
 

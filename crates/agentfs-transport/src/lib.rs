@@ -18,6 +18,7 @@ pub mod failure;
 pub mod known_hosts;
 pub mod program;
 pub mod proxy;
+pub mod ref_watch;
 pub mod remote_url;
 pub mod stop;
 pub(crate) mod watched;

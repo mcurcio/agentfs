@@ -1,0 +1,246 @@
+//! How a served volume hears that a patch reached its inbox (docs/patches.md,
+//! "Live patches"): each change is one [`Trigger::Inbox`] on the loop's
+//! channel, and the loop runs the queue live. Two sources, chosen by the
+//! volume's patch remote (`agentfs.patchRemote`):
+//!
+//! - none: `serve-git` writes `<state>/inbox.git` itself, so its inbox refs'
+//!   directory and its `packed-refs` are watched with inotify;
+//! - a remote: its ref watch (`agentfs_transport::ref_watch`), held
+//!   requests answered when the remote's refs change; a change of its inbox
+//!   refs is a trigger that fetches. A remote that offers no watch (a forge,
+//!   `ssh://`) is logged once: its live patches land at the next start.
+//!
+//! Each source is a thread of its own, which ends when the loop's channel
+//! closes. Both are level-triggered: the first answer, and every change
+//! after it, is a trigger, and a run finds the inbox as it is.
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use agentfs_contracts::replication::{Prefix, RemoteSpec};
+use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_transport::ref_watch::{MAX_WAIT, RefWatch, WatchError, Watched};
+use anyhow::{Context as _, Result};
+
+use super::serving::Trigger;
+
+/// The first wait after a failed watch request, doubled after each failure
+/// that follows, at most [`BACKOFF_CAP`].
+const BACKOFF: Duration = Duration::from_secs(1);
+const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// Starts the inbox's watch of the volume `prefix` names, whose state area
+/// is `state`, its source chosen by `settings`' patch remote; its changes
+/// sent on `sender`. Settings the patch run refuses watch nothing (the boot
+/// logged `tree PatchBlocked`), and so does a volume with no patch remote
+/// whose `inbox.git` nothing beside it writes (`local`: false, a
+/// remote-backed host's cache).
+///
+/// # Errors
+///
+/// The thread's start, or the inbox's directory or inotify for a volume
+/// with no patch remote.
+pub(super) fn start<T: Send + 'static>(
+    state: &Path,
+    prefix: &Prefix,
+    settings: &OperatorSettings,
+    local_inbox: bool,
+    sender: mpsc::Sender<Trigger<T>>,
+) -> Result<()> {
+    let Ok(patches) = settings.patches() else {
+        return Ok(());
+    };
+    match patches.remote {
+        None if local_inbox => local(state, prefix, sender),
+        None => Ok(()),
+        Some(remote) => {
+            let prefix = prefix.clone();
+            std::thread::Builder::new()
+                .name("inbox-watch".into())
+                .spawn(move || remote_watch(&remote, &prefix, &sender))
+                .context("starting the inbox's ref watch")?;
+            Ok(())
+        }
+    }
+}
+
+/// The inbox refs' directory of `<state>/inbox.git` and the repository's
+/// own directory (its `packed-refs`), watched with inotify.
+fn local<T: Send + 'static>(
+    state: &Path,
+    prefix: &Prefix,
+    sender: mpsc::Sender<Trigger<T>>,
+) -> Result<()> {
+    use rustix::fs::inotify;
+    let repo = state.join("inbox.git");
+    let refs = repo.join(prefix.inbox_refs());
+    std::fs::create_dir_all(&refs).with_context(|| format!("making {}", refs.display()))?;
+    let fd = inotify::init(inotify::CreateFlags::CLOEXEC).context("starting inotify")?;
+    let flags = inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::CLOSE_WRITE
+        | inotify::WatchFlags::CREATE
+        | inotify::WatchFlags::DELETE;
+    let watch = |dir: &Path| {
+        inotify::add_watch(&fd, dir, flags).with_context(|| format!("watching {}", dir.display()))
+    };
+    watch(&repo)?;
+    let mut refs_watch = watch(&refs)?;
+    // A patch written before the watch began: the queue runs once now.
+    let _ = sender.send(Trigger::Inbox { fetch: false });
+    std::thread::Builder::new()
+        .name("inbox-watch".into())
+        .spawn(move || {
+            let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut reader = inotify::Reader::new(&fd, &mut buf);
+            loop {
+                let (changed, gone) = match reader.next() {
+                    Ok(event) => (
+                        is_ref(event.file_name().and_then(|n| n.to_str().ok())),
+                        event.wd() == refs_watch
+                            && event.events().contains(inotify::ReadFlags::IGNORED),
+                    ),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "tree PatchWatchFailed: inotify on {}: {e}; live patches land at \
+                             the next start",
+                            refs.display()
+                        );
+                        return;
+                    }
+                };
+                if gone {
+                    // The inbox refs' directory was removed (git prunes
+                    // empty ref directories): made again and watched.
+                    let again = std::fs::create_dir_all(&refs)
+                        .map_err(|e| e.to_string())
+                        .and_then(|()| {
+                            inotify::add_watch(&fd, &refs, flags).map_err(|e| e.to_string())
+                        });
+                    match again {
+                        Ok(wd) => refs_watch = wd,
+                        Err(e) => {
+                            eprintln!(
+                                "tree PatchWatchFailed: watching {} again: {e}; live patches \
+                                 land at the next start",
+                                refs.display()
+                            );
+                            return;
+                        }
+                    }
+                }
+                if (changed || gone) && sender.send(Trigger::Inbox { fetch: false }).is_err() {
+                    return;
+                }
+            }
+        })
+        .context("starting the inbox's watch")?;
+    Ok(())
+}
+
+/// Whether a changed name may be a ref: a ref's own name, or `packed-refs`;
+/// never git's `*.lock` files.
+fn is_ref(name: Option<&str>) -> bool {
+    name.is_some_and(|n| !n.ends_with(".lock"))
+}
+
+/// The ref watch of `remote`, until the loop's channel closes or the
+/// remote offers none: a trigger that fetches at the first answer and at
+/// each change of the inbox refs under `prefix`.
+fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<Trigger<T>>) {
+    let name = remote.name.as_str();
+    let watch = match RefWatch::bind(remote) {
+        Ok(watch) => watch,
+        Err(e) => return unwatched(name, &e),
+    };
+    let inbox = prefix.inbox_refs();
+    let mut etag: Option<String> = None;
+    let mut seen: Option<Vec<(String, String)>> = None;
+    let mut backoff = BACKOFF;
+    loop {
+        match watch.wait(etag.as_deref(), MAX_WAIT) {
+            Ok(Watched::Changed { etag: next, refs }) => {
+                etag = Some(next);
+                backoff = BACKOFF;
+                let now: Vec<(String, String)> = refs
+                    .into_iter()
+                    .filter(|r| r.name.starts_with(&inbox))
+                    .map(|r| (r.name, r.oid))
+                    .collect();
+                if seen.as_ref() != Some(&now) {
+                    seen = Some(now);
+                    if sender.send(Trigger::Inbox { fetch: true }).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(Watched::Unchanged) => backoff = BACKOFF,
+            Err(e @ WatchError::Unsupported) => return unwatched(name, &e),
+            Err(WatchError::Failed(why)) => {
+                eprintln!(
+                    "tree PatchWatchFailed: remote={name}: {why}; asked again in {}s",
+                    backoff.as_secs()
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+            }
+        }
+    }
+}
+
+/// The line of a remote whose inbox is not watched.
+fn unwatched(name: &str, why: &WatchError) {
+    eprintln!("tree PatchWatch: remote={name}: {why}: its live patches land at the next start");
+}
+
+/// The inbox repository of a state area, for tests.
+#[cfg(test)]
+fn inbox_refs(state: &Path, prefix: &Prefix) -> std::path::PathBuf {
+    state.join("inbox.git").join(prefix.inbox_refs())
+}
+
+#[cfg(test)]
+mod tests {
+    use agentfs_contracts::name::VolumeName;
+
+    use super::*;
+
+    /// A ref moved into the inbox's directory is a trigger; a lock file is
+    /// not; a removed directory is made again and still watched.
+    #[test]
+    fn a_ref_written_into_the_inbox_is_a_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = Prefix::of(&VolumeName::parse("v").unwrap());
+        let (sender, triggers) = mpsc::channel::<Trigger<()>>();
+        local(dir.path(), &prefix, sender).unwrap();
+        let refs = inbox_refs(dir.path(), &prefix);
+        let next = || triggers.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The first run, for a patch written before the watch began.
+        assert!(matches!(next(), Trigger::Inbox { fetch: false }));
+        std::fs::write(refs.join("1.lock"), "x\n").unwrap();
+        std::fs::rename(refs.join("1.lock"), refs.join("1")).unwrap();
+        assert!(matches!(next(), Trigger::Inbox { fetch: false }));
+        while triggers.try_recv().is_ok() {}
+        std::fs::remove_file(refs.join("1")).unwrap();
+        assert!(matches!(next(), Trigger::Inbox { fetch: false }));
+        std::fs::remove_dir(&refs).unwrap();
+        // The directory's removal, then its watch again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !refs.exists() {
+            assert!(std::time::Instant::now() < deadline, "made again");
+            let _ = triggers.recv_timeout(Duration::from_millis(100));
+        }
+        while triggers.try_recv().is_ok() {}
+        std::fs::write(refs.join("2"), "x\n").unwrap();
+        assert!(matches!(next(), Trigger::Inbox { fetch: false }));
+    }
+
+    #[test]
+    fn lock_files_are_no_refs() {
+        assert!(is_ref(Some("3")));
+        assert!(is_ref(Some("packed-refs")));
+        assert!(!is_ref(Some("3.lock")));
+        assert!(!is_ref(None));
+    }
+}

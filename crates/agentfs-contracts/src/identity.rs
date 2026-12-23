@@ -351,6 +351,12 @@ impl fmt::Display for ServerPath {
     }
 }
 
+/// The config key of a repository on the chart's git server that gives its
+/// producer logins the `live` right (ledger R19): `true` when the volume's
+/// claim carries `agentfs.mcurcio.github.io/live-patches: "true"`, written
+/// by the server's admin at the volume's ensure, read by its `pre-receive`.
+pub const LIVE_PATCHES_KEY: &str = "agentfs.livePatches";
+
 /// What a repository on the chart's git server is, set by its admin when it
 /// makes it and never changed: what its `pre-receive` admits from a writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
