@@ -1,8 +1,8 @@
 //! Live patches' takes (ledger R19; docs/patches.md, "Live patches"): what
 //! the root's take reads from a live patch's Apply and what it writes beside
 //! it. The actor knows no domain: [`LiveRows`], the store adapter's
-//! (`crate::store`), says whether a patch's fork has ended and writes its
-//! verdict's row, which the take records in its own step (R19.4).
+//! (`crate::store`), writes its verdict's row and its fork's end, which the
+//! take records in its own step (R19.4).
 
 use agentfs_contracts::patches::PatchNumber;
 use agentfs_contracts::replication::CommitId;
@@ -19,24 +19,25 @@ pub struct LivePatch {
 }
 
 /// A live patch's take, decided: landed as a fast-forward to `at` (the
-/// root's next commit, the patch's Apply), or held `moved`, the root's head
-/// found being `head`, nothing written (R19.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// root's next commit, the patch's Apply); held `moved`, the root's head
+/// found being `head`, nothing written (R19.1); or held
+/// `not_fast_forward`: the head is its parent, but the crossing rules would
+/// take part of its fork out (its start left out `paths`, a nested
+/// repository's locks the root holds), so it cannot land as a fast-forward
+/// and is never merged, nothing written.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveOutcome {
     Landed { at: CommitId },
     Moved { head: CommitId },
+    NotFastForward { paths: Vec<String> },
 }
 
 /// The store adapter's half of a live patch's take.
 pub trait LiveRows: Send + Sync {
-    /// Whether `fork`'s writes have ended (its Trees row is no longer open,
-    /// or no row tracks it): a live patch's take waits until its fork has
-    /// ended, so the take's step leaves its fork ended, its entry removed
-    /// and its verdict recorded together (R19.4).
-    fn ended(&self, actor: &TreeActor, fork: TreeId) -> bool;
-
-    /// The rows the take's step writes: the Patches row with `patch`'s
-    /// verdict for `outcome`.
+    /// The rows the take's step writes (R19.4): the Patches row with
+    /// `patch`'s verdict for `outcome`, and the end of its fork `fork`
+    /// while that is open. A number that landed keeps its `landed` verdict:
+    /// no other tip's verdict replaces it.
     ///
     /// # Errors
     ///
@@ -44,7 +45,8 @@ pub trait LiveRows: Send + Sync {
     fn verdict(
         &self,
         actor: &TreeActor,
+        fork: TreeId,
         patch: LivePatch,
-        outcome: LiveOutcome,
+        outcome: &LiveOutcome,
     ) -> Result<Vec<RowWrite>>;
 }

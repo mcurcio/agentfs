@@ -297,12 +297,20 @@ fn live_patches_are_observed_zero_included() {
         verdicts: crate::tree_actor::LiveVerdictCounts {
             landed: 2,
             moved: 1,
+            not_fast_forward: 3,
         },
     };
     assert_eq!(metrics.gauge_u64(names::PATCH_LIVE_WAITING, &[]), Some(1));
     assert_eq!(
         metrics.sum(names::PATCH_LIVE_VERDICTS, &[("verdict", "landed")]),
         Some(2)
+    );
+    assert_eq!(
+        metrics.sum(
+            names::PATCH_LIVE_VERDICTS,
+            &[("verdict", "not_fast_forward")]
+        ),
+        Some(3)
     );
 }
 

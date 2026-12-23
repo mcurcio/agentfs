@@ -333,6 +333,29 @@ pub(in crate::tree_actor) fn plan_keys(
     Ok(keys)
 }
 
+/// The paths of the files that differ from commit `base` to commit `tip`,
+/// either side's, sorted: what a live patch held `not_fast_forward` names.
+///
+/// # Errors
+///
+/// A failed read; [`Error::Format`] for a commit no builder wrote.
+pub(in crate::tree_actor) fn changed_paths(
+    repo: &TreeGit,
+    base: Oid,
+    tip: Oid,
+) -> Result<Vec<String>> {
+    let change = read_change(repo, base, tip, false)?;
+    let mut paths = BTreeSet::new();
+    for pair in change.ids.values() {
+        for side in [&pair.base, &pair.tip] {
+            if let Some((path, _)) = &side.file {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
 /// A fast-forward of `tip` over `base` (the tree's head), decided by the
 /// walk; `None` when the crossing rules would take part of it out (a lock,
 /// a kept delete: the judge decides it then).

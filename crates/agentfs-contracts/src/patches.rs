@@ -198,11 +198,22 @@ pub enum HoldReason {
     /// (ledger R19.1): nothing written. Final for its tip; the producer
     /// sends a new one with `--replace N`.
     Moved,
+    /// A live patch whose parent is the root's head, but whose change cannot
+    /// land as a fast-forward: the crossing rules would take part of it out
+    /// (`paths`, a nested repository's locks the root holds, which its fork's
+    /// start left out). A live patch is never merged, so nothing is written.
+    /// Final for its tip; the producer sends a new one with `--replace N`.
+    NotFastForward,
+    /// A live patch on a volume that takes none: its operator settings do
+    /// not set `agentfs.livePatches` (docs/configuration.md). Nothing is
+    /// written. Final for its tip.
+    NotLive,
 }
 
 impl HoldReason {
     /// As `patch status` and the docs name it: `conflict`, `parent_not_in_history`,
-    /// `merge_commit`, `too_large`, `unsupported`, `not_judged`.
+    /// `merge_commit`, `too_large`, `unsupported`, `not_judged`, `moved`,
+    /// `not_fast_forward`, `not_live`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Conflict => "conflict",
@@ -212,6 +223,8 @@ impl HoldReason {
             Self::Unsupported => "unsupported",
             Self::NotJudged => "not_judged",
             Self::Moved => "moved",
+            Self::NotFastForward => "not_fast_forward",
+            Self::NotLive => "not_live",
         }
     }
 }
@@ -368,5 +381,7 @@ mod tests {
             "Agentfs-Land: live is asked in the body\n\nAnd: x\n"
         ));
         assert_eq!(HoldReason::Moved.as_str(), "moved");
+        assert_eq!(HoldReason::NotFastForward.as_str(), "not_fast_forward");
+        assert_eq!(HoldReason::NotLive.as_str(), "not_live");
     }
 }

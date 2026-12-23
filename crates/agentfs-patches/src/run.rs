@@ -248,13 +248,25 @@ impl PatchRun {
     /// cleared, and the event to record with it; no row when the row
     /// already holds this verdict at this tip and no stop (nothing to
     /// record: a verdict judged again at every run, `waiting` or
-    /// `not_judged`, adds no row step while it stands).
+    /// `not_judged`, adds no row step while it stands). A number that
+    /// landed at another tip keeps its `landed` record: a superseded tip's
+    /// verdict never replaces it (no row).
     pub fn judged(
         &mut self,
         number: PatchNumber,
         tip: CommitId,
         verdict: Verdict,
     ) -> (Option<PatchesRow>, PatchesEvent) {
+        let event = PatchesEvent::PatchJudged {
+            number,
+            tip,
+            verdict: verdict.clone(),
+        };
+        if self.row.patches.get(&number).is_some_and(|record| {
+            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
+        }) {
+            return (None, event);
+        }
         let record = PatchRecord {
             tip,
             verdict: verdict.clone(),
@@ -263,14 +275,7 @@ impl PatchRun {
             self.row.stopped.is_none() && self.row.patches.get(&number) == Some(&record);
         self.row.patches.insert(number, record);
         self.row.stopped = None;
-        (
-            (!unchanged).then(|| self.row.clone()),
-            PatchesEvent::PatchJudged {
-                number,
-                tip,
-                verdict,
-            },
-        )
+        ((!unchanged).then(|| self.row.clone()), event)
     }
 
     /// Patch `number`'s verdict at `tip` folded into the run's row as
@@ -990,6 +995,27 @@ mod tests {
             PatchAccept::CleanMerge,
         );
         assert_eq!(got, vec![take_live(1, 2), Next::Done]);
+    }
+
+    /// A superseded tip's verdict never replaces its number's `landed`
+    /// record (the admission refuses a landed number's replacement by it).
+    /// Mutation: drop the guard in `judged` → red.
+    #[test]
+    fn a_landed_number_keeps_its_verdict_over_another_tips() {
+        let mut run = PatchRun::live(
+            row(&[(1, 2, landed())]),
+            vec![live(1, 2)],
+            PatchAccept::CleanMerge,
+        );
+        let moved = Verdict::Held {
+            reason: HoldReason::Moved,
+            paths: Vec::new(),
+            head: Some(commit(0xCC)),
+        };
+        let (row, _) = run.judged(number(1), commit(1), moved);
+        assert!(row.is_none(), "nothing recorded");
+        assert_eq!(run.row().patches[&number(1)].tip, commit(2));
+        assert_eq!(run.row().patches[&number(1)].verdict, landed());
     }
 
     #[test]

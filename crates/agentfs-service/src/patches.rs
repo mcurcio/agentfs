@@ -174,6 +174,9 @@ impl Domains {
         mode: Mode,
     ) -> Result<QueueRun, ServiceError> {
         let start = mode == Mode::Start;
+        // The forks a live patch's take ended in its own step (R19.4), as
+        // the store holds them, before any open fork is read.
+        self.adopt_ended();
         let recording = self.recording();
         let store = TreeStore::new(std::sync::Arc::clone(&recording));
         let row = store
@@ -293,7 +296,7 @@ impl Domains {
                     continue;
                 }
             }
-            match self.take(by, &inbox, &patch, &take) {
+            match self.take(by, &inbox, &patch, &take, settings.live) {
                 Ok(taken) => run.taken(&self.at, number, tip, taken)?,
                 Err(stop) => {
                     run.stop(&self.at, stop)?;
@@ -347,7 +350,7 @@ impl Domains {
                         run.stop(&self.at, failed_at(take.number, detail))?;
                         break;
                     };
-                    match self.take(by, &inbox, patch, &take) {
+                    match self.take(by, &inbox, patch, &take, settings.live) {
                         Ok(Taken::InFlight) => {
                             run.in_flight = Some(take.number);
                             break;
@@ -424,19 +427,38 @@ impl Domains {
         inbox: &InboxRepo,
         patch: &InboxPatch,
         take: &Take,
+        live_allowed: bool,
     ) -> Result<Taken, QueueStop> {
         let failed = |detail: String| failed_at(take.number, detail);
         let recording = self.recording();
-        // R19: a live patch whose parent is not the root's head is held
-        // `moved` with no fork: the head only moves on, so its take could
-        // find nothing else, and nothing is written.
         if take.live {
-            let head = recording
-                .head_commit(TreeId::Root)
-                .map_err(|e| failed(format!("reading the root's head: {e}")))?;
-            if head != take.base {
-                count_moved(&recording, take, head);
-                return Ok(Taken::Verdict(moved(head)));
+            // An earlier tip of the number still in flight (its fork open,
+            // its landing queued) is decided first: this tip waits, so the
+            // number is judged once (patches.md, "Live patches").
+            if self
+                .open_patch_forks(by)
+                .iter()
+                .any(|(number, tip)| *number == take.number && *tip != take.tip)
+            {
+                return Ok(Taken::InFlight);
+            }
+            if self.keyed(&take.key).is_none() {
+                // A volume whose operator settings take no live patch holds
+                // it, nothing written (`agentfs.livePatches`).
+                if !live_allowed {
+                    return Ok(Taken::Verdict(held(HoldReason::NotLive, Vec::new())));
+                }
+                // R19: a live patch whose parent is not the root's head is
+                // held `moved` with no fork: the head only moves on, so its
+                // take could find nothing else, and nothing is written. Its
+                // fork, once made, is the root's take's to judge.
+                let head = recording
+                    .head_commit(TreeId::Root)
+                    .map_err(|e| failed(format!("reading the root's head: {e}")))?;
+                if head != take.base {
+                    count_moved(&recording, take, head);
+                    return Ok(Taken::Verdict(moved(head)));
+                }
             }
         }
         let taken = self.integrate_patch(by, inbox, patch, take)?;
@@ -574,7 +596,7 @@ fn count_moved(recording: &agentfs_engine::tree_actor::Recording, take: &Take, h
                 number: take.number,
                 tip: take.tip,
             },
-            agentfs_engine::tree_actor::LiveOutcome::Moved { head },
+            &agentfs_engine::tree_actor::LiveOutcome::Moved { head },
         );
     }
 }

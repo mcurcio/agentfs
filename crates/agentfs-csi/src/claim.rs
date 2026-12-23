@@ -11,7 +11,9 @@
 //!
 //! A fourth, `agentfs.mcurcio.github.io/live-patches` ([`live_patches`]),
 //! sets no recording: CreateVolume writes it into the volume's
-//! repositories on the chart's git server, and no context key holds it.
+//! repositories on the chart's git server, and into the volume context's
+//! optional key [`LIVE_PATCHES`], from which each host start writes
+//! `agentfs.livePatches` into the volume's own settings.
 //!
 //! None of them is git-config: nothing in a claim names a remote, a login
 //! or a limit. Where history goes is the class's alone (the StorageClass's
@@ -33,11 +35,15 @@ pub const ATTRIBUTES_ANNOTATION: &str = "agentfs.mcurcio.github.io/attributes";
 pub const SQLITE_ANNOTATION: &str = "agentfs.mcurcio.github.io/sqlite";
 /// The live patches switch: not a recording setting, so not in
 /// [`ClaimSettings`]; CreateVolume writes it into the volume's
-/// repositories on the chart's git server ([`live_patches`]).
+/// repositories on the chart's git server and the volume context
+/// ([`live_patches`]).
 pub const LIVE_PATCHES_ANNOTATION: &str = "agentfs.mcurcio.github.io/live-patches";
 
 /// The volume context's keys beside `identity`.
 pub const MIRRORS: &str = "mirrors";
+/// The volume context's optional key: `"true"` when the claim asks for live
+/// patches ([`live_patches`]); absent otherwise.
+pub const LIVE_PATCHES: &str = "livePatches";
 pub const PATCH_REMOTE: &str = "patchRemote";
 pub const EXCLUDE: &str = "exclude";
 pub const ATTRIBUTES: &str = "attributes";
@@ -169,6 +175,15 @@ pub fn live_patches(annotations: &BTreeMap<String, String>) -> Result<bool, Clai
     annotations
         .get(LIVE_PATCHES_ANNOTATION)
         .map_or(Ok(false), |value| switch(LIVE_PATCHES_ANNOTATION, value))
+}
+
+/// The volume context's `livePatches` text: `"true"` or `"false"`.
+///
+/// # Errors
+///
+/// [`ClaimError::BadSwitch`].
+pub fn parse_live_switch(value: &str) -> Result<bool, ClaimError> {
+    switch(LIVE_PATCHES_ANNOTATION, value)
 }
 
 impl ClaimSettings {

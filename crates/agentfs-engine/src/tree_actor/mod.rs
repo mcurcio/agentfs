@@ -539,6 +539,9 @@ pub struct TreeActor {
     collisions: takes::Collisions,
     /// The live patches' verdicts recorded since the volume opened.
     live_verdicts: takes::LiveVerdicts,
+    /// The root's live patches' entries a take found on their parent and
+    /// left waiting for a write-open (R19.1; `TakeInputs::parent_waits`).
+    live_parent_waits: BTreeSet<String>,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
     /// Objects takes changed since the view last asked (`drain_changed`).
     changed: Vec<(TreeId, u64)>,
@@ -1271,6 +1274,7 @@ impl TreeActor {
             live: crate::store::live_rows(),
             collisions: takes::Collisions::default(),
             live_verdicts: takes::LiveVerdicts::default(),
+            live_parent_waits: BTreeSet::new(),
             pages: BTreeMap::new(),
             changed: Vec::new(),
             heads: BTreeMap::new(),
@@ -1760,6 +1764,7 @@ impl TreeActor {
         self.touched.remove(&fork);
         for (name, _) in &queue {
             self.waiting_since.remove(name);
+            self.live_parent_waits.remove(name);
         }
         self.metrics.queued = self.metrics.queued.saturating_sub(queue.len() as u64);
         // Its untracked area goes with it, built or not (docs/trees.md,

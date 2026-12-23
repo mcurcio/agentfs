@@ -583,6 +583,7 @@ fn settings() -> VolumeSettings {
             ..ClaimSettings::default()
         },
         server_mirror: None,
+        live_patches: false,
     }
 }
 
@@ -1037,6 +1038,7 @@ async fn ensure_runs_init_and_installs_the_rules() {
 /// of that name.
 fn node_params(name: &str) -> agentfs_csi::params::VolumeParams {
     agentfs_csi::params::VolumeParams {
+        live_patches: false,
         mirrors: Vec::new(),
         patch_remote: None,
         claim: ClaimSettings {

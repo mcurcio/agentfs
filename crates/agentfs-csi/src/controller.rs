@@ -992,13 +992,14 @@ impl ControllerService {
             None
         };
         let invalid = |e: ParamError| Error::InvalidArgument(e.to_string());
-        let params = VolumeParams::from_create(
+        let mut params = VolumeParams::from_create(
             &req.name,
             &req.parameters,
             install.as_ref().map(|i| &i.1),
             settings,
         )
         .map_err(invalid)?;
+        params.live_patches = live_patches;
         claim::check_size(&params.to_context()).map_err(claim_error)?;
         self.check_remotes(req, &params).await?;
         let handle = params.handle();

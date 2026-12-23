@@ -639,9 +639,9 @@ fn patches_event(event: &PatchesEvent) -> Result<(&'static str, String), serde_j
 }
 
 /// The store adapter's half of a live patch's take (ledger R19.4): the
-/// fork's end read from its Trees row, the verdict written on the Patches
-/// row as `PatchStore::record` writes a judgement (the record replaced, the
-/// stop cleared), by agentfs with the history service's pod context.
+/// verdict written on the Patches row as `PatchStore::record` writes a
+/// judgement (the record replaced, the stop cleared), and the fork's end on
+/// its Trees row, both by agentfs with the history service's pod context.
 struct PatchVerdicts;
 
 /// What every tree actor's root take asks of a live patch.
@@ -650,38 +650,68 @@ pub(crate) fn live_rows() -> Arc<dyn LiveRows> {
 }
 
 impl LiveRows for PatchVerdicts {
-    /// No row (a fork no Trees domain made) counts as ended; a row that
-    /// cannot be read does not.
-    fn ended(&self, actor: &TreeActor, fork: TreeId) -> bool {
-        let Some(id) = fork.fork() else {
-            return false;
-        };
-        match actor.row(Chain::Trees(id)) {
-            None => true,
-            Some(row) => serde_json::from_str::<Audited<ForkFacts>>(&row)
-                .is_ok_and(|row| row.value.phase != ForkPhase::Open),
-        }
-    }
-
+    /// A number whose record is `landed` for another tip keeps it: a
+    /// superseded tip's take never overwrites a landing (the admission's
+    /// "a landed number is never used again" reads it), and its fork still
+    /// ends. A fork with no row (no Trees domain made it) has none to end.
     fn verdict(
         &self,
         actor: &TreeActor,
+        fork: TreeId,
         patch: LivePatch,
-        outcome: LiveOutcome,
+        outcome: &LiveOutcome,
     ) -> Result<Vec<RowWrite>, tree_actor::Error> {
         let verdict = match outcome {
-            LiveOutcome::Landed { at } => Verdict::Landed { at },
+            LiveOutcome::Landed { at } => Verdict::Landed { at: *at },
             LiveOutcome::Moved { head } => Verdict::Held {
                 reason: HoldReason::Moved,
                 paths: Vec::new(),
-                head: Some(head),
+                head: Some(*head),
+            },
+            LiveOutcome::NotFastForward { paths } => Verdict::Held {
+                reason: HoldReason::NotFastForward,
+                paths: paths
+                    .iter()
+                    .filter_map(|path| agentfs_contracts::paths::TreeName::new(path).ok())
+                    .collect(),
+                head: None,
             },
         };
+        let by = Principal::Agentfs;
+        let at = actor.service_at().clone();
+        let now = now();
+        let mut writes = Vec::new();
+        if let Some(id) = fork.fork()
+            && let Some(row) = actor.row(Chain::Trees(id))
+            && serde_json::from_str::<Audited<ForkFacts>>(&row)?
+                .value
+                .phase
+                == ForkPhase::Open
+        {
+            writes.push(fork_phase(
+                actor,
+                id,
+                ForkPhase::Ended,
+                FORK_ENDED,
+                (&by, &at, now),
+            )?);
+        }
         let previous = actor.row(Chain::Patches);
         let mut row: PatchesRow = match &previous {
             Some(text) => serde_json::from_str::<Audited<PatchesRow>>(text)?.value,
             None => PatchesRow::default(),
         };
+        let superseded = row.patches.get(&patch.number).is_some_and(|record| {
+            record.tip != patch.tip && matches!(record.verdict, Verdict::Landed { .. })
+        });
+        if superseded {
+            eprintln!(
+                "tree LivePatchSuperseded: patch={} tip={}: the number landed at another tip; \
+                 its verdict is kept",
+                patch.number, patch.tip
+            );
+            return Ok(writes);
+        }
         row.patches.insert(
             patch.number,
             PatchRecord {
@@ -690,15 +720,14 @@ impl LiveRows for PatchVerdicts {
             },
         );
         row.stopped = None;
-        let by = Principal::Agentfs;
-        let audited = stamped(previous.as_deref(), row, &by, now())?;
+        let audited = stamped(previous.as_deref(), row, &by, now)?;
         let event = patches_event(&PatchesEvent::PatchJudged {
             number: patch.number,
             tip: patch.tip,
             verdict,
         })?;
-        let at = actor.service_at().clone();
-        Ok(vec![row_write(Chain::Patches, &audited, event, &by, &at)?])
+        writes.push(row_write(Chain::Patches, &audited, event, &by, &at)?);
+        Ok(writes)
     }
 }
 

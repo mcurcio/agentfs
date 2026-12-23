@@ -514,6 +514,10 @@ pub fn observe_live_patches(
                 let counts = read().verdicts;
                 observer.observe(counts.landed, &[KeyValue::new("verdict", "landed")]);
                 observer.observe(counts.moved, &[KeyValue::new("verdict", "moved")]);
+                observer.observe(
+                    counts.not_fast_forward,
+                    &[KeyValue::new("verdict", "not_fast_forward")],
+                );
             }
         })
         .build();

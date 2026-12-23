@@ -38,9 +38,11 @@ pub(in crate::tree_actor) struct TakeInputs {
     /// Every record appended when the inputs were read: the decision waits
     /// for history built through it, so it sees every step its inputs saw.
     pub through: RecordNo,
-    /// The root's: the forks whose writes have ended (`LiveRows::ended`). A
-    /// live patch's landing waits until its fork is among them (R19.4).
-    pub ended: BTreeSet<TreeId>,
+    /// The root's live patches' entries whose take found the head was the
+    /// patch's parent and waits for a write-open of its files: each stays
+    /// waiting when the root moves meanwhile, and the take after the close
+    /// holds it `moved` (R19.1).
+    pub parent_waits: BTreeSet<String>,
 }
 
 /// A take decided on a built snapshot, not yet landed.
@@ -97,10 +99,26 @@ pub(in crate::tree_actor) enum Refused {
 /// # Errors
 ///
 /// A failed read of history, or a judgement that fails.
+#[cfg(test)]
 pub(in crate::tree_actor) fn decide(
     snapshot: &BuiltSnapshot,
     inputs: &TakeInputs,
     deciding: &mut Option<String>,
+) -> Result<Option<Decision>> {
+    decide_noting(snapshot, inputs, deciding, &mut BTreeSet::new())
+}
+
+/// [`decide`], with `parent_waits` given each live patch's entry found on
+/// its parent and left waiting for a write-open ([`TakeInputs::parent_waits`]).
+///
+/// # Errors
+///
+/// As [`decide`].
+pub(in crate::tree_actor) fn decide_noting(
+    snapshot: &BuiltSnapshot,
+    inputs: &TakeInputs,
+    deciding: &mut Option<String>,
+    parent_waits: &mut BTreeSet<String>,
 ) -> Result<Option<Decision>> {
     let started = Instant::now();
     let tree = inputs.tree;
@@ -112,7 +130,7 @@ pub(in crate::tree_actor) fn decide(
     agentfs_failpoints::hit("tree.take_decide")?;
     let open = &inputs.held;
     let Some(upstream) = inputs.upstream else {
-        return decide_landing(snapshot, inputs, &entries, deciding, started);
+        return decide_landing(snapshot, inputs, &entries, deciding, parent_waits, started);
     };
     let mine = history::tree_snapshot(snapshot.repo(), snapshot.tree_at(tree)?)?;
     // A fork's entries are sync markers, each planned alike from the
@@ -147,12 +165,14 @@ pub(in crate::tree_actor) fn decide(
 
 /// A root entry decided: planned in order while held keys keep entries
 /// waiting (P1), then walked when it is a fast-forward of the tree's head,
-/// else judged.
+/// else judged. A live patch's (R19) lands only as a fast-forward of the
+/// head from its tip's parent, else is held, never judged.
 fn decide_landing(
     snapshot: &BuiltSnapshot,
     inputs: &TakeInputs,
     entries: &[(String, git2::Oid)],
     deciding: &mut Option<String>,
+    parent_waits: &mut BTreeSet<String>,
     started: Instant,
 ) -> Result<Option<Decision>> {
     let tree = inputs.tree;
@@ -160,9 +180,11 @@ fn decide_landing(
     let repo = snapshot.repo();
     let current = snapshot.head(tree).ok_or(Error::NotFound)?;
     // P1 (`queue::eligible`), with a live patch's landing (R19): one whose
-    // fork has not ended waits, as an entry a writer blocks does; one whose
-    // parent is not the head is held `moved`, reading and writing nothing,
-    // so no open file holds it back (R19.1).
+    // tip's parent is not the head is held `moved`, reading and writing
+    // nothing, so no open file holds it back (R19.1); unless an earlier
+    // take found the head was its parent and it still waits for a
+    // write-open of its files: it stays waiting, and the take after the
+    // close holds it.
     let mut plans = Vec::new();
     let mut waiting_files = BTreeSet::new();
     let mut waiting_sources = BTreeSet::new();
@@ -173,22 +195,31 @@ fn decide_landing(
             *deciding = Some(entry.clone());
             let commit = repo.read_commit(*oid)?;
             let source = history::message::tree_of(&commit.message)?.ok_or(Error::Format)?;
-            if let Some((number, tip)) = history::message::live_patch(&commit.message) {
-                let patch = LivePatch { number, tip };
-                if !inputs.ended.contains(&source) {
-                    let plan_of = plan::plan_landing(snapshot, *oid)?;
-                    waiting_files.extend(plan_of.files.iter().cloned());
-                    waiting_sources.insert(plan_of.source);
-                    plans.push(plan_of);
-                    continue;
+            let live = history::message::live_patch(&commit.message);
+            let on_parent = match live {
+                Some((number, tip)) => {
+                    let parent = tip_parent(repo, &commit, source)?;
+                    if parent != current && !waiting_sources.contains(&source) {
+                        let plan_of = plan::plan_landing(snapshot, *oid)?;
+                        if inputs.parent_waits.contains(entry) && !plan_of.files.is_disjoint(open) {
+                            parent_waits.insert(entry.clone());
+                            waiting_files.extend(plan_of.files.iter().cloned());
+                            waiting_sources.insert(plan_of.source);
+                            plans.push(plan_of);
+                            continue;
+                        }
+                        let patch = LivePatch { number, tip };
+                        let outcome = LiveOutcome::Moved {
+                            head: commit_id(current),
+                        };
+                        return Ok(Some(held(
+                            snapshot, inputs, entry, source, patch, outcome, started,
+                        )));
+                    }
+                    parent == current
                 }
-                let base = *commit.parents.first().ok_or(Error::Format)?;
-                if base != current && !waiting_sources.contains(&source) {
-                    return Ok(Some(moved(
-                        snapshot, inputs, entry, source, patch, current, started,
-                    )));
-                }
-            }
+                None => false,
+            };
             if open.is_empty() && waiting_files.is_empty() && waiting_sources.is_empty() {
                 found = Some((at, None));
                 break;
@@ -200,6 +231,9 @@ fn decide_landing(
             {
                 found = Some((at, Some(plan_of)));
                 break;
+            }
+            if on_parent {
+                parent_waits.insert(entry.clone());
             }
             waiting_files.extend(plan_of.files.iter().cloned());
             waiting_sources.insert(plan_of.source);
@@ -221,6 +255,36 @@ fn decide_landing(
     let base = *commit.parents.first().ok_or(Error::Format)?;
     let source = history::message::tree_of(&commit.message)?.ok_or(Error::Format)?;
     let live = history::message::live_patch(&commit.message);
+    if let Some((number, tip)) = live {
+        // R19: only a fast-forward of the head from the tip's parent. A
+        // fork whose start left out what the crossing rules never carry (a
+        // nested repository's lock the root holds) stands between them, and
+        // a walk the crossing rules would cut is no fast-forward either:
+        // held, never merged, nothing written.
+        let patch = LivePatch { number, tip };
+        let parent = tip_parent(repo, &commit, source)?;
+        if parent != current {
+            let outcome = LiveOutcome::Moved {
+                head: commit_id(current),
+            };
+            return Ok(Some(held(
+                snapshot, inputs, &entry, source, patch, outcome, started,
+            )));
+        }
+        if base != current {
+            let paths = history::fast_forward::changed_paths(repo, current, base)?;
+            let outcome = LiveOutcome::NotFastForward { paths };
+            return Ok(Some(held(
+                snapshot, inputs, &entry, source, patch, outcome, started,
+            )));
+        }
+        if history::fast_forward::fast_forward(repo, base, incoming)?.is_none() {
+            let outcome = LiveOutcome::NotFastForward { paths: Vec::new() };
+            return Ok(Some(held(
+                snapshot, inputs, &entry, source, patch, outcome, started,
+            )));
+        }
+    }
     if base == current
         && let Some(streamed) = history::fast_forward::fast_forward(repo, base, incoming)?
     {
@@ -275,9 +339,7 @@ fn decide_landing(
             started,
         }));
     }
-    // A live patch on its parent whose fast-forward the crossing rules would
-    // cut (unreachable for a patch: its plan refuses what never crosses) is
-    // judged as an at-start patch's landing, its verdict recorded after.
+    // A live patch is never judged: it landed or was held above.
     let plan_of = match chosen {
         Some(plan_of) => plan_of,
         None => plan::plan_landing(snapshot, incoming)?,
@@ -301,18 +363,38 @@ fn decide_landing(
     .map(Some)
 }
 
-/// A live patch's take whose parent is not the root's head `head` (R19.1):
-/// held `moved`. It deletes its entry and records its verdict, and writes no
-/// file, so it reads and writes no key: no open file holds it back. Its land
-/// is refused when the head moves after it (`HeadMoved`), so its verdict
-/// names the head at its land.
-fn moved(
+/// The parent a live patch's tip was written on (R19.2), read from its
+/// Apply `commit` on fork `source`: the Apply's first parent, or that
+/// commit's when it is the fork's own start commit (a fork whose start left
+/// out a nested repository's lock is one `Sync` commit past its start,
+/// docs/trees.md, "Forks made at a commit").
+fn tip_parent(
+    repo: &crate::tree_git::TreeGit,
+    commit: &crate::tree_git::Commit,
+    source: TreeId,
+) -> Result<git2::Oid> {
+    let first = *commit.parents.first().ok_or(Error::Format)?;
+    let start = repo.read_commit(first)?;
+    if let [parent] = start.parents.as_slice()
+        && history::message::tree_of(&start.message)? == Some(source)
+    {
+        return Ok(*parent);
+    }
+    Ok(first)
+}
+
+/// A live patch's take held (R19.1; `not_fast_forward`): it deletes its
+/// entry, ends its fork and records its verdict, and writes no file, so it
+/// reads and writes no key: no open file holds it back. Its land is refused
+/// when the head moves after it (`HeadMoved`), so a `moved` verdict names
+/// the head at its land.
+fn held(
     snapshot: &BuiltSnapshot,
     inputs: &TakeInputs,
     entry: &str,
     source: TreeId,
     patch: LivePatch,
-    head: git2::Oid,
+    outcome: LiveOutcome,
     started: Instant,
 ) -> Decision {
     Decision {
@@ -342,12 +424,7 @@ fn moved(
             files: Vec::new(),
             kept: Vec::new(),
         },
-        live: Some((
-            patch,
-            LiveOutcome::Moved {
-                head: commit_id(head),
-            },
-        )),
+        live: Some((patch, outcome)),
         started,
     }
 }
@@ -556,7 +633,8 @@ fn attempt(
         };
         history.wait_built(inputs.through)?;
         let snapshot = history.snapshot();
-        let decision = decide(&snapshot, &inputs, deciding)?;
+        let mut parent_waits = BTreeSet::new();
+        let decision = decide_noting(&snapshot, &inputs, deciding, &mut parent_waits)?;
         // The entries before the one decided, or all of them, wait.
         let waiting: Vec<String> = snapshot
             .queue(tree)
@@ -565,7 +643,7 @@ fn attempt(
             .filter(|name| decision.as_ref().is_none_or(|d| *name < d.entry))
             .collect();
         actor.with(|a| {
-            a.note_waiting(&waiting);
+            a.note_waiting(&waiting, parent_waits);
             Ok(())
         })?;
         let Some(decision) = decision else {
@@ -752,6 +830,8 @@ pub struct LiveVerdicts {
 pub struct LiveVerdictCounts {
     pub landed: u64,
     pub moved: u64,
+    /// Held `not_fast_forward`.
+    pub not_fast_forward: u64,
 }
 
 impl LiveVerdicts {
@@ -761,7 +841,7 @@ impl LiveVerdicts {
     }
 
     /// Counts one live verdict and says it.
-    pub fn count(&self, patch: LivePatch, outcome: LiveOutcome) {
+    pub fn count(&self, patch: LivePatch, outcome: &LiveOutcome) {
         let mut counts = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             LiveOutcome::Landed { at } => {
@@ -776,6 +856,15 @@ impl LiveVerdicts {
                 eprintln!(
                     "tree LivePatch: patch={} tip={} held moved head={head}",
                     patch.number, patch.tip
+                );
+            }
+            LiveOutcome::NotFastForward { paths } => {
+                counts.not_fast_forward = counts.not_fast_forward.saturating_add(1);
+                eprintln!(
+                    "tree LivePatch: patch={} tip={} held not_fast_forward paths={}",
+                    patch.number,
+                    patch.tip,
+                    paths.join(",")
                 );
             }
         }
@@ -815,12 +904,8 @@ impl TreeActor {
                 .map(|key| queue::group(&key.0)),
         );
         // Only the root lands patches.
-        let ended = if tree.is_root() {
-            self.trees
-                .keys()
-                .copied()
-                .filter(|fork| !fork.is_root() && self.live.ended(self, *fork))
-                .collect()
+        let parent_waits = if tree.is_root() {
+            self.live_parent_waits.clone()
         } else {
             BTreeSet::new()
         };
@@ -830,13 +915,20 @@ impl TreeActor {
             head_step: self.head_step(tree),
             upstream: self.upstream_of(tree),
             through: self.durability().appended(),
-            ended,
+            parent_waits,
         })
     }
 
-    /// Notes when each waiting entry started waiting (the wait metrics).
-    pub(in crate::tree_actor) fn note_waiting(&mut self, waiting: &[String]) {
+    /// Notes when each waiting entry started waiting (the wait metrics), and
+    /// the live patches' entries a take found on their parent and left
+    /// waiting (R19.1): each stays noted until it leaves the queue.
+    pub(in crate::tree_actor) fn note_waiting(
+        &mut self,
+        waiting: &[String],
+        parent_waits: BTreeSet<String>,
+    ) {
         let _kind = section(Hold::Take);
+        self.live_parent_waits.extend(parent_waits);
         for reference in waiting {
             if !self.waiting_since.contains_key(reference) {
                 self.waiting_since.insert(reference.clone(), Instant::now());
@@ -1031,9 +1123,10 @@ impl TreeActor {
                 placement.groups.iter().map(|key| key.0.clone()).collect(),
             )?;
         }
-        // A live patch's verdict, in the take's own step (R19.4).
-        let rows = match live {
-            Some((patch, outcome)) => self.live.clone().verdict(self, patch, outcome)?,
+        // A live patch's verdict and its fork's end, in the take's own step
+        // (R19.4).
+        let rows = match &live {
+            Some((patch, outcome)) => self.live.clone().verdict(self, source, *patch, outcome)?,
             None => Vec::new(),
         };
         let counted = live;
@@ -1069,6 +1162,7 @@ impl TreeActor {
         if let Change::Take { take, .. } = &change {
             self.place_members(tree, placement, take, &bytes);
         }
+        self.live_parent_waits.remove(&entry);
         if let Some(since) = self.waiting_since.remove(&entry) {
             let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.metrics.wait_nanos = self.metrics.wait_nanos.saturating_add(nanos);
@@ -1095,7 +1189,7 @@ impl TreeActor {
             self.collisions.collided(&collided);
         }
         if let Some((patch, outcome)) = counted {
-            self.live_verdicts.count(patch, outcome);
+            self.live_verdicts.count(patch, &outcome);
         }
         Ok(event)
     }

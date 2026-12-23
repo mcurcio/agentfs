@@ -177,6 +177,7 @@ fn settings() -> VolumeSettings {
         patch_remote: None,
         claim: ClaimSettings::default(),
         server_mirror: None,
+        live_patches: false,
     }
 }
 
