@@ -95,8 +95,9 @@ pub fn counts(row: &PatchesRow, inbox: &[InboxPatch]) -> QueueCounts {
     counts
 }
 
-/// One run: the row as it was when the run began, the inbox's patches, and
-/// how far the run has walked. Each patch number is acted on at most once
+/// One run: the row as it was when the run began (or as the store answered
+/// its last step, [`PatchRun::synced`]), the inbox's patches, and how far
+/// the run has walked. Each patch number is acted on at most once
 /// per run, so a run ends.
 #[derive(Debug, Clone)]
 pub struct PatchRun {
@@ -280,9 +281,15 @@ impl PatchRun {
     /// of `tip` is then superseded, never recorded ([`PatchRun::judged`]
     /// keeps the landing), and neither counted nor reported as a verdict.
     pub fn superseded(&self, number: PatchNumber, tip: CommitId) -> bool {
-        self.row.patches.get(&number).is_some_and(|record| {
-            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
-        })
+        self.row.superseded(number, tip)
+    }
+
+    /// The run's row replaced by `row`, the row as the store holds it after
+    /// a step (`PatchStore::record`): a verdict another writer recorded
+    /// since the run began (a live take's, ledger R19.4) is then the run's
+    /// too, and the walk passes a number it landed.
+    pub fn synced(&mut self, row: PatchesRow) {
+        self.row = row;
     }
 
     /// Patch `number`'s verdict at `tip` folded into the run's row as

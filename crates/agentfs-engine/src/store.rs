@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agentfs_contracts::audit::{Audited, Principal, Stamp, UnixNanos};
 use agentfs_contracts::clients::{AttachmentEndReason, ClientId, Ordinal};
 use agentfs_contracts::name::{ForkKey, LauncherId};
-use agentfs_contracts::patches::{HoldReason, PatchRecord, PatchesEvent, PatchesRow, Verdict};
+use agentfs_contracts::patches::{HoldReason, PatchesEvent, PatchesRow, Verdict};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{
     ClientRow, ClientStore, ForkStore, NewClient, PatchStore, QueueFacts, StoreError, TreeClients,
@@ -601,18 +601,35 @@ impl PatchStore for TreeStore {
             .next())
     }
 
-    /// `PatchJudged` or `QueueStopped` as the event commit's kind; its
-    /// detail the number, tip and verdict, or the stop.
+    /// `event` applied to the row the actor holds, read and written under
+    /// its lock (as the live take's step writes its verdict), so neither
+    /// writer's record is lost; `PatchJudged`, `QueueStopped` or
+    /// `QueueCleared` as the event commit's kind, its detail the number,
+    /// tip and verdict, or the stop. No step for a superseded judgement.
     fn record(
         &mut self,
-        row: PatchesRow,
         event: &PatchesEvent,
         by: &Principal,
         at: &PodContext,
-    ) -> Result<Audited<PatchesRow>, StoreError> {
+    ) -> Result<Option<Audited<PatchesRow>>, StoreError> {
         let damaged = |e: serde_json::Error| StoreError::Damaged(format!("the patches event: {e}"));
-        let event = patches_event(event).map_err(damaged)?;
-        self.write_row(Chain::Patches, row, event, by, Some(at))
+        let kind = patches_event(event).map_err(damaged)?;
+        self.write(|actor, now| {
+            let previous = actor.row(Chain::Patches);
+            let mut row: PatchesRow = match &previous {
+                Some(text) => serde_json::from_str::<Audited<PatchesRow>>(text)?.value,
+                None => PatchesRow::default(),
+            };
+            if !row.apply(event) {
+                return Ok(None);
+            }
+            let audited = stamped(previous.as_deref(), row, by, now)?;
+            let at = event_at(actor, Some(at));
+            let write = row_write(Chain::Patches, &audited, kind, by, &at)?;
+            #[expect(clippy::disallowed_methods, reason = "the store's own row step")]
+            actor.record_rows(|_| Ok(vec![write]))?;
+            Ok(Some(audited))
+        })
     }
 }
 
@@ -639,9 +656,10 @@ fn patches_event(event: &PatchesEvent) -> Result<(&'static str, String), serde_j
 }
 
 /// The store adapter's half of a live patch's take (ledger R19.4): the
-/// verdict written on the Patches row as `PatchStore::record` writes a
-/// judgement (the record replaced, the stop cleared), and the fork's end on
-/// its Trees row, both by agentfs with the history service's pod context.
+/// verdict applied to the Patches row as the actor holds it, as
+/// `PatchStore::record` applies a judgement (`PatchesRow::apply`: the record
+/// replaced, the stop cleared), and the fork's end on its Trees row, both by
+/// agentfs with the history service's pod context.
 struct PatchVerdicts;
 
 /// What every tree actor's root take asks of a live patch.
@@ -701,10 +719,12 @@ impl LiveRows for PatchVerdicts {
             Some(text) => serde_json::from_str::<Audited<PatchesRow>>(text)?.value,
             None => PatchesRow::default(),
         };
-        let superseded = row.patches.get(&patch.number).is_some_and(|record| {
-            record.tip != patch.tip && matches!(record.verdict, Verdict::Landed { .. })
-        });
-        if superseded {
+        let judged = PatchesEvent::PatchJudged {
+            number: patch.number,
+            tip: patch.tip,
+            verdict,
+        };
+        if !row.apply(&judged) {
             eprintln!(
                 "tree LivePatchSuperseded: patch={} tip={}: the number landed at another tip; \
                  its verdict is kept",
@@ -715,20 +735,8 @@ impl LiveRows for PatchVerdicts {
                 recorded: false,
             });
         }
-        row.patches.insert(
-            patch.number,
-            PatchRecord {
-                tip: patch.tip,
-                verdict: verdict.clone(),
-            },
-        );
-        row.stopped = None;
         let audited = stamped(previous.as_deref(), row, &by, now)?;
-        let event = patches_event(&PatchesEvent::PatchJudged {
-            number: patch.number,
-            tip: patch.tip,
-            verdict,
-        })?;
+        let event = patches_event(&judged)?;
         writes.push(row_write(Chain::Patches, &audited, event, &by, &at)?);
         Ok(LiveWrites {
             rows: writes,

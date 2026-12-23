@@ -3755,3 +3755,26 @@ Four low items from the narrow check on PR 64, fixed.
 4. `Domains::settle_trees`'s `adopt_ended()` is needed: without it a live fork ended by the take worker's step
    stays open in the Trees domain until the next live run. Covered by
    `a_live_patch_fork_ended_by_the_take_worker_drops_at_the_next_settle`.
+
+## 2026-12-23, live-landing slice 1b: the Patches row's two writers
+
+The suspicion of the narrow check (item 2 above, "the service's check reads the run's row as loaded at the
+run's start") was real, and wider than the superseded check.
+
+1. **A lost update, confirmed.** `PatchStore::record` took the run's whole `PatchesRow` (`PatchRun`'s copy,
+   loaded at the run's start) and `write_row` replaced the row with it, stamped over the actor's current row;
+   the live take's step (`PatchVerdicts`, the take worker's thread or the run's own `take_until_quiet`) applied
+   its verdict to the row the actor held. Both ran under the actor's lock, but the run wrote a stale copy: a
+   landing recorded between the run's load and its next row step (a verdict of another number, a stop, a clear)
+   was dropped, and the number could then be judged again (R19, P2-1). The run's read-back after its own live
+   takes hid it for numbers the run walks to; a hold `moved` with no fork, `not_live`, a gate's `Decide` or a
+   stop recorded while the worker landed another number lost it. Red test, deterministic at the store port
+   with the real live take: `tree_patches::a_judgement_after_a_live_landing_keeps_the_landing` (agentfs-engine;
+   it failed on the old `record` with patch 1's record `None`). No service-level test drives the worker into
+   that window deterministically: it would need the take gate between the run's load and its step.
+2. **Fixed at the root.** `PatchStore::record(event, by, at)` takes the event, not a row: under the actor's lock
+   it reads the row it holds and applies the event (`PatchesRow::apply`, the one rule both writers use: a
+   judgement replaces its number's record and clears the stop unless the number landed at another tip, a stop
+   is set, a clear clears), and answers the row as stamped, or `None`, no step, for a superseded judgement.
+   The service's `Recorder` then takes the store's row as the run's (`PatchRun::synced`), and a judgement the
+   store found superseded logs `tree LivePatchSuperseded` and is neither reported nor counted.

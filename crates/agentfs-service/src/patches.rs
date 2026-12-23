@@ -685,18 +685,20 @@ impl Recorder {
         verdict: Verdict,
     ) -> Result<(), ServiceError> {
         // A superseded tip (its number landed at another tip): its verdict
-        // is not recorded, so it is neither reported nor counted.
+        // is not recorded, so it is neither reported nor counted. The run's
+        // row may not hold a landing the take worker recorded since; the
+        // store's step reads the row it holds, and its answer says.
         if self.run.superseded(number, tip) {
-            eprintln!(
-                "tree LivePatchSuperseded: patch={number} tip={tip}: the number landed at \
-                 another tip; its verdict is kept"
-            );
-            let _ = self.run.judged(number, tip, verdict);
+            superseded(number, tip);
             return Ok(());
         }
         let (row, event) = self.run.judged(number, tip, verdict.clone());
-        if let Some(row) = row {
-            self.record(at, row, &event)?;
+        if row.is_some() {
+            self.record(at, &event)?;
+            if self.run.superseded(number, tip) {
+                superseded(number, tip);
+                return Ok(());
+            }
         }
         report(&event);
         if let Verdict::Held {
@@ -713,8 +715,8 @@ impl Recorder {
 
     /// The row's stop cleared, for a run that reached its end with none.
     fn cleared(&mut self, at: &agentfs_contracts::pod::PodContext) -> Result<(), ServiceError> {
-        if let Some((row, event)) = self.run.cleared() {
-            self.record(at, row, &event)?;
+        if let Some((_, event)) = self.run.cleared() {
+            self.record(at, &event)?;
         }
         Ok(())
     }
@@ -724,24 +726,35 @@ impl Recorder {
         at: &agentfs_contracts::pod::PodContext,
         stop: QueueStop,
     ) -> Result<(), ServiceError> {
-        if let Some((row, event)) = self.run.stopped(stop.clone()) {
-            self.record(at, row, &event)?;
+        if let Some((_, event)) = self.run.stopped(stop.clone()) {
+            self.record(at, &event)?;
         }
         report(&PatchesEvent::QueueStopped(stop.clone()));
         self.stopped = Some(stop);
         Ok(())
     }
 
+    /// `event` applied by the store to the row it holds, under its lock:
+    /// never the run's copy, which a live take's verdict recorded since the
+    /// run began (the take worker's step) is missing. The run's row is then
+    /// the store's, that verdict with it.
     fn record(
         &mut self,
         at: &agentfs_contracts::pod::PodContext,
-        row: PatchesRow,
         event: &PatchesEvent,
     ) -> Result<(), ServiceError> {
-        self.store
-            .record(row, event, &self.by, at)
-            .map(drop)
-            .map_err(ServiceError::Patches)
+        let stored = match self
+            .store
+            .record(event, &self.by, at)
+            .map_err(ServiceError::Patches)?
+        {
+            Some(stored) => Some(stored),
+            // A superseded judgement wrote nothing: the row as it stands.
+            None => self.store.load().map_err(ServiceError::Patches)?,
+        };
+        self.run
+            .synced(stored.map(|row| row.value).unwrap_or_default());
+        Ok(())
     }
 
     fn finish(self, fetch: Fetch, inbox: &[InboxPatch]) -> QueueRun {
@@ -754,6 +767,15 @@ impl Recorder {
             in_flight: self.in_flight,
         }
     }
+}
+
+/// The line a superseded tip's verdict logs, in place of a verdict: its
+/// number landed at another tip, whose `landed` record is kept.
+fn superseded(number: PatchNumber, tip: CommitId) {
+    eprintln!(
+        "tree LivePatchSuperseded: patch={number} tip={tip}: the number landed at another tip; \
+         its verdict is kept"
+    );
 }
 
 /// The line each held patch and each stop logs (docs/telemetry.md):

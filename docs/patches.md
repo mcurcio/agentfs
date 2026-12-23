@@ -326,6 +326,8 @@ What it gives up:
   in `<state>/inbox.git`. Nothing deletes an inbox ref.
 - **The queue's row.** `refs/agentfs/patches` in `history.git` holds each
   number's tip and verdict and the run's stop, one row step per verdict.
+  Each step applies its verdict to the row as it stands, so a run's
+  verdict and a live take's, recorded at once, both stay.
   `agentfs patch status [--json]` reads it with no lock and no network,
   with the counts the gauges show (queued, held, blocked). Each mirror
   carries it to its remote as `refs/agentfs/<volume>/v0/rows/patches`, so

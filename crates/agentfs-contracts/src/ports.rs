@@ -220,19 +220,22 @@ pub trait PatchStore {
     /// `Stopped`, `Damaged`.
     fn load(&self) -> Result<Option<Audited<PatchesRow>>, StoreError>;
 
-    /// One step: the row's new value and the event commit that moved it,
-    /// by `by` at `at`; answers the row as stamped.
+    /// One step: `event` applied to the row as the store holds it
+    /// ([`PatchesRow::apply`]), read and written under the store's lock, so
+    /// a verdict another writer recorded since the caller's
+    /// [`PatchStore::load`] is kept; and the event commit that moved it, by
+    /// `by` at `at`. Answers the row as stamped, or `None`, no step
+    /// written, for a judgement of a number that landed at another tip.
     ///
     /// # Errors
     ///
-    /// `Stopped`, `NotDurable`.
+    /// `Stopped`, `NotDurable`, `Damaged`.
     fn record(
         &mut self,
-        row: PatchesRow,
         event: &PatchesEvent,
         by: &Principal,
         at: &PodContext,
-    ) -> Result<Audited<PatchesRow>, StoreError>;
+    ) -> Result<Option<Audited<PatchesRow>>, StoreError>;
 }
 
 /// A client being attached, before its ordinal exists.

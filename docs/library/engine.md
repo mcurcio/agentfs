@@ -742,7 +742,10 @@ fork of the root at a commit of the root's line, and `on_line` says whether a
 commit is on it), Clients' `ClientStore`, Volume's `VolumeStore`, Patches'
 `PatchStore` (the queue's row on `refs/agentfs/patches`, one row step per
 `PatchJudged`, `QueueStopped` or `QueueCleared`, the event's detail the
-number, tip and verdict, the stop as JSON, or nothing) and `QueueFacts`. `patch_store::read_built(state)`
+number, tip and verdict, the stop as JSON, or nothing; `record` applies the
+event to the row the actor holds, under its lock, as a live take's step
+does, so neither writer loses the other's verdict, and writes no step for a
+judgement of a number that landed at another tip) and `QueueFacts`. `patch_store::read_built(state)`
 reads that row as `history.git` built it, with no lock, as `patch status`
 does: `None` before any run, and it trails the journal while history lags. Each write is one journal step, the same commit point as a
 save: a fork's branch and its row are one record, or a row step holds rows

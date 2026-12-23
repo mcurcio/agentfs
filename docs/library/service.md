@@ -371,7 +371,9 @@ reconcile ends the client).
    `Waiting` and every other failure the stop `failed`.
 
 Each verdict and stop is one row step on `refs/agentfs/patches`
-(`PatchStore::record`) before the next action is asked; a held patch logs
+(`PatchStore::record`, which applies it to the row as the store holds it,
+so a live verdict the take worker recorded during the run is kept, and the
+run's row becomes the store's) before the next action is asked; a held patch logs
 `tree PatchHeld: patch=<n> tip=<t> reason=<r>[ paths=<p,...>]` and a stop
 `tree PatchBlocked: patch=<n> reason=gap|failed[: <why>]`. The answer,
 `QueueRun`, holds the fetch, the verdicts in order, the stop, and `counts`

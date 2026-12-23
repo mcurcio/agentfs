@@ -760,13 +760,8 @@ fn a_run_with_no_stop_clears_a_left_stop() {
                 detail: "a full disk".to_owned(),
             },
         };
-        let row = agentfs_contracts::patches::PatchesRow {
-            stopped: Some(stop.clone()),
-            ..Default::default()
-        };
         store
             .record(
-                row,
                 &agentfs_contracts::patches::PatchesEvent::QueueStopped(stop),
                 &agentfs_contracts::audit::Principal::Agentfs,
                 &PodContext::default(),

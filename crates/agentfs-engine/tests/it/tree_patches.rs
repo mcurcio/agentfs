@@ -254,12 +254,8 @@ fn the_row_survives_a_restart_and_is_carried_to_a_remote() {
         "no row before the first judgement"
     );
     let first = store
-        .record(
-            row(1, tip),
-            &judged(1, tip),
-            &Principal::Agentfs,
-            &PodContext::default(),
-        )
+        .record(&judged(1, tip), &Principal::Agentfs, &PodContext::default())
+        .unwrap()
         .unwrap();
     assert_eq!(first.value, row(1, tip));
     assert_eq!(first.created, first.changed);
@@ -306,12 +302,8 @@ fn the_row_survives_a_restart_and_is_carried_to_a_remote() {
     let mut both = row(1, tip);
     both.patches.extend(row(2, tip).patches);
     let second = store
-        .record(
-            both.clone(),
-            &judged(2, tip),
-            &Principal::Agentfs,
-            &PodContext::default(),
-        )
+        .record(&judged(2, tip), &Principal::Agentfs, &PodContext::default())
+        .unwrap()
         .unwrap();
     assert_eq!(second.value, both);
     assert_eq!(second.created, first.created, "created is kept");
@@ -327,24 +319,16 @@ fn read_built_trails_the_journal_with_no_lock() {
     let tip = rec.head_commit(ROOT).unwrap();
     let mut store = TreeStore::new(Arc::clone(&rec));
     let recorded = store
-        .record(
-            row(1, tip),
-            &judged(1, tip),
-            &Principal::Agentfs,
-            &PodContext::default(),
-        )
+        .record(&judged(1, tip), &Principal::Agentfs, &PodContext::default())
+        .unwrap()
         .unwrap();
     // Read while the volume is served, its lease held: no lock is taken.
     rec.settle().unwrap();
     assert_eq!(read_built(dir.path()).unwrap(), Some(recorded.clone()));
     // A row the journal holds is not built until history builds it.
     let next = store
-        .record(
-            row(2, tip),
-            &judged(2, tip),
-            &Principal::Agentfs,
-            &PodContext::default(),
-        )
+        .record(&judged(2, tip), &Principal::Agentfs, &PodContext::default())
+        .unwrap()
         .unwrap();
     let built = read_built(dir.path()).unwrap().unwrap();
     assert!(built == recorded || built == next, "{built:?}");
@@ -721,6 +705,73 @@ fn a_live_patch_lands_only_as_a_fast_forward_of_its_parent() {
         "the hold removed its entry"
     );
     assert_eq!(phase_of(&v.rec, stale), ForkPhase::Ended);
+}
+
+/// R19, P2-1: the run's judgement and a live take's verdict are two
+/// writers of one row. A run that loaded the row, then judged another
+/// number after a live take landed patch 1 (the take worker's step, in
+/// between), keeps that landing: the store applies the run's event to the
+/// row as it holds it, under the actor's lock, never a copy the run loaded.
+/// Mutation: record the run's row as loaded (a whole-row replace) → red
+/// (patch 1's `landed` lost, so the number could be judged again).
+#[test]
+fn a_judgement_after_a_live_landing_keeps_the_landing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Volume::create(dir.path());
+    let agent = v.client(ROOT, "cli", "agent");
+    save(&agent, "c", b"c1\n");
+    let inbox = InboxRepo::ensure(dir.path(), &prefix()).unwrap();
+    let mut trees = TreesService::restore(TreeStore::new(Arc::clone(&v.rec)), Events).unwrap();
+    let mut store = TreeStore::new(Arc::clone(&v.rec));
+    // The run's row, as it loads it at its start.
+    let loaded = store
+        .load()
+        .unwrap()
+        .map(|row| row.value)
+        .unwrap_or_default();
+    let base = v.head();
+    live_fork(&mut v, &mut trees, &inbox, 1, base, b"live one\n");
+    take_until_quiet(&v.rec);
+    let landed = verdict_of(&v.rec, 1).expect("the take recorded its verdict");
+    assert!(
+        matches!(landed.verdict, Verdict::Landed { .. }),
+        "{landed:?}"
+    );
+    assert!(!loaded.patches.contains_key(&number(1)), "the run's copy");
+    // The run then judges patch 2, its row loaded before the landing.
+    let answered = store
+        .record(
+            &judged(2, base),
+            &Principal::Agentfs,
+            &PodContext::default(),
+        )
+        .unwrap()
+        .expect("a step");
+    assert_eq!(
+        verdict_of(&v.rec, 1),
+        Some(landed.clone()),
+        "the landing is kept"
+    );
+    assert_eq!(answered.value.patches.get(&number(1)), Some(&landed));
+    assert_eq!(verdict_of(&v.rec, 2).unwrap().verdict, Verdict::Skipped);
+    // A judgement of patch 1 at another tip is superseded: no step.
+    let other = commit_id(&commit(
+        inbox.path(),
+        &[&base.to_string()],
+        &[file("c", b"x\n")],
+        "x",
+    ));
+    assert_eq!(
+        store
+            .record(
+                &judged(1, other),
+                &Principal::Agentfs,
+                &PodContext::default()
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(verdict_of(&v.rec, 1), Some(landed));
 }
 
 /// R19.1, the land re-checks the head: a live patch decided as a

@@ -330,6 +330,47 @@ impl PatchesRow {
             .map(|row| row.value)
             .map_err(|e| NotARow(e.to_string()))
     }
+
+    /// Whether patch `number` landed at a tip other than `tip`: a verdict
+    /// of `tip` is then superseded, and never replaces the landing (ledger
+    /// R19: a landed number is never judged again).
+    pub fn superseded(&self, number: PatchNumber, tip: CommitId) -> bool {
+        self.patches.get(&number).is_some_and(|record| {
+            record.tip != tip && matches!(record.verdict, Verdict::Landed { .. })
+        })
+    }
+
+    /// `event` applied to the row: a judgement replaces its number's record
+    /// and clears the stop, a stop is set, a clear clears it. `false`, the
+    /// row unchanged, for a judgement whose tip is
+    /// [superseded](PatchesRow::superseded). Each writer of the row (a
+    /// run's judgement, a live take's verdict) applies its event to the row
+    /// as the store holds it, under the store's lock, so neither drops the
+    /// other's record.
+    pub fn apply(&mut self, event: &PatchesEvent) -> bool {
+        match event {
+            PatchesEvent::PatchJudged {
+                number,
+                tip,
+                verdict,
+            } => {
+                if self.superseded(*number, *tip) {
+                    return false;
+                }
+                self.patches.insert(
+                    *number,
+                    PatchRecord {
+                        tip: *tip,
+                        verdict: verdict.clone(),
+                    },
+                );
+                self.stopped = None;
+            }
+            PatchesEvent::QueueStopped(stop) => self.stopped = Some(stop.clone()),
+            PatchesEvent::QueueCleared => self.stopped = None,
+        }
+        true
+    }
 }
 
 /// How the queue stands after a run, what the gauges
@@ -364,6 +405,37 @@ pub enum PatchesEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each event applied to the row: a judgement replaces its number's
+    /// record and clears the stop, unless its number landed at another tip
+    /// (R19: `false`, the row unchanged); a stop is set and a clear clears.
+    #[test]
+    fn an_event_applied_keeps_a_landing_of_another_tip() {
+        let one = PatchNumber::FIRST;
+        let (a, b) = (CommitId::from_bytes([1; 20]), CommitId::from_bytes([2; 20]));
+        let mut row = PatchesRow::default();
+        let stop = QueueStop {
+            at: one,
+            reason: StopReason::Gap,
+        };
+        assert!(row.apply(&PatchesEvent::QueueStopped(stop.clone())));
+        assert_eq!(row.stopped, Some(stop));
+        let landed = Verdict::Landed { at: a };
+        assert!(row.apply(&PatchesEvent::PatchJudged {
+            number: one,
+            tip: a,
+            verdict: landed.clone(),
+        }));
+        assert_eq!(row.stopped, None, "a judgement clears the stop");
+        let before = row.clone();
+        assert!(!row.apply(&PatchesEvent::PatchJudged {
+            number: one,
+            tip: b,
+            verdict: Verdict::Skipped,
+        }));
+        assert_eq!(row, before, "the landing is kept");
+        assert!(row.apply(&PatchesEvent::QueueCleared));
+    }
 
     /// `Agentfs-Land: live` is read from the message's trailer block only,
     /// the key in any case; a line in the body or another value is not.
