@@ -28,6 +28,12 @@ use agentfs_git::git_cli;
 use agentfs_patches::admit::PatchReader;
 use agentfs_replication::admit::{self, PushedObjects};
 
+/// The server repository's config key that gives its producer logins the
+/// `live` right (ledger R19): `true` when the claim carries
+/// `agentfs.mcurcio.github.io/live-patches: "true"`, written by the admin at
+/// the volume's ensure.
+pub const LIVE_KEY: &str = "agentfs.livePatches";
+
 /// Why a push is refused whole: the line git relays to the pusher.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -80,10 +86,26 @@ pub fn server_pre_receive(
         }
         LoginKind::Producer => {
             let row = quarantine.row(&prefix, repo.role)?;
-            let mut reader = Scratch::reader(git_dir, quarantine.dirs(), &prefix);
+            let root = quarantine
+                .read(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{}^{{commit}}", prefix.carried(CarriedRef::Root).as_str()),
+                ])?
+                .map(|root| root.parse::<CommitId>())
+                .transpose()
+                .map_err(|e| refused(format!("the root: {e}")))?;
+            let mut reader = Scratch::reader(git_dir, quarantine.dirs(), &prefix).with_root(root);
+            // `live` only where the repository allows live landing: the
+            // claim's `live-patches` annotation, written at its ensure.
             let rights = ProducerRights {
                 offer: true,
                 barrier: false,
+                live: quarantine
+                    .read(&["config", "--bool", "--get", LIVE_KEY])?
+                    .as_deref()
+                    == Some("true"),
             };
             agentfs_patches::admit::inbox(&prefix, &updates, rights, &row, &mut reader)
                 .map_err(|refusal| refused(refusal.to_string()))
@@ -120,7 +142,12 @@ pub fn inbox_pre_receive(
     let mut dirs: Vec<PathBuf> = quarantine_dirs(&inbox);
     dirs.push(inbox.join("objects"));
     dirs.push(state.join("history.git").join("objects"));
-    let mut reader = Scratch::reader(&state.join("serve-git"), dirs, &prefix);
+    let root_ref = prefix.carried(CarriedRef::Root);
+    let root = agentfs_engine::inbox::producer_refs(state, &prefix)
+        .map_err(|e| refused(format!("reading the root: {e}")))?
+        .into_iter()
+        .find_map(|(name, tip)| (name == root_ref).then_some(tip));
+    let mut reader = Scratch::reader(&state.join("serve-git"), dirs, &prefix).with_root(root);
     agentfs_patches::admit::inbox(&prefix, &updates, rights, &row, &mut reader)
         .map_err(|refusal| refused(refusal.to_string()))
 }
@@ -336,6 +363,9 @@ struct Scratch {
     dirs: Vec<PathBuf>,
     prefix: Prefix,
     made: Option<PathBuf>,
+    /// The root's head the repository holds: a live patch's parent must be
+    /// in its history.
+    root: Option<CommitId>,
 }
 
 impl Scratch {
@@ -345,7 +375,13 @@ impl Scratch {
             dirs,
             prefix: prefix.clone(),
             made: None,
+            root: None,
         }
+    }
+
+    fn with_root(mut self, root: Option<CommitId>) -> Self {
+        self.root = root;
+        self
     }
 
     fn path(&mut self) -> Result<&Path, String> {
@@ -382,6 +418,37 @@ impl PatchReader for Scratch {
         InboxRepo::reading(path, &prefix)
             .read_patch(number, tip)
             .map_err(|e| e.to_string())
+    }
+
+    /// In the root's history: the root's head or one of its ancestors (no
+    /// root yet: nothing is).
+    fn on_root_line(&mut self, commit: CommitId) -> Result<bool, String> {
+        let Some(root) = self.root else {
+            return Ok(false);
+        };
+        if root == commit {
+            return Ok(true);
+        }
+        let path = self.path()?.to_owned();
+        let git = git_cli::find_git().ok_or("the git program is missing")?;
+        let out = git_cli::command(&git, &path)
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                &commit.to_string(),
+                &root.to_string(),
+            ])
+            .output()
+            .map_err(|e| format!("running git: {e}"))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            // 1: not an ancestor; 128: a commit this repository lacks.
+            Some(1 | 128) => Ok(false),
+            _ => Err(format!(
+                "git merge-base: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
     }
 }
 

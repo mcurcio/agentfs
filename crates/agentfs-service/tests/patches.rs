@@ -244,6 +244,7 @@ fn a_conflicting_patch_is_held_and_the_next_lands() {
         Verdict::Held {
             reason: HoldReason::Conflict,
             paths: vec![TreeName::new("a").unwrap()],
+            head: None,
         }
     );
     assert!(matches!(next, Verdict::Landed { .. }), "{next:?}");
@@ -413,6 +414,7 @@ fn a_parent_off_the_roots_line_is_held() {
             Verdict::Held {
                 reason: HoldReason::ParentNotInHistory,
                 paths: Vec::new(),
+                head: None,
             }
         )]
     );
@@ -450,6 +452,7 @@ fn a_patch_makes_its_new_directories_and_one_under_a_file_is_held() {
         Verdict::Held {
             reason: HoldReason::Unsupported,
             paths: vec![TreeName::new("a").unwrap()],
+            head: None,
         }
     );
     assert!(
@@ -507,6 +510,7 @@ fn a_removed_file_makes_way_for_a_directory_and_a_removed_directory_takes_no_fil
         Verdict::Held {
             reason: HoldReason::Unsupported,
             paths: vec![name("d")],
+            head: None,
         }
     );
     assert_eq!(root_file(&v, "d/f").unwrap(), b"f\n");
@@ -681,6 +685,7 @@ fn a_patch_fork_that_took_a_sync_before_its_apply_is_held() {
             Verdict::Held {
                 reason: HoldReason::Conflict,
                 paths: Vec::new(),
+                head: None,
             }
         )],
         "{run:?}"
@@ -818,6 +823,7 @@ fn patches_the_rules_refuse_are_held_unsupported_and_the_next_lands() {
     let held = |path: &str| Verdict::Held {
         reason: HoldReason::Unsupported,
         paths: vec![TreeName::new(path).unwrap()],
+        head: None,
     };
     assert_eq!(run.verdicts.len(), 3, "{run:?}");
     assert_eq!(run.verdicts[0], (number(1), held("scratch")));
@@ -924,4 +930,171 @@ fn a_patch_fetch_from_an_https_home_reads_its_ca() {
         "{trusted:?}"
     );
     assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
+}
+
+/// A live patch on `base`: `files` written, the trailer `Agentfs-Land: live`.
+fn live(inbox: &Path, base: CommitId, files: &[(&str, &[u8])]) -> CommitId {
+    patch(inbox, base, files, "a live change\n\nAgentfs-Land: live\n")
+}
+
+/// The staged volume (its take worker running) with the agent's client
+/// bound to the root, as a served workload's.
+fn served(v: &Volume) -> (Domains, agentfs_engine::session::TreeSession) {
+    let mut domains = v.stage();
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("agent"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let agent = domains.sessions().session(binding.session).unwrap();
+    (domains, agent)
+}
+
+fn live_run(domains: &mut Domains, v: &Volume) -> QueueRun {
+    domains
+        .run_patches_live(&integrator(), v.dir(), &no_fetch(), false)
+        .unwrap()
+}
+
+fn moved_at(head: CommitId) -> Verdict {
+    Verdict::Held {
+        reason: HoldReason::Moved,
+        paths: Vec::new(),
+        head: Some(head),
+    }
+}
+
+/// R19: while the workload's client is bound, a live patch on the root's
+/// head lands as a fast-forward, its verdict `landed` naming the root's new
+/// head; one on a parent the root has left is held `moved`, nothing written;
+/// `--replace` of it on the new head lands.
+#[test]
+fn r19_a_live_patch_lands_while_the_volume_serves_or_is_held_moved() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let (mut domains, agent) = served(&v);
+    let one = live(&inbox, heads[0], &[("a", PATCHED)]);
+    queue(&inbox, 1, one);
+
+    let run = live_run(&mut domains, &v);
+    let head = v.head(&domains);
+    assert_eq!(
+        run.verdicts,
+        vec![(number(1), Verdict::Landed { at: head })]
+    );
+    assert_eq!(read(&mut domains, "a").unwrap(), PATCHED);
+    let row = read_built(v.dir()).unwrap().unwrap().value;
+    assert_eq!(
+        row.patches[&number(1)].verdict,
+        Verdict::Landed { at: head }
+    );
+
+    // The agent saves; a patch written on the old head is held `moved`.
+    save(&agent, "a", OVER);
+    let moved_head = v.head(&domains);
+    let two = live(&inbox, head, &[("b", b"b\n")]);
+    queue(&inbox, 2, two);
+    let run = live_run(&mut domains, &v);
+    assert_eq!(run.verdicts, vec![(number(2), moved_at(moved_head))]);
+    assert_eq!(read(&mut domains, "b"), None, "nothing of it written");
+    assert_eq!(v.head(&domains), moved_head);
+    assert_eq!(changes_of(&v, 2), 0, "no fork was made for it");
+
+    // Replaced on the new head, it lands.
+    let again = live(&inbox, moved_head, &[("b", b"b\n")]);
+    queue(&inbox, 2, again);
+    let run = live_run(&mut domains, &v);
+    let [(n, Verdict::Landed { .. })] = run.verdicts.as_slice() else {
+        panic!("{run:?}");
+    };
+    assert_eq!(*n, number(2));
+    assert_eq!(read(&mut domains, "b").unwrap(), b"b\n");
+    assert_eq!(
+        read(&mut domains, "a").unwrap(),
+        OVER,
+        "the agent's save kept"
+    );
+}
+
+/// R19.3: a live run stops at the first at-start patch it has not judged,
+/// names the live patch waiting behind it, and records nothing; the start's
+/// run then judges both, the live one by its own rule.
+#[test]
+fn r19_3_a_live_run_stops_at_an_at_start_patch() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let at_start = patch(&inbox, heads[0], &[("b", b"b\n")], "at start");
+    queue(&inbox, 1, at_start);
+    let live_one = live(&inbox, heads[0], &[("c", b"c\n")]);
+    queue(&inbox, 2, live_one);
+    {
+        let (mut domains, _agent) = served(&v);
+        let run = live_run(&mut domains, &v);
+        assert!(run.verdicts.is_empty(), "{run:?}");
+        assert_eq!(run.waiting, Some((number(2), number(1))));
+        assert_eq!(read(&mut domains, "c"), None);
+    }
+    let run = run(&v, &no_fetch());
+    let [(_, Verdict::Landed { at }), (_, second)] = run.verdicts.as_slice() else {
+        panic!("{run:?}");
+    };
+    // Patch 1 landed first, so the root left patch 2's parent.
+    assert_eq!(*second, moved_at(*at));
+    assert_eq!(run.waiting, None);
+}
+
+/// R19.1, R9.1: a live patch whose file is open for writing waits, in
+/// flight, with no verdict; the close saves, which moves the root, and the
+/// take worker then holds it `moved`, its verdict in the take's own step.
+#[test]
+fn r19_a_write_open_holds_a_live_patch_then_its_close_moves_the_root() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let (mut domains, agent) = served(&v);
+    let file = agentfs_contracts::meta::Attrs {
+        perm: agentfs_contracts::meta::Perm::from_mode(0o644),
+        owner: agentfs_contracts::clients::FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    let handle = agent.lock().unwrap().write_open("a", Some(file)).unwrap();
+    let one = live(&inbox, heads[0], &[("a", PATCHED)]);
+    queue(&inbox, 1, one);
+    let run = live_run(&mut domains, &v);
+    assert!(run.verdicts.is_empty(), "{run:?}");
+    assert_eq!(run.in_flight, Some(number(1)));
+    {
+        let mut guard = agent.lock().unwrap();
+        guard.truncate(handle, 0).unwrap();
+        guard.write(handle, 0, AGENT, false).unwrap();
+    }
+    agent.close(handle).unwrap();
+    // The take worker decides it once the close's save is built.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let verdict = loop {
+        domains.sessions().recording().settle().unwrap();
+        domains.settle();
+        if let Some(row) = read_built(v.dir()).unwrap()
+            && let Some(record) = row.value.patches.get(&number(1))
+        {
+            break record.verdict.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no verdict");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let head = v.head(&domains);
+    assert_eq!(verdict, moved_at(head));
+    assert_eq!(read(&mut domains, "a").unwrap(), AGENT);
+    let run = live_run(&mut domains, &v);
+    assert!(
+        run.verdicts.is_empty() && run.in_flight.is_none(),
+        "{run:?}"
+    );
 }

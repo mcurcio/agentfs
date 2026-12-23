@@ -23,6 +23,10 @@ pub struct Take {
     pub base: CommitId,
     pub key: ForkKey,
     pub author: PatchAuthor,
+    /// A live patch (ledger R19): its take lands it only as a fast-forward
+    /// of the root from `base`, or holds it `moved`, and records its verdict
+    /// in its own step.
+    pub live: bool,
 }
 
 /// What the run does next.
@@ -39,6 +43,14 @@ pub enum Next {
     },
     /// Record this stop; the run ends and the rest stays queued.
     Stop(QueueStop),
+    /// A live run reached at-start patch `at`, which only a start judges
+    /// (ledger R19.3): the run ends, nothing recorded, and every later patch
+    /// waits behind it. `waiting` is the first later live patch with no
+    /// final verdict, if any: what `PatchWaiting` names.
+    AtStart {
+        at: PatchNumber,
+        waiting: Option<PatchNumber>,
+    },
     /// Nothing more to do in this run.
     Done,
 }
@@ -92,6 +104,9 @@ pub struct PatchRun {
     /// Sorted by number, one patch per number.
     inbox: Vec<InboxPatch>,
     accept: PatchAccept,
+    /// A live run, while the volume serves: it stops at the first at-start
+    /// patch it has not judged ([`Next::AtStart`]).
+    live: bool,
     /// The last number the walk acted on or passed over.
     walked: Option<PatchNumber>,
     /// A stop was named or recorded: the rest stays queued.
@@ -107,8 +122,19 @@ impl PatchRun {
             row,
             inbox,
             accept,
+            live: false,
             walked: None,
             ended: false,
+        }
+    }
+
+    /// A live run over `inbox` from `row` (ledger R19.3): as [`PatchRun::new`],
+    /// but it stops at the first at-start patch with no final verdict for
+    /// its tip, and judges nothing past it.
+    pub fn live(row: PatchesRow, inbox: Vec<InboxPatch>, accept: PatchAccept) -> Self {
+        Self {
+            live: true,
+            ..Self::new(row, inbox, accept)
         }
     }
 
@@ -143,6 +169,17 @@ impl PatchRun {
                 });
             }
             self.walked = Some(number);
+            if self.live && !self.inbox[at].live && !self.final_for(&self.inbox[at]) {
+                self.ended = true;
+                let waiting = self.inbox[at + 1..]
+                    .iter()
+                    .find(|p| p.live && !self.final_for(p))
+                    .map(|p| p.number);
+                return Next::AtStart {
+                    at: number,
+                    waiting,
+                };
+            }
             if let Some(next) = self.decide(at) {
                 return next;
             }
@@ -161,10 +198,7 @@ impl PatchRun {
                 verdict,
             })
         };
-        if let Some(record) = self.row.patches.get(&patch.number)
-            && (matches!(record.verdict, Verdict::Landed { .. })
-                || (record.tip == patch.tip && is_final(&record.verdict)))
-        {
+        if self.final_for(patch) {
             return None;
         }
         if let Some(of) = earlier.iter().find(|e| e.tip == patch.tip) {
@@ -190,7 +224,17 @@ impl PatchRun {
             base,
             key: fork_key(patch.number, patch.tip),
             author: patch.author.clone(),
+            live: patch.live,
         }))
+    }
+
+    /// The row holds a final verdict for `patch`'s tip, or `landed` for its
+    /// number whatever the tip: the walk passes it over.
+    fn final_for(&self, patch: &InboxPatch) -> bool {
+        self.row.patches.get(&patch.number).is_some_and(|record| {
+            matches!(record.verdict, Verdict::Landed { .. })
+                || (record.tip == patch.tip && is_final(&record.verdict))
+        })
     }
 
     /// The row holds `patch` held, at the tip the inbox holds now.
@@ -227,6 +271,19 @@ impl PatchRun {
                 verdict,
             },
         )
+    }
+
+    /// Patch `number`'s verdict at `tip` folded into the run's row as
+    /// [`PatchRun::judged`] folds it, for a verdict already recorded in its
+    /// take's own step (a live patch, ledger R19.4): the event to report, and
+    /// no row to record.
+    pub fn recorded(
+        &mut self,
+        number: PatchNumber,
+        tip: CommitId,
+        verdict: Verdict,
+    ) -> PatchesEvent {
+        self.judged(number, tip, verdict).1
     }
 
     /// The row with the run's stop and the event to record with it; `None`
@@ -284,7 +341,11 @@ fn unfit_verdict(unfit: Option<&Unfit>) -> Verdict {
 }
 
 fn held(reason: HoldReason, paths: Vec<TreeName>) -> Verdict {
-    Verdict::Held { reason, paths }
+    Verdict::Held {
+        reason,
+        paths,
+        head: None,
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +377,7 @@ mod tests {
             base: Some(commit(0xBB)),
             author: author(),
             barrier: false,
+            live: false,
             empty: false,
             unfit: None,
         }
@@ -336,6 +398,7 @@ mod tests {
         Verdict::Held {
             reason,
             paths: Vec::new(),
+            head: None,
         }
     }
 
@@ -364,6 +427,7 @@ mod tests {
             base: commit(0xBB),
             key: fork_key(number(n), commit(tip)),
             author: author(),
+            live: false,
         })
     }
 
@@ -402,6 +466,14 @@ mod tests {
                 Next::Stop(stop) => {
                     events.extend(run.stopped(stop).map(|(_, event)| event));
                     assert_eq!(run.next_action(), Next::Done, "a stop ends the run");
+                    break;
+                }
+                Next::AtStart { .. } => {
+                    assert_eq!(
+                        run.next_action(),
+                        Next::Done,
+                        "an at-start patch ends a live run"
+                    );
                     break;
                 }
                 Next::Done => break,
@@ -675,6 +747,7 @@ mod tests {
                     Verdict::Held {
                         reason: HoldReason::Unsupported,
                         paths: vec![TreeName::new("keyed-db/x").expect("a tree name")],
+                        head: None,
                     }
                 ),
                 Next::Done,
@@ -817,6 +890,106 @@ mod tests {
             landed()
         });
         assert_eq!(now_clean, vec![take(1, 1), Next::Done]);
+    }
+
+    fn live(n: u64, tip: u8) -> InboxPatch {
+        InboxPatch {
+            live: true,
+            ..patch(n, tip)
+        }
+    }
+
+    fn take_live(n: u64, tip: u8) -> Next {
+        let Next::Take(take) = take(n, tip) else {
+            unreachable!()
+        };
+        Next::Take(Take { live: true, ..take })
+    }
+
+    /// R19.3: a live run takes live patches in number order and stops at
+    /// the first at-start patch it has not judged, naming the first live
+    /// patch behind it; nothing past it is judged, not even a duplicate.
+    /// Mutation: let the live run decide an at-start patch → red.
+    #[test]
+    fn r19_3_a_live_run_stops_at_the_first_at_start_patch() {
+        let (got, events, row) = drive(
+            PatchRun::live(
+                PatchesRow::default(),
+                vec![live(1, 1), patch(2, 2), live(3, 3), live(4, 1)],
+                PatchAccept::CleanMerge,
+            ),
+            |_| landed(),
+        );
+        assert_eq!(
+            got,
+            vec![
+                take_live(1, 1),
+                Next::AtStart {
+                    at: number(2),
+                    waiting: Some(number(3)),
+                },
+            ]
+        );
+        assert_eq!(events.len(), 1, "an at-start patch records nothing");
+        assert!(row.stopped.is_none(), "no stop is recorded");
+        assert!(!row.patches.contains_key(&number(3)));
+    }
+
+    /// R19.3: an at-start patch already judged is passed over; one at the end
+    /// of the queue stops the run with nothing waiting behind it.
+    #[test]
+    fn r19_3_a_judged_at_start_patch_is_passed_over() {
+        let (got, _, _) = drive(
+            PatchRun::live(
+                row(&[(1, 1, landed())]),
+                vec![patch(1, 1), live(2, 2), patch(3, 3)],
+                PatchAccept::CleanMerge,
+            ),
+            |_| landed(),
+        );
+        assert_eq!(
+            got,
+            vec![
+                take_live(2, 2),
+                Next::AtStart {
+                    at: number(3),
+                    waiting: None,
+                },
+            ]
+        );
+    }
+
+    /// A start's run takes live and at-start patches alike, each as itself.
+    #[test]
+    fn r19_a_start_run_takes_live_patches_too() {
+        let got = actions(
+            PatchesRow::default(),
+            vec![live(1, 1), patch(2, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take_live(1, 1), take(2, 2), Next::Done]);
+    }
+
+    /// `moved` is final for its tip, and a replaced tip is taken again.
+    #[test]
+    fn r19_1_a_moved_hold_is_final_for_its_tip() {
+        let moved = Verdict::Held {
+            reason: HoldReason::Moved,
+            paths: Vec::new(),
+            head: Some(commit(0xCC)),
+        };
+        let got = actions(
+            row(&[(1, 1, moved.clone())]),
+            vec![live(1, 1)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![Next::Done]);
+        let got = actions(
+            row(&[(1, 1, moved)]),
+            vec![live(1, 2)],
+            PatchAccept::CleanMerge,
+        );
+        assert_eq!(got, vec![take_live(1, 2), Next::Done]);
     }
 
     #[test]

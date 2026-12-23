@@ -1288,6 +1288,7 @@ impl TreeActor {
             .to_owned(),
             source: source_trailer(source),
             groups,
+            live: matches!(source, Source::Patch { live: true, .. }),
         };
         // The whole step, tried before its record.
         self.tree(tree)?

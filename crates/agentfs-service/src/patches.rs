@@ -20,6 +20,7 @@ use agentfs_contracts::patches::{
     HoldReason, InboxPatch, PatchAccept, PatchNumber, PatchesEvent, PatchesRow, QueueCounts,
     QueueStop, StopReason, Verdict,
 };
+use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::ports::PatchStore as _;
 use agentfs_contracts::replication::{CommitId, Prefix};
 use agentfs_contracts::trees::{ForkLookup as _, ForkPhase, Trees as _};
@@ -61,6 +62,14 @@ pub struct QueueRun {
     /// How the queue stands after the run (`agentfs_patches::counts` of
     /// the row and the inbox): what the patch gauges read.
     pub counts: QueueCounts,
+    /// A live run that reached an at-start patch (ledger R19.3): the first
+    /// live patch waiting behind it, and the at-start patch's number. What
+    /// `PatchWaiting` and `agentfs.patch.live_waiting` read.
+    pub waiting: Option<(PatchNumber, PatchNumber)>,
+    /// A live run that ended at a live patch whose take is in flight (it
+    /// waits for a write-open of its files to close): the take worker
+    /// records its verdict, and the next live run goes on past it.
+    pub in_flight: Option<PatchNumber>,
 }
 
 impl QueueRun {
@@ -99,7 +108,42 @@ pub fn queue_status(
     Ok((row, counts))
 }
 
+/// Which run of the queue: a start's, with nothing attached, or a live run
+/// while the volume serves (ledger R19.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Start,
+    /// `fetch`: fetch the inbox first (an inbox change); without, a run
+    /// again after a take (a live patch's take that was in flight).
+    Live {
+        fetch: bool,
+    },
+}
+
 impl Domains {
+    /// The live run of the queue of the served volume at `state` (ledger R19,
+    /// docs/patches.md, "Live patches"): the inbox fetched when `fetch`,
+    /// then live patches judged in number order, each taken as a keyed fork
+    /// made at its parent whose landing the root's take lands only as a
+    /// fast-forward, or holds `moved`, its verdict in the take's own step.
+    /// It stops at the first at-start patch it has not judged
+    /// ([`QueueRun::waiting`], nothing recorded), and at a live patch whose
+    /// take waits for an open file ([`QueueRun::in_flight`]). It finishes no
+    /// integration and takes no root entry itself: the take worker runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Domains::run_patches`].
+    pub fn run_patches_live(
+        &mut self,
+        by: &IntegratorCap,
+        state: &Path,
+        settings: &PatchSettings,
+        fetch: bool,
+    ) -> Result<QueueRun, ServiceError> {
+        self.run_queue(by, state, settings, Mode::Live { fetch })
+    }
+
     /// One run of the queue of the volume at `state` (the state area these
     /// domains opened: nothing ties the two) with `settings`, as the
     /// integrator `by`: [`Domains::finish_integrations`], the fetch, the
@@ -119,6 +163,17 @@ impl Domains {
         state: &Path,
         settings: &PatchSettings,
     ) -> Result<QueueRun, ServiceError> {
+        self.run_queue(by, state, settings, Mode::Start)
+    }
+
+    fn run_queue(
+        &mut self,
+        by: &IntegratorCap,
+        state: &Path,
+        settings: &PatchSettings,
+        mode: Mode,
+    ) -> Result<QueueRun, ServiceError> {
+        let start = mode == Mode::Start;
         let recording = self.recording();
         let store = TreeStore::new(std::sync::Arc::clone(&recording));
         let row = store
@@ -126,7 +181,11 @@ impl Domains {
             .map_err(ServiceError::Patches)?
             .map(|audited| audited.value)
             .unwrap_or_default();
-        let finished = self.finish_integrations(by).map(drop);
+        let finished = if start {
+            self.finish_integrations(by).map(drop)
+        } else {
+            Ok(())
+        };
         let prefix = Prefix::of(
             &recording
                 .actor()
@@ -135,19 +194,30 @@ impl Domains {
                 .name,
         );
         let inbox = InboxRepo::ensure(state, &prefix)?;
-        let fetch = fetch(&recording, state, &inbox, settings);
+        let fetch = match mode {
+            Mode::Live { fetch: false } => Fetch::Skipped,
+            _ => fetch(&recording, state, &inbox, settings),
+        };
         let patches = inbox.patches()?;
         let mut run = Recorder {
-            run: PatchRun::new(row, patches.clone(), settings.accept),
+            run: if start {
+                PatchRun::new(row, patches.clone(), settings.accept)
+            } else {
+                PatchRun::live(row, patches.clone(), settings.accept)
+            },
             store,
             by: Principal::Launcher(by.launch().launcher().clone()),
             verdicts: Vec::new(),
             stopped: None,
+            waiting: None,
+            in_flight: None,
         };
         // A run with no patch work takes nothing: a boot with an empty inbox
-        // changes no view. Patches are planned against settled trees.
-        let idle = self.open_patch_forks(by).is_empty()
-            && matches!(run.run.clone().next_action(), Next::Done);
+        // changes no view. Patches are planned against settled trees. A live
+        // run takes no root entry itself: the take worker runs.
+        let idle = !start
+            || (self.open_patch_forks(by).is_empty()
+                && matches!(run.run.clone().next_action(), Next::Done));
         let failed = finished
             .map_err(|e| format!("finishing an integration a kill left: {e}"))
             .and_then(|()| {
@@ -170,7 +240,12 @@ impl Domains {
         }
         // Each patch fork a kill left open is finished first, from its key
         // alone: its tip read by id, whether or not the inbox still names it.
-        for (number, tip) in self.open_patch_forks(by) {
+        let left = if start {
+            self.open_patch_forks(by)
+        } else {
+            Vec::new()
+        };
+        for (number, tip) in left {
             let patch = match inbox.read_patch(number, tip) {
                 Ok(patch) => patch,
                 Err(e) => {
@@ -192,6 +267,7 @@ impl Domains {
                 base,
                 key: fork_key(number, tip),
                 author: patch.author.clone(),
+                live: patch.live,
             };
             // A fork that holds no Apply has decided nothing: the producer's
             // move of its ref, and the accept gate, win over finishing it.
@@ -218,7 +294,7 @@ impl Domains {
                 }
             }
             match self.take(by, &inbox, &patch, &take) {
-                Ok(verdict) => run.judged(&self.at, number, tip, verdict)?,
+                Ok(taken) => run.taken(&self.at, number, tip, taken)?,
                 Err(stop) => {
                     run.stop(&self.at, stop)?;
                     return Ok(run.finish(fetch, &patches));
@@ -248,10 +324,9 @@ impl Domains {
             };
             let verdict = match recording.outcome(fork, base) {
                 Ok(ForkOutcome::Landed { at }) => Verdict::Landed { at },
-                Ok(ForkOutcome::Lost { paths, .. }) if record.is_none() => Verdict::Held {
-                    reason: HoldReason::Conflict,
-                    paths,
-                },
+                Ok(ForkOutcome::Lost { paths, .. }) if record.is_none() => {
+                    held(HoldReason::Conflict, paths)
+                }
                 // Unwritten, waiting, or lost behind a later verdict: the
                 // walk decides it as before.
                 Ok(_) => continue,
@@ -273,7 +348,11 @@ impl Domains {
                         break;
                     };
                     match self.take(by, &inbox, patch, &take) {
-                        Ok(verdict) => run.judged(&self.at, take.number, take.tip, verdict)?,
+                        Ok(Taken::InFlight) => {
+                            run.in_flight = Some(take.number);
+                            break;
+                        }
+                        Ok(taken) => run.taken(&self.at, take.number, take.tip, taken)?,
                         Err(stop) => {
                             run.stop(&self.at, stop)?;
                             break;
@@ -287,6 +366,13 @@ impl Domains {
                 } => run.judged(&self.at, number, tip, verdict)?,
                 Next::Stop(stop) => {
                     run.stop(&self.at, stop)?;
+                    break;
+                }
+                Next::AtStart { at, waiting } => {
+                    if let Some(waiting) = waiting {
+                        eprintln!("tree PatchWaiting: patch={waiting} behind={at} reason=at_start");
+                        run.waiting = Some((waiting, at));
+                    }
                     break;
                 }
                 Next::Done => {
@@ -338,11 +424,69 @@ impl Domains {
         inbox: &InboxRepo,
         patch: &InboxPatch,
         take: &Take,
-    ) -> Result<Verdict, QueueStop> {
+    ) -> Result<Taken, QueueStop> {
+        let failed = |detail: String| failed_at(take.number, detail);
+        let recording = self.recording();
+        // R19: a live patch whose parent is not the root's head is held
+        // `moved` with no fork: the head only moves on, so its take could
+        // find nothing else, and nothing is written.
+        if take.live {
+            let head = recording
+                .head_commit(TreeId::Root)
+                .map_err(|e| failed(format!("reading the root's head: {e}")))?;
+            if head != take.base {
+                return Ok(Taken::Verdict(moved(head)));
+            }
+        }
+        let taken = self.integrate_patch(by, inbox, patch, take)?;
+        // A live patch's take recorded its verdict in its own step (R19.4):
+        // read back from the row, never recorded again.
+        if take.live {
+            let row = TreeStore::new(std::sync::Arc::clone(&recording))
+                .load()
+                .map_err(|e| failed(format!("reading the patch queue's row: {e}")))?;
+            if let Some(record) = row.and_then(|row| row.value.patches.get(&take.number).cloned())
+                && record.tip == take.tip
+            {
+                return Ok(Taken::Recorded(record.verdict));
+            }
+            if let Taken::Verdict(Verdict::Held {
+                reason: HoldReason::Moved,
+                ..
+            }) = &taken
+            {
+                return Ok(taken);
+            }
+            // Its take waits for an open file: in flight, the take worker
+            // records its verdict.
+            if matches!(taken, Taken::InFlight) {
+                return Ok(taken);
+            }
+        }
+        match taken {
+            Taken::InFlight => Err(failed(format!(
+                "patch {} is recorded and its landing is not decided yet",
+                take.number
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// [`Domains::take`]'s integration of one patch: its plan, then
+    /// [`Domains::integrate`] under its key at its base.
+    fn integrate_patch(
+        &mut self,
+        by: &IntegratorCap,
+        inbox: &InboxRepo,
+        patch: &InboxPatch,
+        take: &Take,
+    ) -> Result<Taken, QueueStop> {
         let failed = |detail: String| failed_at(take.number, detail);
         let plan = match inbox.plan(patch, &self.recording()) {
             Ok(plan) => plan,
-            Err(PlanError::Refused(refused)) => return Ok(refused_verdict(refused)),
+            Err(PlanError::Refused(refused)) => {
+                return Ok(Taken::Verdict(refused_verdict(refused)));
+            }
             Err(PlanError::Engine(e)) => {
                 return Err(failed(format!("planning patch {}: {e}", take.number)));
             }
@@ -351,6 +495,7 @@ impl Domains {
             number: take.number,
             tip: take.tip,
             author: take.author.clone(),
+            live: take.live,
         };
         let writer = ClientLabel::parse(WRITER)
             .expect("`patches` is a safe client label (ClientLabel::parse's rule)");
@@ -358,40 +503,71 @@ impl Domains {
         // A kill after the patch's fork ended, before its verdict's row step.
         agentfs_failpoints::hit("service.patch_integrated")
             .map_err(|e| failed(format!("patch {}: {e}", take.number)))?;
-        match integrated {
-            Ok(Integrated::Landed { at }) => Ok(Verdict::Landed { at }),
-            Ok(Integrated::Lost { paths, .. }) => Ok(Verdict::Held {
-                reason: HoldReason::Conflict,
-                paths,
-            }),
-            Ok(Integrated::Unchanged) => Ok(Verdict::Skipped),
-            Ok(Integrated::Waiting { failing: true }) => Err(failed(format!(
-                "patch {} is recorded and its landing waits on a failing take of the root",
-                take.number
-            ))),
-            Ok(Integrated::Waiting { failing: false }) => Err(failed(format!(
-                "patch {} is recorded and its landing is not decided yet",
-                take.number
-            ))),
-            Err(IntegrateError::NotOnLine(_)) => Ok(Verdict::Held {
-                reason: HoldReason::ParentNotInHistory,
-                paths: Vec::new(),
-            }),
+        let verdict = match integrated {
+            Ok(Integrated::Landed { at }) => Verdict::Landed { at },
+            Ok(Integrated::Lost { paths, .. }) => held(HoldReason::Conflict, paths),
+            Ok(Integrated::Unchanged) => Verdict::Skipped,
+            Ok(Integrated::Waiting { failing: true }) => {
+                return Err(failed(format!(
+                    "patch {} is recorded and its landing waits on a failing take of the root",
+                    take.number
+                )));
+            }
+            Ok(Integrated::Waiting { failing: false }) => return Ok(Taken::InFlight),
+            Err(IntegrateError::NotOnLine(_)) => held(HoldReason::ParentNotInHistory, Vec::new()),
             // The fork took the root's later lines before its Apply: nothing
             // is written, the key is ended (a replaced tip is a new key) and
-            // the patch is held as a conflict, for its producer to replace.
+            // the patch is held, for its producer to replace: a live patch
+            // `moved` (the root left its parent), any other as a conflict.
             Err(IntegrateError::Moved { key }) => {
                 if let Some((fork, _)) = self.keyed(&key) {
                     self.end_integration(by, &key, fork)
                         .map_err(|e| failed(format!("ending {key}: {e}")))?;
                 }
-                Ok(Verdict::Held {
-                    reason: HoldReason::Conflict,
-                    paths: Vec::new(),
-                })
+                if take.live {
+                    let head = self
+                        .recording()
+                        .head_commit(TreeId::Root)
+                        .map_err(|e| failed(format!("reading the root's head: {e}")))?;
+                    moved(head)
+                } else {
+                    held(HoldReason::Conflict, Vec::new())
+                }
             }
-            Err(e) => Err(failed(format!("integrating patch {}: {e}", take.number))),
-        }
+            Err(e) => return Err(failed(format!("integrating patch {}: {e}", take.number))),
+        };
+        Ok(Taken::Verdict(verdict))
+    }
+}
+
+/// What one patch's take came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Taken {
+    /// Its verdict, for the run to record in a row step.
+    Verdict(Verdict),
+    /// Its verdict, recorded already in its take's own step (a live patch,
+    /// ledger R19.4).
+    Recorded(Verdict),
+    /// Its landing is not decided yet: a live patch's take waits for an
+    /// open file. The take worker records its verdict.
+    InFlight,
+}
+
+/// A hold for `reason` naming `paths`.
+fn held(reason: HoldReason, paths: Vec<TreeName>) -> Verdict {
+    Verdict::Held {
+        reason,
+        paths,
+        head: None,
+    }
+}
+
+/// A live patch held `moved`, the root's head found being `head`.
+fn moved(head: CommitId) -> Verdict {
+    Verdict::Held {
+        reason: HoldReason::Moved,
+        paths: Vec::new(),
+        head: Some(head),
     }
 }
 
@@ -403,9 +579,35 @@ struct Recorder {
     by: Principal,
     verdicts: Vec<(PatchNumber, Verdict)>,
     stopped: Option<QueueStop>,
+    waiting: Option<(PatchNumber, PatchNumber)>,
+    in_flight: Option<PatchNumber>,
 }
 
 impl Recorder {
+    /// A take's verdict: recorded in a row step, or folded in when its take
+    /// recorded it. An in-flight take records nothing.
+    fn taken(
+        &mut self,
+        at: &agentfs_contracts::pod::PodContext,
+        number: PatchNumber,
+        tip: CommitId,
+        taken: Taken,
+    ) -> Result<(), ServiceError> {
+        match taken {
+            Taken::Verdict(verdict) => self.judged(at, number, tip, verdict),
+            Taken::Recorded(verdict) => {
+                let event = self.run.recorded(number, tip, verdict.clone());
+                report(&event);
+                self.verdicts.push((number, verdict));
+                Ok(())
+            }
+            Taken::InFlight => {
+                self.in_flight = Some(number);
+                Ok(())
+            }
+        }
+    }
+
     fn judged(
         &mut self,
         at: &agentfs_contracts::pod::PodContext,
@@ -461,6 +663,8 @@ impl Recorder {
             counts: counts(self.run.row(), inbox),
             verdicts: self.verdicts,
             stopped: self.stopped,
+            waiting: self.waiting,
+            in_flight: self.in_flight,
         }
     }
 }
@@ -472,7 +676,7 @@ fn report(event: &PatchesEvent) {
         PatchesEvent::PatchJudged {
             number,
             tip,
-            verdict: Verdict::Held { reason, paths },
+            verdict: Verdict::Held { reason, paths, .. },
         } => {
             let paths: Vec<&str> = paths.iter().map(|path| path.as_str()).collect();
             eprintln!(
@@ -552,6 +756,7 @@ fn first_queued(run: &PatchRun, inbox: &[InboxPatch]) -> PatchNumber {
         Next::Take(take) => take.number,
         Next::Decide { number, .. } => number,
         Next::Stop(stop) => stop.at,
+        Next::AtStart { at, .. } => at,
         Next::Done => inbox
             .iter()
             .map(|patch| patch.number)
@@ -564,7 +769,7 @@ fn first_queued(run: &PatchRun, inbox: &[InboxPatch]) -> PatchNumber {
 /// A plan the volume's rules refuse, as its patch's verdict: off the
 /// root's line `parent_not_in_history`, else `unsupported`, naming the path.
 fn refused_verdict(refused: PlanRefusal) -> Verdict {
-    let held = |reason, paths| Verdict::Held { reason, paths };
+    let held = held;
     match refused {
         PlanRefusal::NotOnLine(_) | PlanRefusal::UnknownCommit(_) => {
             held(HoldReason::ParentNotInHistory, Vec::new())

@@ -443,6 +443,7 @@ fn an_inbox_patch_plans_only_what_differs_from_its_parent() {
         number: number(1),
         tip: patch.tip,
         author: patch.author.clone(),
+        live: false,
     };
     let step = session.lock().unwrap().apply(&plan, &source).unwrap();
     assert!(matches!(step, PathStep::Done(Applied::Recorded { .. })));
@@ -587,4 +588,176 @@ fn layout_agrees_with_history_format() {
         );
     }
     assert!(layout::file_entry(&name("r/.git/HEAD")).is_err());
+}
+
+/// Takes the root's queue until nothing more lands now.
+fn take_until_quiet(rec: &Recording) {
+    loop {
+        rec.settle().unwrap();
+        match rec.progress().unwrap() {
+            Progress::Landed => {}
+            Progress::Empty | Progress::Waiting => break,
+            Progress::Failed => panic!("a take failed"),
+        }
+    }
+}
+
+/// The verdict the Patches row holds for patch `n`, as the actor's rows
+/// leave it.
+fn verdict_of(rec: &Arc<Recording>, n: u64) -> Option<PatchRecord> {
+    TreeStore::new(Arc::clone(rec))
+        .load()
+        .unwrap()
+        .and_then(|row| row.value.patches.get(&number(n)).cloned())
+}
+
+/// A live patch `n` changing `c` to `bytes`, made on `base`, written on its
+/// keyed fork made at `base` as the run writes it, its Apply carrying the
+/// trailer; answers the fork and the Apply's commit.
+fn live_fork(
+    v: &mut Volume,
+    trees: &mut TreesService<TreeStore, Events>,
+    inbox: &InboxRepo,
+    n: u64,
+    base: CommitId,
+    bytes: &'static [u8],
+) -> (agentfs_contracts::tree::ForkId, ForkKey) {
+    let tip = commit(
+        inbox.path(),
+        &[&base.to_string()],
+        &[file("c", bytes)],
+        "a live change\n\nAgentfs-Land: live\n",
+    );
+    queue(inbox.path(), n, &tip);
+    let patch = inbox
+        .patches()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.number == number(n))
+        .unwrap();
+    assert!(patch.live, "the trailer is read from the tip");
+    let plan = inbox.plan(&patch, &v.rec).unwrap();
+    let key = ForkKey::parse(&format!("patch/{}/{tip}", number(n))).unwrap();
+    let fork = trees
+        .create_at(
+            key.clone(),
+            base,
+            &IntegratorCap::mint(&Minter::new()),
+            &PodContext::default(),
+        )
+        .unwrap();
+    let session = v.client(TreeId::from(fork), IntegratorCap::LAUNCHER, "patches");
+    let source = Source::Patch {
+        number: number(n),
+        tip: patch.tip,
+        author: patch.author.clone(),
+        live: true,
+    };
+    let step = session.lock().unwrap().apply(&plan, &source).unwrap();
+    assert!(matches!(step, PathStep::Done(Applied::Recorded { .. })));
+    (fork, key)
+}
+
+fn end(trees: &mut TreesService<TreeStore, Events>, key: &ForkKey) {
+    trees
+        .end_keyed(
+            key,
+            IntegratorCap::mint(&Minter::new()).launch(),
+            &PodContext::default(),
+        )
+        .unwrap();
+}
+
+/// R19, R19.1, R19.4: a live patch's landing waits until its fork has
+/// ended, then lands as a fast-forward of the root from its parent, the
+/// root's next commit its Apply, with its verdict `landed` in the take's own
+/// step; a live patch whose parent is no longer the head is held `moved`,
+/// naming the head found, the root untouched and its entry gone.
+/// Mutation: let a live patch whose base is not the head be judged by the
+/// referee → red (the root would take the patch's `c`).
+#[test]
+fn a_live_patch_lands_only_as_a_fast_forward_of_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Volume::create(dir.path());
+    let agent = v.client(ROOT, "cli", "agent");
+    save(&agent, "c", b"c1\n");
+    let inbox = InboxRepo::ensure(dir.path(), &prefix()).unwrap();
+    let mut trees = TreesService::restore(TreeStore::new(Arc::clone(&v.rec)), Events).unwrap();
+
+    let base = v.head();
+    let (fork, key) = live_fork(&mut v, &mut trees, &inbox, 1, base, b"live one\n");
+    take_until_quiet(&v.rec);
+    assert_eq!(v.head(), base, "its fork is open: the landing waits");
+    assert_eq!(verdict_of(&v.rec, 1), None);
+    end(&mut trees, &key);
+    take_until_quiet(&v.rec);
+    let apply = v.rec.head_commit(TreeId::from(fork)).unwrap();
+    assert_eq!(
+        v.head(),
+        apply,
+        "a fast-forward: the root's next commit is the Apply"
+    );
+    assert_eq!(v.read(ROOT, "c").unwrap(), b"live one\n");
+    let landed = verdict_of(&v.rec, 1).expect("the take recorded its verdict");
+    assert_eq!(landed.verdict, Verdict::Landed { at: apply });
+
+    // Patch 2 on the old base: the root moved off it.
+    let (_, key) = live_fork(&mut v, &mut trees, &inbox, 2, base, b"stale\n");
+    end(&mut trees, &key);
+    let head = v.head();
+    take_until_quiet(&v.rec);
+    assert_eq!(v.head(), head, "a moved hold writes nothing");
+    assert_eq!(v.read(ROOT, "c").unwrap(), b"live one\n");
+    assert_eq!(
+        verdict_of(&v.rec, 2).unwrap().verdict,
+        Verdict::Held {
+            reason: agentfs_contracts::patches::HoldReason::Moved,
+            paths: Vec::new(),
+            head: Some(head),
+        }
+    );
+    assert!(
+        v.rec.actor().unwrap().queued().is_empty(),
+        "the hold removed its entry"
+    );
+}
+
+/// R19.1, the land re-checks the head: a live patch decided as a
+/// fast-forward whose root moves before its land is refused (`HeadMoved`)
+/// and decided again, which holds it `moved` naming the new head; the save
+/// that moved the root is kept.
+/// Mutation: drop `HeadMoved` for a live decision → red.
+#[test]
+fn a_live_patch_whose_head_moves_between_decide_and_land_is_held_moved() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Volume::create(dir.path());
+    let agent = v.client(ROOT, "cli", "agent");
+    save(&agent, "c", b"c1\n");
+    save(&agent, "d", b"d1\n");
+    let inbox = InboxRepo::ensure(dir.path(), &prefix()).unwrap();
+    let mut trees = TreesService::restore(TreeStore::new(Arc::clone(&v.rec)), Events).unwrap();
+    let base = v.head();
+    let (_, key) = live_fork(&mut v, &mut trees, &inbox, 1, base, b"live\n");
+    end(&mut trees, &key);
+    let editor = Mutex::new(Some(agent));
+    v.rec.on_take_decided_with(move || {
+        // Once: the editor saves another file between the decision and the land.
+        if let Some(agent) = editor.lock().unwrap().take() {
+            save(&agent, "d", b"the editor's\n");
+        }
+    });
+    take_until_quiet(&v.rec);
+    let head = v.head();
+    assert_ne!(head, base, "the editor's save moved the root");
+    assert_eq!(v.read(ROOT, "d").unwrap(), b"the editor's\n");
+    assert_eq!(v.read(ROOT, "c").unwrap(), b"c1\n", "nothing of the patch");
+    assert_eq!(
+        verdict_of(&v.rec, 1).unwrap().verdict,
+        Verdict::Held {
+            reason: agentfs_contracts::patches::HoldReason::Moved,
+            paths: Vec::new(),
+            head: Some(head),
+        }
+    );
 }

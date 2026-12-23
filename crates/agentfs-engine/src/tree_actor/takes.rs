@@ -17,6 +17,7 @@ use super::history::take::{self as plan, Decided};
 use super::history::{self, refs};
 use super::journal::durable::RecordNo;
 use super::journal::{Change, DecidedFile, TakeHead, TakeRecord, Target};
+use super::live::{LiveOutcome, LivePatch};
 use super::stages::{Hold, Timer, Which, section};
 use super::{Error, Result, Took, TreeActor};
 use agentfs_contracts::TreeId;
@@ -37,6 +38,9 @@ pub(in crate::tree_actor) struct TakeInputs {
     /// Every record appended when the inputs were read: the decision waits
     /// for history built through it, so it sees every step its inputs saw.
     pub through: RecordNo,
+    /// The root's: the forks whose writes have ended (`LiveRows::ended`). A
+    /// live patch's landing waits until its fork is among them (R19.4).
+    pub ended: BTreeSet<TreeId>,
 }
 
 /// A take decided on a built snapshot, not yet landed.
@@ -59,6 +63,9 @@ pub(in crate::tree_actor) struct Decision {
     pub take: TakeRecord<DecidedFile>,
     /// Where the bytes of the files it leaves are, written before its record.
     pub bytes: plan::TakeBytes,
+    /// A live patch's take (R19): the patch and its outcome, whose verdict
+    /// the take's own step records (R19.4).
+    pub live: Option<(LivePatch, LiveOutcome)>,
     started: Instant,
 }
 
@@ -151,28 +158,60 @@ fn decide_landing(
     let tree = inputs.tree;
     let open = &inputs.held;
     let repo = snapshot.repo();
+    let current = snapshot.head(tree).ok_or(Error::NotFound)?;
+    // P1 (`queue::eligible`), with a live patch's landing (R19): one whose
+    // fork has not ended waits, as an entry a writer blocks does; one whose
+    // parent is not the head is held `moved`, reading and writing nothing,
+    // so no open file holds it back (R19.1).
     let mut plans = Vec::new();
-    let index = if open.is_empty() {
-        0
-    } else {
-        let _planning = Timer::start(Which::QueuePlan);
-        let mut found = None;
-        for (entry, oid) in entries {
+    let mut waiting_files = BTreeSet::new();
+    let mut waiting_sources = BTreeSet::new();
+    let mut found = None;
+    {
+        let _planning = (!open.is_empty()).then(|| Timer::start(Which::QueuePlan));
+        for (at, (entry, oid)) in entries.iter().enumerate() {
             *deciding = Some(entry.clone());
-            plans.push(plan::plan_landing(snapshot, *oid)?);
-            if let Some(index) = queue::eligible(&plans, open) {
-                found = Some(index);
+            let commit = repo.read_commit(*oid)?;
+            let source = history::message::tree_of(&commit.message)?.ok_or(Error::Format)?;
+            if let Some((number, tip)) = history::message::live_patch(&commit.message) {
+                let patch = LivePatch { number, tip };
+                if !inputs.ended.contains(&source) {
+                    let plan_of = plan::plan_landing(snapshot, *oid)?;
+                    waiting_files.extend(plan_of.files.iter().cloned());
+                    waiting_sources.insert(plan_of.source);
+                    plans.push(plan_of);
+                    continue;
+                }
+                let base = *commit.parents.first().ok_or(Error::Format)?;
+                if base != current && !waiting_sources.contains(&source) {
+                    return Ok(Some(moved(
+                        snapshot, inputs, entry, source, patch, current, started,
+                    )));
+                }
+            }
+            if open.is_empty() && waiting_files.is_empty() && waiting_sources.is_empty() {
+                found = Some((at, None));
                 break;
             }
+            let plan_of = plan::plan_landing(snapshot, *oid)?;
+            if plan_of.files.is_disjoint(open)
+                && plan_of.files.is_disjoint(&waiting_files)
+                && !waiting_sources.contains(&plan_of.source)
+            {
+                found = Some((at, Some(plan_of)));
+                break;
+            }
+            waiting_files.extend(plan_of.files.iter().cloned());
+            waiting_sources.insert(plan_of.source);
+            plans.push(plan_of);
         }
-        match found {
-            Some(index) => index,
-            None => return Ok(None),
-        }
+    }
+    let Some((index, chosen)) = found else {
+        return Ok(None);
     };
     // The held keys that blocked an earlier entry: were one let go, an atomic
     // take would take that entry first.
-    let mut reads: BTreeSet<Key> = plans[..index]
+    let mut reads: BTreeSet<Key> = plans
         .iter()
         .flat_map(|p| p.files.intersection(open).cloned())
         .collect();
@@ -181,7 +220,7 @@ fn decide_landing(
     let commit = repo.read_commit(incoming)?;
     let base = *commit.parents.first().ok_or(Error::Format)?;
     let source = history::message::tree_of(&commit.message)?.ok_or(Error::Format)?;
-    let current = snapshot.head(tree).ok_or(Error::NotFound)?;
+    let live = history::message::live_patch(&commit.message);
     if base == current
         && let Some(streamed) = history::fast_forward::fast_forward(repo, base, incoming)?
     {
@@ -223,10 +262,23 @@ fn decide_landing(
                 kept: bytes.kept(),
             },
             bytes,
+            // R19: a live patch on its parent lands as this fast-forward,
+            // the root's next commit its Apply.
+            live: live.map(|(number, tip)| {
+                (
+                    LivePatch { number, tip },
+                    LiveOutcome::Landed {
+                        at: commit_id(incoming),
+                    },
+                )
+            }),
             started,
         }));
     }
-    let plan_of = match plans.into_iter().nth(index) {
+    // A live patch on its parent whose fast-forward the crossing rules would
+    // cut (unreachable for a patch: its plan refuses what never crosses) is
+    // judged as an at-start patch's landing, its verdict recorded after.
+    let plan_of = match chosen {
         Some(plan_of) => plan_of,
         None => plan::plan_landing(snapshot, incoming)?,
     };
@@ -247,6 +299,64 @@ fn decide_landing(
         started,
     )
     .map(Some)
+}
+
+/// A live patch's take whose parent is not the root's head `head` (R19.1):
+/// held `moved`. It deletes its entry and records its verdict, and writes no
+/// file, so it reads and writes no key: no open file holds it back. Its land
+/// is refused when the head moves after it (`HeadMoved`), so its verdict
+/// names the head at its land.
+fn moved(
+    snapshot: &BuiltSnapshot,
+    inputs: &TakeInputs,
+    entry: &str,
+    source: TreeId,
+    patch: LivePatch,
+    head: git2::Oid,
+    started: Instant,
+) -> Decision {
+    Decision {
+        tree: inputs.tree,
+        source,
+        entry: entry.to_owned(),
+        decided_at: snapshot.at(),
+        head_at: inputs.head_step,
+        reads: BTreeSet::new(),
+        writes: BTreeSet::new(),
+        take: TakeRecord {
+            entry: entry.to_owned(),
+            whole: true,
+            decided_at: snapshot.at(),
+            head: TakeHead::Stay,
+            files: Vec::new(),
+            names: Vec::new(),
+            collisions: Vec::new(),
+            dirs: Vec::new(),
+            lens: Vec::new(),
+            chunks: 0,
+            forms: Vec::new(),
+            kept: Vec::new(),
+        },
+        bytes: plan::TakeBytes::Assembled {
+            images: Vec::new(),
+            files: Vec::new(),
+            kept: Vec::new(),
+        },
+        live: Some((
+            patch,
+            LiveOutcome::Moved {
+                head: commit_id(head),
+            },
+        )),
+        started,
+    }
+}
+
+/// A commit's id as the contracts name it.
+fn commit_id(oid: git2::Oid) -> agentfs_contracts::replication::CommitId {
+    let mut bytes = [0; 20];
+    bytes.copy_from_slice(oid.as_bytes());
+    agentfs_contracts::replication::CommitId::from_bytes(bytes)
 }
 
 /// A judged take's decision: its record diffed from the tree as built
@@ -305,6 +415,7 @@ fn judged(
             kept: bytes.kept(),
         },
         bytes,
+        live: None,
         started,
     })
 }
@@ -657,12 +768,23 @@ impl TreeActor {
                 .iter()
                 .map(|key| queue::group(&key.0)),
         );
+        // Only the root lands patches.
+        let ended = if tree.is_root() {
+            self.trees
+                .keys()
+                .copied()
+                .filter(|fork| !fork.is_root() && self.live.ended(self, *fork))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Ok(TakeInputs {
             tree,
             held,
             head_step: self.head_step(tree),
             upstream: self.upstream_of(tree),
             through: self.durability().appended(),
+            ended,
         })
     }
 
@@ -750,7 +872,9 @@ impl TreeActor {
         if !decision.writes.is_disjoint(&held) {
             return Ok(Some(Refused::Held));
         }
-        let fast_forward = matches!(decision.take.head, TakeHead::FastForward { .. });
+        // A live patch's hold names the head at its land (R19.1).
+        let fast_forward =
+            matches!(decision.take.head, TakeHead::FastForward { .. }) || decision.live.is_some();
         if fast_forward && self.head_step(tree) != decision.head_at {
             return Ok(Some(Refused::HeadMoved));
         }
@@ -781,6 +905,7 @@ impl TreeActor {
             take,
             bytes,
             started,
+            live,
             ..
         } = decision;
         // Its chunk records come first: the step's number is after them.
@@ -860,10 +985,16 @@ impl TreeActor {
                 placement.groups.iter().map(|key| key.0.clone()).collect(),
             )?;
         }
+        // A live patch's verdict, in the take's own step (R19.4).
+        let rows = match live {
+            Some((patch, outcome)) => self.live.clone().verdict(self, patch, outcome)?,
+            None => Vec::new(),
+        };
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.
-        let (recorded, chunks) = self.record_step(by, &change, pointers, &mut bytes.chunks())?;
+        let (recorded, chunks, _) =
+            self.record(by, &change, pointers, (&mut bytes.chunks(), &[]), rows)?;
         if recorded != seq {
             return Err(Error::Format);
         }

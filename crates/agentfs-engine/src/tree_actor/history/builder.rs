@@ -1384,6 +1384,7 @@ impl BuildState {
                 action,
                 source,
                 groups,
+                live,
             } => {
                 let id = tree.parse::<TreeId>()?;
                 let chunks = self.take_chunks(seq, *chunks)?;
@@ -1469,6 +1470,7 @@ impl BuildState {
                     tree: id,
                     event,
                     source,
+                    live: *live,
                 }
                 .render(ctx.identity)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);

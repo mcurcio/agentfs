@@ -14,6 +14,37 @@ use serde::{Deserialize, Serialize};
 use crate::paths::TreeName;
 use crate::replication::CommitId;
 
+/// The trailer key that asks for live landing: `Agentfs-Land: live` on a
+/// patch's tip (ledger R19), and on the Apply step that writes it into its
+/// fork, which the root's take reads.
+pub const LIVE_TRAILER: &str = "Agentfs-Land";
+
+/// [`LIVE_TRAILER`]'s one value.
+pub const LIVE_VALUE: &str = "live";
+
+/// Whether a commit `message` carries `Agentfs-Land: live` among its
+/// trailers (the key case-insensitive, as git reads trailers).
+pub fn is_live(message: &str) -> bool {
+    trailers(message)
+        .any(|(key, value)| key.eq_ignore_ascii_case(LIVE_TRAILER) && value.trim() == LIVE_VALUE)
+}
+
+/// The `Key: value` lines of a message's last paragraph, git's trailer
+/// block, read plainly.
+fn trailers(message: &str) -> impl Iterator<Item = (&str, &str)> {
+    let body = message.trim_end();
+    let last = body.rsplit("\n\n").next().unwrap_or("");
+    let block = if last.lines().all(|line| line.contains(": ")) {
+        last
+    } else {
+        ""
+    };
+    block
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .map(|(key, value)| (key.trim(), value))
+}
+
 /// The most paths one patch may change.
 pub const MAX_PATCH_PATHS: usize = 1 << 17;
 
@@ -125,6 +156,11 @@ pub struct InboxPatch {
     /// The tip carries `Agentfs-Barrier: yes`: held, it holds every later
     /// patch until it is replaced or skipped.
     pub barrier: bool,
+    /// The tip carries `Agentfs-Land: live` ([`LIVE_TRAILER`]): a live
+    /// patch, which lands while the volume serves, only as a fast-forward of
+    /// the root from its parent, or is held [`HoldReason::Moved`] (ledger
+    /// R19). Any other patch is an at-start patch.
+    pub live: bool,
     /// It differs from its parent nowhere (`patch submit --skip`).
     pub empty: bool,
     pub unfit: Option<Unfit>,
@@ -158,6 +194,10 @@ pub enum HoldReason {
     /// `agentfs.patchAccept` is `approval` or `command`, which are not built.
     /// Judged again at every run.
     NotJudged,
+    /// A live patch whose parent was not the root's head when its take ran
+    /// (ledger R19.1): nothing written. Final for its tip; the producer
+    /// sends a new one with `--replace N`.
+    Moved,
 }
 
 impl HoldReason {
@@ -171,6 +211,7 @@ impl HoldReason {
             Self::TooLarge => "too_large",
             Self::Unsupported => "unsupported",
             Self::NotJudged => "not_judged",
+            Self::Moved => "moved",
         }
     }
 }
@@ -186,6 +227,10 @@ pub enum Verdict {
     Held {
         reason: HoldReason,
         paths: Vec<TreeName>,
+        /// For [`HoldReason::Moved`], the root's head the take found; none
+        /// for every other hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<CommitId>,
     },
     /// Behind held barrier `behind`, until its producer replaces or skips
     /// it. Judged again at every run.
@@ -234,13 +279,15 @@ pub struct QueueStop {
 }
 
 /// What one producer may do to a volume's inbox: `offer` a patch, place or
-/// replace a `barrier`. `agentfs serve-git` reads them from its pusher's
-/// rights; the chart's git server gives a producer login `offer` only. What
+/// replace a `barrier`, ask for `live` landing. `agentfs serve-git` reads
+/// them from its pusher's rights; the chart's git server gives a producer
+/// login `offer`, and `live` when its repository allows live landing. What
 /// the inbox's one judge (`agentfs_patches::admit::inbox`) checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProducerRights {
     pub offer: bool,
     pub barrier: bool,
+    pub live: bool,
 }
 
 /// The Patches domain's row, `refs/agentfs/patches`: every patch judged and
@@ -299,4 +346,27 @@ pub enum PatchesEvent {
     /// A run reached its end with no stop while the row held one: the stop
     /// is cleared.
     QueueCleared,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Agentfs-Land: live` is read from the message's trailer block only,
+    /// the key in any case; a line in the body or another value is not.
+    #[test]
+    fn the_live_trailer_is_read_from_the_trailer_block() {
+        assert!(is_live("subject\n\nAgentfs-Land: live\n"));
+        assert!(is_live(
+            "subject\n\nbody\n\nSigned-off-by: a\nagentfs-land: live"
+        ));
+        assert!(!is_live("subject\n\nAgentfs-Land: later\n"));
+        assert!(!is_live(
+            "subject\n\nAgentfs-Land: live\nsays more\n\nbody\n"
+        ));
+        assert!(!is_live(
+            "Agentfs-Land: live is asked in the body\n\nAnd: x\n"
+        ));
+        assert_eq!(HoldReason::Moved.as_str(), "moved");
+    }
 }

@@ -19,6 +19,7 @@ mod groups;
 mod history;
 mod journal;
 mod lay_out;
+mod live;
 mod meta;
 #[cfg(feature = "oracle")]
 pub mod oracle;
@@ -80,6 +81,7 @@ use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, 
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
+pub use live::{LiveOutcome, LivePatch, LiveRows};
 
 /// The variable a `failpoints` build of the `agentfs` binary reads a
 /// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
@@ -529,6 +531,8 @@ pub struct TreeActor {
     waiting_since: BTreeMap<String, Instant>,
     /// Failed takes, kept by queue entry, shared with the gauge.
     take_failures: takes::TakeFailures,
+    /// The store adapter's half of a live patch's take (ledger R19).
+    live: Arc<dyn LiveRows>,
     /// Landings that dropped a fork's save, by tree, shared with the gauge.
     collisions: takes::Collisions,
     pages: BTreeMap<(TreeId, u64), pages::ObjectPages>,
@@ -1260,6 +1264,7 @@ impl TreeActor {
             metrics: Metrics::default(),
             waiting_since: BTreeMap::new(),
             take_failures: takes::TakeFailures::default(),
+            live: crate::store::live_rows(),
             collisions: takes::Collisions::default(),
             pages: BTreeMap::new(),
             changed: Vec::new(),

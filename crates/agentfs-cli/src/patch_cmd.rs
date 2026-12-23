@@ -260,10 +260,13 @@ fn merge_drivers(text: &str) -> Vec<&str> {
 fn verdict_line(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Landed { at } => format!("landed at {at}"),
-        Verdict::Held { reason, paths } if paths.is_empty() => {
+        Verdict::Held {
+            head: Some(head), ..
+        } => format!("held (moved): the root's head was {head}"),
+        Verdict::Held { reason, paths, .. } if paths.is_empty() => {
             format!("held ({})", reason.as_str())
         }
-        Verdict::Held { reason, paths } => format!(
+        Verdict::Held { reason, paths, .. } => format!(
             "held ({}): {}",
             reason.as_str(),
             paths
@@ -900,8 +903,18 @@ mod tests {
             verdict_line(&Verdict::Held {
                 reason: agentfs_contracts::patches::HoldReason::Conflict,
                 paths: vec![TreeName::new("a/b").unwrap()],
+                head: None,
             }),
             "held (conflict): a/b"
+        );
+        let head = agentfs_contracts::replication::CommitId::from_bytes([0xAB; 20]);
+        assert_eq!(
+            verdict_line(&Verdict::Held {
+                reason: agentfs_contracts::patches::HoldReason::Moved,
+                paths: Vec::new(),
+                head: Some(head),
+            }),
+            format!("held (moved): the root's head was {head}")
         );
     }
 }
