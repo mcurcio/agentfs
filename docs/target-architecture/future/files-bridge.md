@@ -58,7 +58,7 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
   - **Held `moved`:** it previews again on the new root `H'`, giving `R'`, and replaces the patch (`--replace N`) with
     no new review only if the approval rule allows it and the check passes on `R'`; otherwise it comments and waits
     for a fresh review.
-  - **Held for any other reason,** or `QueueStopped reason=at_start`: it comments and alerts.
+  - **Held for any other reason,** or `PatchWaiting reason=at_start`: it comments and alerts.
 
   Requests apply one at a time.
 - **Landed is not live.** An optional live probe, an HTTP GET whose JSON names the version the workload loaded and
@@ -72,10 +72,10 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
 - The bridge's account gets a Role in the driver's namespace (`get` on `agentfs-producer-<pv>` and the CA ConfigMap,
   by `resourceNames`) and a ClusterRole (`get` on its one PV). A re-created claim binds a new PV, which the RBAC
   refuses; the bridge alerts (`AgentfsBridgeVolumeUnreadable`) until the installer pins the new name.
-- **The files branch** has a rule set that blocks every update, force push and delete; a GitHub App made for the bridge
-  is its only bypass, with no admin bypass (owner, 2026-12-23, Q2 A).
-- **The approver's token** is held by no agent (owner, 2026-12-23, Q3 A): an agent holding it could approve as the
-  approver.
+- **The files branch.** Every installation gives it a rule set that blocks every update, force push and delete, with a
+  GitHub App made for that installation's bridge as its only bypass and no admin bypass.
+- **The approver's credentials.** No installation gives the approver's token, or any other credential that can review
+  as the approver, to the bridge, a check or any agent: whoever holds one could approve as the approver.
 
 ## Where each piece lives
 
@@ -94,8 +94,8 @@ The forge's merge button is not used. GitHub is the one adapter built; others pl
 - **Self-approval.** The forge refuses an author's own approval, so the approver's own requests do not land through
   the bridge; the approver's own edits go through the workload.
 - **Whether GitHub marks an App-made review is unproven.** The bridge reads the request's timeline for
-  `performed_via_github_app`; a job against real GitHub must prove the field is set, and until then Q3's answer is the
-  defence.
+  `performed_via_github_app`; a job against real GitHub must prove the field is set, and until then keeping the
+  approver's credentials from every agent is the defence.
 - **Steady writes.** A root that moves faster than a preview cycle never lands a request; the bridge alerts when one
   request is held `moved` three times in a row.
 

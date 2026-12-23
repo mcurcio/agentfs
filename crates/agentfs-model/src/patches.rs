@@ -9,11 +9,16 @@
 //!
 //! | Ref | Holds |
 //! |---|---|
-//! | `refs/inbox/<n>` | patch `n`'s tip, as the producer pushed it |
-//! | `refs/heads/patch/<n>` | its keyed fork, from the run's apply step to its verdict |
-//! | `refs/patches/<n>` | its verdict, a blob ([`Verdict`]) |
+//! | `refs/inbox/<n>` | patch `n`'s tip, as the producer last pushed it (`patch submit --replace N` moves it) |
+//! | `refs/heads/patch/<n>` | its keyed fork, from the run's apply step to its take |
+//! | `refs/patches/<n>/<tip>` | the verdict for that tip, a blob ([`Verdict`]): the row keys a verdict by number and tip |
+//!
+//! A number is judged once the verdict for the tip its inbox ref names now is
+//! recorded, or once any tip of it landed: a replacement of a landed number is
+//! never landed (patches.md, "One change per patch, after any crash").
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::git::{git, git_in};
@@ -31,9 +36,9 @@ pub fn fork_ref(n: u32) -> String {
     format!("refs/heads/patch/{n}")
 }
 
-/// The ref of patch `n`'s verdict.
-pub fn verdict_ref(n: u32) -> String {
-    format!("refs/patches/{n}")
+/// The ref of patch `n`'s verdict for its tip `tip`.
+pub fn verdict_ref(n: u32, tip: &str) -> String {
+    format!("refs/patches/{n}/{tip}")
 }
 
 /// A patch's verdict (patches.md, "Verdicts"; rule 19's `moved`), as its blob holds it.
@@ -71,12 +76,12 @@ impl Verdict {
 }
 
 /// Every patch ref of the repository, read from git: each inbox tip, each keyed
-/// fork's commit and each verdict, by number.
+/// fork's commit by number, and each verdict by number and tip.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refs {
     pub inbox: BTreeMap<u32, String>,
     pub forks: BTreeMap<u32, String>,
-    pub verdicts: BTreeMap<u32, Verdict>,
+    pub verdicts: BTreeMap<(u32, String), Verdict>,
 }
 
 impl Refs {
@@ -92,14 +97,41 @@ impl Refs {
                 r.inbox.insert(n, oid.to_string());
             } else if let Some(n) = num("refs/heads/patch/") {
                 r.forks.insert(n, oid.to_string());
-            } else if let Some(n) = num("refs/patches/") {
-                let text = git(repo, &["cat-file", "-p", oid]);
-                let v = Verdict::parse(&text)
-                    .unwrap_or_else(|| panic!("an unreadable verdict of patch {n}: {text:?}"));
-                r.verdicts.insert(n, v);
+            } else if let Some((n, tip)) = name
+                .strip_prefix("refs/patches/")
+                .and_then(|k| k.split_once('/'))
+                .and_then(|(n, tip)| Some((n.parse::<u32>().ok()?, tip)))
+            {
+                r.verdicts
+                    .insert((n, tip.to_string()), verdict_blob(repo, n, oid));
             }
         }
         r
+    }
+
+    /// Patch `n`'s verdict for the tip the inbox names now; or, whatever it
+    /// names, the verdict of a tip of `n` that landed.
+    pub fn verdict(&self, n: u32) -> Option<&Verdict> {
+        let tip = self.inbox.get(&n)?;
+        self.verdicts.get(&(n, tip.clone())).or_else(|| {
+            self.verdicts
+                .range((n, String::new())..)
+                .take_while(|((m, _), _)| *m == n)
+                .map(|(_, v)| v)
+                .find(|v| matches!(v, Verdict::Landed(_)))
+        })
+    }
+
+    /// Whether patch `n` is judged ([`Refs::verdict`]).
+    pub fn judged(&self, n: u32) -> bool {
+        self.verdict(n).is_some()
+    }
+
+    /// Whether some tip of patch `n` landed.
+    pub fn landed(&self, n: u32) -> bool {
+        self.verdicts
+            .iter()
+            .any(|((m, _), v)| *m == n && matches!(v, Verdict::Landed(_)))
     }
 
     /// Read from the repository now; with no patch ever queued, nothing to read.
@@ -121,10 +153,43 @@ impl Refs {
     }
 }
 
-/// Writes patch `n`'s verdict.
-pub fn write_verdict(repo: &Path, n: u32, v: &Verdict) {
+thread_local! {
+    /// Verdict blobs by object id: a blob never changes, so each is read once.
+    static BLOBS: RefCell<HashMap<String, Verdict>> = RefCell::new(HashMap::new());
+}
+
+/// The verdict blob `oid` of patch `n` holds.
+fn verdict_blob(repo: &Path, n: u32, oid: &str) -> Verdict {
+    if let Some(v) = BLOBS.with(|b| b.borrow().get(oid).cloned()) {
+        return v;
+    }
+    let text = git(repo, &["cat-file", "-p", oid]);
+    let v = Verdict::parse(&text)
+        .unwrap_or_else(|| panic!("an unreadable verdict of patch {n}: {text:?}"));
+    BLOBS.with(|b| b.borrow_mut().insert(oid.to_string(), v.clone()));
+    v
+}
+
+/// Writes patch `n`'s verdict for its tip `tip`.
+pub fn write_verdict(repo: &Path, n: u32, tip: &str, v: &Verdict) {
     let blob = git_in(repo, &["hash-object", "-w", "--stdin"], &v.render());
-    git(repo, &["update-ref", &verdict_ref(n), &blob]);
+    git(repo, &["update-ref", &verdict_ref(n, tip), &blob]);
+}
+
+/// The tips of patch `n` that reached `at`'s history (a landing brings its tip,
+/// a lost one too, as its second parent): its taken versions, read from git.
+pub fn taken_tips(repo: &Path, n: u32, at: &str) -> Vec<String> {
+    git(
+        repo,
+        &[
+            "rev-list",
+            &format!("--grep=^Agentfs-Source: patch {n}$"),
+            at,
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
 }
 
 #[cfg(test)]

@@ -318,12 +318,16 @@ Each tree has one queue (rule 2). Two kinds of entry go in, in the order they ha
 inbox. A run takes the patches in number order, one at a time, each as a keyed fork made at its parent whose landing
 queues in the root. A patch whose tip carries the trailer `Agentfs-Land: live` is a live patch: the live run takes it
 while the volume serves, and stops at the first patch that is not live (R19.3); every other patch waits for a start,
-whose run comes after the root's queue drains. The take of a live patch reads the root's head: if it is the patch's
+whose run comes after the root's queue drains ([patches](../patches.md), "When it runs", gives the start's order). The take of a live patch reads the root's head: if it is the patch's
 parent, the root fast-forwards to the patch's own commit; otherwise the take holds it `moved`: it deletes the entry,
 ends the fork and records the verdict naming the head it found, in one step that writes nothing and locks nothing
 (R19.1). The parent is read from the tip at every take, so a fork a crash left open is judged again on the same terms
-(R19.2). Each verdict is recorded in its take's own step (R19.4). In the model the verdict is a blob at
-`refs/patches/<n>` (`landed <c>`, `held moved <h>`, `held conflict`), the inbox `refs/inbox/<n>`.
+(R19.2). A live patch's verdict is recorded in its take's own step (R19.4). An at-start patch's take ends its fork
+and leaves the queue, and its verdict comes in a row step after it; a start finds a take with no verdict in history and
+records it before it judges anything else ([patches](../patches.md), "One change per patch, after any crash"). A
+verdict is kept by number and tip: `patch submit --replace N` gives a held number a new tip, judged afresh, and a
+number one of whose tips landed is judged. In the model the verdict is a blob at `refs/patches/<n>/<tip>`
+(`landed <c>`, `held moved <h>`, `held conflict`), the inbox `refs/inbox/<n>`.
 
 The queue fixes the order; git fixes which line is newer. No clock is read (`r2_no_clock_commit_dates_decide_nothing`).
 git's range walks (`rev-list A --not B`) stop early by commit date, so the referee reads ancestry only: `merge-base
@@ -980,7 +984,7 @@ copy after the built-log entry is logged, and the next batch rebuilds the refs w
 | Step | Its one journal record | On restart |
 |---|---|---|
 | save | the close's calls by reference and its outcome; the branch, the landing entry at the upstream, a sync entry at each child; names the open it closes | build what is not built; the move and its entries are one record, or neither happened |
-| queue take | the decision (head move, changed files and names, collisions); the branch, the entry deleted, the entries the move causes, the collision ref; for a patch's landing, its fork's end and its verdict (R19.4); for a `moved` hold, only the entry deleted, the fork's end and the verdict (R19.1) | the entry is still there only if the take has no record: take it again; collision refs are named by the losing commit, so a rerun makes the same names; a patch is in its inbox, in flight or judged, never part way, and one in flight is judged again by its own rule (R19.2) |
+| queue take | the decision (head move, changed files and names, collisions); the branch, the entry deleted, the entries the move causes, the collision ref; for a live patch's landing, its fork's end and its verdict (R19.4); for an at-start patch's, its fork's end, its verdict in a row step after; for a `moved` hold, only the entry deleted, the fork's end and the verdict (R19.1) | the entry is still there only if the take has no record: take it again; collision refs are named by the losing commit, so a rerun makes the same names; a live patch is in its inbox, in flight or judged, never part way, and one in flight is judged again by its own rule (R19.2); an at-start patch whose take has a record and its row step none is recorded from history first |
 | transaction begin, commit, rollback | not built | every `txn/*` branch is deleted, its index dropped and its deferred calls applied: a crash rolls back every open transaction (A13; R5.3's pick, §9). A commit's ref transaction either happened (the branch is gone, the transaction ended) or did not (rolled back) |
 | fork create | the branch and its upstream, and the fork's row (its event commit on `refs/agentfs/trees/fork/<n>`) | `config` is rewritten from the journal before any git command; a dropped fork is not built; the branch and the row are one record, or neither happened |
 | rows alone | each row's chain and its event commit | each chain's row is read from its built tip's `row.json`, then the records after the built point replayed; the event commits not built are built |

@@ -53,7 +53,8 @@ struct Ledger {
     at_next: BTreeMap<TreeId, usize>,
     landings_seen: usize,
     takes: usize,
-    /// The patch forks (`refs/heads/patch/<n>`) and verdicts (`refs/patches/<n>`) seen.
+    /// The patch forks (`refs/heads/patch/<n>`, each with its commit: a
+    /// replacement's fork reuses the name) and verdicts (`refs/patches/<n>/<tip>`) seen.
     patch_forks: BTreeSet<String>,
     verdicts: BTreeSet<String>,
 }
@@ -155,14 +156,10 @@ pub fn observe(w: &World) -> Result<(), String> {
         l.refs = refs.clone();
         let mut heads = BTreeMap::new();
         let mut collisions = BTreeMap::new();
-        let mut inbox = BTreeMap::new();
         for line in refs.lines() {
             let (oid, r) = line.split_once(' ').expect("ref line");
-            if let Some(n) = r.strip_prefix("refs/inbox/") {
-                inbox.insert(n.to_string(), oid.to_string());
-            }
             // A patch's keyed fork appears: its landing is queued in the root.
-            if r.starts_with("refs/heads/patch/") && l.patch_forks.insert(r.to_string()) {
+            if r.starts_with("refs/heads/patch/") && l.patch_forks.insert(line.to_string()) {
                 l.queues.entry(TreeId::ROOT).or_default().push(Q::Patch { commit: oid.to_string() });
             }
             if let Some(b) = r.strip_prefix("refs/heads/") {
@@ -176,7 +173,7 @@ pub fn observe(w: &World) -> Result<(), String> {
         // A patch held `moved` (rule 19) took its entry and wrote nothing.
         for line in refs.lines() {
             let (oid, r) = line.split_once(' ').expect("ref line");
-            let Some(n) = r.strip_prefix("refs/patches/") else {
+            let Some((n, tip)) = r.strip_prefix("refs/patches/").and_then(|k| k.split_once('/')) else {
                 continue;
             };
             if !l.verdicts.insert(r.to_string()) {
@@ -185,11 +182,10 @@ pub fn observe(w: &World) -> Result<(), String> {
             if !git(&l.repo, &["cat-file", "-p", oid]).starts_with("held moved ") {
                 continue;
             }
-            let tip = inbox.get(n).cloned().unwrap_or_default();
             let q = l.queues.get(&TreeId::ROOT).cloned().unwrap_or_default();
             let done = l.done.entry(TreeId::ROOT).or_default();
             let Some(i) = (0..q.len())
-                .find(|i| !done.contains(i) && q[*i] == Q::Patch { commit: tip.clone() })
+                .find(|i| !done.contains(i) && q[*i] == Q::Patch { commit: tip.to_string() })
             else {
                 return Err(format!("ledger: patch {n} held moved, but its landing was never queued"));
             };

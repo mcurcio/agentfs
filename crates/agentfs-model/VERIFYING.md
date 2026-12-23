@@ -44,11 +44,11 @@ runs only when asked for.
 
 - **The regression tier** is every scenario (each past finding's regression test among them), and the random runs at
   the regression seeds of [`tests/regression-seeds.txt`](tests/regression-seeds.txt): nine seeds of the random runs,
-  six of the rounds, six of the database groups (rule 16), five of the nested repositories (rule 17) and four of the live patches (rule 19), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
+  six of the rounds, six of the database groups (rule 16), five of the nested repositories (rule 17) and six of the live patches (rules 18 and 19), among them a seed catching each of rule 16's planted bugs in the random runs alone. They are chosen by set cover (`ci/regression-seeds.py`), never because they pass: together they
   reach every behaviour counter of the run's tally that any seed of the sweep reaches (so every tally floor holds on
   them), the mountable phase 1 seeds among them reach every counter the sweep's mountable seeds reach (so real mounts
   replay seeds too), and they keep the seed that catches the planted corpus's one bug no scenario catches. On this
-  tier the planted corpus is caught whole, 110 of 110, and `matrix.tsv` reproduces.
+  tier the planted corpus is caught whole, 118 of 118, and `matrix.tsv` reproduces.
 - **The full sweep** is the random runs, the groups, the nested repositories and the live patches at seeds 1..64 (rounds 1..16): `AGENTFS_MODEL_SWEEP=1`, or
   `AGENTFS_MODEL_SEEDS=N` for 1..N, or `ci/model-digest.sh check --all` (500 seeds), or `run.py --sweep`, or a
   manual run of `phase-1.yml` (the conformance job records the sweep, and the library replays the phase 1
@@ -59,7 +59,7 @@ runs only when asked for.
 | The model's tests, `cargo nextest run --locked -p agentfs-model` | 114 s | 1390 s (`AGENTFS_MODEL_SWEEP=1`; the groups alone 538 s) |
 | The digest, `ci/model-digest.sh check` | 96 s (the scenarios, then thirteen seeds) | `check --all`: about 3227 s |
 | The library's replay of the recorded traces, in CI | 140 s (77 scenario and 25 seed traces; 94 and 25 since rules 13 to 15) | 834 s (74 and 94) |
-| The planted corpus, `run.py` | 1746 s, 110 of 110 caught (2026-12-23, four jobs) | 590 s (`--sweep`, before rule 16) |
+| The planted corpus, `run.py` | 1715 s, 118 of 118 caught (2026-12-23, four jobs) | 590 s (`--sweep`, before rule 16) |
 | The home replay, `cargo nextest run --locked -p agentfs-conformance --test home` | 111 s (thirteen seeds in one process, then the six scenarios and two hand traces) | none: `AGENTFS_MODEL_SEED=<n>` replays one seed |
 | CI's `phase-1` conformance job | 448 s, on every pull request and push | 1400 s, and about 80 minutes with the shards, on a manual run |
 

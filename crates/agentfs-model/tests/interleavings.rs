@@ -216,10 +216,16 @@ struct Tally {
     /// Rules 18 and 19 (the live patches generator), counted from the calls as
     /// made and git: live and at-start patches queued, and live ones written on
     /// an older root commit than the head; live patches landed and held `moved`,
-    /// and held `moved` while a file they write was open; root takes that waited
-    /// with a live patch's landing first free; at-start patches landed and held
+    /// and held `moved` while a file they write was open; root takes in which a
+    /// live patch's own entry began to wait; at-start patches landed and held
     /// `conflict`; queue steps while the live run was stopped at an at-start patch
     /// with a live one behind it; starts, and those with a patch's fork open.
+    /// Since the fix pass of the review of 2026-12-23: starts while a live
+    /// patch's take waited on a write-open, while the live run was stopped at
+    /// an at-start patch with a live one behind it, and while an at-start take
+    /// waited for its row step; live landings whose parent is an earlier live
+    /// landing, of more than one file, and followed by a root change of a file
+    /// they wrote; numbers held then replaced by a tip that landed.
     live_patches: usize,
     at_start_patches: usize,
     stale_parents: usize,
@@ -232,6 +238,13 @@ struct Tally {
     stopped_at_start: usize,
     starts: usize,
     starts_in_flight: usize,
+    starts_while_waiting: usize,
+    starts_while_stopped: usize,
+    starts_unrecorded: usize,
+    chained_landed: usize,
+    multi_file_landed: usize,
+    changed_after_landing: usize,
+    replaced_landed: usize,
 }
 
 /// The regression seeds of `kind` (`random` or `rounds`) in `regression-seeds.txt`.
@@ -670,7 +683,7 @@ fn take(w: &mut Checked, o: &mut Oracle, s: &Step, tally: &mut Tally) -> Result<
     w.note_step(s);
     let before = match s {
         Step::Next(t) => w.queue(*t),
-        Step::Drop(_) | Step::Push | Step::Apply | Step::Serve => Vec::new(),
+        Step::Drop(_) | Step::Push | Step::Apply | Step::Record | Step::Serve => Vec::new(),
     };
     let numbered = match s {
         Step::Next(t) => w.queue_numbered(*t),
@@ -2580,12 +2593,18 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
     for step in 0..STEPS {
         let e = |e| (step, e);
         if w.booting() {
-            // A start's patch run: steps only, no client call.
-            let s = k
-                .rng
-                .pick(&pending_of(w, PHASE_1))
-                .expect("the start's run has a step");
-            live_take(w, &mut k.o, &s, tally).map_err(e)?;
+            // A start's patch run: steps only, no client call; now and then
+            // every process dies again part way, and the volume starts again.
+            if k.rng.below(8) == 0 {
+                tally.crashes += 1;
+                start_checked(w, &mut k.o, None, tally).map_err(e)?;
+            } else {
+                let s = k
+                    .rng
+                    .pick(&pending_of(w, PHASE_1))
+                    .expect("the start's run has a step");
+                live_take(w, &mut k.o, &s, tally).map_err(e)?;
+            }
             checkg(w, &mut k.o).map_err(e)?;
             continue;
         }
@@ -2598,7 +2617,7 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
             .filter(|h| !h.deferred && h.kind == Kind::Write)
             .map(|h| h.id)
             .collect();
-        match k.rng.below(24) {
+        match k.rng.below(28) {
             0..=2 => {
                 let who = Client::Root(k.root_clients[k.rng.below(k.root_clients.len())].clone());
                 if let Some(p) = w.client_path(&who, f) {
@@ -2655,14 +2674,16 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
             }
             13..=15 => {
                 // A live patch, mostly on the head the producer last read; a
-                // third of the time on an older commit of the root's line.
+                // third of the time on an older commit of the root's line; a
+                // third of the time of two files.
                 let stale = k.rng.below(3) == 0 && heads.len() > 1;
                 let at = if stale {
                     heads[k.rng.below(heads.len() - 1)].clone()
                 } else {
                     w.head(TreeId::ROOT)
                 };
-                if w.submit_patch(&at, true, f, slot).is_some() {
+                let edits = patch_edits(&mut k, f, slot);
+                if w.submit_patch_edits(&at, true, &edits).is_some() {
                     tally.live_patches += 1;
                     tally.stale_parents += usize::from(at != w.head(TreeId::ROOT));
                 }
@@ -2674,6 +2695,54 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
                     if w.submit_patch(&at, false, f, slot).is_some() {
                         tally.at_start_patches += 1;
                     }
+                    k.o.reload(w);
+                }
+            }
+            19 => {
+                // A live patch on the newest live patch not yet judged: it lands
+                // as a fast-forward only once that one landed.
+                let refs = agentfs_model::patches::Refs::now(w.repo());
+                if let Some(at) = refs
+                    .inbox
+                    .iter()
+                    .rev()
+                    .find(|(n, t)| !refs.judged(**n) && w.is_live(t))
+                    .map(|(_, t)| t.clone())
+                {
+                    let edits = patch_edits(&mut k, f, slot);
+                    if w.submit_patch_edits(&at, true, &edits).is_some() {
+                        tally.live_patches += 1;
+                    }
+                    k.o.reload(w);
+                }
+            }
+            20 => {
+                // A live patch on the head, only while no patch is in flight
+                // and every earlier one is judged, so the live run takes it next.
+                let refs = agentfs_model::patches::Refs::now(w.repo());
+                if refs.forks.is_empty() && refs.inbox.keys().all(|n| refs.judged(*n)) {
+                    let edits = patch_edits(&mut k, f, slot);
+                    let at = w.head(TreeId::ROOT);
+                    if w.submit_patch_edits(&at, true, &edits).is_some() {
+                        tally.live_patches += 1;
+                    }
+                    k.o.reload(w);
+                }
+            }
+            21 => {
+                // `patch submit --replace N`: a held number gets a new live tip on
+                // the head.
+                let refs = agentfs_model::patches::Refs::now(w.repo());
+                let held: Vec<u32> = refs
+                    .inbox
+                    .keys()
+                    .copied()
+                    .filter(|n| refs.judged(*n) && !refs.landed(*n))
+                    .collect();
+                if let Some(n) = k.rng.pick(&held) {
+                    let edits = patch_edits(&mut k, f, slot);
+                    let at = w.head(TreeId::ROOT);
+                    w.replace_patch(n, &at, true, &edits);
                     k.o.reload(w);
                 }
             }
@@ -2713,7 +2782,7 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
     start_checked(w, &mut k.o, None, tally).map_err(|e| (STEPS, e))?;
     drain(w, &mut k.o, tally, STEPS, PHASE_1)?;
     let refs = agentfs_model::patches::Refs::now(w.repo());
-    if let Some(n) = refs.inbox.keys().find(|n| !refs.verdicts.contains_key(n)) {
+    if let Some(n) = refs.inbox.keys().find(|n| !refs.judged(**n)) {
         return Err((
             STEPS,
             format!("oracle_patches: patch {n} has no verdict after a start's run"),
@@ -2734,17 +2803,79 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
         ));
     }
     tally_run(w, tally);
-    for (n, v) in &refs.verdicts {
-        let live = w.trailer_of(&refs.inbox[n], agentfs_model::patches::LAND) == "live";
-        match (live, v) {
-            (true, Verdict::Landed(_)) => tally.live_landed += 1,
+    live_tally(w, &refs, tally);
+    Ok(())
+}
+
+/// The edits of a patch the generator queues: line `slot` of `f`, and a third
+/// of the time line `slot` of another file too.
+fn patch_edits(k: &mut Calls, f: &'static str, slot: usize) -> Vec<(&'static str, usize)> {
+    let mut edits = vec![(f, slot)];
+    if k.rng.below(3) == 0 {
+        let g = FILES[k.rng.below(FILES.len())];
+        if g != f {
+            edits.push((g, k.rng.below(HOT_SLOTS)));
+        }
+    }
+    edits
+}
+
+/// The live patches generator's counts read from git once its run ends: each
+/// verdict by kind; live landings on an earlier live landing, of more than one
+/// file, and followed by a root commit that changes a file they changed; and
+/// numbers held, then replaced by a tip that landed.
+fn live_tally(w: &World, refs: &agentfs_model::patches::Refs, tally: &mut Tally) {
+    let landed_live: BTreeSet<&String> = refs
+        .verdicts
+        .iter()
+        .filter(|((_, t), v)| w.is_live(t) && matches!(v, Verdict::Landed(_)))
+        .map(|((_, t), _)| t)
+        .collect();
+    let chain: Vec<String> = git(
+        w.repo(),
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &w.head(TreeId::ROOT),
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
+    for ((n, t), v) in &refs.verdicts {
+        match (w.is_live(t), v) {
+            (true, Verdict::Landed(_)) => {
+                tally.live_landed += 1;
+                let parent = git(w.repo(), &["rev-parse", &format!("{t}^1")]);
+                tally.chained_landed += usize::from(landed_live.contains(&parent));
+                let files = change_files(w, t);
+                tally.multi_file_landed += usize::from(files.len() > 1);
+                let later = chain.iter().skip_while(|c| *c != t).skip(1);
+                let touched = later
+                    .filter(|c| {
+                        git(w.repo(), &["rev-list", "--parents", "-n1", c])
+                            .split(' ')
+                            .count()
+                            == 2
+                    })
+                    .any(|c| !change_files(w, c).is_disjoint(&files));
+                tally.changed_after_landing += usize::from(touched);
+            }
             (true, Verdict::Moved(_)) => tally.live_moved += 1,
             (false, Verdict::Landed(_)) => tally.at_start_landed += 1,
             (false, Verdict::Conflict) => tally.at_start_conflicts += 1,
             _ => {}
         }
+        if matches!(v, Verdict::Landed(_))
+            && refs
+                .verdicts
+                .iter()
+                .any(|((m, u), x)| m == n && u != t && !matches!(x, Verdict::Landed(_)))
+        {
+            tally.replaced_landed += 1;
+        }
     }
-    Ok(())
 }
 
 /// [`take`], counting what the live patches generator met: a live patch held
@@ -2752,21 +2883,13 @@ fn live_patches(w: &mut Checked, seed: u64, tally: &mut Tally) -> Result<(), (us
 /// with a live patch's landing first free, and a step while the live run is
 /// stopped at an at-start patch with a live one behind it.
 fn live_take(w: &mut Checked, o: &mut Oracle, s: &Step, tally: &mut Tally) -> Result<(), String> {
-    let refs = agentfs_model::patches::Refs::now(w.repo());
-    let unjudged: Vec<u32> = refs
-        .inbox
-        .keys()
-        .filter(|n| !refs.verdicts.contains_key(n))
-        .copied()
-        .collect();
-    let live = |n: &u32| w.trailer_of(&refs.inbox[n], agentfs_model::patches::LAND) == "live";
-    if !w.booting() && unjudged.first().is_some_and(|n| !live(n)) && unjudged.iter().any(live) {
+    if stopped_at_start(w) {
         tally.stopped_at_start += 1;
     }
     let first = match s {
         Step::Next(t) if *t == TreeId::ROOT => {
-            agentfs_model::check::p1_first(w, *t).and_then(|i| match &w.queue_numbered(*t)[i].1 {
-                Entry::Patch { n, commit } => Some((*n, commit.clone())),
+            agentfs_model::check::p1_first(w, *t).and_then(|i| match &w.queue_numbered(*t)[i] {
+                (seq, Entry::Patch { n, commit }) => Some((*seq, *n, commit.clone())),
                 _ => None,
             })
         }
@@ -2774,17 +2897,39 @@ fn live_take(w: &mut Checked, o: &mut Oracle, s: &Step, tally: &mut Tally) -> Re
     };
     let open = w.write_open(TreeId::ROOT);
     take(w, o, s, tally)?;
-    if let Some((n, commit)) = first {
+    if let Some((seq, n, commit)) = first
+        && w.is_live(&commit)
+    {
         let after = agentfs_model::patches::Refs::now(w.repo());
-        match after.verdicts.get(&n) {
+        match after.verdicts.get(&(n, commit.clone())) {
             Some(Verdict::Moved(_)) if !change_files(w, &commit).is_disjoint(&open) => {
                 tally.moved_while_open += 1;
             }
-            None if w.waits().contains_key(&TreeId::ROOT) => tally.live_waits += 1,
+            None if w
+                .waits()
+                .get(&TreeId::ROOT)
+                .is_some_and(|m| m.contains_key(&seq)) =>
+            {
+                tally.live_waits += 1;
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Whether the live run is stopped at an at-start patch with a live one behind it.
+fn stopped_at_start(w: &World) -> bool {
+    let refs = agentfs_model::patches::Refs::now(w.repo());
+    let unjudged: Vec<&String> = refs
+        .inbox
+        .iter()
+        .filter(|(n, _)| !refs.judged(**n))
+        .map(|(_, t)| t)
+        .collect();
+    !w.booting()
+        && unjudged.first().is_some_and(|t| !w.is_live(t))
+        && unjudged.iter().any(|t| w.is_live(t))
 }
 
 /// A crash ([`crash_checked`]) and the start that follows it ([`World::boot`]).
@@ -2797,6 +2942,14 @@ fn start_checked(
     tally.starts += 1;
     tally.starts_in_flight +=
         usize::from(!agentfs_model::patches::Refs::now(w.repo()).forks.is_empty());
+    let waiting = w.waits().get(&TreeId::ROOT).is_some_and(|m| {
+        w.queue_numbered(TreeId::ROOT).iter().any(|(seq, e)| {
+            matches!(e, Entry::Patch { commit, .. } if w.is_live(commit)) && m.contains_key(seq)
+        })
+    });
+    tally.starts_while_waiting += usize::from(waiting);
+    tally.starts_while_stopped += usize::from(stopped_at_start(w));
+    tally.starts_unrecorded += usize::from(w.unrecorded_patch().is_some());
     crash_checked(w, o, during)?;
     w.boot();
     Ok(())
@@ -2834,7 +2987,14 @@ fn random_interleavings_live_patches() {
                 && tally.at_start_conflicts > 0
                 && tally.stopped_at_start > 0
                 && tally.starts > 0
-                && tally.starts_in_flight > 0,
+                && tally.starts_in_flight > 0
+                && tally.starts_while_waiting > 0
+                && tally.starts_while_stopped > 0
+                && tally.starts_unrecorded > 0
+                && tally.chained_landed > 0
+                && tally.multi_file_landed > 0
+                && tally.changed_after_landing > 0
+                && tally.replaced_landed > 0,
             "rules 18 and 19 not met in {} seeds: {tally:?}",
             seeds.len()
         );

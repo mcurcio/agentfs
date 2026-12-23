@@ -37,15 +37,17 @@ If the head is anything else, the queue take holds it `moved`. This is a compare
 `git push --force-with-lease`.
 
 - **One step** (R19.1). The `moved` hold is one take record: the queue entry deleted, the fork ended, and the Patches
-  row's verdict, naming the head it found. It writes no file and takes no lock, so an open file never holds it back.
+  row's verdict, naming the head it found. It writes no file and takes no lock, so an open file never holds it back. A
+  take that found the head was the parent and waits for a write-open of its files stays waiting when the root moves
+  meanwhile: the close wakes it, and that take holds it `moved`.
 - **The expected root is the parent** (R19.2), read from the tip's trailer when the fork is made and kept in the fork's
   row as `fast_forward_only`. A fork a crash left open is judged again on the same terms. There is no separate
   expected commit.
 - **Order** (R19.3). A run judges patches in number order. The live run stops at the first at-start patch it has not
-  judged (`QueueStopped reason=at_start`): later live patches wait behind it, with an alert. A live patch still queued
+  judged (`PatchWaiting reason=at_start`): later live patches wait behind it, with an alert. A live patch still queued
   at a start is judged there by the same rule.
-- **The verdict in the take's own record** (R19.4), with the root's move or the hold. A crash finds a patch in its
-  inbox, in flight or judged, never part way.
+- **The verdict in the take's own record** (R19.4), with the root's move or the hold. A crash finds a live patch in
+  its inbox, in flight or judged, never part way.
 
 The precondition lives in the queue take, in `agentfs-engine`. The referee never sees a live patch whose precondition
 fails, and needs no judgement when it holds.

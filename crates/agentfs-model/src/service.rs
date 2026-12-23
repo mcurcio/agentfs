@@ -22,6 +22,8 @@ pub enum Step {
     Drop(TreeId),
     /// [`TreeStep::Apply`].
     Apply,
+    /// [`TreeStep::Record`].
+    Record,
     /// [`TreeStep::Serve`].
     Serve,
     /// The mirror's push ([`Mirror::push`]): due once the root moved or a take
@@ -36,6 +38,7 @@ impl From<TreeStep> for Step {
             TreeStep::Next(t) => Step::Next(t),
             TreeStep::Drop(t) => Step::Drop(t),
             TreeStep::Apply => Step::Apply,
+            TreeStep::Record => Step::Record,
             TreeStep::Serve => Step::Serve,
         }
     }
@@ -88,6 +91,7 @@ impl HistoryService {
             Step::Next(t) => self.world.take_step(&TreeStep::Next(*t)),
             Step::Drop(t) => self.world.take_step(&TreeStep::Drop(*t)),
             Step::Apply => self.world.take_step(&TreeStep::Apply),
+            Step::Record => self.world.take_step(&TreeStep::Record),
             Step::Serve => self.world.take_step(&TreeStep::Serve),
             Step::Push => {
                 self.mirror.push(self.world.repo(), self.world.moves());

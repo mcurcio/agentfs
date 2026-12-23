@@ -1558,11 +1558,18 @@ fn decided_at_the_upstreams_queue(w: &World, c: &Collision) -> bool {
                     .strip_prefix("fork/")
                     .and_then(|f| f.parse::<u32>().ok())
                     .is_some_and(|f| w.upstream(TreeId::new(f))[1..].contains(&c.tree))
-                    // R18: a patch's keyed fork is a fork of the root.
+                    // excuse: R18 a patch is a keyed fork of the root: its loser is the tip its inbox ref names
                     || (c.tree == TreeId::ROOT
                         && from
                             .strip_prefix("patch/")
-                            .is_some_and(|n| n.parse::<u32>().is_ok())))
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .map(|n| {
+                                let r = crate::patches::inbox_ref(n);
+                                try_git(w.repo(), &["rev-parse", "--verify", "-q", &r], None)
+                            })
+                            .is_some_and(|o| {
+                                o.code == 0 && o.stdout.trim() == c.loser
+                            })))
         }
         Direction::Transaction => {
             cause.starts_with("Transaction ")

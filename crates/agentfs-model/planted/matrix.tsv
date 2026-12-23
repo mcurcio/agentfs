@@ -1,7 +1,9 @@
 id	rule	seeds	status	check
 append_ignores_where_the_file_ends	R8	64	caught	one_writer
 append_on_a_partial_line_adds_a_line	R10	64	caught	no_joined_lines
+at_start_patch_held_moved	R19	64	caught	expect_held
 at_start_patch_lands_while_serving	R19.3	64	caught	assert
+at_start_verdict_in_its_take	R18	64	caught	expect_held
 atomic_save_leaves_the_old_object	R11	64	caught	assert
 bytes_point_after	R16.1	64	caught	g1_point_is_one_instant
 bytes_point_in_use	R16.1	64	caught	group_one_point_per_transaction
@@ -55,11 +57,14 @@ lineage_landing_drops_the_fork_commit	R7	64	caught	upstream_wins
 live_checks_the_tip_not_the_parent	R19.2	64	caught	expect_held
 live_lands_on_a_parent_the_head_descends_from	R19.2	64	caught	expect_held
 live_lands_when_the_root_moved	R19	64	caught	expect_held
+live_patch_judged_by_lines_at_a_start	R19.2	64	caught	expect_held
+live_patch_take_locks_nothing	R19	64	caught	step_checked
 live_run_overtakes_an_at_start_patch	R19.3	64	caught	assert
 lose_only_over_a_held_version	R16.2	64	caught	group_upstream_wins
 loser_ref_not_kept	R4	64	caught	upstream_wins
 losing_change_applies_its_clean_lines	R3e	64	caught	changes_whole
 mirror_ignores_a_forks_collision	R4	64	caught	mirror_current
+moved_hold_waits_for_open_files	R19.1	64	caught	expect_held
 moved_leaves_the_entry_queued	R19.1	64	caught	expect_held
 moved_leaves_the_fork_open	R19.1	64	caught	expect_held
 moved_records_no_verdict_in_its_step	R19.1	64	caught	expect_held
@@ -88,7 +93,10 @@ point_records_the_shm	R16	64	caught	g2_no_part_of_a_group
 r_never_loses	R16.2	64	caught	group_upstream_wins
 recover_only_dirty	R16.1	64	caught	g3_every_trigger_covered
 rename_point_per_group	R3e	64	caught	g3_every_trigger_covered
+replacement_of_a_landed_number_lands	R18	64	caught	assert
 rollback_drops_deferred_calls	R5.3	64	caught	locks
+start_lands_a_taken_patch_again	R18	64	caught	assert
+start_serves_before_its_run_ends	R19.3	64	caught	assert
 super_journal_not_recorded	R16	64	caught	g1_point_is_one_instant
 sync_decides_the_collision	R3	64	caught	no_silent_loss
 sync_delivers_past_an_open_file	P2	64	caught	assert

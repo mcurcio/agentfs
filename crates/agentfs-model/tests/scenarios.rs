@@ -6051,7 +6051,7 @@ fn patch_refs(w: &World) -> agentfs_model::patches::Refs {
 /// Patch `n` is judged `v`: its fork ended and its entry gone in the same step.
 fn judged(w: &World, n: u32, v: &Verdict) {
     let r = patch_refs(w);
-    assert_eq!(r.verdicts.get(&n), Some(v), "patch {n}'s verdict");
+    assert_eq!(r.verdict(n), Some(v), "patch {n}'s verdict");
     assert!(!r.forks.contains_key(&n), "patch {n}'s fork ended");
     assert!(
         !w.queue(TreeId::ROOT)
@@ -6319,4 +6319,137 @@ fn r19_a_crash_with_the_fork_open_judges_it_again_fast_forward_only() {
     judged(&w, n, &Verdict::Landed(tip(&w, n)));
     assert_eq!(w.head(TreeId::ROOT), tip(&w, n));
     assert!(has(&w, TreeId::ROOT, "a", &v));
+}
+
+/// Rule 18 as built (patches.md, "When it runs"): an at-start patch's take
+/// lands its fork in the root and ends it, leaving the root's queue, and its
+/// verdict comes in the start's next step, a row step that reads it from
+/// history, before the run judges anything else.
+#[test]
+fn r18_an_at_start_verdict_comes_in_a_row_step_after_its_take() {
+    let mut w = world();
+    let h = w.head(TreeId::ROOT);
+    let (n, v) = w.submit_patch(&h, false, "a", 0).expect("a patch");
+    let (m, _) = w.submit_patch(&h, false, "b", 0).expect("a patch");
+    w.start();
+    take(&mut w, &Step::Apply);
+    next(&mut w, TreeId::ROOT);
+    let t = tip(&w, n);
+    assert_eq!(w.head(TreeId::ROOT), t, "the take landed it");
+    let r = patch_refs(&w);
+    assert!(
+        r.verdicts.is_empty() && r.forks.is_empty(),
+        "no verdict yet, its fork ended"
+    );
+    assert!(w.queue(TreeId::ROOT).is_empty());
+    let p = w.pending();
+    assert!(
+        p.contains(&Step::Record) && !p.contains(&Step::Apply) && !p.contains(&Step::Serve),
+        "the row step comes before patch {m} is taken: {p:?}"
+    );
+    take(&mut w, &Step::Record);
+    judged(&w, n, &Verdict::Landed(t));
+    assert!(has(&w, TreeId::ROOT, "a", &v));
+    drain(&mut w);
+    assert!(patch_refs(&w).judged(m));
+}
+
+/// Rule 18 as built (patches.md, "One change per patch, after any crash"): a
+/// crash after an at-start patch's take and before its row step leaves the fork
+/// ended and no verdict; the next start records it from history first, landed
+/// or held `conflict`, and lands nothing again. A replacement the producer pushed
+/// meanwhile (`--replace N`, which the server takes while the row shows no
+/// landing) is ignored: a number landed once is judged.
+#[test]
+fn r18_a_start_records_a_taken_at_start_patch_from_history() {
+    let mut w = world();
+    let h = w.head(TreeId::ROOT);
+    let (n, v) = w.submit_patch(&h, false, "a", 0).expect("a patch");
+    w.start();
+    take(&mut w, &Step::Apply);
+    next(&mut w, TreeId::ROOT);
+    let landed = w.head(TreeId::ROOT);
+    let first = tip(&w, n);
+    let u = w
+        .replace_patch(n, &landed, false, &[("b", 0)])
+        .expect("the row shows no landing yet");
+    ok(&mut w);
+    w.start();
+    let p = w.pending();
+    assert!(
+        p.contains(&Step::Record) && !p.contains(&Step::Apply) && !p.contains(&Step::Serve),
+        "recorded before anything else: {p:?}"
+    );
+    drain(&mut w);
+    let r = patch_refs(&w);
+    assert_eq!(
+        r.verdicts.get(&(n, first.clone())),
+        Some(&Verdict::Landed(landed.clone()))
+    );
+    assert_eq!(r.verdicts.len(), 1, "the replacement is never judged");
+    assert!(r.judged(n));
+    assert_eq!(w.head(TreeId::ROOT), landed, "nothing landed again");
+    assert!(has(&w, TreeId::ROOT, "a", &v) && !has(&w, TreeId::ROOT, "b", &u[0]));
+    assert!(
+        w.replace_patch(n, &landed, false, &[("b", 0)]).is_none(),
+        "the server refuses a replacement of a landed number"
+    );
+
+    // Its change lost: a crash before the row step, and the start records `conflict`.
+    let mut w = world();
+    let h = w.head(TreeId::ROOT);
+    let (n, v) = w.submit_patch(&h, false, "a", 0).expect("a patch");
+    let y = w.save(&m1(), "a", 0);
+    w.start();
+    take(&mut w, &Step::Apply);
+    next(&mut w, TreeId::ROOT);
+    let before = w.head(TreeId::ROOT);
+    assert!(patch_refs(&w).verdicts.is_empty());
+    w.start();
+    drain(&mut w);
+    judged(&w, n, &Verdict::Conflict);
+    assert_eq!(w.head(TreeId::ROOT), before, "nothing landed again");
+    assert!(has(&w, TreeId::ROOT, "a", &y) && !has(&w, TreeId::ROOT, "a", &v));
+}
+
+/// Rule 19 with `patch submit --replace N` (patches.md, "Submitting"): a live
+/// patch held `moved` is never judged again for its tip; the producer replaces
+/// it with one on the new head, and the live run lands the replacement as a
+/// fast-forward. The row keeps each verdict by number and tip.
+#[test]
+fn r19_a_moved_patch_replaced_on_the_new_head_lands() {
+    let mut w = world();
+    let h = w.head(TreeId::ROOT);
+    let (n, v) = w.submit_patch(&h, true, "a", 0).expect("a patch");
+    w.save(&m1(), "b", 0);
+    take(&mut w, &Step::Apply);
+    next(&mut w, TreeId::ROOT);
+    let moved = w.head(TreeId::ROOT);
+    let first = tip(&w, n);
+    judged(&w, n, &Verdict::Moved(moved.clone()));
+    assert!(
+        !w.pending().contains(&Step::Apply),
+        "never judged again for its tip"
+    );
+    let u = w
+        .replace_patch(n, &moved, true, &[("a", 0), ("c", 1)])
+        .expect("a held patch can be replaced");
+    ok(&mut w);
+    assert!(
+        w.pending().contains(&Step::Apply),
+        "the replacement is a new tip"
+    );
+    take(&mut w, &Step::Apply);
+    next(&mut w, TreeId::ROOT);
+    let second = tip(&w, n);
+    assert_eq!(w.head(TreeId::ROOT), second, "a fast-forward");
+    judged(&w, n, &Verdict::Landed(second));
+    assert_eq!(
+        patch_refs(&w).verdicts.get(&(n, first)),
+        Some(&Verdict::Moved(moved)),
+        "the first tip's verdict stays"
+    );
+    assert!(!has(&w, TreeId::ROOT, "a", &v));
+    assert!(has(&w, TreeId::ROOT, "a", &u[0]) && has(&w, TreeId::ROOT, "c", &u[1]));
+    drain(&mut w);
 }

@@ -596,7 +596,9 @@ not judged: it writes a commit's files whole on a stopped volume.
   made when the root's head was that commit whose sync was not taken before its save. Owner, 2026-12-04: "ideally,
   patches are just a kind of a fork".
   Tests: `r18_a_change_made_at_an_old_base_keeps_the_agents_lines`,
-  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`
+  `r18_a_fork_made_at_b_decides_as_one_made_when_the_head_was_b`,
+  `r18_an_at_start_verdict_comes_in_a_row_step_after_its_take`,
+  `r18_a_start_records_a_taken_at_start_patch_from_history`
 
 The owner, 2026-12-23, asked as an absolute requirement how an approved change reaches a running consumer, picked
 "Land live when the bridge asks", which lifts his "No live landing yet" (2026-10-29) for patches an integrator asks to
@@ -613,10 +615,12 @@ land now, and for nothing else (`OWNER-GUIDANCE.md`). The same day he approved t
   `r19_a_rename_over_after_the_landing_replaces_it_and_history_keeps_both`, `random_interleavings_live_patches`
 - **R19.1** · approved · A live patch whose parent is not the root's head when its take runs is held `moved`: one
   step removes its queue entry, ends its fork and records its verdict, naming the head found. It writes no file and
-  takes no lock, so no write-open holds it back. Like every hold, it is never judged again for its tip. Owner,
-  2026-12-23: "Yes: details + 1A, 2A, 3A".
+  takes no lock, so no write-open holds it back. A take that found the head was the parent and waits for a write-open
+  of its files (R9.1) stays waiting when the root moves meanwhile; the close wakes it, and that take holds it `moved`.
+  Like every hold, it is never judged again for its tip. Owner, 2026-12-23: "Yes: details + 1A, 2A, 3A".
   Tests: `r19_a_moved_root_holds_it_and_writes_nothing`, `r19_a_head_moved_after_the_decision_is_held_moved`,
-  `r19_a_crash_after_a_moved_hold_leaves_one_verdict_no_fork_no_entry`
+  `r19_a_write_open_holds_it_then_its_close_moves_the_root`,
+  `r19_a_crash_after_a_moved_hold_leaves_one_verdict_no_fork_no_entry`, `r19_a_moved_patch_replaced_on_the_new_head_lands`
 - **R19.2** · approved · The root a live patch expects is its parent, read from its tip, not a separate expected
   commit: a fork a crash left open is judged again by the same rule, fast-forward only. Owner, 2026-12-23: "Yes:
   details + 1A, 2A, 3A".

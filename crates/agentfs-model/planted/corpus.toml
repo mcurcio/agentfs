@@ -1159,9 +1159,9 @@ id = "moved_records_no_verdict_in_its_step"
 rule = "R19.1"
 seeds = 64
 find = '''
-        patches::write_verdict(&self.repo, n, &Verdict::Moved(head.clone()));'''
+        patches::write_verdict(&self.repo, n, tip, &Verdict::Moved(head.clone()));'''
 replace = '''
-        let _ = &head;'''
+        let _ = (&head, tip);'''
 
 [[bug]]
 id = "moved_leaves_the_fork_open"
@@ -1178,9 +1178,9 @@ id = "landing_records_no_verdict_in_its_step"
 rule = "R19.4"
 seeds = 64
 find = '''
-        patches::write_verdict(&self.repo, n, &v);'''
+            patches::write_verdict(&self.repo, n, tip, &v);'''
 replace = '''
-        let _ = v;'''
+            let _ = v;'''
 
 [[bug]]
 id = "landed_verdict_names_the_parent"
@@ -1205,7 +1205,7 @@ replace = '''
                             .into_iter()
                             .find(|(m, _)| *m == seq)
                         {
-                            patches::write_verdict(&self.repo, n, &Verdict::Landed(commit));
+                            patches::write_verdict(&self.repo, n, &commit, &Verdict::Landed(commit.clone()));
                         }
                         None
                     }'''
@@ -1215,12 +1215,13 @@ id = "live_run_overtakes_an_at_start_patch"
 rule = "R19.3"
 seeds = 64
 find = '''
-            .find(|n| !refs.verdicts.contains_key(n))?;'''
+        let n = refs.inbox.keys().copied().find(|n| !refs.judged(*n))?;'''
 replace = '''
-            .find(|n| {
-                !refs.verdicts.contains_key(n)
-                    && (self.booting || self.fast_forward_only(&refs.inbox[n]))
-            })?;'''
+        let n = refs
+            .inbox
+            .keys()
+            .copied()
+            .find(|n| !refs.judged(*n) && (self.booting || self.fast_forward_only(&refs.inbox[n])))?;'''
 
 [[bug]]
 id = "at_start_patch_lands_while_serving"
@@ -1236,6 +1237,121 @@ id = "judged_patch_applied_again"
 rule = "R19"
 seeds = 64
 find = '''
-            .find(|n| !refs.verdicts.contains_key(n))?;'''
+        let n = refs.inbox.keys().copied().find(|n| !refs.judged(*n))?;'''
 replace = '''
-            .find(|n| !refs.forks.contains_key(n))?;'''
+        let n = refs.inbox.keys().copied().find(|n| !refs.forks.contains_key(n))?;'''
+
+# From the adversarial review of 2026-12-23 (its b2, b3, b10, b20 and b26), and the
+# fix pass after it. Its b1 is not here: the review found it equivalent, a change no
+# run of the model can tell from the model.
+
+[[bug]]
+id = "start_serves_before_its_run_ends"
+rule = "R19.3"
+seeds = 64
+find = '''
+        } else if self.booting && self.queues.len(TreeId::ROOT) == 0 {
+            out.push(TreeStep::Serve);
+        }'''
+replace = '''
+        }
+        if self.booting && self.queues.len(TreeId::ROOT) == 0 {
+            out.push(TreeStep::Serve);
+        }'''
+
+[[bug]]
+id = "moved_hold_waits_for_open_files"
+rule = "R19.1"
+seeds = 64
+find = '''
+                if self.port.fast_forward_only(&commit) && parent != ours {'''
+replace = '''
+                if self.port.fast_forward_only(&commit)
+                    && parent != ours
+                    && self.port.write_open(t).is_disjoint(&self.port.touches_of(&commit))
+                {'''
+
+[[bug]]
+id = "at_start_patch_held_moved"
+rule = "R19"
+seeds = 64
+find = '''
+                if self.port.fast_forward_only(&commit) && parent != ours {'''
+replace = '''
+                if parent != ours {'''
+
+[[bug]]
+id = "live_patch_judged_by_lines_at_a_start"
+rule = "R19.2"
+seeds = 64
+find = '''
+    fn fast_forward_only(&self, c: &str) -> bool {
+        self.is_live(c)
+    }'''
+replace = '''
+    fn fast_forward_only(&self, c: &str) -> bool {
+        self.is_live(c) && !self.booting
+    }'''
+
+[[bug]]
+id = "live_patch_take_locks_nothing"
+rule = "R19"
+seeds = 64
+find = '''
+                let (plan, written) = self.port.plan(&ours, &commit);
+                let files = self.touched(&commit, written);
+                (
+                    Take::Patch {'''
+replace = '''
+                let (plan, written) = self.port.plan(&ours, &commit);
+                let files = self.touched(&commit, written);
+                if self.port.fast_forward_only(&commit) {
+                    return Choice::Take {
+                        index: i,
+                        take: TakeRecord {
+                            files,
+                            take: Take::Patch {
+                                n,
+                                commit,
+                                plan: Some(plan),
+                            },
+                            seq: Some(seq),
+                        },
+                    };
+                }
+                (
+                    Take::Patch {'''
+
+[[bug]]
+id = "at_start_verdict_in_its_take"
+rule = "R18"
+seeds = 64
+find = '''
+        if self.is_live(tip) {
+            let v = if won {'''
+replace = '''
+        if true {
+            let v = if won {'''
+
+[[bug]]
+id = "start_lands_a_taken_patch_again"
+rule = "R18"
+seeds = 64
+find = '''
+        if self.booting && self.unrecorded_patch().is_some() {'''
+replace = '''
+        if false && self.booting && self.unrecorded_patch().is_some() {'''
+
+[[bug]]
+id = "replacement_of_a_landed_number_lands"
+rule = "R18"
+seeds = 64
+find = '''
+    pub fn verdict(&self, n: u32) -> Option<&Verdict> {
+        let tip = self.inbox.get(&n)?;
+        self.verdicts.get(&(n, tip.clone())).or_else(|| {'''
+replace = '''
+    pub fn verdict(&self, n: u32) -> Option<&Verdict> {
+        let tip = self.inbox.get(&n)?;
+        self.verdicts.get(&(n, tip.clone())).or_else(|| if true { None } else {'''
+
