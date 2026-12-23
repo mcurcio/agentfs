@@ -9,14 +9,18 @@
 //!
 //! A remote at `https://host/<path>` serves its watch at
 //! `https://host/watch/<path>` ([`watch_url`]); the chart's git server does
-//! (docs/helm.md, "The git server"). Any other answer than a list or a
-//! `304` (a `404` from a forge, an `ssh://` or local remote) is
-//! [`WatchError::Unsupported`]: such a remote offers no watch. The login is
+//! (docs/helm.md, "The git server"). A `404` is [`WatchError::Absent`]:
+//! the repository is not there yet, or a forge serves no watch, which the
+//! caller cannot tell apart, so it asks again later. A `405` or `501`, an
+//! `ssh://` or local remote, is [`WatchError::Unsupported`]: such a
+//! remote offers no watch. A redirect is never followed (the login would
+//! go to another URL), and an `https://` watch never leaves `https`. The login is
 //! the remote's own (`agentfsCredentials`), sent only over `https://`;
 //! its certificate is checked against `agentfsCAInfo`, else the system's
 //! roots, by OpenSSL through the crate's `https` feature (without it an
 //! `https://` watch is [`WatchError::NoTls`]); its proxy is the remote's
-//! (`remote.<name>.proxy`). The watch is
+//! (`remote.<name>.proxy`, else `http.proxy`): as for every remote
+//! (`proxy`), proxy environment variables are never read. The watch is
 //! level-triggered: each request carries the last list's tag, so a change
 //! the server missed is answered by the next request.
 
@@ -65,9 +69,14 @@ pub struct RefLine {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WatchError {
     /// The remote offers no ref watch: not `http(s)://`, or it answered the
-    /// watch's URL with no list (`404`, `405`, `501`).
+    /// watch's URL with `405` or `501`.
     #[error("the remote offers no ref watch")]
     Unsupported,
+    /// The watch's URL answered `404`: no repository there yet (the git
+    /// server makes it at the claim's first push), or a forge with no
+    /// watch. The caller asks again after a backoff.
+    #[error("the remote's watch answered 404 (no repository there yet, or no watch)")]
+    Absent,
     /// An `https://` remote, and this build has no TLS for the watch (the
     /// crate's `https` feature).
     #[error("this build has no TLS for the ref watch (its `https` feature)")]
@@ -127,6 +136,8 @@ impl RefWatch {
         let mut config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .proxy(proxy)
+            .max_redirects(0)
+            .https_only(https)
             .timeout_global(Some(MAX_WAIT + SLACK));
         if https {
             config = with_tls(config, spec)?;
@@ -183,7 +194,8 @@ impl RefWatch {
                 })
             }
             304 => Ok(Watched::Unchanged),
-            404 | 405 | 501 => Err(WatchError::Unsupported),
+            404 => Err(WatchError::Absent),
+            405 | 501 => Err(WatchError::Unsupported),
             401 | 403 => Err(failed(&format!("the login was refused ({status})"))),
             _ => Err(failed(&format!("answered {status}"))),
         }
@@ -315,7 +327,8 @@ mod tests {
     }
 
     /// The first request carries no tag and gets the list; the next carries
-    /// its tag and the wait, and gets `304`; a `404` is no watch.
+    /// its tag and the wait, and gets `304`; a `404` is a watch not there
+    /// yet; a `405` is no watch.
     #[test]
     fn a_watch_sends_its_tag_and_reads_the_answer() {
         let list = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 15\r\nConnection: close\r\n\r\naaaa refs/x/1\nb";
@@ -323,6 +336,7 @@ mod tests {
             list,
             "HTTP/1.1 304 Not Modified\r\nETag: \"t1\"\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ]);
         let watch = RefWatch::bind(&spec(&url)).unwrap();
         assert!(watch.url().contains("/watch/git/east/v.git"));
@@ -351,7 +365,32 @@ mod tests {
         assert!(second.contains("prefer: wait=240"), "{second}");
         assert_eq!(
             watch.wait(None, Duration::from_secs(5)),
+            Err(WatchError::Absent)
+        );
+        assert_eq!(
+            watch.wait(None, Duration::from_secs(5)),
             Err(WatchError::Unsupported)
+        );
+    }
+
+    /// A redirect is a failure, never followed: the request (and a login)
+    /// never goes to the URL it names.
+    #[test]
+    fn a_redirect_is_never_followed() {
+        let list = "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 14\r\nConnection: close\r\n\r\naaaa refs/x/1\n";
+        let (url, heads) = server(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            list,
+        ]);
+        let watch = RefWatch::bind(&spec(&url)).unwrap();
+        assert!(matches!(
+            watch.wait(None, Duration::from_secs(5)),
+            Err(WatchError::Failed(why)) if why.contains("302")
+        ));
+        assert!(heads.recv().unwrap().starts_with("GET /watch/"));
+        assert!(
+            heads.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the redirect was followed"
         );
     }
 

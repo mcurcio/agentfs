@@ -335,6 +335,47 @@ pub(super) struct Serving<T> {
     /// The last live run left a live patch's take in flight: the next
     /// landing or failed take runs the queue live again.
     rerun: bool,
+    /// The inbox's fetch, run on a thread of its own ([`Fetcher`]).
+    fetcher: Arc<Fetcher>,
+}
+
+/// The inbox's fetch of a served volume, off the serving loop: one at a
+/// time, so a remote that is slow to answer never holds the loop (a stop,
+/// a take's trigger); a change heard while one runs fetches once more
+/// after it. Each fetch ends in [`Trigger::Inbox`] with no fetch, and the
+/// loop runs the queue live then.
+#[derive(Default)]
+struct Fetcher {
+    /// (a fetch runs, another is asked after it).
+    state: Mutex<(bool, bool)>,
+}
+
+impl Fetcher {
+    /// Asks for a fetch: `true` when the caller is to start the thread (no
+    /// fetch runs), `false` when the running one will fetch again.
+    fn ask(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            state.1 = true;
+            false
+        } else {
+            *state = (true, false);
+            true
+        }
+    }
+
+    /// A fetch ended: `true` when another was asked meanwhile (the thread
+    /// fetches again), else the thread ends.
+    fn again(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.1 {
+            state.1 = false;
+            true
+        } else {
+            state.0 = false;
+            false
+        }
+    }
 }
 
 impl<T: Send + 'static> Serving<T> {
@@ -400,6 +441,57 @@ impl<T: Send + 'static> Serving<T> {
             patches: PatchReadings::default(),
             live: None,
             rerun: false,
+            fetcher: Arc::default(),
+        }
+    }
+
+    /// The inbox fetched from the patch remote on a thread of its own
+    /// ([`Fetcher`]), then a live run with no fetch through the loop's
+    /// channel. Settings the run refuses fetch nothing: the run logs them.
+    fn fetch_inbox(&mut self) {
+        let settings = match (&self.held, &self.live) {
+            (Held::Volume(_), Some(live)) => live.settings.patches(),
+            (Held::Volume(_), None) => return,
+            (Held::Home(home), _) => home.settings.patches(),
+        };
+        let Ok(settings) = settings else {
+            self.run_live(false);
+            return;
+        };
+        let Some(recording) = self
+            .staged()
+            .map(|domains| Arc::clone(domains.sessions().recording()))
+        else {
+            return;
+        };
+        if !self.fetcher.ask() {
+            return;
+        }
+        let (fetcher, sender, state) = (
+            Arc::clone(&self.fetcher),
+            self.sender.clone(),
+            self.state.clone(),
+        );
+        let started = std::thread::Builder::new()
+            .name("inbox-fetch".into())
+            .spawn(move || {
+                loop {
+                    if let Err(e) = agentfs_service::fetch_inbox(&recording, &state, &settings) {
+                        eprintln!(
+                            "tree PatchFetchFailed: {e}; the queue runs with what the inbox holds"
+                        );
+                    }
+                    if sender.send(Trigger::Inbox { fetch: false }).is_err() || !fetcher.again() {
+                        return;
+                    }
+                }
+            });
+        if let Err(e) = started {
+            eprintln!(
+                "tree PatchFetchFailed: starting the fetch: {e}; the queue runs with what the inbox holds"
+            );
+            self.fetcher.again();
+            self.run_live(false);
         }
     }
 
@@ -422,17 +514,21 @@ impl<T: Send + 'static> Serving<T> {
         if self.stop_asked || !self.serves() {
             return;
         }
+        if fetch {
+            self.fetch_inbox();
+            return;
+        }
         let state = self.state.clone();
         let run = match (&mut self.held, &self.live) {
             (Held::Volume(domains), Some(live)) => {
-                crate::patch_cmd::live_run(domains, &live.by, &state, &live.settings, fetch)
+                crate::patch_cmd::live_run(domains, &live.by, &state, &live.settings, false)
             }
             (Held::Volume(_), None) => None,
             (Held::Home(home), _) => {
                 let (by, settings) = (home.by.clone(), home.settings.clone());
                 match home.host.domains() {
                     Some(domains) => {
-                        crate::patch_cmd::live_run(domains, &by, &state, &settings, fetch)
+                        crate::patch_cmd::live_run(domains, &by, &state, &settings, false)
                     }
                     None => None,
                 }
@@ -896,5 +992,23 @@ impl<T> Serving<T> {
             domains.stop_mirrors(push_grace);
         }
         waited
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Fetcher;
+
+    /// One fetch at a time: a change heard while one runs asks for one
+    /// more after it, however many changes come, and then the thread ends.
+    #[test]
+    fn a_fetch_asked_while_one_runs_runs_once_after_it() {
+        let fetcher = Fetcher::default();
+        assert!(fetcher.ask(), "none runs: start the thread");
+        assert!(!fetcher.ask(), "one runs: it fetches again");
+        assert!(!fetcher.ask());
+        assert!(fetcher.again(), "once more");
+        assert!(!fetcher.again(), "then the thread ends");
+        assert!(fetcher.ask(), "a later change starts a thread again");
     }
 }

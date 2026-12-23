@@ -419,8 +419,10 @@ impl PatchReader for Scratch {
             .map_err(|e| e.to_string())
     }
 
-    /// In the root's history: the root's head or one of its ancestors (no
-    /// root yet: nothing is).
+    /// On the root's line: the root's head or a first-parent ancestor of
+    /// it (no root yet: nothing is). A commit reached only through a merge's
+    /// second parent, such as a fork's own commit landed by a merge, is not:
+    /// nothing could land a live patch made on it.
     fn on_root_line(&mut self, commit: CommitId) -> Result<bool, String> {
         let Some(root) = self.root else {
             return Ok(false);
@@ -431,23 +433,19 @@ impl PatchReader for Scratch {
         let path = self.path()?.to_owned();
         let git = git_cli::find_git().ok_or("the git program is missing")?;
         let out = git_cli::command(&git, &path)
-            .args([
-                "merge-base",
-                "--is-ancestor",
-                &commit.to_string(),
-                &root.to_string(),
-            ])
+            .args(["rev-list", "--first-parent", &root.to_string()])
             .output()
             .map_err(|e| format!("running git: {e}"))?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            // 1: not an ancestor; 128: a commit this repository lacks.
-            Some(1 | 128) => Ok(false),
-            _ => Err(format!(
-                "git merge-base: {}",
+        if !out.status.success() {
+            return Err(format!(
+                "git rev-list: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            )),
+            ));
         }
+        let commit = commit.to_string();
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line == commit))
     }
 }
 
@@ -455,6 +453,53 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(dir) = &self.made {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The root's line is its first-parent chain: a merge's second parent
+    /// is in the root's history but not on its line.
+    #[test]
+    fn a_merges_second_parent_is_not_on_the_root_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("w");
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let a = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "-b", "side"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "b"]);
+        let b = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "main"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let c = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        let m = git(&work, &["rev-parse", "HEAD"]);
+        let prefix = Prefix::of(&agentfs_contracts::name::VolumeName::parse("v").unwrap());
+        let id = |s: &str| s.parse::<CommitId>().unwrap();
+        let mut scratch = Scratch::reader(
+            &dir.path().join("scratch"),
+            vec![work.join(".git").join("objects")],
+            &prefix,
+        )
+        .with_root(Some(id(&m)));
+        for (commit, on) in [(&m, true), (&c, true), (&a, true), (&b, false)] {
+            assert_eq!(scratch.on_root_line(id(commit)).unwrap(), on, "{commit}");
         }
     }
 }

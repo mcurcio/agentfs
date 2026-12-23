@@ -108,6 +108,31 @@ pub fn queue_status(
     Ok((row, counts))
 }
 
+/// The inbox of the volume `recording` serves, at `state`, fetched from its
+/// patch remote by `settings` (docs/patches.md, "Live patches"), apart from
+/// any run: a served volume fetches on a thread of its own, so its loop is
+/// never held by the remote, then runs the queue live with no fetch. A
+/// failed fetch is logged (`tree PatchFetchFailed`) and answered.
+///
+/// # Errors
+///
+/// The actor stopped, or the inbox could not be made.
+pub fn fetch_inbox(
+    recording: &agentfs_engine::tree_actor::Recording,
+    state: &Path,
+    settings: &PatchSettings,
+) -> Result<Fetch, ServiceError> {
+    let prefix = Prefix::of(
+        &recording
+            .actor()
+            .map_err(|_| ServiceError::Patches(agentfs_contracts::ports::StoreError::Stopped))?
+            .identity()
+            .name,
+    );
+    let inbox = InboxRepo::ensure(state, &prefix)?;
+    Ok(fetch(recording, state, &inbox, settings))
+}
+
 /// Which run of the queue: a start's, with nothing attached, or a live run
 /// while the volume serves (ledger R19.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +154,10 @@ impl Domains {
     /// It stops at the first at-start patch it has not judged
     /// ([`QueueRun::waiting`], nothing recorded), and at a live patch whose
     /// take waits for an open file ([`QueueRun::in_flight`]). It finishes no
-    /// integration and takes no root entry itself: the take worker runs.
+    /// integration a kill left. Each patch's integration takes the root's
+    /// queue until quiet on the calling thread ([`Domains::take_until_quiet`],
+    /// beside the take worker), which never waits on an open file: a take
+    /// one holds leaves the patch in flight, for the take worker to decide.
     ///
     /// # Errors
     ///
@@ -217,7 +245,8 @@ impl Domains {
         };
         // A run with no patch work takes nothing: a boot with an empty inbox
         // changes no view. Patches are planned against settled trees. A live
-        // run takes no root entry itself: the take worker runs.
+        // run takes nothing before its first patch: each patch's integration
+        // takes the root's queue until quiet.
         let idle = !start
             || (self.open_patch_forks(by).is_empty()
                 && matches!(run.run.clone().next_action(), Next::Done));

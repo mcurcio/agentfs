@@ -83,7 +83,7 @@ SDK and the exporter.
 | `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the boot run stopped (a gap or a failure) or could not run |
 | `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the last run |
 | `agentfs.patch.live_waiting` | gauge | A served tree volume's: 1 while its last live run stopped at an at-start patch with a live patch behind it, which waits for the next start ([patches](patches.md#live-patches)); 0 otherwise, observed from the start. Alert `AgentfsLivePatchWaiting` |
-| `agentfs.patch.live_verdicts` | counter (`{patch}`), by `verdict` | A served tree volume's live patches judged since the process started: `landed` (a fast-forward of the root) and `moved` (held, the root's head was not the patch's parent), zero included |
+| `agentfs.patch.live_verdicts` | counter (`{patch}`), by `verdict` | A served tree volume's live patches judged since the process started: `landed` (a fast-forward of the root), `moved` (held, the root's head was not the patch's parent) and `not_fast_forward` (held, its fork took a sync at its start), zero included |
 | `agentfs.state.bytes` | gauge | Size of the state area by part; part `tmp_layer` is the sandbox overlay's tmp files |
 | `agentfs.telemetry.export_failures` | counter, per signal | Telemetry exports (traces, metrics, logs) that failed; counted by the binary, exported once metrics get through |
 | `agentfs.front.round_trip` | histogram, by request | A front's round trip to the history service (`record`, `tracked`, `ping`), in seconds |

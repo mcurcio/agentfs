@@ -187,6 +187,8 @@ tip: the producer fixes it with `--replace N` or `--skip N`.
 | held `too_large` | more than 131,072 paths | held |
 | held `unsupported` | no parent, a path outside the layout or keyed, a mode no file has, an untracked path or a database group's member | held |
 | held `moved` | a [live patch](#live-patches) whose parent was not the root's head when it was taken; the row names the head it found | held, nothing written, the queue goes on |
+| held `not_fast_forward` | a live patch whose parent was the root's head, but whose change is not a fast-forward of it: its fork took a sync at its start (the root held a nested repository's lock, such as `r/.git/index.lock`); the paths that stand between are listed | held, nothing written, the queue goes on |
+| held `not_live` | a live patch on a volume that takes none (`agentfs.livePatches` unset or `false`) | held, nothing written, the queue goes on |
 | held `not_judged` | `agentfs.patchAccept` is `approval` or `command`, which are not built | judged again at every run |
 | waiting | an earlier barrier patch is held | judged again at every run |
 | duplicate | an earlier number holds the same commit | done, nothing written |
@@ -237,20 +239,37 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   and says so once (`tree PatchWatch`). A remote-backed volume's host runs
   the queue live only while its cache serves; while it is leaving or
   fenced the patches wait for the next start.
-- **How it lands.** The patch's fork `patch/<n>/<tip>` is made at its
-  parent and its Apply step writes it, as for every patch
+- **How it lands.** When the root's head is not the patch's parent
+  before anything is made, it is held `moved` at once, no fork made. Else
+  the patch's fork `patch/<n>/<tip>` is made at its parent and its Apply
+  step writes it, as for every patch
   ([landing a patch](#landing-a-patch)). The root's take then reads the
-  head under the actor's lock: the head is the parent, a fast-forward;
-  anything else, `moved`. A fast-forward whose head moved after that read
-  is refused at its land (`HeadMoved`) and decided again, which then finds
-  `moved`. A write-open of a file the patch writes, or a pending save of
-  one, holds the landing as for any fork ([takes](trees.md#takes)); the
-  close wakes it, and a head moved meanwhile holds it `moved`.
+  head under the actor's lock and compares it with the parent the Apply
+  commit was written on: the same, a fast-forward; anything else,
+  `moved`. A fork whose start took a sync (the root held a nested
+  repository's lock) is held `not_fast_forward`, naming the paths of
+  that sync: landing it would bring more than the producer checked. A
+  fast-forward whose head moved after that read is refused at its land
+  (`HeadMoved`) and decided again, which then finds `moved`.
+- **Open files.** A write-open of a file the patch writes, or a pending
+  save of one, holds the landing as for any fork
+  ([takes](trees.md#takes)). A live patch already waiting on one stays
+  waiting when the root moves meanwhile, and is judged once the file
+  closes: its close wakes the take, which then holds it `moved` if the
+  head is no longer its parent, or lands it.
 - **One step.** The landing or the hold is one journal step with its
   verdict: the queue entry gone, the fork ended, the Patches row's
   `PatchJudged`. A crash finds a live patch queued, in flight or judged,
   never part way; one in flight is judged again on the same terms, read
-  from its Apply commit's trailers.
+  from its Apply commit's trailers. The one exception is a fork a crash
+  left before its change was written that then took the root's later
+  lines: it is ended, then held `conflict` in a step of its own, as for
+  every patch.
+- **Replaced in flight.** A patch replaced (`--replace N`) while its
+  earlier tip's fork is in flight waits until that fork is judged; each
+  number is judged once per tip, and a number already landed keeps its
+  landing (`tree LivePatchSuperseded` when a later take of another tip
+  would have written over it).
 - **Order.** The live run judges patches in number order and passes each
   with a final verdict. It stops at the first patch that is not live and
   not yet judged: the live patches behind it wait for the next start,
@@ -265,7 +284,12 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   `serve-git` gives it to `[agentfsPusher "<name>"]` with `right = live`;
   the CSI chart's git server to a volume's producer logins when its claim
   carries `agentfs.mcurcio.github.io/live-patches: "true"`
-  ([csi](csi.md)). Every other volume takes no live patch.
+  ([csi](csi.md)). The volume itself takes them only when its operator
+  setting `agentfs.livePatches` is `true`
+  ([configuration](configuration.md)), which the CSI driver writes from
+  the same annotation, frozen at the claim's creation; anywhere else a
+  live patch is held `not_live`, whatever the remote let through. Every
+  other volume takes no live patch.
 
 What the workload sees: at one instant between two calls, every file of
 the patch changes at once, each under its own name; no file is ever
@@ -366,7 +390,7 @@ On a tree volume the gauges `agentfs.patch.queue_depth`,
 run's counts, the boot's or a live run's; `agentfs.patch.live_waiting`
 (0 or 1) is 1 while a live patch waits behind an at-start patch, and the
 counter `agentfs.patch.live_verdicts` counts live verdicts by `verdict`
-(`landed`, `moved`). Each held patch logs `tree PatchHeld: patch=<n>
+(`landed`, `moved`, `not_fast_forward`). Each held patch logs `tree PatchHeld: patch=<n>
 tip=<t> reason=<r>[ paths=<p,...>]`, a stop `tree PatchBlocked:
 patch=<n> reason=gap|failed[: <why>]`, a failed fetch `tree
 PatchFetchFailed: remote=<r>: <why>`, a live patch's take `tree

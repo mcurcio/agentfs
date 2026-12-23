@@ -114,7 +114,7 @@ fn the_csi_example_remote_and_claim_load() {
     let definition = agentfs_csi::remotes::lay_out(&object, &dir.path().join("origin")).unwrap();
     let state = dir.path().join("state");
     let volume_config = dir.path().join("volume.config");
-    std::fs::write(&volume_config, agentfs_csi::supervisor::volume_config(None)).unwrap();
+    std::fs::write(&volume_config, agentfs_csi::supervisor::volume_config(None, false)).unwrap();
     let (exclude, attributes) = (dir.path().join("exclude"), dir.path().join("attributes"));
     std::fs::write(&exclude, claim.exclude_file()).unwrap();
     std::fs::write(&attributes, claim.attributes_file()).unwrap();

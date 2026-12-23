@@ -3681,23 +3681,59 @@ Against the approved live-landing design (v4), as built.
    The engine reads it from the fork's Apply commit (`Agentfs-Source: patch <n> <tip>`, `Agentfs-Land: live`)
    at every take, as the model does (slice 1a, entry 2): no new row field, and a fork a crash left open is
    judged on the same terms. `tree_actor/live.rs`.
-2. A live landing waits until its fork has ended (`LiveRows::ended`), so its take's one step holds the entry's
-   removal, the fork's end and the verdict, as R19.1 and R19.4 ask. The design did not say who ends the fork.
-3. The service holds a live patch `moved` with no fork when its parent is not the root's settled head at the
-   run; the take re-checks under the lock and decides again on `HeadMoved`. A live landing the referee would
-   judge as not a fast-forward (no fast-forward result) is judged as an at-start landing would be.
+2. (Corrected in the fix round.) The take ends a live patch's fork itself: its one journal step holds the
+   entry's removal, the fork's end in the Trees row and the Patches row's verdict (`LiveRows::verdict`), as
+   R19.4 asks; the service ends only the fork's writers and adopts the stored end
+   (`TreesService::adopt_ended`). The earlier build waited for the service to end the fork first, which made
+   the end a step of its own. The design did not say who ends the fork.
+3. (Corrected in the fix round.) The service holds a live patch `moved` with no fork only when no keyed fork
+   of it exists yet; with one, the take judges it, re-checking under the lock and deciding again on
+   `HeadMoved`. A live landing with no fast-forward result is held `not_fast_forward`, never merged (the earlier
+   build judged it as an at-start landing, a merge).
 4. `serve-git`'s right is spelled `right = live`, beside `offer` and `barrier`, not `live = true` as the design
    said: one key for every right.
 5. The chart's git server keeps the `live` right in the repository's config (`agentfs.livePatches`), written at
    `ensure` from the claim's frozen annotation; neither ClaimSettings nor the volume context carries it, so the
-   repository is its one record. The parent check is that the parent is on the root's line
-   (`merge-base --is-ancestor`), not that it is the head: the head can move between push and take, and the
+   repository is its one record. (Corrected in the fix round: the host has its own record, see the fix round's
+   entry.) The parent check is that the parent is on the root's line (`rev-list --first-parent`; the earlier
+   `merge-base --is-ancestor` also let a merge's second parent through), not that it is the head: the head can move between push and take, and the
    take holds that case `moved`.
-6. The ref watch's URL is `/watch` before the remote's path, and a `404`, `405` or `501` means a remote with no
-   watch, so the client is generic. Its TLS is native-tls under the existing `https` feature: the design named
+6. The ref watch's URL is `/watch` before the remote's path, and a `405` or `501` means a remote with no
+   watch, so the client is generic (corrected in the fix round: a `404` is asked again after a backoff, since
+   the chart's server answers it for a repository not made yet). Its TLS is native-tls under the existing `https` feature: the design named
    none, and `ci/check-deps.sh` refuses ring and rustls in the default build and TLS in the library.
 7. The kind e2e is step (q) of `ci/e2e-chart-server.sh`, not a new job: it needs the chart's git server that
    script installs. Its pod writes only an excluded file, because a root that moves on every write never
    lands a live patch (the design's stated livelock).
 8. The Phase-1 replay of the live call is not built: Phase 1 records patches as out of scope
    (VERIFYING.md). Kept on the trimmed live-landing page with the home model's two cases.
+
+## 2026-12-23, live-landing slice 1b fix round
+
+Deviations left after the fix round on PR 64, none stopping.
+
+1. **Owner question (not covered by R19).** A live patch whose fork start took a `Sync` commit (the root held a
+   nested repository's lock such as `r/.git/index.lock`, so `create_at` committed it into the fork) has the
+   root's head as its parent, but its Apply is not a fast-forward of the head. The rules say neither land nor
+   `moved`. Built: held `not_fast_forward`, naming the paths that sync wrote, final for that tip (the producer
+   sends a new one). Landing it would bring bytes the producer never checked; `moved` would be false (the head
+   did not move).
+2. **R19.4, one remaining two-step path.** A live patch's fork that a crash left before its change was written,
+   and that then took the root's later lines (`IntegrateError::Moved`), is ended, then held `conflict` in a
+   step of its own, as every patch is. Every other live verdict (landed, moved, not_fast_forward) is one step
+   with the fork's end. docs/patches.md says so.
+3. **No red test for a fast-forward with no result** (F5). With the base equal to the head, `fast_forward`
+   returns `None` only on paths no public call reaches without the nested-lock case, which item 1 already holds
+   by the base check. The hold is built (`decide_landing`, `takes.rs`) and untested.
+4. **The host's own live right.** New operator setting `agentfs.livePatches` (git boolean, default false); a
+   live patch on a volume without it is held `not_live` (a new hold reason). The CSI driver carries it as a
+   seventh, optional volume context key `livePatches` (written only when `true`), from the claim's frozen
+   annotation into `volume.config`. The git server's `pre-receive` check stays. `Admin::ensure` no longer
+   rewrites the repository's `agentfs.livePatches` once the repository is committed (a suspicion from the
+   review: a later ensure of the same volume could flip it).
+5. **The ref watch reads no proxy environment variables.** The brief asked to honour them or state why: every
+   remote's traffic reads its proxy from git's keys only (`agentfs-transport::proxy`, docs/remotes.md
+   "Proxies"), and the watch follows that one rule.
+6. **Watch caps.** 1,024 held watches per admin service (`503` with `Retry-After: 5`), nginx `limit_conn` of 4
+   per login and 16 per repository on `/watch/`. Tested by the admin service's unit tests and `nginx -t`; the
+   nginx limits are not exercised end to end.

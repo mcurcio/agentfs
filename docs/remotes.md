@@ -432,12 +432,21 @@ it at `https://host/watch/<path>`.
   change the server missed is answered by the next request. A change of
   the inbox refs is one live run, which fetches the inbox first; the first
   answer is one too, for patches pushed before the watch began.
-- A failed request (unreachable, the login refused, a server error) logs
-  `tree PatchWatchFailed: remote=<r>: <why>; asked again in <n>s` and is
-  asked again after a backoff, 1 s doubled to 60 s. A remote that answers
-  the watch's URL with no list (`404`, `405`, `501`), or one that is not
+- A failed request (unreachable, the login refused, a server error, a
+  `503`) logs `tree PatchWatchFailed: remote=<r>: <why>; asked again in
+  <n>s` and is asked again after a backoff, 1 s doubled to 60 s; the next
+  request binds the watch again, so a rotated `agentfsCAInfo` is read
+  anew. A `404` (no repository there yet, or a forge with no watch, which
+  the host cannot tell apart) logs `tree PatchWatch: remote=<r>: the
+  remote's watch answered 404 ...` once and is asked again on the same
+  backoff. A remote that answers `405` or `501`, or one that is not
   `http(s)://`, offers no watch: `tree PatchWatch: remote=<r>: the remote
   offers no ref watch: its live patches land at the next start`, once.
+- A redirect is never followed (it is a failed request), so the login
+  never goes to another URL, and an `https://` watch never leaves `https`.
+  Like every remote's traffic, the watch reads its proxy from git's keys
+  only, never from proxy environment variables
+  ([proxies](#proxies)).
 - An `https://` watch needs the binary's `https` feature (OpenSSL), which
   the image builds; without it, the line says `this build has no TLS for
   the ref watch`.
@@ -447,7 +456,11 @@ nginx: `/watch/git/<install>/<id>.git` for the volume's writers and
 `/watch/inbox/<install>/<id>.git` for its producers, each checked against
 the same login file as `/git/` and `/inbox/`. Its `post-receive` hook
 wakes every request held on the repository once git has moved the refs;
-a held request takes no git process ([helm](helm.md#the-git-server)).
+a held request takes no git process, and the requests one notice wakes
+share one read of the refs ([helm](helm.md#the-git-server)). It holds at
+most 1,024 requests at once, and nginx at most 4 per login and 16 per
+repository; a request over either is answered `503` (with `Retry-After`
+from the admin service), which the host retries after its backoff.
 
 ### The log lines
 

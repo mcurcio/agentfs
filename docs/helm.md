@@ -301,7 +301,9 @@ chart, and off by default.
     `/watch/inbox/<install>/<id>.git` to its producers, checked against the
     same login files as `/git/` and `/inbox/`: a request is held there, up
     to 240 s, until the `post-receive` hook's notice says the refs moved, so
-    a held watch takes no git process. A repository whose claim carries
+    a held watch takes no git process. At most 1,024 are held at once, 4 per
+    login and 16 per repository (nginx's `limit_conn`); one more is answered
+    `503`. A repository whose claim carries
     `agentfs.mcurcio.github.io/live-patches: "true"` holds
     `agentfs.livePatches = true` in its config, written at CreateVolume's
     ensure, and its `pre-receive` admits a live patch from its producers

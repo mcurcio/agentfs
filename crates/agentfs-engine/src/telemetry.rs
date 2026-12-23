@@ -490,7 +490,7 @@ pub struct LivePatchReadings {
 /// stopped at an at-start patch with a live patch behind it, and
 /// `agentfs.patch.live_verdicts` (counter, unit `{patch}`), the live
 /// verdicts recorded since the volume opened, by `verdict` (`landed`,
-/// `moved`). Zero included. Call once per served volume.
+/// `moved`, `not_fast_forward`). Zero included. Call once per served volume.
 pub fn observe_live_patches(
     meter: &Meter,
     read: Weak<dyn Fn() -> LivePatchReadings + Send + Sync>,

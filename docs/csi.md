@@ -451,8 +451,11 @@ A fourth annotation records nothing:
 producers push live patches, which land while its pod runs
 ([patches](patches.md#live-patches)). CreateVolume writes it into the
 volume's repositories on the chart's git server, whose `pre-receive`
-refuses a live patch from a volume without it; a class without the
-chart's git server refuses the annotation. Like the other three, it
+refuses a live patch from a volume without it, and into the volume's
+context (`livePatches`), from which the node writes
+`agentfs.livePatches = true` into the volume's `volume.config`: the host
+lands a live patch only then, and holds one `not_live` otherwise. A class
+without the chart's git server refuses the annotation. Like the other three, it
 cannot be added, changed or removed once the claim exists.
 
 ```yaml

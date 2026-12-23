@@ -632,7 +632,9 @@ impl Admin {
                 });
             }
             committed = self.config(&dir, COMMITTED)?.is_some();
-            if self.live_patches(&dir)? != asked.live {
+            // Frozen once its CreateVolume committed: a later ensure (none
+            // runs for a claim whose CreateVolume returned) changes nothing.
+            if !committed && self.live_patches(&dir)? != asked.live {
                 self.set_live_patches(&dir, asked.live)?;
                 self.changed(&dir, install.as_str())?;
             }
@@ -1258,30 +1260,79 @@ pub async fn serve(
     socket: &Path,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), AdminError> {
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
-    use tokio_stream::StreamExt as _;
+    let listener = bind(socket)?;
+    serve_on(
+        admin,
+        listener,
+        crate::server_watch::Watches::default(),
+        shutdown,
+    )
+    .await
+}
 
+/// The admin socket at `socket`, listening when this returns (a stale
+/// socket file removed first, mode 0660): [`serve_on`] answers on it. Call
+/// inside a Tokio runtime.
+///
+/// # Errors
+///
+/// [`AdminError`] for a socket that cannot be bound or given its mode.
+pub fn bind(socket: &Path) -> Result<AdminListener, AdminError> {
     match fs::remove_file(socket) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             return Err(io_error(format!("removing {}", socket.display()))(e));
         }
         _ => {}
     }
-    let mut listener = agentfs_os::listening_socket::Listener::bind(socket)
+    let listener = agentfs_os::listening_socket::Listener::bind(socket)
         .and_then(agentfs_os::listening_socket::Listener::into_async)
         .map_err(io_error(format!("binding {}", socket.display())))?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o660)).map_err(io_error(format!(
         "setting the mode of {}",
         socket.display()
     )))?;
+    Ok(AdminListener {
+        listener,
+        socket: socket.to_path_buf(),
+    })
+}
+
+/// A bound admin socket ([`bind`]).
+pub struct AdminListener {
+    listener: agentfs_os::listening_socket::AsyncListener,
+    socket: std::path::PathBuf,
+}
+
+/// How long the loop waits after a failed accept (out of descriptors,
+/// say) before it accepts again, so a failure that repeats does not spin.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// [`serve`] on a bound socket with `watches`.
+///
+/// # Errors
+///
+/// None today: a failed accept or connection is logged and serving goes on.
+pub async fn serve_on(
+    admin: Arc<Admin>,
+    listener: AdminListener,
+    watches: crate::server_watch::Watches,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), AdminError> {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio_stream::StreamExt as _;
+
+    let AdminListener {
+        mut listener,
+        socket,
+    } = listener;
     eprintln!(
         "server-admin {} serving {} on {}",
         env!("CARGO_PKG_VERSION"),
         admin.root().0.display(),
         socket.display()
     );
-    let watches = Arc::new(crate::server_watch::Watches::default());
+    let watches = Arc::new(watches);
     tokio::pin!(shutdown);
     loop {
         let stream = tokio::select! {
@@ -1290,6 +1341,10 @@ pub async fn serve(
                 Some(Ok(stream)) => stream,
                 Some(Err(e)) => {
                     eprintln!("server-admin: accept: {e}");
+                    tokio::select! {
+                        () = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                    }
                     continue;
                 }
                 None => return Ok(()),
@@ -1320,6 +1375,16 @@ fn plain(
     etag: Option<String>,
     body: Vec<u8>,
 ) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    plain_after(status, etag, body, None)
+}
+
+/// [`plain`], with `Retry-After` when `retry_after` is given.
+fn plain_after(
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+    retry_after: Option<u64>,
+) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
     let mut response = hyper::Response::new(http_body_util::Full::new(body.into()));
     *response.status_mut() =
         hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
@@ -1329,6 +1394,11 @@ fn plain(
     );
     if let Some(etag) = etag.and_then(|e| hyper::header::HeaderValue::from_str(&e).ok()) {
         response.headers_mut().insert(hyper::header::ETAG, etag);
+    }
+    if let Some(seconds) = retry_after {
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, seconds.into());
     }
     response
 }
@@ -1356,7 +1426,12 @@ async fn handle(
         let if_none_match = header(hyper::header::IF_NONE_MATCH);
         let wait = prefer_wait(header(hyper::header::HeaderName::from_static("prefer")).as_deref());
         let answer = watches.answer(admin, path, if_none_match, wait).await;
-        return Ok(plain(answer.status, answer.etag, answer.body));
+        return Ok(plain_after(
+            answer.status,
+            answer.etag,
+            answer.body,
+            answer.retry_after,
+        ));
     }
     if req.uri().path() == NOTIFY_PATH && req.method() == hyper::Method::POST {
         let body = match http_body_util::Limited::new(req.into_body(), 1024)
@@ -1500,7 +1575,8 @@ mod tests {
     }
 
     /// A claim that asks for live patches has its repository say so, at
-    /// its create or at a later ensure; one that does not leaves it unset.
+    /// its create or at a later ensure before its commit; one that does not
+    /// leaves it unset; once committed, an ensure changes nothing.
     #[test]
     fn an_ensure_writes_whether_producers_may_push_live_patches() {
         let f = fixture();
@@ -1527,6 +1603,19 @@ mod tests {
             EnsureResult::Exists
         );
         assert!(!f.admin.live_patches(&dir).unwrap());
+        // Committed, the right is frozen: a later ensure leaves it.
+        let committing = CommitRequest {
+            install: "east".into(),
+            path: path("east", id).to_string(),
+            logins: logins.hashes().unwrap(),
+        };
+        assert_eq!(
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&committing).unwrap()),
+            CommitResult::Committed
+        );
+        f.admin.ensure(Some(&auth), &body(&live));
+        assert!(!f.admin.live_patches(&dir).unwrap(), "frozen at its commit");
         let other = claim_id("pvc-2");
         let theirs = VolumeLogins::generate(other).unwrap();
         f.admin

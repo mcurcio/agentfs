@@ -96,7 +96,10 @@ fn local<T: Send + 'static>(
             loop {
                 let (changed, gone) = match reader.next() {
                     Ok(event) => (
-                        is_ref(event.file_name().and_then(|n| n.to_str().ok())),
+                        triggers(
+                            event.file_name().and_then(|n| n.to_str().ok()),
+                            event.events(),
+                        ),
                         event.wd() == refs_watch
                             && event.events().contains(inotify::ReadFlags::IGNORED),
                     ),
@@ -139,6 +142,13 @@ fn local<T: Send + 'static>(
     Ok(())
 }
 
+/// Whether an inotify event is a trigger: a changed name that may be a
+/// ref, or the kernel's queue overflowing (`IN_Q_OVERFLOW`), which drops
+/// events and names none, so any of them may have been a ref.
+fn triggers(name: Option<&str>, events: rustix::fs::inotify::ReadFlags) -> bool {
+    is_ref(name) || events.contains(rustix::fs::inotify::ReadFlags::QUEUE_OVERFLOW)
+}
+
 /// Whether a changed name may be a ref: a ref's own name, or `packed-refs`;
 /// never git's `*.lock` files.
 fn is_ref(name: Option<&str>) -> bool {
@@ -147,19 +157,34 @@ fn is_ref(name: Option<&str>) -> bool {
 
 /// The ref watch of `remote`, until the loop's channel closes or the
 /// remote offers none: a trigger that fetches at the first answer and at
-/// each change of the inbox refs under `prefix`.
+/// each change of the inbox refs under `prefix`. A failed request, or a
+/// `404` (no repository there yet), is asked again after a backoff, the
+/// watch bound again first, so a rotated `agentfsCAInfo` is read anew.
 fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<Trigger<T>>) {
     let name = remote.name.as_str();
-    let watch = match RefWatch::bind(remote) {
-        Ok(watch) => watch,
-        Err(e) => return unwatched(name, &e),
+    let mut watch = match RefWatch::bind(remote) {
+        Ok(watch) => Some(watch),
+        Err(e @ (WatchError::Unsupported | WatchError::NoTls)) => return unwatched(name, &e),
+        Err(e) => {
+            eprintln!("tree PatchWatchFailed: remote={name}: {e}; asked again in {BACKOFF:?}");
+            None
+        }
     };
     let inbox = prefix.inbox_refs();
     let mut etag: Option<String> = None;
     let mut seen: Option<Vec<(String, String)>> = None;
     let mut backoff = BACKOFF;
+    let mut absent_logged = false;
     loop {
-        match watch.wait(etag.as_deref(), MAX_WAIT) {
+        let answer = match &watch {
+            Some(watch) => watch.wait(etag.as_deref(), MAX_WAIT),
+            None => RefWatch::bind(remote).and_then(|bound| {
+                let answer = bound.wait(etag.as_deref(), MAX_WAIT);
+                watch = Some(bound);
+                answer
+            }),
+        };
+        match answer {
             Ok(Watched::Changed { etag: next, refs }) => {
                 etag = Some(next);
                 backoff = BACKOFF;
@@ -177,6 +202,17 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
             }
             Ok(Watched::Unchanged) => backoff = BACKOFF,
             Err(e @ (WatchError::Unsupported | WatchError::NoTls)) => return unwatched(name, &e),
+            Err(e @ WatchError::Absent) => {
+                if !absent_logged {
+                    absent_logged = true;
+                    eprintln!(
+                        "tree PatchWatch: remote={name}: {e}; asked again, at most every {}s",
+                        BACKOFF_CAP.as_secs()
+                    );
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+            }
             Err(WatchError::Failed(why)) => {
                 eprintln!(
                     "tree PatchWatchFailed: remote={name}: {why}; asked again in {}s",
@@ -184,6 +220,8 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
                 );
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(BACKOFF_CAP);
+                // Bound again at the next request: its CA file is read anew.
+                watch = None;
             }
         }
     }
@@ -234,6 +272,63 @@ mod tests {
         while triggers.try_recv().is_ok() {}
         std::fs::write(refs.join("2"), "x\n").unwrap();
         assert!(matches!(next(), Trigger::Inbox { fetch: false }));
+    }
+
+    /// A queue overflow names no file, and any dropped event may have been
+    /// a ref: it is a trigger.
+    #[test]
+    fn a_queue_overflow_is_a_trigger() {
+        use rustix::fs::inotify::ReadFlags;
+        assert!(triggers(None, ReadFlags::QUEUE_OVERFLOW));
+        assert!(!triggers(None, ReadFlags::empty()));
+        assert!(!triggers(Some("1.lock"), ReadFlags::MOVED_TO));
+        assert!(triggers(Some("1"), ReadFlags::MOVED_TO));
+    }
+
+    /// A watch answered `404` (no repository there yet) is asked again,
+    /// never given up: the list that follows is a trigger.
+    #[test]
+    fn a_watch_answered_404_is_asked_again() {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/git/east/v.git", listener.local_addr().unwrap());
+        let prefix = Prefix::of(&VolumeName::parse("v").unwrap());
+        let body = format!("aaaa {}1\n", prefix.inbox_refs());
+        let answers = vec![
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            format!(
+                "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n{body}",
+                body.len()
+            ),
+        ];
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                (&stream).write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let remote = RemoteSpec {
+            name: agentfs_contracts::name::RemoteName::parse("home").unwrap(),
+            push_url: url,
+            published: None,
+            files: agentfs_contracts::replication::CredentialFiles::default(),
+            proxy: None,
+        };
+        let (sender, triggers) = mpsc::channel::<Trigger<()>>();
+        std::thread::spawn(move || remote_watch(&remote, &prefix, &sender));
+        assert!(matches!(
+            triggers.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Trigger::Inbox { fetch: true }
+        ));
     }
 
     #[test]

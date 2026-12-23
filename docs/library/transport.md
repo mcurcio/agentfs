@@ -128,9 +128,12 @@ remote's path (`watch_url`), with the remote's login, CA and proxy.
 `wait(etag, wait)` sends one conditional GET (`If-None-Match: <etag>`,
 `Prefer: wait=<s>`, at most `MAX_WAIT`, 240 s) and answers `Changed` with the
 ref list and its new tag, or `Unchanged`. `WatchError::Unsupported` is a
-remote with no watch (not `http(s)://`, or `404`, `405`, `501`), `NoTls` an
-`https://` remote in a build without the `https` feature, `Failed` anything
-the caller retries after a backoff. A login is never sent over `http://`.
+remote with no watch (not `http(s)://`, or `405`, `501`), `Absent` a `404`
+(no repository there yet, or a forge with no watch), `NoTls` an `https://`
+remote in a build without the `https` feature, `Failed` anything else; the
+caller retries `Absent` and `Failed` after a backoff. A login is never sent
+over `http://`, a redirect is never followed, and an `https://` watch never
+leaves `https`.
 The watch is `ureq`, blocking, one request at a time.
 
 ## Failures and the stop
