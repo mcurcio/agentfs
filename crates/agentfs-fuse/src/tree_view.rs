@@ -19,6 +19,7 @@
 //! members are files of the area whose changing calls run on their group's
 //! worker (`members`; docs/trees.md, "Members and points").
 
+mod answered;
 mod members;
 mod save_worker;
 mod untracked;
@@ -46,6 +47,7 @@ use agentfs_engine::tree_actor::{
     Closing, Error, FileMap, Node, PathStep, Recording, RenameMode, SavePending, Saved, SetTime,
 };
 use agentfs_rules::{NewKind, PathFacts};
+use answered::Answered;
 use fuser::*;
 use members::MemberJobs;
 use save_worker::SaveWorker;
@@ -848,7 +850,9 @@ fn sync_flags(flags: i32) -> bool {
 }
 
 /// A CREATE's answer from whichever thread the call ends on.
-fn answer_created(reply: ReplyCreate) -> impl FnOnce(Result<(u64, FileAttr)>) + Send + 'static {
+fn answer_created(
+    reply: Answered<ReplyCreate>,
+) -> impl FnOnce(Result<(u64, FileAttr)>) + Send + 'static {
     move |result| match result {
         Ok((fh, attr)) => reply.created(
             &TTL,
@@ -862,7 +866,7 @@ fn answer_created(reply: ReplyCreate) -> impl FnOnce(Result<(u64, FileAttr)>) + 
 }
 
 /// An entry's answer (MKNOD) from whichever thread the call ends on.
-fn answer_entry(reply: ReplyEntry) -> impl FnOnce(Result<FileAttr>) + Send + 'static {
+fn answer_entry(reply: Answered<ReplyEntry>) -> impl FnOnce(Result<FileAttr>) + Send + 'static {
     move |result| match result {
         Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
         Err(e) => reply.error(e),
@@ -870,7 +874,7 @@ fn answer_entry(reply: ReplyEntry) -> impl FnOnce(Result<FileAttr>) + Send + 'st
 }
 
 /// An empty reply's answer from whichever thread the call ends on.
-fn answer_unit(reply: ReplyEmpty) -> impl FnOnce(Result<()>) + Send + 'static {
+fn answer_unit(reply: Answered<ReplyEmpty>) -> impl FnOnce(Result<()>) + Send + 'static {
     move |result| match result {
         Ok(()) => reply.ok(),
         Err(e) => reply.error(e),
@@ -879,7 +883,7 @@ fn answer_unit(reply: ReplyEmpty) -> impl FnOnce(Result<()>) + Send + 'static {
 
 /// An FSYNC, FSYNCDIR or `O_SYNC` write answered once its records are durable, from
 /// whichever thread the durability wait ends on.
-fn answer_empty(reply: ReplyEmpty) -> agentfs_engine::tree_actor::Then {
+fn answer_empty(reply: Answered<ReplyEmpty>) -> agentfs_engine::tree_actor::Then {
     Box::new(move |result| match result {
         Ok(()) => reply.ok(),
         Err(e) => reply.error(errno(e)),
@@ -1300,7 +1304,7 @@ impl View {
         ino: INodeNo,
         changes: AttrChanges,
         fh: Option<FileHandle>,
-        reply: ReplyAttr,
+        reply: Answered<ReplyAttr>,
         refused: Option<SavePending>,
     ) {
         let mut rest = changes;
@@ -1596,7 +1600,7 @@ impl View {
         names: (OsString, OsString),
         newparent: INodeNo,
         mode: RenameMode,
-        reply: ReplyEmpty,
+        reply: Answered<ReplyEmpty>,
         refused: Option<SavePending>,
     ) {
         match self.run_move(parent, &names.0, newparent, &names.1, mode, refused) {
@@ -1639,7 +1643,7 @@ impl View {
         &self,
         parent: INodeNo,
         name: OsString,
-        reply: ReplyEmpty,
+        reply: Answered<ReplyEmpty>,
         refused: Option<SavePending>,
     ) {
         let step = self.actor_retrying(refused).and_then(|mut v| {
@@ -1771,7 +1775,7 @@ impl Filesystem for View {
         Ok(())
     }
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let _request = measured::request(measured::Op::Lookup);
+        let (_request, reply) = answered::timed(measured::Op::Lookup, reply);
         let result = (|| {
             let v = self.actor()?;
             let (dir, up) = self.dir_of(&v, parent)?;
@@ -1787,7 +1791,7 @@ impl Filesystem for View {
         }
     }
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        let _request = measured::request(measured::Op::Getattr);
+        let (_request, reply) = answered::timed(measured::Op::Getattr, reply);
         if is_untracked(ino) {
             let result = fh.map(|fh| self.area_fd(fh)).transpose().and_then(|fd| {
                 let open = fd.flatten();
@@ -1805,7 +1809,7 @@ impl Filesystem for View {
         }
     }
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let _request = measured::request(measured::Op::Open);
+        let (_request, reply) = answered::timed(measured::Op::Open, reply);
         if is_untracked(ino) {
             let changes =
                 flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0;
@@ -1862,7 +1866,7 @@ impl Filesystem for View {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let _request = measured::request(measured::Op::Create);
+        let (_request, reply) = answered::timed(measured::Op::Create, reply);
         let owner = (req.uid(), req.gid());
         let untracked = self.untracked_new(parent, name, NewKind::File, |v, path| {
             let meta_of = &mut |dir: &str| v.node(dir).ok().map(|n| n.meta);
@@ -1916,7 +1920,7 @@ impl Filesystem for View {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let _request = measured::request(measured::Op::Create);
+        let (_request, reply) = answered::timed(measured::Op::Create, reply);
         // An anonymous file becomes tracked by its first link; one in an
         // untracked directory would have nowhere to go.
         if is_untracked(parent) {
@@ -1970,7 +1974,7 @@ impl Filesystem for View {
         owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let _request = measured::request(measured::Op::Read);
+        let (_request, reply) = answered::timed(measured::Op::Read, reply);
         let result = (|| {
             if let Some(open) = self.area_fd(fh)? {
                 return untracked::read(&open.fd, offset, size);
@@ -2026,7 +2030,7 @@ impl Filesystem for View {
         _owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let _request = measured::request(measured::Op::Write);
+        let (_request, reply) = answered::timed(measured::Op::Write, reply);
         self.write_then(
             ino,
             fh,
@@ -2057,7 +2061,7 @@ impl Filesystem for View {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Setattr, reply);
         let changes = AttrChanges {
             mode,
             uid,
@@ -2134,7 +2138,7 @@ impl Filesystem for View {
         _owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let _request = measured::request(measured::Op::Flush);
+        let (_request, reply) = answered::timed(measured::Op::Flush, reply);
         match self.run_flush(fh) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -2150,7 +2154,7 @@ impl Filesystem for View {
         datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Fsync, reply);
         match self.member_fd(fh.0) {
             Ok(Some(_)) => return self.member_fsync(ino, fh.0, datasync, answer_unit(reply)),
             Ok(None) => {}
@@ -2194,7 +2198,7 @@ impl Filesystem for View {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Fsync, reply);
         // The area's directory at the same path holds the untracked names.
         let synced = self
             .actor()
@@ -2215,7 +2219,7 @@ impl Filesystem for View {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let _request = measured::request(measured::Op::Release);
+        let (_request, reply) = answered::timed(measured::Op::Release, reply);
         match self.member_fd(fh.0) {
             Ok(Some(_)) => {
                 let tree = self.session.tree();
@@ -2245,7 +2249,7 @@ impl Filesystem for View {
     /// anonymous file, its first name; a named tracked file `EPERM`; across
     /// the halves `EXDEV`.
     fn link(&self, _req: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Other, reply);
         let untracked = self.link_here(ino, parent, name);
         match untracked {
             Ok(None) => {}
@@ -2273,7 +2277,7 @@ impl Filesystem for View {
         });
     }
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Unlink, reply);
         let untracked = (|| {
             let v = self.actor()?;
             let (dir, up) = self.dir_of(&v, parent)?;
@@ -2309,7 +2313,7 @@ impl Filesystem for View {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Other, reply);
         let untracked = self.untracked_new(parent, link_name, NewKind::Symlink, |v, path| {
             let meta_of = &mut |dir: &str| v.node(dir).ok().map(|n| n.meta);
             self.untracked
@@ -2339,7 +2343,7 @@ impl Filesystem for View {
         });
     }
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Other, reply);
         if is_untracked(ino) {
             return match self.untracked.readlink(ino) {
                 Ok(target) => reply.data(&target),
@@ -2369,7 +2373,7 @@ impl Filesystem for View {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Other, reply);
         let special = match mode & libc::S_IFMT {
             libc::S_IFREG => None,
             libc::S_IFIFO => Some(NewKind::Fifo),
@@ -2437,7 +2441,7 @@ impl Filesystem for View {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Other, reply);
         let untracked = self.untracked_new(parent, name, NewKind::Dir, |v, path| {
             if v.node(path).is_ok() {
                 return Err(Errno::EEXIST);
@@ -2470,7 +2474,7 @@ impl Filesystem for View {
         });
     }
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Unlink, reply);
         let untracked = (|| {
             let v = self.actor()?;
             let (dir, up) = self.dir_of(&v, parent)?;
@@ -2524,7 +2528,7 @@ impl Filesystem for View {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let _request = measured::request(measured::Op::Other);
+        let (_request, reply) = answered::timed(measured::Op::Rename, reply);
         // RENAME_EXCHANGE and RENAME_WHITEOUT are not supported.
         let mode = if flags.is_empty() {
             RenameMode::Replace
@@ -2561,9 +2565,9 @@ impl Filesystem for View {
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
+        reply: ReplyDirectory,
     ) {
-        let _request = measured::request(measured::Op::Readdir);
+        let (_request, mut reply) = answered::timed(measured::Op::Readdir, reply);
         let result = self.listing(ino, offset);
         match result {
             Ok(entries) => {

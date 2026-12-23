@@ -13,6 +13,8 @@ rank = "leaf"
 [dependencies]
 # GIT_PATH: where the `git` program is looked up.
 agentfs-align = { version = "0.1.0", path = "../agentfs-align" }
+# The raw waitid that reads what a child used (child_usage.rs): bindings only.
+libc = "0.2.190"
 # libgit2's options, set once in `init` (the `libgit2` feature). No default
 # features: TLS and SSH are agentfs-core's `https` and `ssh` features.
 git2 = { version = "0.21.0", default-features = false, optional = true }

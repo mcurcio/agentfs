@@ -87,17 +87,20 @@
 //! and no index dropped. They are not counted
 //! with the actor's Git children ([`agentfs_git::git_cli::children`]): they
 //! are not on the actor's path, and a count a background task adds to would
-//! not tell what an operation started.
+//! not tell what an operation started. What they cost is, by command
+//! ([`agentfs_git::git_child`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::ops::Range;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use agentfs_git::git_child::GitChild;
 use agentfs_git::git_cli::PACK_CONFIG;
 use agentfs_os::inherited_lock::InheritedLock;
 
@@ -108,7 +111,7 @@ use crate::tree_actor::stages::{Timer, Which};
 /// and a start never cross, so no git command starts after a stop.
 #[derive(Default)]
 struct Slot {
-    child: Option<Child>,
+    child: Option<GitChild>,
     /// The child is an expiry, which a stop lets finish rather than kill.
     finishing: bool,
     stopped: bool,
@@ -499,26 +502,9 @@ fn index_path(git_dir: &Path) -> PathBuf {
 /// there is no index or it does not read as one.
 fn indexed(git_dir: &Path) -> Option<Vec<String>> {
     let bytes = std::fs::read(index_path(git_dir)).ok()?;
-    let be32 = |at: usize| -> Option<u32> {
-        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-    };
-    let be64 = |at: usize| -> Option<usize> {
-        usize::try_from(u64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?)).ok()
-    };
-    if bytes.get(..4)? != b"MIDX" {
-        return None;
-    }
-    let chunks = usize::from(*bytes.get(6)?);
-    let packs = usize::try_from(be32(8)?).ok()?;
-    let (mut start, mut end) = (None, None);
-    for i in 0..chunks {
-        let entry = 12 + 12 * i;
-        if bytes.get(entry..entry + 4)? == b"PNAM" {
-            start = Some(be64(entry + 4)?);
-            end = Some(be64(entry + 16)?);
-        }
-    }
-    let names = bytes.get(start?..end?)?;
+    let packs = usize::try_from(be32(&bytes, 8)?).ok()?;
+    let names = chunk(&bytes, b"PNAM")?;
+    let names = bytes.get(usize::try_from(names.start).ok()?..usize::try_from(names.end).ok()?)?;
     let names: Vec<String> = names
         .split(|b| *b == 0)
         .filter(|name| !name.is_empty())
@@ -528,6 +514,41 @@ fn indexed(git_dir: &Path) -> Option<Vec<String>> {
         })
         .collect::<Option<_>>()?;
     (names.len() == packs).then_some(names)
+}
+
+/// How many objects the multi-pack index names, from the last entry of its
+/// `OIDF` chunk: its first page and four bytes read, however large it is.
+/// `None` as [`indexed`].
+pub(in crate::tree_actor) fn indexed_objects(git_dir: &Path) -> Option<u64> {
+    let file = File::open(index_path(git_dir)).ok()?;
+    let mut head = Vec::new();
+    (&file).take(4096).read_to_end(&mut head).ok()?;
+    let mut last = [0; 4];
+    file.read_exact_at(&mut last, chunk(&head, b"OIDF")?.end.checked_sub(4)?)
+        .ok()?;
+    Some(u64::from(u32::from_be_bytes(last)))
+}
+
+/// Where the chunk `id` of a multi-pack index lies, from the table at its
+/// start, `head`.
+fn chunk(head: &[u8], id: &[u8; 4]) -> Option<Range<u64>> {
+    let be64 = |at: usize| -> Option<u64> {
+        Some(u64::from_be_bytes(head.get(at..at + 8)?.try_into().ok()?))
+    };
+    if head.get(..4)? != b"MIDX" {
+        return None;
+    }
+    let chunks = usize::from(*head.get(6)?);
+    let entry = (0..chunks)
+        .map(|i| 12 + 12 * i)
+        .find(|entry| head.get(*entry..entry + 4) == Some(id))?;
+    // A chunk ends where the table's next entry starts.
+    Some(be64(entry + 4)?..be64(entry + 16)?)
+}
+
+/// The big-endian number at `at`.
+fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// Removes the multi-pack index when it names a pack whose files are gone:
@@ -789,14 +810,14 @@ fn command(
     crate::tree_git::git_from_tests(&mut cmd);
     // git dies with this thread; a pack it was writing is a temporary file.
     let mut child = match lease.spawn_with(&mut cmd, Command::spawn) {
-        Ok(child) => child,
+        Ok(child) => GitChild::new(child, &cmd),
         // Refused: the lease's children were ended, a stop.
         Err(_) if lease.ended() => return Ok(Ran::Stopped),
         Err(e) => return Err(TaskError::Spawn(e)),
     };
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdin = child.take_stdin();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
     let pid = child.id();
     held.child = Some(child);
     held.finishing = finishing;
@@ -2046,6 +2067,10 @@ exec git "$@""#;
         assert!(index_path(&git_dir).exists());
         drop(v);
         midx_verify(&git_dir);
+        // As many objects as the index lists ids, 20 bytes each.
+        let index = std::fs::read(index_path(&git_dir)).unwrap();
+        let ids = chunk(&index, b"OIDL").unwrap();
+        assert_eq!(indexed_objects(&git_dir), Some((ids.end - ids.start) / 20));
         fsck(&git_dir, "after the runs");
         assert_eq!(read_reachable(&git_dir), reachable);
         assert!(all_objects(&git_dir).is_superset(&objects));
