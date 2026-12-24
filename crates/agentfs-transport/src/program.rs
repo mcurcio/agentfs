@@ -199,6 +199,11 @@ impl Stall {
     }
 }
 
+/// How many listings of a home's inbox one fetch asks at most, each
+/// started a third of `agentfs.patchFetchTimeout` after the one before
+/// ([`GitProgram::fetch_inbox`]).
+const LISTINGS: u32 = 3;
+
 /// How often `ssh` asks a silent server for a sign of life.
 const SSH_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -875,7 +880,10 @@ impl GitProgram {
     /// fetched; no ref is deleted; the volume's own repositories are never
     /// written. The remote must answer, its listing of the inbox, within
     /// `timeout`, or the call is killed with its group, as the stop kills
-    /// it. The fetch of the patches listed has no time limit but the stall
+    /// it. A listing that has not answered by a third of `timeout` is asked
+    /// again beside it, each on a connection of its own, at most
+    /// [`LISTINGS`] at once; the first answer wins ([`GitProgram::listing`]).
+    /// The fetch of the patches listed has no time limit but the stall
     /// limits every call has, so a patch of any size is fetched whole.
     ///
     /// # Errors
@@ -894,10 +902,9 @@ impl GitProgram {
         let under = prefix.inbox_refs();
         let url = self.url().to_owned();
         let pattern = format!("{under}*");
-        let listed = self.within(
-            Some(deadline),
+        let listed = self.listing(
+            deadline,
             timeout,
-            &self.kept,
             &["ls-remote", "--refs", "--", &url, &pattern],
         )?;
         let wanted: Vec<String> = String::from_utf8_lossy(&listed.stdout)
@@ -927,7 +934,7 @@ impl GitProgram {
             args.push(url);
             args.extend(wanted.iter().map(|name| format!("+{name}:{name}")));
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.within(None, timeout, inbox, &args)?;
+            self.unbounded(inbox, &args)?;
         }
         let after = self.inbox_refs(inbox, &under)?;
         Ok(FetchedInbox {
@@ -938,17 +945,24 @@ impl GitProgram {
         })
     }
 
-    /// A network call in `dir` that must end by `deadline`, when given: past
-    /// it, it is killed with its group and fails as `Unreachable`. With no
-    /// deadline only the stall limits and the stop end it.
-    fn within(
+    /// The inbox's listing, `args` run in the kept repository, answered by
+    /// `deadline`: one call at once, and another beside those still running
+    /// at each third of `timeout` until [`LISTINGS`] were asked, each a
+    /// process of its own, so a connection lost on the way (a dropped
+    /// handshake, a lookup or a proxy that never answers) does not spend the
+    /// whole timeout. The first that succeeds is the answer; a call the
+    /// remote answered with a failure (a refused login, no such repository)
+    /// is the failure at once, as asking again would get the same. Past
+    /// `deadline` each call still running is killed with its group, and the
+    /// listing fails as `Unreachable`. A call still running when another
+    /// answered runs on, unread, until it ends or `deadline` kills it; the
+    /// stop's cancel kills it as any other.
+    fn listing(
         &self,
-        deadline: Option<Instant>,
+        deadline: Instant,
         timeout: Duration,
-        dir: &Path,
         args: &[&str],
     ) -> Result<Output, RemoteFailure> {
-        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let timed_out = || RemoteFailure::NotSent {
             label: AlarmLabel::Unreachable,
             message: format!(
@@ -956,21 +970,76 @@ impl GitProgram {
                 crate::failure::redact_url(self.url())
             ),
         };
-        if left.is_some_and(|left| left.is_zero()) {
-            return Err(timed_out());
-        }
         let local = remote_url::transport(self.url()) == Transport::Local;
-        let out = match self
-            .stop
-            .run_within(self.command(dir, args, &[]), local, left)
-        {
-            Ok(out) => out,
-            Err(ChildError::Cancelled) => return Err(RemoteFailure::Cancelled),
-            Err(ChildError::Io(e)) => return Err(self.not_sent(e.to_string().as_bytes())),
-        };
-        if left.is_some() && out.status.code().is_none() && !self.stop.cancelled() {
-            return Err(timed_out());
+        let every = timeout / LISTINGS;
+        let (answers, answered) = std::sync::mpsc::channel();
+        let (mut asked, mut running) = (0, 0_u32);
+        let mut next = Instant::now();
+        let mut failed = None;
+        loop {
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                // Past `deadline` nothing more is asked.
+                asked = LISTINGS;
+            }
+            if asked < LISTINGS && now >= next {
+                let (command, stop, answers) = (
+                    self.command(&self.kept, args, &[]),
+                    Arc::clone(&self.stop),
+                    answers.clone(),
+                );
+                let started = std::thread::Builder::new()
+                    .name("inbox-listing".into())
+                    .spawn(move || {
+                        // The listing may have its answer already: no one
+                        // reads this one.
+                        let _ = answers.send(stop.run_within(command, local, Some(left)));
+                    });
+                asked += 1;
+                next = now + every;
+                match started {
+                    Ok(_) => running += 1,
+                    Err(e) => failed = Some(self.not_sent(e.to_string().as_bytes())),
+                }
+            }
+            if running == 0 {
+                return Err(failed.unwrap_or_else(timed_out));
+            }
+            let answer = if asked < LISTINGS {
+                match answered.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(answer) => answer,
+                    Err(_) => continue,
+                }
+            } else {
+                // Each call ends by `deadline`: its limit kills it.
+                match answered.recv() {
+                    Ok(answer) => answer,
+                    Err(_) => return Err(failed.unwrap_or_else(timed_out)),
+                }
+            };
+            running -= 1;
+            let out = match answer {
+                Ok(out) => out,
+                Err(ChildError::Cancelled) => return Err(RemoteFailure::Cancelled),
+                Err(ChildError::Io(e)) => {
+                    failed = Some(self.not_sent(e.to_string().as_bytes()));
+                    continue;
+                }
+            };
+            if out.status.code().is_none() && !self.stop.cancelled() {
+                // Killed at `deadline`.
+                failed = Some(timed_out());
+                continue;
+            }
+            self.ended(&out)?;
+            return Ok(out);
         }
+    }
+
+    /// A network call in `dir` that only the stall limits and the stop end.
+    fn unbounded(&self, dir: &Path, args: &[&str]) -> Result<Output, RemoteFailure> {
+        let out = self.network(dir, args)?;
         self.ended(&out)?;
         Ok(out)
     }

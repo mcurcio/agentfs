@@ -114,8 +114,17 @@ SSH files as a push has them. It lists the remote's refs first and fetches
 only those under the prefix's `inbox/` named by a patch number, every ref
 set to the remote's value in one atomic fetch (a producer's `--replace`
 moves one). It never writes the volume's `history.git` and deletes no ref.
-Past `timeout` the fetch is killed with its group and the call fails
-(`unreachable`), so a failed fetch leaves every local ref as it was. The
+The listing must answer within `timeout`. A listing that has not
+answered by a third of it is asked again beside it, each a `git` process
+with a connection of its own, at most three at once, so one lost
+connection (a dropped handshake, a lookup or a proxy that never answers)
+does not spend the whole timeout. The first answer wins; a remote's
+refusal is the failure at once, as asking again would get the same.
+Past `timeout` each listing still running is killed with its group and
+the call fails (`unreachable`); a listing still running when another
+answered runs on, unread, until it ends or `timeout` kills it. The
+patches listed are then fetched with no time limit but the stall limits.
+A failed fetch leaves every local ref as it was. The
 remote's stop cancels it (`RemoteFailure::Cancelled`). The answer,
 `FetchedInbox`, names each patch whose ref was created or moved, with its new
 tip, in number order.
