@@ -12,6 +12,11 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A `git fast-import` that died during a batch was left as a zombie.** The
+  batch failed with `Broken pipe` and its child was never waited for. It is
+  now reaped, and the error is git's own exit status and first line, or no
+  space left when that was the cause.
+
 - **A database's first create could fail `ENOENT` with its file made.** A
   tree view numbered an untracked file or a group member by its backing
   file, and forgot an unlinked name only after the unlink returned. A file
