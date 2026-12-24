@@ -16,8 +16,8 @@ use agentfs_contracts::name::{RemoteName, VolumeName};
 use agentfs_contracts::volume::{VolumeHome, VolumeIdentity};
 use agentfs_csi::server_admin::ServerRoot;
 use agentfs_csi::server_home::{
-    CA_CONFIGMAP, COMMIT_PATH, ENSURE_PATH, INSTALL_SECRET, REPOSITORY_ANNOTATION, REVOKE_PATH,
-    SECRET_PREFIX, repo_url, secret_name,
+    CA_CONFIGMAP, COMMIT_PATH, ENSURE_PATH, INSTALL_SECRET, PRODUCER_SECRET_PREFIX,
+    REPOSITORY_ANNOTATION, REVOKE_PATH, SECRET_PREFIX, producer_secret_name, repo_url, secret_name,
 };
 
 fn read(path: &str) -> String {
@@ -105,10 +105,20 @@ fn server_names_match_chart_and_cel() {
         &admission,
         &format!("'{REPOSITORY_ANNOTATION}'"),
     );
-    assert_has(
-        "home-admission.yaml",
-        &admission,
-        &format!("startsWith('{SECRET_PREFIX}')"),
+    for (file, text) in [
+        ("home-admission.yaml", admission.clone()),
+        (
+            "deploy/csi/home-admission.yaml",
+            read("deploy/csi/home-admission.yaml"),
+        ),
+    ] {
+        for prefix in [SECRET_PREFIX, PRODUCER_SECRET_PREFIX] {
+            assert_has(file, &text, &format!("startsWith('{prefix}')"));
+        }
+    }
+    assert_eq!(
+        producer_secret_name("pvc-1"),
+        format!("{PRODUCER_SECRET_PREFIX}pvc-1")
     );
     for (file, text) in [
         (

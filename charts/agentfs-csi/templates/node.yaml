@@ -39,7 +39,8 @@ spec:
       # and agentfs-csi: its eviction watch lists and watches PVs, it reads
       # the remote objects its grants name (agentfs-remote-<name>, by name),
       # and with the chart's git server (homeServer) it creates each
-      # volume's login Secret: create only, `agentfs-home-*` only
+      # volume's two login Secrets at CreateVolume: create only, never at
+      # NodePublish, `agentfs-home-*` and `agentfs-producer-*` only
       # (home-admission.yaml).
       automountServiceAccountToken: false
       {{- with .Values.node.priorityClassName }}

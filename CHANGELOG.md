@@ -40,6 +40,21 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **Breaking: a volume's producer login has a Secret of its own.** On the
+  CSI chart's git server, CreateVolume writes the producer login into
+  `agentfs-producer-<pv>` (`username`, `password`) and the writer login
+  alone into `agentfs-home-<pv>`, so a producer's account can be granted
+  `get` on its one Secret without the writer login. **Consumers must act:**
+  every producer reads `username` and `password` from
+  `agentfs-producer-<pv>`, no longer `producerUsername` and
+  `producerPassword` from `agentfs-home-<pv>`. The driver moves nothing for
+  an existing volume (it never reads, changes or deletes a Secret): the
+  upgrade runbook's commands give each volume its producer Secret, and
+  only they remove the old keys. Upgrade the git server before the nodes:
+  a create that finds the producer Secret of an earlier attempt sends the
+  server's commit a new field, `keep: ["producer"]`, which an older server
+  refuses (docs/runbooks/upgrading-the-csi-driver.md, "To the producer
+  Secret").
 - **Breaking: each CSI remote is a remote object.** A remote of the CSI
   driver is the Secret `agentfs-remote-<remote>` in the driver's namespace
   (`config`, a required `claimNamespaces`, and each file's contents under
