@@ -12,6 +12,14 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **The chart's git server's disk filled with small files.** Each save of a
+  server-homed volume left loose objects, several times their packed size on
+  disk, and git's own gc, which would pack them, also rewrites the
+  repository's large packs. The server now packs only the loose objects,
+  after a push that finds 10,000 of them; it rewrites no pack and drops
+  nothing. The packs it makes are not yet merged, so their number grows
+  (docs/runbooks/home-server.md).
+
 - **A tree volume no longer rewrites its whole history index at nearly every
   save.** The history's repack ran as soon as two small packs waited, and each
   run made git write the index over every object twice. On a volume of 70,000
