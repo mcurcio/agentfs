@@ -1,6 +1,7 @@
 //! The files bridge's contract (docs/library/bridge.md): the values a
-//! request on a forge is judged by and the three ports the bridge works
-//! through. A request is a pull request on the forge's files branch; the
+//! request on a forge is judged by and the four ports the bridge works
+//! through: [`Forge`], [`VolumeSide`], [`Validator`] and [`Recorded`], the
+//! volume's rules as the bridge asks them. A request is a pull request on the forge's files branch; the
 //! bridge turns an approved one into a live patch of one volume
 //! (docs/patches.md, "Live patches"). The request's machine, the approval
 //! rule and the base rule are `agentfs-bridge`'s; the volume side is
@@ -35,6 +36,10 @@ pub const MAX_SKEW_SECONDS: i64 = 10;
 pub const BRIDGE_CLOCK_WIDENING_SECONDS: i64 = 60;
 /// After this many `moved` holds of one request in a row the bridge alerts.
 pub const MOVED_ALERT: u32 = 3;
+/// The most commits between a request's base and its head the bridge checks
+/// one by one; past it the request is refused. GitHub lists at most 250 of a
+/// pull request's commits.
+pub const MAX_REQUEST_COMMITS: usize = 250;
 
 /// A request's number on the forge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,15 +122,17 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// Its one text form, which its digest hashes: one line per name in name
-    /// order, `<name>\t<before>\t<after>\n`, each entry `<mode> <blob>` in
-    /// octal and hex, or `-` when absent.
+    /// Its one text form, which its digest hashes: one record per name in
+    /// name order, `<name>\0<before>\0<after>\0`, each entry `<mode> <blob>`
+    /// in octal and hex, or `-` when absent. No name or entry holds a NUL, so
+    /// two bindings with the same text are the same binding, whatever bytes
+    /// (a tab, a newline) their names hold.
     pub fn canonical(&self) -> String {
         self.names
             .iter()
             .map(|(name, bound)| {
                 format!(
-                    "{name}\t{}\t{}\n",
+                    "{name}\0{}\0{}\0",
                     entry_text(bound.before.as_ref()),
                     entry_text(bound.after.as_ref())
                 )
@@ -238,8 +245,18 @@ pub enum Refusal {
         commit: CommitId,
         paths: Vec<String>,
     },
+    /// A commit between the base and the head, or the head itself, holds a
+    /// touched name whose entry is no file, executable or link (a submodule's
+    /// gitlink, an unusual mode): the volume has no such entry.
+    UnsupportedEntry {
+        commit: CommitId,
+        paths: Vec<String>,
+    },
     /// More than `MAX_PATCH_PATHS` changes.
     TooLarge { paths: u64 },
+    /// More than [`MAX_REQUEST_COMMITS`] commits between the base and the
+    /// head: "squash the request".
+    TooManyCommits { commits: u64 },
     /// The head carries [`MAX_RUNS`] previews or checks: "push a new commit".
     TooManyRuns,
     /// The forge's listing of runs may be partial.
@@ -269,7 +286,17 @@ impl fmt::Display for Refusal {
                 "commit {commit} touches names the bridge does not project: {}",
                 join(paths.iter().map(String::as_str))
             ),
+            Self::UnsupportedEntry { commit, paths } => write!(
+                f,
+                "commit {commit} holds entries that are no file, executable or link: {}",
+                join(paths.iter().map(String::as_str))
+            ),
             Self::TooLarge { paths } => write!(f, "{paths} changes are more than a patch takes"),
+            Self::TooManyCommits { commits } => write!(
+                f,
+                "{commits} commits are more than the bridge checks ({MAX_REQUEST_COMMITS}): squash \
+                 the request"
+            ),
             Self::TooManyRuns => f.write_str("too many previews of this commit; push a new commit"),
             Self::PartialRuns => {
                 f.write_str("the forge's list of this commit's runs may be partial")
@@ -341,6 +368,10 @@ pub enum Trigger {
     ChangesRequested,
     Closed,
     Retargeted,
+    /// Its submit answered after the request had moved on (its head, its
+    /// input or its rule changed while the push was in flight): the tip is
+    /// taken back before anything else.
+    Superseded,
 }
 
 /// How a request ended, as its report says.
@@ -406,11 +437,18 @@ pub enum State {
         tip: CommitId,
         reason: HoldReason,
     },
-    /// `--skip number --live` was sent, leased on `tip`; the row is read.
+    /// `--skip number --live` was sent, leased on `tip`. It stays here
+    /// until the row records a verdict at `number` for `skip` (withdrawn) or
+    /// for `tip` (landed before withdrawal, or judged otherwise with no skip
+    /// to wait for). `skip` is what the remote holds at `number` after the
+    /// skip: the empty patch pushed, or what replaced `tip` when the lease
+    /// was refused; `None` until the skip is answered, or when nothing is
+    /// there.
     Withdrawing {
         number: PatchNumber,
         tip: CommitId,
         trigger: Trigger,
+        skip: Option<CommitId>,
     },
     /// Its outcome is reported.
     Reported(Outcome),
@@ -494,8 +532,9 @@ pub enum NameKind {
     Dir,
 }
 
-/// The volume's rules as the bridge asks them: whether the volume records a
-/// new name. `agentfs_rules::RuleSet` implements it over the volume's
+/// The fourth port: the volume's rules as the bridge asks them, whether the
+/// volume records a new name. The volume side judges every name it projects
+/// by it. `agentfs_rules::RuleSet` implements it over the volume's
 /// `info/exclude` and `info/attributes`.
 pub trait Recorded {
     /// Whether a new `name` of `kind` is recorded in the tree with a form
@@ -546,10 +585,14 @@ pub trait VolumeSide {
     /// A request previewed on the root's head, from history objects only: its
     /// tip, or why it is refused.
     fn preview(&mut self, ask: &PreviewAsk) -> Result<Result<Previewed, Refusal>, Self::Error>;
-    /// `tip` pushed to the inbox at `slot`, leased: its number.
-    fn submit(&mut self, tip: CommitId, slot: Slot) -> Result<PatchNumber, Self::Error>;
+    /// `tip` pushed to the inbox at `slot`, leased: its number and the tip
+    /// the inbox holds there. For [`Slot::Skip`], `tip` is the patch withdrawn
+    /// and the answer's tip is the empty live patch pushed in its place.
+    fn submit(&mut self, tip: CommitId, slot: Slot)
+    -> Result<(PatchNumber, CommitId), Self::Error>;
     /// The verdict the Patches row holds for `number` at `tip`; `None` while
-    /// it holds none for that tip.
+    /// it holds none for that tip. A `Duplicate { of }` reads as the verdict
+    /// of `of`, when the row holds one for the same tip.
     fn verdict(
         &mut self,
         number: PatchNumber,
@@ -607,8 +650,40 @@ mod tests {
         );
         assert_eq!(
             binding.canonical(),
-            format!("a\t100644 {}\t-\nb\t-\t120000 {}\n", blob(1), blob(2))
+            format!("a\0100644 {}\0-\0b\0-\0120000 {}\0", blob(1), blob(2))
         );
+    }
+
+    #[test]
+    fn names_holding_separators_bind_differently() {
+        let file = Some(Entry {
+            kind: EntryKind::File,
+            blob: blob(1),
+        });
+        let one = |name: &str| {
+            let mut binding = Binding::default();
+            binding.names.insert(
+                TreeName::new(name).unwrap(),
+                Bound {
+                    before: None,
+                    after: file,
+                },
+            );
+            binding
+        };
+        // Under a line-and-tab form, the name `a\t-\t100644 <blob>\nb` with
+        // no entries read the same as two names `a` and `b`.
+        let mut two = one("a");
+        two.names.insert(
+            TreeName::new("b").unwrap(),
+            Bound {
+                before: None,
+                after: file,
+            },
+        );
+        let forged = format!("a\t-\t100644 {}\nb", blob(1));
+        assert_ne!(one(&forged).canonical(), two.canonical());
+        assert_ne!(one("a\nb").canonical(), one("a\tb").canonical());
     }
 
     #[test]

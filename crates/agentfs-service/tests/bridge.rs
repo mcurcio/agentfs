@@ -93,6 +93,9 @@ fn rules() -> RuleTexts {
     }
 }
 
+/// One name a request writes, with its mode and bytes, or removes.
+type Change<'a> = (&'a str, Option<(u32, &'a [u8])>);
+
 /// A volume, its home, the forge and the bridge.
 struct World {
     v: Volume,
@@ -228,16 +231,30 @@ impl World {
     /// `None`, removing) each name, its branch `pr-<id>` on the forge, then
     /// fetched into the bridge's repository.
     fn request(&self, id: u64, on: CommitId, changes: &[(&str, Option<&[u8]>)]) -> CommitId {
+        let changes: Vec<Change<'_>> = changes
+            .iter()
+            .map(|(name, bytes)| (*name, bytes.map(|b| (0o100644, b))))
+            .collect();
+        self.request_modes(id, on, &changes)
+    }
+
+    /// [`World::request`] with each entry's mode: a blob of the bytes, or
+    /// for a gitlink (`160000`) the bytes as the commit id it names.
+    fn request_modes(&self, id: u64, on: CommitId, changes: &[Change<'_>]) -> CommitId {
         let forge = self.forge();
         let index = self.dir.path().join("forge-index");
         let _ = std::fs::remove_file(&index);
         git_dir(&forge, &["read-tree", &on.to_string()], Some(&index), b"");
         let mut info = String::new();
-        for (name, bytes) in changes {
-            match bytes {
-                Some(bytes) => {
+        for (name, entry) in changes {
+            match entry {
+                Some((0o160000, id)) => {
+                    let id = std::str::from_utf8(id).unwrap();
+                    info.push_str(&format!("160000 {id}\t{name}\n"));
+                }
+                Some((mode, bytes)) => {
                     let blob = git_dir(&forge, &["hash-object", "-w", "--stdin"], None, bytes);
-                    info.push_str(&format!("100644 {blob}\t{name}\n"));
+                    info.push_str(&format!("{mode:o} {blob}\t{name}\n"));
                 }
                 None => info.push_str(&format!("0 {}\t{name}\n", "0".repeat(40))),
             }
@@ -411,10 +428,10 @@ fn a_requests_tip_lands_live_as_a_fast_forward() {
     );
     assert!(previewed.diff.contains("a/a.yaml"), "{}", previewed.diff);
 
-    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap();
+    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap().0;
     assert_eq!(number, n(1));
     // The same tip again is not queued twice.
-    assert_eq!(w.bridge.submit(previewed.tip, Slot::Next).unwrap(), n(1));
+    assert_eq!(w.bridge.submit(previewed.tip, Slot::Next).unwrap().0, n(1));
     let run = w.live_run();
     let [(landed_number, Verdict::Landed { at })] = run.verdicts.as_slice() else {
         panic!("{run:?}");
@@ -462,7 +479,7 @@ fn a_moved_root_holds_the_tip_then_a_replace_lands_it() {
     let mut w = World::new();
     let head = w.request(1, w.files_tip(), &[("a.yaml", Some(b"a: 2\n"))]);
     let first = w.preview(1, head).unwrap();
-    let number = w.bridge.submit(first.tip, Slot::Next).unwrap();
+    let number = w.bridge.submit(first.tip, Slot::Next).unwrap().0;
     // The workload saves another projected file before the live run.
     save(&w.agent, "cfg/b.yaml", b"b: 2\n");
     let run = w.live_run();
@@ -494,7 +511,10 @@ fn a_moved_root_holds_the_tip_then_a_replace_lands_it() {
     assert_ne!(second.key.input, first.key.input, "a new check input");
     assert_ne!(second.tip, first.tip);
     assert_eq!(
-        w.bridge.submit(second.tip, Slot::Replace(number)).unwrap(),
+        w.bridge
+            .submit(second.tip, Slot::Replace(number))
+            .unwrap()
+            .0,
         number
     );
     let run = w.live_run();
@@ -529,7 +549,7 @@ fn a_withdrawal_after_landing_reads_landed_before_withdrawal() {
     let mut w = World::new();
     let head = w.request(1, w.files_tip(), &[("a.yaml", Some(b"a: 2\n"))]);
     let previewed = w.preview(1, head).unwrap();
-    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap();
+    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap().0;
     let run = w.live_run();
     assert!(
         matches!(run.verdicts.as_slice(), [(_, Verdict::Landed { .. })]),
@@ -555,7 +575,7 @@ fn a_withdrawal_after_landing_reads_landed_before_withdrawal() {
     w.push_files(files);
     let head = w.request(2, w.files_tip(), &[("b.yaml", Some(b"b: 2\n"))]);
     let previewed = w.preview(2, head).unwrap();
-    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap();
+    let number = w.bridge.submit(previewed.tip, Slot::Next).unwrap().0;
     assert_eq!(number, n(2), "the skip replaced 1");
     w.bridge.submit(previewed.tip, Slot::Skip(number)).unwrap();
     let run = w.live_run();
@@ -769,13 +789,186 @@ fn the_previews_cost_on_a_large_root() {
         files_tip,
         root,
     };
+    // The first preview on `H`, from a bridge that has not listed it yet,
+    // then a second request's on the same `H`, which starts from the
+    // projection kept.
+    let mut cold = bridge_at(bridge.dir(), &home);
     let started = Instant::now();
-    let previewed = bridge.preview(&ask).unwrap().unwrap();
-    let preview = started.elapsed();
+    let previewed = cold.preview(&ask).unwrap().unwrap();
+    let first = started.elapsed();
     assert_eq!(previewed.binding.names.len(), 1);
+    let started = Instant::now();
+    let again = cold.preview(&ask).unwrap().unwrap();
+    let warm = started.elapsed();
+    assert_eq!(again, previewed);
     println!(
-        "bridge preview on a root of {files} files: {:.2} s (its projection alone {:.2} s)",
-        preview.as_secs_f64(),
+        "bridge preview on a root of {files} files: the first on its root {:.2} s, another on \
+         the same root {:.2} s (the projection alone {:.2} s)",
+        first.as_secs_f64(),
+        warm.as_secs_f64(),
         projected.as_secs_f64()
     );
+}
+
+/// The files branch's names and modes of `root`'s projection.
+fn projected_modes(w: &World, root: CommitId) -> Vec<(String, String)> {
+    let tree = w.bridge.projection_tree(root).unwrap();
+    git(&[
+        "-C",
+        w.bridge.dir().to_str().unwrap(),
+        "ls-tree",
+        "-r",
+        &tree.to_string(),
+    ])
+    .lines()
+    .map(|line| {
+        let (meta, name) = line.split_once('\t').unwrap();
+        (name.to_owned(), meta.split(' ').next().unwrap().to_owned())
+    })
+    .collect()
+}
+
+/// A request that deletes a file, adds a symlink and sets an executable
+/// bit lands each live, as the volume's history then holds it.
+#[test]
+fn a_deletion_a_symlink_and_an_exec_bit_land() {
+    let mut w = World::new();
+    let head = w.request_modes(
+        1,
+        w.files_tip(),
+        &[
+            ("b.yaml", None),
+            ("link", Some((0o120000, b"a.yaml".as_slice()))),
+            ("a.yaml", Some((0o100755, b"a: 1\n".as_slice()))),
+        ],
+    );
+    let previewed = w.preview(1, head).unwrap();
+    let kinds: Vec<_> = previewed
+        .binding
+        .names
+        .iter()
+        .map(|(name, bound)| (name.as_str(), bound.after.map(|e| e.kind)))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("cfg/a.yaml", Some(EntryKind::Executable)),
+            ("cfg/b.yaml", None),
+            ("cfg/link", Some(EntryKind::Link)),
+        ]
+    );
+    w.bridge.submit(previewed.tip, Slot::Next).unwrap();
+    let run = w.live_run();
+    assert!(
+        matches!(run.verdicts.as_slice(), [(_, Verdict::Landed { .. })]),
+        "{run:?}"
+    );
+    assert_eq!(w.read("cfg/b.yaml"), None, "deleted");
+    assert_eq!(
+        projected_modes(&w, w.root()),
+        [
+            ("a.yaml".to_owned(), "100755".to_owned()),
+            ("link".to_owned(), "120000".to_owned()),
+        ]
+    );
+    assert_eq!(
+        w.bridge.projection_tree(w.root()).unwrap(),
+        previewed.key.input.0,
+        "the check input is the landed root's projection"
+    );
+}
+
+/// A gitlink, in a commit between the base and the head or in the head
+/// itself, refuses the request: the volume holds no such entry. Read as
+/// missing it would have deleted the file.
+#[test]
+fn a_gitlink_refuses_the_request() {
+    let mut w = World::new();
+    let gitlink = Some((
+        0o160000,
+        b"0123456789012345678901234567890123456789".as_slice(),
+    ));
+    let head = w.request_modes(1, w.files_tip(), &[("a.yaml", gitlink)]);
+    let refused = w.preview(1, head).unwrap_err();
+    assert_eq!(
+        refused,
+        Refusal::UnsupportedEntry {
+            commit: head,
+            paths: vec!["a.yaml".to_owned()]
+        }
+    );
+    // Put right by a later commit: the earlier one still refuses.
+    let fixed = w.request(1, head, &[("a.yaml", Some(b"a: 9\n"))]);
+    assert!(
+        matches!(w.preview(1, fixed), Err(Refusal::UnsupportedEntry { commit, .. }) if commit == head)
+    );
+}
+
+/// More commits between the base and the head than the bridge checks one
+/// by one refuses the request before any is read.
+#[test]
+fn too_many_commits_refuse_the_request() {
+    let mut w = World::new();
+    let mut head = w.files_tip();
+    let forge = w.forge();
+    let tree = git_dir(
+        &forge,
+        &["rev-parse", &format!("{head}^{{tree}}")],
+        None,
+        b"",
+    );
+    for _ in 0..=agentfs_contracts::bridge::MAX_REQUEST_COMMITS {
+        head = git_dir(
+            &forge,
+            &["commit-tree", &tree, "-p", &head.to_string(), "-m", "empty"],
+            None,
+            b"",
+        )
+        .parse()
+        .unwrap();
+    }
+    git_dir(
+        &forge,
+        &["update-ref", "refs/heads/pr-1", &head.to_string()],
+        None,
+        b"",
+    );
+    w.fetch_forge();
+    assert_eq!(
+        w.preview(1, head),
+        Err(Refusal::TooManyCommits {
+            commits: agentfs_contracts::bridge::MAX_REQUEST_COMMITS as u64 + 1
+        })
+    );
+}
+
+/// A request's tip is the same commit from another repository, whatever
+/// either repository's git configuration says.
+#[test]
+fn the_tip_is_deterministic_across_repositories() {
+    let mut w = World::new();
+    let head = w.request(1, w.files_tip(), &[("a.yaml", Some(b"a: 2\n"))]);
+    let one = w.preview(1, head).unwrap();
+    // A user's configuration that would change a commit made with it: an
+    // `encoding` header.
+    let global = w.dir.path().join("gitconfig");
+    std::fs::write(&global, "[i18n]\n\tcommitEncoding = ISO-8859-1\n").unwrap();
+    // SAFETY: nextest runs each test in its own process, and this one
+    // starts no thread that reads the environment.
+    unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &global) };
+    let mut other = bridge_at(&w.dir.path().join("other.git"), &w.home());
+    other.refs().unwrap();
+    other
+        .fetch(w.forge().to_str().unwrap(), &["+refs/heads/*:refs/forge/*"])
+        .unwrap();
+    let ask = PreviewAsk {
+        request: RequestId(1),
+        head,
+        files_tip: w.files_tip(),
+        root: w.root(),
+    };
+    let two = other.preview(&ask).unwrap().unwrap();
+    assert_eq!(two.tip, one.tip);
+    assert_eq!(two.key, one.key);
+    assert_eq!(two.bound, one.bound);
 }

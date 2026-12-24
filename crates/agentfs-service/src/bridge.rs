@@ -12,14 +12,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use agentfs_bridge::base::{self, CommitNames, MergeBase, Touched};
 use agentfs_bridge::moved::{Judged, moved_in_a_row};
 use agentfs_contracts::apply::ObjectId;
 use agentfs_contracts::bridge::{
-    BOUND_TRAILER, BindingDigest, COMMIT_TRAILER, CheckInput, Entry, EntryKind, NameKind,
-    PreviewAsk, PreviewKey, Previewed, REQUEST_TRAILER, ROOT_TRAILER, Recorded, Refusal, Slot,
-    VolumeRefs, VolumeSide,
+    BOUND_TRAILER, BindingDigest, COMMIT_TRAILER, CheckInput, Entry, EntryKind,
+    MAX_REQUEST_COMMITS, NameKind, PreviewAsk, PreviewKey, Previewed, REQUEST_TRAILER,
+    ROOT_TRAILER, Recorded, Refusal, Slot, VolumeRefs, VolumeSide,
 };
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::patches::{LIVE_TRAILER, LIVE_VALUE, PatchNumber, PatchesRow, Verdict};
@@ -40,8 +41,18 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const WORKFLOWS: &str = ".github/workflows/";
 /// How many paths one `git ls-tree` names.
 const LS_TREE_CHUNK: usize = 256;
-/// How far back the `moved` count walks the row's chain.
+/// How far back the `moved` count walks the row's chain at most.
 const MOVED_WALK: usize = 1000;
+/// A tree entry's mode for a directory: a touched name that became one is
+/// gone as a file.
+const TREE_MODE: u32 = 0o040000;
+/// What the bridge's `commit-tree` runs with, whatever the machine's or the
+/// user's git configuration says, so the same inputs make the same commit
+/// in any repository.
+const COMMIT_ENV: [(&str, &str); 2] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+];
 
 /// The identity the bridge's commits carry, as author and committer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,10 +95,21 @@ pub struct VolumeBridge {
     /// `None` when the volume's rules could not be read or built: every
     /// request is then refused (`RulesUnreadable`), failing safe.
     rules: Option<Box<dyn Recorded + Send + Sync>>,
+    /// The last root `files/` tree projected and its projected tree: every
+    /// preview on one `H` starts its check input from it.
+    projection: Mutex<Option<(String, ObjectId)>>,
 }
 
 /// A tree's file entries: name, mode and blob, read with `git ls-tree`.
 type Listing = BTreeMap<String, Entry>;
+
+/// The entries `git ls-tree` read at some paths: files and links, and the
+/// paths whose entry is neither, nor a directory (a gitlink, an unusual
+/// mode).
+struct Read {
+    entries: Listing,
+    unsupported: Vec<String>,
+}
 
 impl VolumeBridge {
     /// The bridge's repository at `dir`, made bare when missing, for the
@@ -116,6 +138,7 @@ impl VolumeBridge {
             settings,
             prefix,
             rules,
+            projection: Mutex::new(None),
         })
     }
 
@@ -165,9 +188,14 @@ impl VolumeBridge {
         while let Some(slash) = name[end..].find('/') {
             end += slash;
             let dir = &name[..end];
-            let tracked = *dirs
-                .entry(dir.to_owned())
-                .or_insert_with(|| rules.records(dir, NameKind::Dir));
+            let tracked = match dirs.get(dir) {
+                Some(tracked) => *tracked,
+                None => {
+                    let tracked = rules.records(dir, NameKind::Dir);
+                    dirs.insert(dir.to_owned(), tracked);
+                    tracked
+                }
+            };
             if !tracked {
                 return None;
             }
@@ -209,16 +237,20 @@ impl VolumeBridge {
             by_entry.insert(entry.clone(), name.clone());
             paths.push(entry);
         }
-        let found = self.ls_tree(tree, &paths)?;
+        let found = self.ls_tree(tree, &paths)?.entries;
         Ok(found
             .into_iter()
             .filter_map(|(path, entry)| by_entry.get(&path).map(|name| (name.clone(), entry)))
             .collect())
     }
 
-    /// The file and link entries of `tree` at `paths`, each its full path.
-    fn ls_tree(&self, tree: &str, paths: &[String]) -> Result<Listing, BridgeError> {
-        let mut out = Listing::new();
+    /// The file and link entries of `tree` at `paths`, each its full path,
+    /// and the paths whose entry is neither, nor a directory.
+    fn ls_tree(&self, tree: &str, paths: &[String]) -> Result<Read, BridgeError> {
+        let mut out = Read {
+            entries: Listing::new(),
+            unsupported: Vec::new(),
+        };
         for chunk in paths.chunks(LS_TREE_CHUNK) {
             let mut args = vec![
                 "--literal-pathspecs",
@@ -230,7 +262,15 @@ impl VolumeBridge {
             ];
             args.extend(chunk.iter().map(String::as_str));
             let text = self.git.git(&args, None, b"")?;
-            out.extend(parse_ls_tree(&text)?);
+            for (path, mode, object) in parse_ls_tree(&text)? {
+                match Entry::from_mode(mode, object) {
+                    Some(entry) => {
+                        out.entries.insert(path, entry);
+                    }
+                    None if mode == TREE_MODE => {}
+                    None => out.unsupported.push(path),
+                }
+            }
         }
         Ok(out)
     }
@@ -241,7 +281,11 @@ impl VolumeBridge {
         let text = self.git.git(&["ls-tree", "-r", "-z", files], None, b"")?;
         let mut out = Listing::new();
         let mut dirs = HashMap::new();
-        for (path, entry) in parse_ls_tree(&text)? {
+        for (path, mode, object) in parse_ls_tree(&text)? {
+            // Only the engine writes `files/`: files and links.
+            let Some(entry) = Entry::from_mode(mode, object) else {
+                continue;
+            };
             // `<aa>/<bb>/<name>`: only the engine writes `files/`, each name
             // under its own fan-out.
             let mut parts = path.splitn(3, '/');
@@ -285,11 +329,68 @@ impl VolumeBridge {
         path
     }
 
-    /// The check input of a `files/` tree: its projected files laid out as
-    /// the files branch holds them.
+    /// The check input of a root's `files/` tree: its projected files laid
+    /// out as the files branch holds them. Listed and judged once per tree:
+    /// the last one is kept.
     fn projected_tree(&self, files: &str) -> Result<ObjectId, BridgeError> {
+        let mut kept = self
+            .projection
+            .lock()
+            .map_err(|_| BridgeError::Format("the kept projection is poisoned".to_owned()))?;
+        if let Some((tree, projected)) = kept.as_ref()
+            && tree == files
+        {
+            return Ok(*projected);
+        }
         let listing = self.projected_files(files)?;
-        self.write_tree(listing.iter().map(|(name, entry)| (name.as_str(), entry)))
+        let projected =
+            self.write_tree(listing.iter().map(|(name, entry)| (name.as_str(), entry)))?;
+        *kept = Some((files.to_owned(), projected));
+        Ok(projected)
+    }
+
+    /// The check input P of a tip: `H`'s projected tree (`h_files` its
+    /// `files/` tree) with the tip's `writes` applied, each written where it
+    /// projects and removed where it does not.
+    fn check_input(
+        &self,
+        h_files: &str,
+        writes: &[(TreeName, Option<Entry>)],
+    ) -> Result<ObjectId, BridgeError> {
+        let base = self.projected_tree(h_files)?;
+        if writes.is_empty() {
+            return Ok(base);
+        }
+        let mut dirs = HashMap::new();
+        let mut info = String::new();
+        for (name, entry) in writes {
+            let projected = entry
+                .as_ref()
+                .and_then(|e| self.projected(name.as_str(), kind_of(Some(e)), &mut dirs));
+            match (projected, entry) {
+                (Some(path), Some(entry)) => {
+                    info.push_str(&format!("{:o} {}\t{path}\0", entry.mode(), entry.blob));
+                }
+                _ => {
+                    let path = self.projected_name(name.as_str());
+                    info.push_str(&format!("0 {}\t{path}\0", "0".repeat(40)));
+                }
+            }
+        }
+        let index = self.index("input");
+        let written = self
+            .git
+            .git(&["read-tree", &base.to_string()], Some(&index), b"")
+            .and_then(|_| {
+                self.git.git(
+                    &["update-index", "-z", "--index-info"],
+                    Some(&index),
+                    info.as_bytes(),
+                )
+            })
+            .and_then(|_| self.git.git(&["write-tree"], Some(&index), b""));
+        let _ = std::fs::remove_file(&index);
+        parse_object(&written?)
     }
 
     /// `commit`'s `files/` tree, or the empty tree when it has none.
@@ -353,6 +454,8 @@ impl VolumeBridge {
             ("GIT_COMMITTER_NAME", identity.name.as_str()),
             ("GIT_COMMITTER_EMAIL", identity.email.as_str()),
             ("GIT_COMMITTER_DATE", date),
+            COMMIT_ENV[0],
+            COMMIT_ENV[1],
         ];
         let out = self
             .git
@@ -367,15 +470,44 @@ impl VolumeBridge {
         parse_commit(String::from_utf8_lossy(&out.stdout).trim())
     }
 
+    /// Whether `commit` is on `tip`'s first-parent chain: `tip` itself, or
+    /// the first parent of the oldest commit on the first-parent walk from
+    /// `tip` that descends from `commit` (`--ancestry-path`), which reads
+    /// only the commits since `commit`, never the whole chain.
+    fn on_first_parent_chain(&self, commit: &str, tip: &str) -> Result<bool, BridgeError> {
+        if commit == tip {
+            return Ok(true);
+        }
+        let walked = self.git.git(
+            &[
+                "rev-list",
+                "--first-parent",
+                "--ancestry-path",
+                &format!("{commit}..{tip}"),
+            ],
+            None,
+            b"",
+        )?;
+        let Some(oldest) = walked.lines().last() else {
+            return Ok(false);
+        };
+        let out = self.git.output(
+            &["rev-parse", "--verify", "--quiet", &format!("{oldest}^1")],
+            None,
+            b"",
+        )?;
+        Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == commit)
+    }
+
     /// Whether `commit` is a projection of this volume: by the bridge's
     /// identity, with this volume's id, on the first-parent chain of
     /// `files_tip`. The root it names when it is.
     fn projection_root(
         &self,
         commit: &str,
-        chain: &[String],
+        files_tip: &str,
     ) -> Result<Option<CommitId>, BridgeError> {
-        if !chain.iter().any(|c| c == commit) {
+        if !self.on_first_parent_chain(commit, files_tip)? {
             return Ok(None);
         }
         let raw = self.git.git(&["cat-file", "commit", commit], None, b"")?;
@@ -396,18 +528,25 @@ impl VolumeBridge {
 
     /// Every commit in `base..head`, oldest first, each with the names its
     /// diff against its first parent touches (a root commit's against the
-    /// empty tree).
-    fn commits_between(&self, base: &str, head: &str) -> Result<Vec<CommitNames>, BridgeError> {
-        let list = self.git.git(
-            &[
-                "rev-list",
-                "--reverse",
-                "--parents",
-                &format!("{base}..{head}"),
-            ],
-            None,
-            b"",
-        )?;
+    /// empty tree); refused past [`MAX_REQUEST_COMMITS`] commits, which are
+    /// counted before any is read.
+    fn commits_between(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<Result<Vec<CommitNames>, Refusal>, BridgeError> {
+        let range = format!("{base}..{head}");
+        let count: u64 = self
+            .git
+            .git(&["rev-list", "--count", &range], None, b"")?
+            .parse()
+            .map_err(|_| BridgeError::Format("git rev-list --count said no number".to_owned()))?;
+        if count > MAX_REQUEST_COMMITS as u64 {
+            return Ok(Err(Refusal::TooManyCommits { commits: count }));
+        }
+        let list = self
+            .git
+            .git(&["rev-list", "--reverse", "--parents", &range], None, b"")?;
         let mut commits = Vec::new();
         for line in list.lines() {
             let mut ids = line.split_whitespace();
@@ -418,7 +557,7 @@ impl VolumeBridge {
                 names: self.changed(parent, commit)?,
             });
         }
-        Ok(commits)
+        Ok(Ok(commits))
     }
 
     /// The names `to` changes from `from` (commits or trees).
@@ -501,20 +640,11 @@ impl VolumeBridge {
         let files_tip = ask.files_tip.to_string();
         let root = ask.root.to_string();
         let bases = self.merge_bases(&head, &files_tip)?;
-        let chain = if bases.is_empty() {
-            Vec::new()
-        } else {
-            self.git
-                .git(&["rev-list", "--first-parent", &files_tip], None, b"")?
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        };
         let mut candidates = Vec::new();
         for commit in &bases {
             candidates.push(MergeBase {
                 commit: parse_commit(commit)?,
-                root: self.projection_root(commit, &chain)?,
+                root: self.projection_root(commit, &files_tip)?,
             });
         }
         let base_root = match base::base(&candidates) {
@@ -526,19 +656,34 @@ impl VolumeBridge {
             .git
             .git(&["rev-parse", &format!("{head}^{{tree}}")], None, b"")?;
         // Every commit is checked, then the net change.
-        let commits = self.commits_between(base_commit, &head)?;
-        let entries_of = |commit: &str, names: &[String]| self.ls_tree(commit, names);
+        let commits = match self.commits_between(base_commit, &head)? {
+            Ok(commits) => commits,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         for commit in &commits {
-            let entries = entries_of(&commit.commit.to_string(), &commit.names)?;
+            let read = self.ls_tree(&commit.commit.to_string(), &commit.names)?;
+            if !read.unsupported.is_empty() {
+                return Ok(Err(Refusal::UnsupportedEntry {
+                    commit: commit.commit,
+                    paths: read.unsupported,
+                }));
+            }
             let checked = base::every_commit(std::slice::from_ref(commit), |name| {
-                self.projects(name, entries.get(name))
+                self.projects(name, read.entries.get(name))
             });
             if let Err(refusal) = checked {
                 return Ok(Err(refusal));
             }
         }
         let net = self.changed(base_commit, &head)?;
-        let head_entries = self.ls_tree(&head_tree, &net)?;
+        let head_read = self.ls_tree(&head_tree, &net)?;
+        if !head_read.unsupported.is_empty() {
+            return Ok(Err(Refusal::UnsupportedEntry {
+                commit: ask.head,
+                paths: head_read.unsupported,
+            }));
+        }
+        let head_entries = head_read.entries;
         let volume_names: Vec<String> = net.iter().map(|name| self.volume_name(name)).collect();
         let base_entries = self.layout_entries(&base_root.to_string(), &volume_names)?;
         let now_entries = self.layout_entries(&root, &volume_names)?;
@@ -595,7 +740,7 @@ impl VolumeBridge {
         );
         let date = self.committer_date(&root)?;
         let tip = self.commit_tree(&tree, std::slice::from_ref(&root), &message, &date)?;
-        let input = CheckInput(self.projected_tree(&files)?);
+        let input = CheckInput(self.check_input(&self.files_of(&root)?, &change.writes)?);
         let binding = self.digest(&change.binding.canonical())?;
         let diff = self.diff(&touched)?;
         Ok(Ok(Previewed {
@@ -680,20 +825,28 @@ impl VolumeBridge {
                 continue;
             };
             let parent = self.row_at(&format!("{step}^"))?.unwrap_or_default();
+            let mut ended = false;
             for (number, record) in &row.patches {
                 if parent.patches.get(number) != Some(record) {
-                    judged.push(Judged {
+                    let one = Judged {
                         verdict: record.verdict.clone(),
                         bridge: self.is_bridge_tip(record.tip),
-                    });
+                    };
+                    // The count ends at a bridge tip's other verdict: no
+                    // older step is read.
+                    ended |= one.bridge && moved_in_a_row(std::slice::from_ref(&one)) == 0;
+                    judged.push(one);
                 }
+            }
+            if ended {
+                break;
             }
         }
         Ok(moved_in_a_row(&judged))
     }
 
     /// The empty live patch that withdraws `number` on the root's head as
-    /// last fetched.
+    /// last fetched (the caller fetches it first).
     fn skip_tip(&self, number: PatchNumber) -> Result<CommitId, BridgeError> {
         let root = self.git.commit(ROOT_REF)?;
         let tree = self
@@ -747,46 +900,52 @@ impl VolumeSide for VolumeBridge {
 
     /// `tip` pushed at `slot`, leased; a tip the inbox or the row already
     /// holds is not pushed again, and its number is the answer. For
-    /// [`Slot::Skip`], `tip` is the patch withdrawn: an empty live patch on
-    /// the root's head as last fetched is pushed, leased on `tip`.
-    fn submit(&mut self, tip: CommitId, slot: Slot) -> Result<PatchNumber, BridgeError> {
+    /// [`Slot::Skip`], `tip` is the patch withdrawn: the root's head is
+    /// fetched fresh, and an empty live patch on it is pushed, leased on
+    /// `tip`; the answer's tip is that skip.
+    fn submit(
+        &mut self,
+        tip: CommitId,
+        slot: Slot,
+    ) -> Result<(PatchNumber, CommitId), BridgeError> {
         let remote = self.settings.remote.clone();
         let queued = Queued::list(&self.git, &remote, &self.prefix)?;
         match slot {
             Slot::Skip(number) => {
+                self.refs()?;
                 let skip = self.skip_tip(number)?;
                 let lease = Lease::on(number, &tip.to_string());
-                Ok(queued.push(&self.git, &skip.to_string(), Some(&lease))?)
+                let number = queued.push(&self.git, &skip.to_string(), Some(&lease))?;
+                Ok((number, skip))
             }
             Slot::Next | Slot::Replace(_) => {
                 let refs = self.refs()?;
                 let row = self.row_at(ROW_REF)?.unwrap_or_default();
                 if let Some(number) = agentfs_bridge::machine::already_queued(tip, &refs, &row) {
-                    return Ok(number);
+                    return Ok((number, tip));
                 }
                 let lease = match slot {
                     Slot::Replace(number) => Some(queued.lease(number.get())?),
                     _ => None,
                 };
-                Ok(queued.push(&self.git, &tip.to_string(), lease.as_ref())?)
+                let number = queued.push(&self.git, &tip.to_string(), lease.as_ref())?;
+                Ok((number, tip))
             }
         }
     }
 
     /// The row's verdict for `number` at `tip`, as last fetched
-    /// ([`VolumeSide::refs`]): a landed number keeps its landing whatever
-    /// replaced it after, so a withdrawn tip that landed reads landed.
+    /// ([`VolumeSide::refs`]), a duplicate's followed
+    /// (`agentfs_bridge::machine::verdict_of`): a landed number keeps its
+    /// landing whatever replaced it after, so a withdrawn tip that landed
+    /// reads landed.
     fn verdict(
         &mut self,
         number: PatchNumber,
         tip: CommitId,
     ) -> Result<Option<Verdict>, BridgeError> {
         let row = self.row_at(ROW_REF)?.unwrap_or_default();
-        Ok(row
-            .patches
-            .get(&number)
-            .filter(|record| record.tip == tip)
-            .map(|record| record.verdict.clone()))
+        Ok(agentfs_bridge::machine::verdict_of(&row, number, tip))
     }
 
     /// One deterministic commit: the tree of `root`'s projected files, first
@@ -833,9 +992,9 @@ fn kind_of(entry: Option<&Entry>) -> NameKind {
     }
 }
 
-/// `git ls-tree -z`'s entries that are files or links: `<mode> <type>
-/// <object>\t<path>\0` each.
-fn parse_ls_tree(text: &str) -> Result<Vec<(String, Entry)>, BridgeError> {
+/// `git ls-tree -z`'s entries, `<mode> <type> <object>\t<path>\0` each: path,
+/// mode and object.
+fn parse_ls_tree(text: &str) -> Result<Vec<(String, u32, ObjectId)>, BridgeError> {
     let mut out = Vec::new();
     for record in text.split('\0').filter(|r| !r.is_empty()) {
         let bad = || BridgeError::Format(format!("git ls-tree said {record:?}"));
@@ -846,9 +1005,7 @@ fn parse_ls_tree(text: &str) -> Result<Vec<(String, Entry)>, BridgeError> {
             return Err(bad());
         };
         let mode = u32::from_str_radix(mode, 8).map_err(|_| bad())?;
-        if let Some(entry) = Entry::from_mode(mode, parse_object(object)?) {
-            out.push((path.to_owned(), entry));
-        }
+        out.push((path.to_owned(), mode, parse_object(object)?));
     }
     Ok(out)
 }
@@ -880,17 +1037,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ls_tree_records_read_as_entries_and_trees_are_left_out() {
+    fn ls_tree_records_read_with_their_modes() {
         let blob = "0123456789012345678901234567890123456789";
         let text = format!(
-            "100644 blob {blob}\ta b\0100755 blob {blob}\tx\0040000 tree {blob}\td\0120000 blob {blob}\tl\0"
+            "100644 blob {blob}\ta b\0100755 blob {blob}\tx\0040000 tree {blob}\td\0120000 blob {blob}\tl\0160000 commit {blob}\tm\0"
         );
         let entries = parse_ls_tree(&text).unwrap();
-        let names: Vec<_> = entries
-            .iter()
-            .map(|(n, e)| (n.as_str(), e.mode()))
-            .collect();
-        assert_eq!(names, [("a b", 0o100644), ("x", 0o100755), ("l", 0o120000)]);
+        let names: Vec<_> = entries.iter().map(|(n, m, _)| (n.as_str(), *m)).collect();
+        assert_eq!(
+            names,
+            [
+                ("a b", 0o100644),
+                ("x", 0o100755),
+                ("d", 0o040000),
+                ("l", 0o120000),
+                ("m", 0o160000)
+            ]
+        );
         assert!(parse_ls_tree("garbage\0").is_err());
     }
 

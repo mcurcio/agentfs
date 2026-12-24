@@ -43,7 +43,8 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
 - **Preview, approval and apply.** Built as a library ([the files bridge](../../library/bridge.md)): the base rule,
   the table against the root's head with no merge, the tip on `H`, the approval rule bound to the tree (owner,
   2026-12-23, Q1 A), the request's states, withdrawal, the `moved` count and re-queue with `--replace N`. Not built:
-  the loop that drives them. It posts each preview and check as a Check Run created completed and never updated
+  the loop that drives them, which lives in `agentfs-service` over the four ports, so the binary only polls the
+  forge and adapts it. It posts each preview and check as a Check Run created completed and never updated
   (`agentfs-bridge/preview`, `agentfs-bridge/check`), polls the forge every 60 s with conditional reads, holds a
   ref watch on the home for `root`, `inbox/*` and `rows/patches`, and submits one request at a time in the order of
   approval.
@@ -73,7 +74,8 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
 |---|---|---|
 | Values and ports, the request's machine, the volume side, the inbox push | `agentfs_contracts::bridge`, `agentfs-bridge`, `agentfs_service::bridge`, `agentfs_transport::inbox` | yes ([library](../../library/bridge.md)) |
 | A domain-free Kubernetes client, extracted from `agentfs-csi`'s `kube.rs` | a crate `agentfs-kube`, rank `leaf` | no |
-| The bridge binary: the GitHub `Forge` (REST), the Job `Validator`, the canary, the poll loop | a crate `agentfs-bridge-kube`, rank `kubernetes`, run as `agentfs-bridge run --config FILE` | no |
+| The driver loop: every request's machine stepped from what the ports read, the actions carried out, the order of submits | `agentfs-service`, over the four ports | no |
+| The bridge binary: the GitHub `Forge` (REST), the Job `Validator`, the canary; it only polls and adapts, every decision is the driver loop's | a crate `agentfs-bridge-kube`, rank `kubernetes`, run as `agentfs-bridge run --config FILE` | no |
 | The Deployment (one replica, `Recreate`), the checks' namespace, its admission policies and deny-all NetworkPolicy, the Role and ClusterRole above, the forge token from the External Secrets Operator | a chart `charts/agentfs-bridge` | no |
 | A fake forge with pulls, reviews, immutable Check Runs, suites and ETags | `ci/` | no |
 | Metrics, alerts and a runbook | `deploy/alerts`, `docs/runbooks/files-bridge.md` | no |

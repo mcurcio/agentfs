@@ -9,8 +9,9 @@ use crate::rule::latest;
 
 /// Why the queued request, approved at head `approved`, is withdrawn now:
 /// closed, retargeted off the files branch, its head moved, or the
-/// approver's latest review that is not a comment a change request or no
-/// longer an approval. `None` while none of these holds.
+/// approver's latest review that is not a comment a change request, or
+/// anything but an approval made by no App of `approved` itself (the rule's
+/// own first clause). `None` while none of these holds.
 pub fn withdrawal(
     request: &Request,
     approved: CommitId,
@@ -26,9 +27,17 @@ pub fn withdrawal(
     if request.head != approved {
         return Some(Trigger::HeadMoved);
     }
-    match latest(reviews, approver).map(|review| review.state) {
-        Some(ReviewState::Approved) => None,
-        Some(ReviewState::ChangesRequested) => Some(Trigger::ChangesRequested),
+    match latest(reviews, approver) {
+        Some(review)
+            if review.state == ReviewState::Approved
+                && !review.by_app
+                && review.commit_id == approved =>
+        {
+            None
+        }
+        Some(review) if review.state == ReviewState::ChangesRequested => {
+            Some(Trigger::ChangesRequested)
+        }
         _ => Some(Trigger::Dismissed),
     }
 }
@@ -108,5 +117,22 @@ mod tests {
             review(2, ReviewState::Commented),
         ];
         assert_eq!(withdrawal(&request(), head(1), APPROVER, &commented), None);
+    }
+
+    #[test]
+    fn a_later_approval_the_rule_would_not_take_withdraws() {
+        // Made by an App, or for another commit than the one approved.
+        let mut by_app = review(2, ReviewState::Approved);
+        by_app.by_app = true;
+        let mut elsewhere = review(2, ReviewState::Approved);
+        elsewhere.commit_id = head(2);
+        for later in [by_app, elsewhere] {
+            let reviews = [review(1, ReviewState::Approved), later];
+            assert_eq!(
+                withdrawal(&request(), head(1), APPROVER, &reviews),
+                Some(Trigger::Dismissed),
+                "{later:?}"
+            );
+        }
     }
 }

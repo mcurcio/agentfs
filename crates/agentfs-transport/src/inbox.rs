@@ -23,7 +23,7 @@ pub const ATTEMPTS: u32 = 10;
 #[derive(Debug, thiserror::Error)]
 pub enum InboxError {
     /// `git` could not be started or fed.
-    #[error("{doing} git: {source}")]
+    #[error("{doing} git")]
     Io {
         doing: &'static str,
         source: std::io::Error,

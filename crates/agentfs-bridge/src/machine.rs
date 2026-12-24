@@ -4,7 +4,8 @@
 //! write an action asks for is a compare-and-swap or deduplicated by its
 //! key, so a driver that restarts and steps again from what it reads
 //! repeats nothing harmful. Also the order requests are submitted in
-//! ([`next_to_submit`]) and the dedup by tip ([`already_queued`]).
+//! ([`next_to_submit`]), the dedup by tip ([`already_queued`]) and a
+//! number's verdict for one tip, a duplicate's followed ([`verdict_of`]).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -28,15 +29,27 @@ pub enum Observation {
     Previewed(Result<PreviewKey, Refusal>),
     /// A check concluded.
     CheckConcluded(CheckVerdict),
-    /// The approval rule judged.
-    Rule(Result<(), RuleRefusal>),
+    /// The approval rule judged for the preview of `key`.
+    Rule {
+        key: PreviewKey,
+        result: Result<(), RuleRefusal>,
+    },
     /// The rule judged again on the head, the reviews and the root's head
-    /// read fresh, just before a submit.
-    Fresh(Result<(), RuleRefusal>),
-    /// Its tip was pushed to `inbox/<number>`.
-    Submitted { number: PatchNumber, tip: CommitId },
-    /// The Patches row's verdict for `number` at `tip`, with the `moved`
-    /// holds in a row the chain shows (`crate::moved`).
+    /// read fresh, just before a submit: the fresh preview's `key` and `tip`.
+    Fresh {
+        key: PreviewKey,
+        tip: CommitId,
+        result: Result<(), RuleRefusal>,
+    },
+    /// The tip of `key`'s preview was pushed to `inbox/<number>`.
+    Submitted {
+        number: PatchNumber,
+        tip: CommitId,
+        key: PreviewKey,
+    },
+    /// The Patches row's verdict for `number` at `tip` (a duplicate's
+    /// followed, [`verdict_of`]), with the `moved` holds in a row the chain
+    /// shows (`crate::moved`).
     Verdict {
         number: PatchNumber,
         tip: CommitId,
@@ -45,11 +58,17 @@ pub enum Observation {
     },
     /// The rule failed after the submit.
     Withdraw(Trigger),
-    /// The skip was answered, accepted or refused alike.
-    SkipAnswered,
-    /// The row read after a withdrawal: its verdict for the withdrawn tip,
-    /// if any.
-    Rows(Option<Verdict>),
+    /// The skip was answered: `skip` is what the remote holds at the number
+    /// now, the empty patch pushed or, when the lease was refused, what
+    /// replaced the tip; `None` when nothing is there.
+    SkipAnswered { skip: Option<CommitId> },
+    /// The row read while withdrawing, each time it moves: its verdict at
+    /// the number for the withdrawn tip and for the skip, if any (each a
+    /// duplicate's followed).
+    Rows {
+        original: Option<Verdict>,
+        skip: Option<Verdict>,
+    },
     /// The outcome of a landing was reported.
     Reported,
     /// The request was closed.
@@ -73,28 +92,36 @@ pub enum Action {
     PostPreview(PreviewKey),
     /// Run the check of `input`, unless one ran.
     RunCheck(CheckInput),
-    /// Judge the approval rule.
-    JudgeRule,
-    /// Read the head, the reviews and the root's head fresh, and judge the
-    /// rule again.
+    /// Judge the approval rule for `key`'s preview.
+    JudgeRule(PreviewKey),
+    /// Read the head, the reviews and the root's head fresh, preview again,
+    /// and judge the rule again.
     ReadFresh,
-    /// Push the tip to the inbox at `slot`, unless a tip of the same id is
-    /// already queued or judged (`already_queued`).
-    Submit(Slot),
+    /// Push `tip`, `key`'s preview's, to the inbox at `slot`, unless a tip
+    /// of the same id is already queued or judged (`already_queued`).
+    Submit {
+        slot: Slot,
+        tip: CommitId,
+        key: PreviewKey,
+    },
     /// Watch `rows/patches` for this patch's verdict.
     WatchRows,
-    /// Withdraw: `--skip number --live`, leased on `tip`.
+    /// Withdraw: `--skip number --live`, leased on `tip`, on the root's head
+    /// fetched fresh.
     Skip {
         number: PatchNumber,
         tip: CommitId,
     },
-    /// Read `rows/patches` for `tip`'s verdict at `number`.
+    /// Read `rows/patches` at `number` for `tip`'s verdict and `skip`'s,
+    /// now and each time it moves.
     ReadRows {
         number: PatchNumber,
         tip: CommitId,
+        skip: Option<CommitId>,
     },
-    /// Project the landed root onto the files branch, the request's
-    /// approved head as its second parent.
+    /// Project the root onto the files branch, the request's head as its
+    /// second parent: the landed root, or the root that already holds the
+    /// request's change.
     ProjectMerged,
     /// Report the outcome: a comment and a final record.
     Report(Outcome),
@@ -120,7 +147,9 @@ fn replacing(state: &State) -> Option<PatchNumber> {
 
 /// A request's next state and its actions, from its `state` and one
 /// `observation`. An observation a state does not expect leaves it as it is,
-/// with no action.
+/// with no action; so does a rule's or a fresh read's judgement of another
+/// preview than the state's. A submit that answers once the request has
+/// moved on is taken back at once.
 pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
     let unchanged = || (state.clone(), Vec::new());
     match observation {
@@ -171,7 +200,7 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
                             key: *key,
                             replace: *replace,
                         },
-                        vec![Action::JudgeRule],
+                        vec![Action::JudgeRule(*key)],
                     )
                 } else {
                     (
@@ -182,15 +211,18 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
             }
             _ => unchanged(),
         },
-        Observation::Rule(result) => match (state, result) {
-            (State::Validated { key, replace }, Ok(())) => (
+        Observation::Rule {
+            key: judged,
+            result,
+        } => match (state, result) {
+            (State::Validated { key, replace }, Ok(())) if key == judged => (
                 State::Approved {
                     key: *key,
                     replace: *replace,
                 },
                 vec![Action::ReadFresh],
             ),
-            (State::Approved { key, replace }, Err(_)) => (
+            (State::Approved { key, replace }, Err(_)) if key == judged => (
                 State::Validated {
                     key: *key,
                     replace: *replace,
@@ -199,11 +231,20 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
             ),
             _ => unchanged(),
         },
-        Observation::Fresh(result) => match (state, result) {
-            (State::Approved { replace, .. }, Ok(())) => {
-                (state.clone(), vec![Action::Submit(slot(*replace))])
-            }
-            (State::Approved { key, replace }, Err(_)) => (
+        Observation::Fresh {
+            key: judged,
+            tip,
+            result,
+        } => match (state, result) {
+            (State::Approved { key, replace }, Ok(())) if key == judged => (
+                state.clone(),
+                vec![Action::Submit {
+                    slot: slot(*replace),
+                    tip: *tip,
+                    key: *key,
+                }],
+            ),
+            (State::Approved { key, replace }, Err(_)) if key == judged => (
                 State::Validated {
                     key: *key,
                     replace: *replace,
@@ -212,8 +253,12 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
             ),
             _ => unchanged(),
         },
-        Observation::Submitted { number, tip } => match state {
-            State::Approved { key, .. } => (
+        Observation::Submitted {
+            number,
+            tip,
+            key: submitted,
+        } => match state {
+            State::Approved { key, .. } if key == submitted => (
                 State::Queued {
                     number: *number,
                     tip: *tip,
@@ -221,7 +266,30 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
                 },
                 vec![Action::WatchRows],
             ),
-            _ => unchanged(),
+            // The same push seen again.
+            State::Queued {
+                number: queued,
+                tip: queued_tip,
+                ..
+            }
+            | State::Withdrawing {
+                number: queued,
+                tip: queued_tip,
+                ..
+            }
+            | State::Landed {
+                number: queued,
+                tip: queued_tip,
+                ..
+            }
+            | State::Held {
+                number: queued,
+                tip: queued_tip,
+                ..
+            } if queued == number && queued_tip == tip => unchanged(),
+            State::Closed => withdraw(*number, *tip, Trigger::Closed),
+            // The request moved on while the push was in flight.
+            _ => withdraw(*number, *tip, Trigger::Superseded),
         },
         Observation::Verdict {
             number,
@@ -249,37 +317,31 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
             ),
             _ => unchanged(),
         },
-        Observation::SkipAnswered => match state {
-            State::Withdrawing { number, tip, .. } => (
-                state.clone(),
+        Observation::SkipAnswered { skip } => match state {
+            State::Withdrawing {
+                number,
+                tip,
+                trigger,
+                ..
+            } => (
+                State::Withdrawing {
+                    number: *number,
+                    tip: *tip,
+                    trigger: *trigger,
+                    skip: *skip,
+                },
                 vec![Action::ReadRows {
                     number: *number,
                     tip: *tip,
+                    skip: *skip,
                 }],
             ),
             _ => unchanged(),
         },
-        Observation::Rows(verdict) => match state {
-            State::Withdrawing { trigger, .. } => match verdict {
-                Some(Verdict::Landed { at }) => (
-                    State::Reported(Outcome::LandedBeforeWithdrawal { at: *at }),
-                    vec![
-                        Action::ProjectMerged,
-                        Action::Report(Outcome::LandedBeforeWithdrawal { at: *at }),
-                    ],
-                ),
-                _ if *trigger == Trigger::Closed => (
-                    State::Closed,
-                    vec![Action::Report(Outcome::Withdrawn(Trigger::Closed))],
-                ),
-                _ => (
-                    State::Published { replace: None },
-                    vec![
-                        Action::Report(Outcome::Withdrawn(*trigger)),
-                        Action::Preview,
-                    ],
-                ),
-            },
+        Observation::Rows { original, skip } => match state {
+            State::Withdrawing { trigger, .. } => {
+                withdrawn(*trigger, original.as_ref(), skip.as_ref()).unwrap_or_else(unchanged)
+            }
             _ => unchanged(),
         },
         Observation::Reported => match state {
@@ -288,7 +350,18 @@ pub fn step(state: &State, observation: &Observation) -> (State, Vec<Action>) {
         },
         Observation::Closed => match state {
             State::Queued { number, tip, .. } => withdraw(*number, *tip, Trigger::Closed),
-            State::Withdrawing { .. } => unchanged(),
+            // It closes once the row records the withdrawal's end.
+            State::Withdrawing {
+                number, tip, skip, ..
+            } => (
+                State::Withdrawing {
+                    number: *number,
+                    tip: *tip,
+                    trigger: Trigger::Closed,
+                    skip: *skip,
+                },
+                Vec::new(),
+            ),
             _ => (State::Closed, Vec::new()),
         },
     }
@@ -301,22 +374,78 @@ fn withdraw(number: PatchNumber, tip: CommitId, trigger: Trigger) -> (State, Vec
             number,
             tip,
             trigger,
+            skip: None,
         },
         vec![Action::Skip { number, tip }],
     )
 }
 
+/// Whether a verdict is final for its tip: anything but one judged again at
+/// every run (`waiting`, `not_judged`) or a duplicate not followed.
+fn is_final(verdict: &Verdict) -> bool {
+    !matches!(
+        verdict,
+        Verdict::Waiting { .. }
+            | Verdict::Duplicate { .. }
+            | Verdict::Held {
+                reason: HoldReason::NotJudged,
+                ..
+            }
+    )
+}
+
+/// How a withdrawal ends, from the row's verdicts at its number for the
+/// withdrawn tip (`original`) and for the skip; `None` while neither has a
+/// final verdict. The tip landed: the landing stands. The skip judged, or
+/// the tip judged otherwise (it can no longer land): withdrawn.
+fn withdrawn(
+    trigger: Trigger,
+    original: Option<&Verdict>,
+    skip: Option<&Verdict>,
+) -> Option<(State, Vec<Action>)> {
+    let closed = trigger == Trigger::Closed;
+    if let Some(Verdict::Landed { at }) = original {
+        let outcome = Outcome::LandedBeforeWithdrawal { at: *at };
+        let state = if closed {
+            State::Closed
+        } else {
+            State::Reported(outcome.clone())
+        };
+        return Some((state, vec![Action::ProjectMerged, Action::Report(outcome)]));
+    }
+    let ended = skip.is_some_and(is_final) || original.is_some_and(is_final);
+    if !ended {
+        return None;
+    }
+    Some(if closed {
+        (
+            State::Closed,
+            vec![Action::Report(Outcome::Withdrawn(Trigger::Closed))],
+        )
+    } else {
+        (
+            State::Published { replace: None },
+            vec![Action::Report(Outcome::Withdrawn(trigger)), Action::Preview],
+        )
+    })
+}
+
 /// A queued patch's verdict: landed (projected and reported), `moved` (a
 /// new preview on the new root, re-queued at the same number with no new
-/// review while the rule holds), held for another reason (reported), or
-/// consumed with nothing to land. `None` for a verdict judged again at
-/// every run (waiting behind a barrier).
+/// review while the rule holds), held for another final reason (reported),
+/// or `skipped`, its change already in the root (projected as merged and
+/// reported, so the request leaves the forge's open set). `None` for a
+/// verdict that is not final: judged again at every run (`waiting`,
+/// `not_judged`), or a duplicate the driver did not follow.
 fn judged(
     number: PatchNumber,
     tip: CommitId,
     verdict: &Verdict,
     moved_in_a_row: u32,
 ) -> Option<(State, Vec<Action>)> {
+    if !is_final(verdict) {
+        return None;
+    }
     Some(match verdict {
         Verdict::Landed { at } => (
             State::Landed {
@@ -352,12 +481,32 @@ fn judged(
             },
             vec![Action::Report(Outcome::Held(*reason))],
         ),
-        Verdict::Skipped | Verdict::Duplicate { .. } => (
+        _ => (
             State::Reported(Outcome::NothingToLand),
-            vec![Action::Report(Outcome::NothingToLand)],
+            vec![
+                Action::ProjectMerged,
+                Action::Report(Outcome::NothingToLand),
+            ],
         ),
-        Verdict::Waiting { .. } => return None,
     })
+}
+
+/// The row's verdict at `number` for `tip`: `None` when the row holds none
+/// for that tip there. A `Duplicate { of }` is followed to the verdict of
+/// `of` when the row holds it for the same tip, at most as many steps as
+/// the row has records; a duplicate it cannot follow is given as it is.
+pub fn verdict_of(row: &PatchesRow, number: PatchNumber, tip: CommitId) -> Option<Verdict> {
+    let mut record = row.patches.get(&number).filter(|r| r.tip == tip)?;
+    for _ in 0..row.patches.len() {
+        let Verdict::Duplicate { of } = record.verdict else {
+            break;
+        };
+        match row.patches.get(&of).filter(|r| r.tip == tip) {
+            Some(next) => record = next,
+            None => break,
+        }
+    }
+    Some(record.verdict.clone())
 }
 
 /// The number that already holds `tip`: an inbox patch or a record of the
@@ -448,6 +597,38 @@ mod tests {
             number: n(4),
             tip: tip(9),
             trigger,
+            skip: None,
+        }
+    }
+
+    fn rule(byte: u8, result: Result<(), RuleRefusal>) -> Observation {
+        Observation::Rule {
+            key: key(byte),
+            result,
+        }
+    }
+
+    fn fresh(byte: u8, result: Result<(), RuleRefusal>) -> Observation {
+        Observation::Fresh {
+            key: key(byte),
+            tip: tip(9),
+            result,
+        }
+    }
+
+    fn submitted(byte: u8) -> Observation {
+        Observation::Submitted {
+            number: n(4),
+            tip: tip(9),
+            key: key(byte),
+        }
+    }
+
+    fn submit(slot: Slot, byte: u8) -> Action {
+        Action::Submit {
+            slot,
+            tip: tip(9),
+            key: key(byte),
         }
     }
 
@@ -510,25 +691,19 @@ mod tests {
         let (state, actions) = step(&state, &Observation::CheckConcluded(passed));
         assert_eq!(
             (state.clone(), actions),
-            (validated(), vec![Action::JudgeRule])
+            (validated(), vec![Action::JudgeRule(key(1))])
         );
-        let (state, actions) = step(&state, &Observation::Rule(Ok(())));
+        let (state, actions) = step(&state, &rule(1, Ok(())));
         assert_eq!(
             (state.clone(), actions),
             (approved(), vec![Action::ReadFresh])
         );
-        let (state, actions) = step(&state, &Observation::Fresh(Ok(())));
+        let (state, actions) = step(&state, &fresh(1, Ok(())));
         assert_eq!(
             (state.clone(), actions),
-            (approved(), vec![Action::Submit(Slot::Next)])
+            (approved(), vec![submit(Slot::Next, 1)])
         );
-        let (state, actions) = step(
-            &state,
-            &Observation::Submitted {
-                number: n(4),
-                tip: tip(9),
-            },
-        );
+        let (state, actions) = step(&state, &submitted(1));
         assert_eq!(
             (state.clone(), actions),
             (queued(), vec![Action::WatchRows])
@@ -567,7 +742,12 @@ mod tests {
                 commit: tip(1),
                 paths: Vec::new(),
             },
+            Refusal::UnsupportedEntry {
+                commit: tip(1),
+                paths: Vec::new(),
+            },
             Refusal::TooLarge { paths: 1 },
+            Refusal::TooManyCommits { commits: 251 },
             Refusal::TooManyRuns,
             Refusal::PartialRuns,
             Refusal::RulesUnreadable,
@@ -607,14 +787,14 @@ mod tests {
 
     #[test]
     fn the_rule_failing_keeps_or_returns_a_request_to_validated() {
-        let refused = Observation::Rule(Err(RuleRefusal::NotApproved));
+        let refused = rule(1, Err(RuleRefusal::NotApproved));
         assert_eq!(step(&validated(), &refused), (validated(), Vec::new()));
         assert_eq!(step(&approved(), &refused), (validated(), Vec::new()));
         assert_eq!(
-            step(&approved(), &Observation::Rule(Ok(()))),
+            step(&approved(), &rule(1, Ok(()))),
             (approved(), Vec::new())
         );
-        let stale = Observation::Fresh(Err(RuleRefusal::NotAtHead));
+        let stale = fresh(1, Err(RuleRefusal::NotAtHead));
         assert_eq!(step(&approved(), &stale), (validated(), Vec::new()));
         assert_eq!(
             step(&approved(), &Observation::Withdraw(Trigger::Dismissed)),
@@ -640,9 +820,9 @@ mod tests {
             passed: true,
         };
         let (state, _) = step(&state, &Observation::CheckConcluded(passed));
-        let (state, _) = step(&state, &Observation::Rule(Ok(())));
-        let (_, actions) = step(&state, &Observation::Fresh(Ok(())));
-        assert_eq!(actions, [Action::Submit(Slot::Replace(n(4)))]);
+        let (state, _) = step(&state, &rule(2, Ok(())));
+        let (_, actions) = step(&state, &fresh(2, Ok(())));
+        assert_eq!(actions, [submit(Slot::Replace(n(4)), 2)]);
         // At the alert's count it alerts too.
         let (_, actions) = step(&queued(), &verdict(moved_verdict(), MOVED_ALERT));
         assert_eq!(
@@ -671,16 +851,35 @@ mod tests {
             actions,
             [Action::Report(Outcome::Held(HoldReason::Conflict))]
         );
-        for nothing in [Verdict::Skipped, Verdict::Duplicate { of: n(1) }] {
-            let (state, actions) = step(&queued(), &verdict(nothing, 0));
-            assert_eq!(state, State::Reported(Outcome::NothingToLand));
-            assert_eq!(actions, [Action::Report(Outcome::NothingToLand)]);
-        }
-        let waiting = Verdict::Waiting { behind: n(1) };
+        // Skipped: the change is already the root's, so the request is
+        // projected as merged and leaves the forge's open set.
+        let (state, actions) = step(&queued(), &verdict(Verdict::Skipped, 0));
+        assert_eq!(state, State::Reported(Outcome::NothingToLand));
         assert_eq!(
-            step(&queued(), &verdict(waiting, 0)),
-            (queued(), Vec::new())
+            actions,
+            [
+                Action::ProjectMerged,
+                Action::Report(Outcome::NothingToLand)
+            ]
         );
+        // Verdicts judged again at every run, and a duplicate not followed,
+        // keep it queued, so it can still be withdrawn.
+        let not_judged = Verdict::Held {
+            reason: HoldReason::NotJudged,
+            paths: Vec::new(),
+            head: None,
+        };
+        for waits in [
+            Verdict::Waiting { behind: n(1) },
+            not_judged,
+            Verdict::Duplicate { of: n(1) },
+        ] {
+            assert_eq!(step(&queued(), &verdict(waits, 0)), (queued(), Vec::new()));
+            assert_eq!(
+                step(&queued(), &Observation::Withdraw(Trigger::Dismissed)).0,
+                withdrawing(Trigger::Dismissed)
+            );
+        }
         // Another number's or another tip's verdict is not this patch's.
         let other = Observation::Verdict {
             number: n(5),
@@ -699,13 +898,15 @@ mod tests {
     }
 
     #[test]
-    fn a_withdrawal_skips_then_always_reads_the_row() {
+    fn a_withdrawal_waits_for_the_rows_verdict_on_the_skip_or_the_tip() {
+        let skip = Some(tip(7));
         for trigger in [
             Trigger::HeadMoved,
             Trigger::Dismissed,
             Trigger::ChangesRequested,
             Trigger::Retargeted,
             Trigger::Closed,
+            Trigger::Superseded,
         ] {
             let (state, actions) = step(&queued(), &Observation::Withdraw(trigger));
             assert_eq!(state, withdrawing(trigger));
@@ -716,44 +917,232 @@ mod tests {
                     tip: tip(9)
                 }]
             );
-            let (state, actions) = step(&state, &Observation::SkipAnswered);
-            assert_eq!(state, withdrawing(trigger));
+            let (state, actions) = step(&state, &Observation::SkipAnswered { skip });
+            let waiting = State::Withdrawing {
+                number: n(4),
+                tip: tip(9),
+                trigger,
+                skip,
+            };
+            assert_eq!(state, waiting);
             assert_eq!(
                 actions,
                 [Action::ReadRows {
                     number: n(4),
-                    tip: tip(9)
+                    tip: tip(9),
+                    skip
                 }]
             );
+            // Nothing recorded yet, or only a verdict judged again at every
+            // run: it stays withdrawing, however often the row is read.
+            for (original, skipped) in [
+                (None, None),
+                (Some(Verdict::Waiting { behind: n(1) }), None),
+                (None, Some(Verdict::Waiting { behind: n(1) })),
+            ] {
+                let rows = Observation::Rows {
+                    original,
+                    skip: skipped,
+                };
+                assert_eq!(step(&state, &rows), (waiting.clone(), Vec::new()));
+            }
             // Landed before the withdrawal: the landing stands, projected.
-            let landed = Observation::Rows(Some(Verdict::Landed { at: tip(5) }));
+            let landed = Observation::Rows {
+                original: Some(Verdict::Landed { at: tip(5) }),
+                skip: None,
+            };
             let (after, actions) = step(&state, &landed);
-            assert_eq!(
-                after,
-                State::Reported(Outcome::LandedBeforeWithdrawal { at: tip(5) })
-            );
-            assert_eq!(
-                actions,
-                [
-                    Action::ProjectMerged,
-                    Action::Report(Outcome::LandedBeforeWithdrawal { at: tip(5) })
-                ]
-            );
-            // Not landed: withdrawn; a closed request ends, any other is
-            // previewed again.
-            let (after, actions) = step(&state, &Observation::Rows(Some(Verdict::Skipped)));
+            let outcome = Outcome::LandedBeforeWithdrawal { at: tip(5) };
             if trigger == Trigger::Closed {
                 assert_eq!(after, State::Closed);
-                assert_eq!(actions, [Action::Report(Outcome::Withdrawn(trigger))]);
             } else {
-                assert_eq!(after, published());
-                assert_eq!(
-                    actions,
-                    [Action::Report(Outcome::Withdrawn(trigger)), Action::Preview]
-                );
+                assert_eq!(after, State::Reported(outcome.clone()));
             }
-            assert_eq!(step(&state, &Observation::Rows(None)).0, after);
+            assert_eq!(actions, [Action::ProjectMerged, Action::Report(outcome)]);
+            // The skip judged, or the tip judged otherwise: withdrawn; a
+            // closed request ends, any other is previewed again.
+            let held = Verdict::Held {
+                reason: HoldReason::Conflict,
+                paths: Vec::new(),
+                head: None,
+            };
+            for rows in [
+                Observation::Rows {
+                    original: None,
+                    skip: Some(Verdict::Skipped),
+                },
+                Observation::Rows {
+                    original: Some(held),
+                    skip: None,
+                },
+            ] {
+                let (after, actions) = step(&state, &rows);
+                if trigger == Trigger::Closed {
+                    assert_eq!(after, State::Closed);
+                    assert_eq!(actions, [Action::Report(Outcome::Withdrawn(trigger))]);
+                } else {
+                    assert_eq!(after, published());
+                    assert_eq!(
+                        actions,
+                        [Action::Report(Outcome::Withdrawn(trigger)), Action::Preview]
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_close_while_withdrawing_closes_after_the_rows_verdict() {
+        let state = State::Withdrawing {
+            number: n(4),
+            tip: tip(9),
+            trigger: Trigger::Dismissed,
+            skip: Some(tip(7)),
+        };
+        let (state, actions) = step(&state, &Observation::Closed);
+        assert!(actions.is_empty());
+        assert!(
+            matches!(
+                state,
+                State::Withdrawing {
+                    trigger: Trigger::Closed,
+                    skip: Some(_),
+                    ..
+                }
+            ),
+            "{state:?}"
+        );
+        let landed = Observation::Rows {
+            original: Some(Verdict::Landed { at: tip(5) }),
+            skip: None,
+        };
+        assert_eq!(step(&state, &landed).0, State::Closed);
+        let skipped = Observation::Rows {
+            original: None,
+            skip: Some(Verdict::Skipped),
+        };
+        assert_eq!(
+            step(&state, &skipped),
+            (
+                State::Closed,
+                vec![Action::Report(Outcome::Withdrawn(Trigger::Closed))]
+            )
+        );
+    }
+
+    #[test]
+    fn a_rule_or_fresh_read_of_another_preview_is_refused() {
+        // The rule judged an older preview: not this one's approval.
+        assert_eq!(
+            step(&validated(), &rule(2, Ok(()))),
+            (validated(), Vec::new())
+        );
+        assert_eq!(
+            step(&approved(), &rule(2, Err(RuleRefusal::NotApproved))),
+            (approved(), Vec::new())
+        );
+        // A fresh read whose preview differs submits nothing.
+        assert_eq!(
+            step(&approved(), &fresh(2, Ok(()))),
+            (approved(), Vec::new())
+        );
+        assert_eq!(
+            step(&approved(), &fresh(2, Err(RuleRefusal::NotAtHead))),
+            (approved(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_submit_answering_after_the_request_moved_on_is_skipped() {
+        // Each state a request can reach while its push is in flight.
+        for state in [
+            published(),
+            State::Refused(Refusal::NoProjection),
+            previewed(),
+            validated(),
+            State::CheckFailed { key: key(1) },
+            State::Reported(Outcome::CheckFailed),
+            State::Approved {
+                key: key(2),
+                replace: None,
+            },
+        ] {
+            assert_eq!(
+                step(&state, &submitted(1)),
+                (
+                    withdrawing(Trigger::Superseded),
+                    vec![Action::Skip {
+                        number: n(4),
+                        tip: tip(9)
+                    }]
+                ),
+                "{state:?}"
+            );
+        }
+        // Closed: taken back, and it ends closed.
+        assert_eq!(
+            step(&State::Closed, &submitted(1)).0,
+            withdrawing(Trigger::Closed)
+        );
+        // The same push seen again changes nothing.
+        for state in [queued(), withdrawing(Trigger::HeadMoved)] {
+            assert_eq!(step(&state, &submitted(1)), (state.clone(), Vec::new()));
+        }
+        // A push to another number while queued is not this request's tip.
+        let other = Observation::Submitted {
+            number: n(5),
+            tip: tip(8),
+            key: key(1),
+        };
+        assert_eq!(
+            step(&queued(), &other).0,
+            State::Withdrawing {
+                number: n(5),
+                tip: tip(8),
+                trigger: Trigger::Superseded,
+                skip: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_duplicate_follows_the_verdict_of_the_patch_it_repeats() {
+        use agentfs_contracts::patches::PatchRecord;
+        let mut row = PatchesRow::default();
+        let record = |verdict| PatchRecord {
+            tip: tip(9),
+            verdict,
+        };
+        row.patches
+            .insert(n(1), record(Verdict::Landed { at: tip(5) }));
+        row.patches
+            .insert(n(2), record(Verdict::Duplicate { of: n(1) }));
+        row.patches
+            .insert(n(3), record(Verdict::Duplicate { of: n(2) }));
+        row.patches.insert(
+            n(4),
+            PatchRecord {
+                tip: tip(8),
+                verdict: Verdict::Skipped,
+            },
+        );
+        row.patches
+            .insert(n(5), record(Verdict::Duplicate { of: n(4) }));
+        row.patches
+            .insert(n(6), record(Verdict::Duplicate { of: n(6) }));
+        let landed = Some(Verdict::Landed { at: tip(5) });
+        assert_eq!(verdict_of(&row, n(3), tip(9)), landed);
+        assert_eq!(verdict_of(&row, n(2), tip(9)), landed);
+        assert_eq!(verdict_of(&row, n(1), tip(8)), None, "another tip");
+        // One whose patch holds another tip, or a loop, stays a duplicate.
+        assert_eq!(
+            verdict_of(&row, n(5), tip(9)),
+            Some(Verdict::Duplicate { of: n(4) })
+        );
+        assert_eq!(
+            verdict_of(&row, n(6), tip(9)),
+            Some(Verdict::Duplicate { of: n(6) })
+        );
     }
 
     #[test]
@@ -766,7 +1155,7 @@ mod tests {
             step(&queued(), &Observation::Closed).0,
             withdrawing(Trigger::Closed)
         );
-        // Withdrawing already: nothing more.
+        // Withdrawing already: nothing more; a close only marks it closed.
         let state = withdrawing(Trigger::Dismissed);
         assert_eq!(
             step(&state, &Observation::RequestMoved),
@@ -774,7 +1163,7 @@ mod tests {
         );
         assert_eq!(
             step(&state, &Observation::Closed),
-            (state.clone(), Vec::new())
+            (withdrawing(Trigger::Closed), Vec::new())
         );
     }
 
@@ -825,7 +1214,7 @@ mod tests {
             let (after, _) = step(&state, &Observation::Closed);
             match state {
                 State::Queued { .. } => assert_eq!(after, withdrawing(Trigger::Closed)),
-                State::Withdrawing { .. } => assert_eq!(after, state),
+                State::Withdrawing { .. } => assert_eq!(after, withdrawing(Trigger::Closed)),
                 _ => assert_eq!(after, State::Closed, "{state:?}"),
             }
         }
@@ -845,28 +1234,21 @@ mod tests {
             (Observation::CheckConcluded(passed), |s| {
                 matches!(s, State::Previewed { .. })
             }),
-            (Observation::Rule(Ok(())), |s| {
-                matches!(s, State::Validated { .. })
-            }),
-            (Observation::Fresh(Ok(())), |s| {
-                matches!(s, State::Approved { .. })
-            }),
-            (
-                Observation::Submitted {
-                    number: n(4),
-                    tip: tip(9),
-                },
-                |s| matches!(s, State::Approved { .. }),
-            ),
+            (rule(1, Ok(())), |s| matches!(s, State::Validated { .. })),
+            (fresh(1, Ok(())), |s| matches!(s, State::Approved { .. })),
             (verdict(Verdict::Landed { at: tip(5) }, 0), |s| {
                 matches!(s, State::Queued { .. })
             }),
-            (Observation::SkipAnswered, |s| {
+            (Observation::SkipAnswered { skip: None }, |s| {
                 matches!(s, State::Withdrawing { .. })
             }),
-            (Observation::Rows(None), |s| {
-                matches!(s, State::Withdrawing { .. })
-            }),
+            (
+                Observation::Rows {
+                    original: Some(Verdict::Skipped),
+                    skip: None,
+                },
+                |s| matches!(s, State::Withdrawing { .. }),
+            ),
             (Observation::Reported, |s| matches!(s, State::Landed { .. })),
         ];
         for (observation, expects) in cases {

@@ -264,9 +264,14 @@ mod tests {
 
     #[test]
     fn a_change_past_the_bound_is_too_large() {
-        let many: Vec<Touched> = (0..=MAX_PATCH_PATHS)
+        let mut many: Vec<Touched> = (0..MAX_PATCH_PATHS)
             .map(|n| touched(&alloc::format!("f{n}"), None, None, file(1)))
             .collect();
+        // Exactly at the bound it passes.
+        let at_bound = change(&many).unwrap();
+        assert_eq!(at_bound.writes.len(), MAX_PATCH_PATHS);
+        assert_eq!(at_bound.binding.names.len(), MAX_PATCH_PATHS);
+        many.push(touched("past", None, None, file(1)));
         assert_eq!(
             change(&many),
             Err(Refusal::TooLarge {

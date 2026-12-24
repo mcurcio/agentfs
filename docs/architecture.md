@@ -93,7 +93,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the module list and the shared kernel's overview |
 | `audit.rs` | Principals and the audit stamps every row carries (`Audited<T>`), written by the store adapter |
-| `bridge.rs` | The files bridge's contract: a forge request's values (`RequestId`, `ReviewerId`, `Review`, `Request`, `Entry`, `Binding` and its canonical text, `PreviewKey`, `Preview`, `CheckVerdict`, `Runs`), its `State`, the refusals (`Refusal`, `RuleRefusal`), withdrawal triggers and outcomes, the inbox `Slot`, the trailers and bounds, and the ports `Forge`, `VolumeSide` and `Validator` |
+| `bridge.rs` | The files bridge's contract: a forge request's values (`RequestId`, `ReviewerId`, `Review`, `Request`, `Entry`, `Binding` and its canonical text, `PreviewKey`, `Preview`, `CheckVerdict`, `Runs`), its `State`, the refusals (`Refusal`, `RuleRefusal`), withdrawal triggers and outcomes, the inbox `Slot`, the trailers and bounds, and the four ports `Forge`, `VolumeSide`, `Validator` and `Recorded` (the volume's rules as the bridge asks them) |
 | `apply.rs` | An integrator's change (a restore, a revert, a patch): the entries an Apply step writes (`ApplyEntry`, by blob `ObjectId`, or a database group whole at a point), a restore's scope (`RestoreScope`) and who the change is for (`Source`) |
 | `caps.rs` | Capabilities (`LaunchCap`, `ClientCap`) and the one `Minter` a composition root makes |
 | `clients.rs` | The Clients domain's contract: client ids, grants, bindings, errors, events and the `Clients` trait |
@@ -239,7 +239,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `lib.rs` | Crate root, `no_std` outside its tests: the files bridge's domain overview |
 | `base.rs` | The base rule (`base`: the one merge base must be a projection), each touched name's table against the root's head (`take`, `change`: write, nothing, or refused `VolumeChanged`; the binding), every commit's names checked (`every_commit`) |
 | `rule.rs` | The approval rule (`approve`): the approver's latest review, the previews the approver might have seen, the current input's check, the clock (`Clock`) and the forge's run bounds |
-| `machine.rs` | One request's machine (`step`: a state and an observation to the next state and its actions), the dedup by tip (`already_queued`) and the order of approved requests (`next_to_submit`) |
+| `machine.rs` | One request's machine (`step`: a state and an observation to the next state and its actions), the dedup by tip (`already_queued`), a number's verdict for one tip with a duplicate followed (`verdict_of`) and the order of approved requests (`next_to_submit`) |
 | `withdraw.rs` | What withdraws a queued request (`withdrawal`) |
 | `moved.rs` | The `moved` holds in a row over the row's chain, counting only the bridge's tips (`moved_in_a_row`) |
 
