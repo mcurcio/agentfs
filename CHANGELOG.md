@@ -20,6 +20,13 @@ design was reviewed on 2026-10-12.
   until it ended. Both are let go now; about 2 KB of each replaced version
   still stays until the host restarts ([trees](docs/trees.md#limits)).
 
+- **A client killed during a push left a git process spinning on the git
+  server.** `git http-backend` never gives up on a request cut short, so
+  such a push could keep a CPU busy and one of the server's git processes
+  (`server.cgiWorkers`) until the server restarted. nginx now hands it the
+  whole request even when the client is gone; a dead client's fetch also
+  runs to its end.
+
 - **The chart's git server's disk filled with small files.** Each save of a
   server-homed volume left loose objects, several times their packed size on
   disk, and git's own gc, which would pack them, also rewrites the
