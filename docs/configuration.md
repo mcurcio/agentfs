@@ -1507,3 +1507,45 @@ in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 The node plugin and the host keeper pass their `OTEL_*` variables on to
 their children; they remove inherited `AGENTFS_*` variables, so the
 per-volume flags they set are the only ones.
+
+## The files bridge (`agentfs-bridge`)
+
+`agentfs-bridge run --config FILE` ([bridge.md](bridge.md)) reads its
+settings from one file in git-config syntax, the file
+`charts/agentfs-bridge` renders from its values. A key it does not know, or
+a key given twice that takes one value, is refused at start (exit 2), as is
+a missing required key.
+
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `bridge.volume` | yes | | the volume's name, as its PersistentVolume's identity names it; a PersistentVolume of another volume is refused |
+| `bridge.pv` | yes | | the volume's PersistentVolume |
+| `bridge.claim` | yes | | the claim it must be bound to, `<namespace>/<name>` |
+| `bridge.driverNamespace` | yes | | the CSI driver's namespace: the volume's producer login (`agentfs-home-<pv>`) and the git server's CA (`agentfs-git-server-ca`) are read there |
+| `bridge.serverUrl` | no | `https://agentfs-git-server.<driverNamespace>.svc:8443` | the CSI chart's git server; `https://` only |
+| `forge.kind` | yes | | the forge; only `github` is built |
+| `forge.url` | no | `https://github.com` | the forge's web URL, `https://` only; the API is `https://api.github.com` for it, else `<url>/api/v3` (GitHub Enterprise Server) |
+| `forge.repository` | yes | | `<owner>/<name>` |
+| `forge.branch` | yes | | the files branch |
+| `forge.path` | no | the branch's root | the directory of the files branch that holds the volume's files |
+| `forge.approver` | yes | | the approver's numeric account id |
+| `forge.app` | yes | | the GitHub App's slug: its id names the bridge's own check suites, its bot account the bridge's own reviews |
+| `forge.tokenFile` | yes | | the App's installation token, read again at every request, so a rotation needs only the file rewritten |
+| `forge.caFile` | no | the platform's roots | the forge's CA, in PEM |
+| `check.image` | yes | | the consumer's check image, pinned by digest (`@sha256:`) |
+| `check.tarImage` | yes | | the plain tar image (busybox) that unpacks a check's input and runs the canary's probes, pinned by digest |
+| `check.command` | no | the image's own | the check's command, one word per value; repeatable |
+| `check.mountPath` | no | `/input` | where the check finds its input, read-only; absolute |
+| `check.timeout` | no | `10m` | how long a check may run (`500ms`, `5s`, `30m`, `24h`); past it the check fails |
+| `check.maxBytes` | no | `900k` | the largest compressed input checked (`512k`, `1m`); a larger one fails as too large to check |
+| `check.namespace` | yes | | the namespace the checks run in |
+| `check.runAsUser` | no | `65532` | the uid the check runs as; `0` is refused |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config FILE` | required | the settings file above |
+| `--state DIR` | `/var/lib/agentfs-bridge` | the bridge's own bare repository, the producer login and the server's CA as files; a cache of what the forge and the volume hold, rebuilt when empty |
+
+The bridge exports its metrics ([telemetry](telemetry.md#the-files-bridge))
+when `OTEL_EXPORTER_OTLP_ENDPOINT` or
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set (http/protobuf).

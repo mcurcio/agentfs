@@ -1,0 +1,10 @@
+agentfs-bridge bridges the volume {{ .Values.volume.name }} and {{ .Values.forge.repository }}'s branch {{ .Values.forge.branch }}.
+
+Its checks run in the namespace {{ .Values.check.namespace }}. Admit the
+bridge's pod to the git server: the CSI chart's server.networkPolicy.extraPeers
+must name this namespace ({{ .Release.Namespace }}). Read its log with:
+
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "agentfs-bridge.name" . }}
+
+docs/bridge.md says how it works; docs/runbooks/files-bridge.md what each
+alert means.

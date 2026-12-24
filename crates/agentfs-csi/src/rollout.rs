@@ -15,8 +15,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 
-use crate::kube::{Kube, KubeError, WatchEvent};
 use crate::node_switch::{NodePod, PodUid, RolloutState};
+use agentfs_kube::{Kube, KubeError, WatchEvent};
 
 /// The DaemonSet of the node plugin, and its pods' `app.kubernetes.io/name`.
 pub const PLUGIN_DAEMONSET: &str = "agentfs-csi-node";

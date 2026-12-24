@@ -22,9 +22,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::kube::Kube;
 use crate::server_admin::{Admin, AdminError, ServerRoot, write_atomic};
 use agentfs_contracts::identity::InstallId;
+use agentfs_kube::Kube;
 
 use crate::server_home::{CA_CONFIGMAP, INSTALL_SECRET, Login};
 
@@ -58,7 +58,7 @@ pub enum SetupError {
     #[error("the certificate: {0}")]
     Certificate(String),
     #[error(transparent)]
-    Kube(#[from] crate::kube::KubeError),
+    Kube(#[from] agentfs_kube::KubeError),
 }
 
 /// The default certificate's files, made when missing or made for other
@@ -175,8 +175,7 @@ pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
         eprintln!("server-setup: the CA is in ConfigMap {CA_CONFIGMAP}");
     }
     let admin = Admin::open(setup.root.clone(), setup.git.clone())?;
-    let current = kube
-        .install_secret_data(&setup.namespace)
+    let current = crate::kube::install_secret_data(kube, &setup.namespace)
         .await?
         .and_then(|data| {
             Some(Login {

@@ -1,0 +1,108 @@
+{{- $name := include "agentfs-bridge.name" . }}
+{{- $labels := include "agentfs-common.labels" . }}
+# The bridge's rights (docs/bridge.md, "Rights"): in the driver's
+# namespace, get on the volume's producer login and the git server's CA by
+# name; in the checks namespace, its Jobs and their ConfigMaps, the pods
+# they make, and a watch of the sandbox's NetworkPolicies and quota; get on
+# its one PersistentVolume. No pods/log, nothing in the claim's namespace,
+# no Pod creation.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Values.volume.driverNamespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ printf "agentfs-home-%s" .Values.volume.pv | quote }}]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    # The CSI chart's git server publishes its CA here (server_home).
+    resourceNames: [agentfs-git-server-ca]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Values.volume.driverNamespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Values.check.namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, get, watch, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create, get, watch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [watch]
+  - apiGroups: [""]
+    resources: [resourcequotas]
+    verbs: [watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Values.check.namespace }}
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "agentfs-bridge-%s-%s" .Release.Namespace $name | trunc 253 }}
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    resourceNames: [{{ .Values.volume.pv | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "agentfs-bridge-%s-%s" .Release.Namespace $name | trunc 253 }}
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "agentfs-bridge-%s-%s" .Release.Namespace $name | trunc 253 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}

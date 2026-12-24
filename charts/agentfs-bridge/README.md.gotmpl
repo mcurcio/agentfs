@@ -1,0 +1,49 @@
+# {{ template "chart.name" . }}
+
+{{ template "chart.description" . }}
+
+Generated from `values.yaml` by [helm-docs](https://github.com/norwoodj/helm-docs)
+(`helm-docs --chart-search-root charts`); CI fails when it is stale. What the
+bridge does, its rights and its checks are in [docs/bridge.md](../../docs/bridge.md);
+each alert's procedure in [the runbook](../../docs/runbooks/files-bridge.md).
+
+Install it once per bridged volume, into a namespace of its own, beside the
+CSI chart ([`agentfs-csi`](../agentfs-csi/README.md)) with its git server on.
+The volume's claim must carry the live-patches annotation, and the CSI chart's
+`server.networkPolicy.extraPeers` must admit this release's namespace.
+
+```sh
+helm install config-bridge oci://ghcr.io/mcurcio/charts/agentfs-bridge \
+  --namespace config-bridge --create-namespace --version <version> -f bridge.yaml
+```
+
+```yaml
+# bridge.yaml
+volume:
+  name: app
+  pv: pvc-0b3d8ef6-5c1f-5c2e-9a3b-6d9f0e1a2b3c
+  claim: apps/config
+forge:
+  repository: example/config
+  branch: files
+  approver: "12345"           # the one account whose approval lands
+  app: example-bridge         # the GitHub App's slug
+  token:
+    secretName: example-bridge-token   # an installation token, kept fresh
+check:
+  image: registry.example.com/validator@sha256:<digest>
+  tarImage: busybox@sha256:<digest>
+  command: [validate]
+  namespace: config-bridge-checks
+```
+
+It renders the bridge's Deployment (one replica, `Recreate`), its config file
+and ServiceAccount, its rights (a Role in the driver's namespace, a Role in
+the checks namespace, a ClusterRole on the one PersistentVolume), and the
+checks namespace: restricted Pod Security, a deny-all NetworkPolicy, a quota,
+a LimitRange, the account `agentfs-check` with no token, and two
+ValidatingAdmissionPolicies.
+
+{{ template "chart.requirementsSection" . }}
+
+{{ template "chart.valuesSection" . }}

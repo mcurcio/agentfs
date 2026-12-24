@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # The agentfs image: the `agentfs` binary built with the `https` and `ssh`
-# features and the `agentfs-csi` CSI driver, on Debian trixie with fuse3,
+# features, the `agentfs-csi` CSI driver and the `agentfs-bridge` files
+# bridge (docs/bridge.md), on Debian trixie with fuse3,
 # git, tini, mergiraf and the CA certificates. It runs as root, deliberately: the
 # sidecar must be root and privileged to mount FUSE with
 # Bidirectional propagation (docs/deployment.md "Security
@@ -32,6 +33,7 @@ COPY crates/agentfs-lines/Cargo.toml crates/agentfs-lines/
 COPY crates/agentfs-failpoints/Cargo.toml crates/agentfs-failpoints/
 COPY crates/agentfs-os/Cargo.toml crates/agentfs-os/
 COPY crates/agentfs-git/Cargo.toml crates/agentfs-git/
+COPY crates/agentfs-kube/Cargo.toml crates/agentfs-kube/
 COPY crates/agentfs-rules/Cargo.toml crates/agentfs-rules/
 COPY crates/agentfs-referee/Cargo.toml crates/agentfs-referee/
 COPY crates/agentfs-forms/Cargo.toml crates/agentfs-forms/
@@ -54,6 +56,7 @@ COPY crates/agentfs-core/Cargo.toml crates/agentfs-core/build.rs crates/agentfs-
 COPY crates/agentfs-core/proto crates/agentfs-core/proto
 COPY crates/agentfs-csi/Cargo.toml crates/agentfs-csi/build.rs crates/agentfs-csi/
 COPY crates/agentfs-csi/proto crates/agentfs-csi/proto
+COPY crates/agentfs-bridge-kube/Cargo.toml crates/agentfs-bridge-kube/
 # A workspace member the image does not build still needs its manifest.
 COPY crates/agentfs-model/Cargo.toml crates/agentfs-model/
 COPY crates/agentfs-conformance/Cargo.toml crates/agentfs-conformance/
@@ -62,19 +65,20 @@ COPY crates/agentfs-test-home/Cargo.toml crates/agentfs-test-home/
 COPY crates/agentfs-repo/Cargo.toml crates/agentfs-repo/
 # Every target a manifest declares must exist, so the record_step bench
 # gets a stub too.
-RUN mkdir -p crates/agentfs-align/src crates/agentfs-lines/src crates/agentfs-failpoints/src crates/agentfs-os/src crates/agentfs-git/src crates/agentfs-rules/src crates/agentfs-referee/src crates/agentfs-forms/src crates/agentfs-contracts/src crates/agentfs-volume/src crates/agentfs-clients/src crates/agentfs-trees/src crates/agentfs-patches/src crates/agentfs-bridge/src crates/agentfs-replication/src crates/agentfs-transport/src crates/agentfs-engine/src crates/agentfs-service/src crates/agentfs/src crates/agentfs-core/src crates/agentfs-core/benches crates/agentfs-fuse/src crates/agentfs-cli/src crates/agentfs-csi/src crates/agentfs-model/src crates/agentfs-conformance/src crates/agentfs-test-metrics/src crates/agentfs-test-home/src crates/agentfs-repo/src \
+RUN mkdir -p crates/agentfs-align/src crates/agentfs-lines/src crates/agentfs-failpoints/src crates/agentfs-os/src crates/agentfs-git/src crates/agentfs-kube/src crates/agentfs-rules/src crates/agentfs-referee/src crates/agentfs-forms/src crates/agentfs-contracts/src crates/agentfs-volume/src crates/agentfs-clients/src crates/agentfs-trees/src crates/agentfs-patches/src crates/agentfs-bridge/src crates/agentfs-replication/src crates/agentfs-transport/src crates/agentfs-engine/src crates/agentfs-service/src crates/agentfs/src crates/agentfs-core/src crates/agentfs-core/benches crates/agentfs-fuse/src crates/agentfs-cli/src crates/agentfs-csi/src crates/agentfs-bridge-kube/src crates/agentfs-model/src crates/agentfs-conformance/src crates/agentfs-test-metrics/src crates/agentfs-test-home/src crates/agentfs-repo/src \
  && echo "fn main() {}" > crates/agentfs-core/benches/record_step.rs \
- && touch crates/agentfs-align/src/lib.rs crates/agentfs-lines/src/lib.rs crates/agentfs-failpoints/src/lib.rs crates/agentfs-os/src/lib.rs crates/agentfs-git/src/lib.rs crates/agentfs-rules/src/lib.rs crates/agentfs-referee/src/lib.rs crates/agentfs-forms/src/lib.rs crates/agentfs-contracts/src/lib.rs crates/agentfs-volume/src/lib.rs crates/agentfs-clients/src/lib.rs crates/agentfs-trees/src/lib.rs crates/agentfs-patches/src/lib.rs crates/agentfs-bridge/src/lib.rs crates/agentfs-replication/src/lib.rs crates/agentfs-transport/src/lib.rs crates/agentfs-engine/src/lib.rs crates/agentfs-service/src/lib.rs crates/agentfs/src/lib.rs crates/agentfs-core/src/lib.rs crates/agentfs-fuse/src/lib.rs crates/agentfs-csi/src/lib.rs crates/agentfs-model/src/lib.rs crates/agentfs-conformance/src/lib.rs crates/agentfs-test-metrics/src/lib.rs crates/agentfs-test-home/src/lib.rs crates/agentfs-repo/src/lib.rs \
+ && touch crates/agentfs-align/src/lib.rs crates/agentfs-lines/src/lib.rs crates/agentfs-failpoints/src/lib.rs crates/agentfs-os/src/lib.rs crates/agentfs-git/src/lib.rs crates/agentfs-kube/src/lib.rs crates/agentfs-rules/src/lib.rs crates/agentfs-referee/src/lib.rs crates/agentfs-forms/src/lib.rs crates/agentfs-contracts/src/lib.rs crates/agentfs-volume/src/lib.rs crates/agentfs-clients/src/lib.rs crates/agentfs-trees/src/lib.rs crates/agentfs-patches/src/lib.rs crates/agentfs-bridge/src/lib.rs crates/agentfs-replication/src/lib.rs crates/agentfs-transport/src/lib.rs crates/agentfs-engine/src/lib.rs crates/agentfs-service/src/lib.rs crates/agentfs/src/lib.rs crates/agentfs-core/src/lib.rs crates/agentfs-fuse/src/lib.rs crates/agentfs-csi/src/lib.rs crates/agentfs-bridge-kube/src/lib.rs crates/agentfs-model/src/lib.rs crates/agentfs-conformance/src/lib.rs crates/agentfs-test-metrics/src/lib.rs crates/agentfs-test-home/src/lib.rs crates/agentfs-repo/src/lib.rs \
  && echo 'fn main() { std::process::exit(1) }' > crates/agentfs-cli/src/main.rs \
  && echo 'fn main() { std::process::exit(1) }' > crates/agentfs-csi/src/main.rs \
- && cargo build --release --locked -p agentfs-cli -p agentfs-csi --features agentfs-cli/https,agentfs-cli/ssh,agentfs-cli/otlp-tls
+ && echo 'fn main() { std::process::exit(1) }' > crates/agentfs-bridge-kube/src/main.rs \
+ && cargo build --release --locked -p agentfs-cli -p agentfs-csi -p agentfs-bridge-kube --features agentfs-cli/https,agentfs-cli/ssh,agentfs-cli/otlp-tls
 
 COPY crates crates
 # COPY keeps the sources' old mtimes, older than the stub artifacts: touch
 # them so cargo rebuilds the workspace crates instead of shipping the stub.
 RUN find crates -name '*.rs' -exec touch {} + \
- && cargo build --release --locked -p agentfs-cli -p agentfs-csi --features agentfs-cli/https,agentfs-cli/ssh,agentfs-cli/otlp-tls \
- && install -m 0755 target/release/agentfs target/release/agentfs-csi /usr/local/bin/
+ && cargo build --release --locked -p agentfs-cli -p agentfs-csi -p agentfs-bridge-kube --features agentfs-cli/https,agentfs-cli/ssh,agentfs-cli/otlp-tls \
+ && install -m 0755 target/release/agentfs target/release/agentfs-csi target/release/agentfs-bridge /usr/local/bin/
 
 # mergiraf, a syntax-aware git merge driver an operator may name in a
 # volume's `$GIT_DIR/info/attributes`: its own
@@ -109,7 +113,7 @@ FROM ${RUNTIME_IMAGE}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends fuse3 libssl3t64 ca-certificates git openssh-client tini \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=build /usr/local/bin/agentfs /usr/local/bin/agentfs-csi /usr/local/bin/
+COPY --from=build /usr/local/bin/agentfs /usr/local/bin/agentfs-csi /usr/local/bin/agentfs-bridge /usr/local/bin/
 COPY --from=mergiraf /out/bin/mergiraf /usr/local/bin/
 COPY --from=mergiraf /out/doc/ /usr/share/doc/mergiraf/
 # Fails the build if Debian's git is not the release CI runs: line identity depends
@@ -119,7 +123,7 @@ RUN test "$(git --version)" = "git version $(sed -n 1p /usr/share/agentfs/git-re
 # Fails the build if a shared library is missing, or a stub (which exits
 # 1) was shipped.
 RUN agentfs --version && agentfs probe --help >/dev/null \
- && agentfs-csi --version && tini --version && mergiraf --version
+ && agentfs-csi --version && agentfs-bridge --version && tini --version && mergiraf --version
 
 LABEL org.opencontainers.image.source="https://github.com/mcurcio/agentfs" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \

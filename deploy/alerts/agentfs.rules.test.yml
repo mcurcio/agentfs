@@ -457,3 +457,55 @@ tests:
       - eval_time: 18m
         alertname: AgentfsGitServerDiskLow
         exp_alerts: []
+
+  # The files bridge: each gauge alert fires once its gauge has held past
+  # its bar for its window, and the canary's alert at once on open or
+  # failed, never on closed.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_bridge_oldest_approved_seconds{job="agentfs-bridge",instance="bridge-0"}'
+        values: '0x5 1000x20'
+      - series: 'agentfs_bridge_projection_lag_seconds{job="agentfs-bridge",instance="bridge-0"}'
+        values: '700x20'
+      - series: 'agentfs_bridge_moved_in_a_row{job="agentfs-bridge",instance="bridge-0"}'
+        values: '2x5 3x5 0x5'
+      - series: 'agentfs_bridge_volume_unreadable{job="agentfs-bridge",instance="bridge-0"}'
+        values: '1x20'
+      - series: 'agentfs_bridge_forge_unreachable{job="agentfs-bridge",instance="bridge-0"}'
+        values: '1x5 0x15'
+      - series: 'agentfs_bridge_forge_skew_seconds{job="agentfs-bridge",instance="bridge-0"}'
+        values: '-12x20'
+      - series: 'agentfs_bridge_files_branch_diverged{job="agentfs-bridge",instance="bridge-0"}'
+        values: '1x20'
+      - series: 'agentfs_bridge_canary{job="agentfs-bridge",instance="bridge-0",result="open"}'
+        values: '0x3 1x2 0x10'
+      - series: 'agentfs_bridge_canary{job="agentfs-bridge",instance="bridge-0",result="closed"}'
+        values: '1x3 0x2 1x10'
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing",alertname=~"AgentfsBridge.*"}
+        eval_time: 4m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentfsBridgeCheckSandboxOpen",alertstate="firing",severity="critical",job="agentfs-bridge",instance="bridge-0",result="open"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing",alertname=~"AgentfsBridge.*"}
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentfsBridgeProjectionLag",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeMovedRepeatedly",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeFilesBranchDiverged",alertstate="firing",severity="critical",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing",alertname=~"AgentfsBridge.*"}
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentfsBridgeApprovedNotLanded",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeProjectionLag",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeVolumeUnreadable",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeForgeClockSkew",alertstate="firing",severity="warning",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1
+          - labels: 'ALERTS{alertname="AgentfsBridgeFilesBranchDiverged",alertstate="firing",severity="critical",job="agentfs-bridge",instance="bridge-0"}'
+            value: 1

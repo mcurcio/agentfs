@@ -310,7 +310,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     };
     // The remote objects, Secrets of the plugin's own namespace, read with
     // its token; outside a pod, none (only classes naming no remote serve).
-    match agentfs_csi::kube::Kube::in_cluster() {
+    match agentfs_kube::Kube::in_cluster() {
         Ok(kube) if !cli.namespace.is_empty() => {
             cfg.remotes = Arc::new(agentfs_csi::remotes::LiveRemotes {
                 kube,
@@ -472,7 +472,7 @@ const BACKOFF_MOST: Duration = Duration::from_secs(300);
 fn watch_evictions(layout: &Layout, node: &str, agentfs: &std::path::Path) {
     const FIRST: Duration = BACKOFF_FIRST;
     const MOST: Duration = BACKOFF_MOST;
-    let kube = match agentfs_csi::kube::Kube::in_cluster() {
+    let kube = match agentfs_kube::Kube::in_cluster() {
         Ok(kube) => kube,
         Err(e) => {
             eprintln!("settled caches of remote-backed volumes are not evicted on this node: {e}");
@@ -508,7 +508,7 @@ fn node_rollout(cli: &Cli, node: &str) -> Result<NodeRollout, String> {
     if cli.pod.is_empty() || cli.namespace.is_empty() {
         return Err("AGENTFS_CSI_POD and AGENTFS_CSI_NAMESPACE are not set".into());
     }
-    let kube = agentfs_csi::kube::Kube::in_cluster().map_err(|e| e.to_string())?;
+    let kube = agentfs_kube::Kube::in_cluster().map_err(|e| e.to_string())?;
     Ok(NodeRollout::new(
         kube,
         cli.namespace.clone(),
@@ -759,7 +759,7 @@ async fn server_setup(args: SetupArgs) -> Result<(), String> {
         names: args.names,
         git: args.git,
     };
-    let kube = agentfs_csi::kube::Kube::in_cluster().map_err(|e| e.to_string())?;
+    let kube = agentfs_kube::Kube::in_cluster().map_err(|e| e.to_string())?;
     agentfs_csi::server_setup::run(&setup, &kube)
         .await
         .map_err(|e| e.to_string())

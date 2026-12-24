@@ -1,0 +1,67 @@
+{{- $labels := include "agentfs-common.labels" . }}
+{{- $ns := .Values.check.namespace }}
+# The checks namespace (docs/bridge.md, "Checks"): empty but for what is
+# here, restricted Pod Security, no traffic either way, a quota on counts
+# with each container's default requests and limits, and the account every
+# check pod runs as, with no token. No Secret is made here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agentfs-bridge.checkAccount" . }}
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Nothing in, nothing out: the canary proves it holds before any check.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: checks
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.check.quota | nindent 4 }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: checks
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      {{- with .Values.check.resources.requests }}
+      defaultRequest:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.check.resources.limits }}
+      default:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

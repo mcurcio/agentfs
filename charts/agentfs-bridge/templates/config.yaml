@@ -1,0 +1,46 @@
+{{- include "agentfs-bridge.validate" . }}
+# The bridge's config file, read as git config
+# (docs/configuration.md, "The files bridge").
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agentfs-bridge.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentfs-bridge
+data:
+  bridge.conf: |
+    [bridge]
+    	volume = {{ include "agentfs-bridge.gitValue" .Values.volume.name }}
+    	pv = {{ include "agentfs-bridge.gitValue" .Values.volume.pv }}
+    	claim = {{ include "agentfs-bridge.gitValue" .Values.volume.claim }}
+    	driverNamespace = {{ include "agentfs-bridge.gitValue" .Values.volume.driverNamespace }}
+    {{- with .Values.volume.serverUrl }}
+    	serverUrl = {{ include "agentfs-bridge.gitValue" . }}
+    {{- end }}
+    [forge]
+    	kind = {{ include "agentfs-bridge.gitValue" .Values.forge.kind }}
+    	url = {{ include "agentfs-bridge.gitValue" .Values.forge.url }}
+    	repository = {{ include "agentfs-bridge.gitValue" .Values.forge.repository }}
+    	branch = {{ include "agentfs-bridge.gitValue" .Values.forge.branch }}
+    {{- with .Values.forge.path }}
+    	path = {{ include "agentfs-bridge.gitValue" . }}
+    {{- end }}
+    	approver = {{ include "agentfs-bridge.gitValue" .Values.forge.approver }}
+    	app = {{ include "agentfs-bridge.gitValue" .Values.forge.app }}
+    	tokenFile = {{ include "agentfs-bridge.gitValue" (include "agentfs-bridge.tokenFile" .) }}
+    {{- if .Values.forge.ca.configMapName }}
+    	caFile = {{ include "agentfs-bridge.gitValue" (include "agentfs-bridge.caFile" .) }}
+    {{- end }}
+    [check]
+    	image = {{ include "agentfs-bridge.gitValue" .Values.check.image }}
+    	tarImage = {{ include "agentfs-bridge.gitValue" .Values.check.tarImage }}
+    {{- range .Values.check.command }}
+    	command = {{ include "agentfs-bridge.gitValue" . }}
+    {{- end }}
+    	mountPath = {{ include "agentfs-bridge.gitValue" .Values.check.mountPath }}
+    	timeout = {{ include "agentfs-bridge.gitValue" .Values.check.timeout }}
+    	maxBytes = {{ include "agentfs-bridge.gitValue" .Values.check.maxBytes }}
+    	namespace = {{ include "agentfs-bridge.gitValue" .Values.check.namespace }}
+    	runAsUser = {{ include "agentfs-bridge.gitValue" .Values.check.runAsUser }}

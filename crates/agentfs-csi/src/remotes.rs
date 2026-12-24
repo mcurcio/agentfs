@@ -29,9 +29,9 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::kube::{Kube, KubeError, secret_bytes};
 use crate::params::NO_PATCH_REMOTE;
 use crate::server_admin::write_atomic;
+use agentfs_kube::{Kube, KubeError, secret_bytes};
 
 /// The prefix of every remote object's name: `agentfs-remote-<remote>`.
 /// No name of the driver's own Secrets (`agentfs-git-server-install`,
@@ -685,11 +685,11 @@ impl RemoteSource for LiveRemotes {
         let mut change = Change::Quiet;
         while let Some(event) = events.next().await {
             let (object_seen, next) = match event.map_err(source_error)? {
-                crate::kube::WatchEvent::Added(o) | crate::kube::WatchEvent::Modified(o) => {
+                agentfs_kube::WatchEvent::Added(o) | agentfs_kube::WatchEvent::Modified(o) => {
                     (o.clone(), Change::Object(secret_bytes(&o)))
                 }
-                crate::kube::WatchEvent::Deleted(o) => (o, Change::Deleted),
-                crate::kube::WatchEvent::Gone => {
+                agentfs_kube::WatchEvent::Deleted(o) => (o, Change::Deleted),
+                agentfs_kube::WatchEvent::Gone => {
                     // The version is gone: the next round reads it whole.
                     *version = None;
                     return Ok(change);

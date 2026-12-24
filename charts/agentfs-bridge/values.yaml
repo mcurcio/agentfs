@@ -1,0 +1,124 @@
+image:
+  # -- The agentfs image, which ships `agentfs-bridge`.
+  repository: ghcr.io/mcurcio/agentfs
+  # -- Its tag; empty means the chart's appVersion: a release's version
+  # for a released chart.
+  tag: ""
+  # -- A digest (`sha256:...`), optional; when set, it pins the image's
+  # content too, whatever its tag.
+  digest: ""
+  # -- The image's pull policy.
+  pullPolicy: IfNotPresent
+
+# -- Pull secrets for the bridge's image, as `[{name: ...}]`.
+imagePullSecrets: []
+
+# The one volume this release bridges: a tree volume homed on the CSI
+# chart's git server (docs/bridge.md).
+volume:
+  # -- The volume's name (`bridge.volume`), as its PersistentVolume's
+  # identity names it. Required.
+  name: ""
+  # -- The volume's PersistentVolume (`bridge.pv`). Required.
+  pv: ""
+  # -- The claim bound to it, as `<namespace>/<name>` (`bridge.claim`): the
+  # bridge refuses a PersistentVolume bound to any other. The claim must
+  # carry the live-patches annotation. Required.
+  claim: ""
+  # -- The CSI driver's namespace (`bridge.driverNamespace`), where the
+  # volume's producer login and the git server's CA are.
+  driverNamespace: agentfs-csi
+  # -- The git server's URL (`bridge.serverUrl`); empty means the CSI
+  # chart's server in `driverNamespace`.
+  serverUrl: ""
+
+# The forge repository whose files branch the volume is projected onto.
+forge:
+  # -- The forge (`forge.kind`); only `github` is built.
+  kind: github
+  # -- The forge's web URL (`forge.url`): `https://github.com`, or a GitHub
+  # Enterprise Server's.
+  url: https://github.com
+  # -- The repository, `<owner>/<name>` (`forge.repository`). Required.
+  repository: ""
+  # -- The files branch (`forge.branch`). Required.
+  branch: ""
+  # -- The directory of the files branch the volume's tree is projected
+  # under (`forge.path`); empty means the branch's root.
+  path: ""
+  # -- The approver's numeric account id (`forge.approver`): only that
+  # account's approval lands a request. Required.
+  approver: ""
+  # -- The GitHub App's slug (`forge.app`), whose installation token the
+  # bridge holds. Required.
+  app: ""
+  # The App installation token, kept fresh in a Secret by something else
+  # (the External Secrets Operator's GitHub generator, say): the bridge
+  # re-reads the file at every request.
+  token:
+    # -- The Secret holding the token, in the release's namespace. Required.
+    secretName: ""
+    # -- Its key.
+    key: token
+  # The forge's CA, for a GitHub Enterprise Server on a private CA
+  # (`forge.caFile`); none means the platform's roots.
+  ca:
+    # -- The ConfigMap holding the CA, in the release's namespace; empty
+    # means none.
+    configMapName: ""
+    # -- Its key.
+    key: ca.crt
+
+# The checks: the consumer's validator image run on each request's files
+# in a Job of the isolated namespace (docs/bridge.md, "Checks").
+check:
+  # -- The consumer's check image, pinned by digest (`check.image`).
+  # Required. It must run as a non-root user.
+  image: ""
+  # -- The plain tar image the init container unpacks the input with and
+  # the canary probes from, pinned by digest (`check.tarImage`): a busybox
+  # (`tar`, `nslookup`, `nc`). Required.
+  tarImage: ""
+  # -- The check's command, one word per item (`check.command`); empty
+  # means the image's own.
+  command: []
+  # -- Where the check finds the files (`check.mountPath`), read-only.
+  mountPath: /input
+  # -- How long a check may run (`check.timeout`).
+  timeout: 10m
+  # -- The largest compressed input checked (`check.maxBytes`); a larger one
+  # fails as too large to check. A ConfigMap holds at most 1 MiB.
+  maxBytes: 900k
+  # -- The uid the check runs as (`check.runAsUser`); never 0.
+  runAsUser: 65532
+  # -- The namespace the checks run in (`check.namespace`): the chart makes
+  # it, empty, with restricted Pod Security, a deny-all NetworkPolicy, a
+  # quota and admission policies. Required; a namespace of its own.
+  namespace: ""
+  # -- The checks namespace's object counts.
+  # A finished check's Job and ConfigMap stay ten minutes; the
+  # namespace's own kube-root-ca.crt counts as a ConfigMap.
+  quota:
+    pods: "10"
+    configmaps: "20"
+    count/jobs.batch: "10"
+  # -- Each check container's default requests and limits (a LimitRange):
+  # the check image's needs.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+# -- OpenTelemetry's exporter: `OTEL_EXPORTER_OTLP_ENDPOINT` (http/protobuf),
+# empty for no export (docs/telemetry.md).
+otlpEndpoint: ""
+
+# -- The bridge container's resources.
+resources: {}
+# -- The bridge's node selector.
+nodeSelector: {}
+# -- The bridge's tolerations.
+tolerations: []

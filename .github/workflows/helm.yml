@@ -61,6 +61,7 @@ jobs:
           for values in charts/agentfs-remote/ci/*-values.yaml ci/helm/remote-origin-values.yaml; do
             helm lint --strict charts/agentfs-remote -f "$values"
           done
+          helm lint --strict charts/agentfs-bridge -f charts/agentfs-bridge/ci/lint-values.yaml
           helm dependency update deploy/examples/helm-sidecar
           helm lint --strict deploy/examples/helm-sidecar
       - name: ct lint

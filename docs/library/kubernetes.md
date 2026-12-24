@@ -1,4 +1,4 @@
-# The Kubernetes adapter: `agentfs-csi`
+# The Kubernetes adapter: `agentfs-csi`, `agentfs-kube` and `agentfs-bridge-kube`
 
 `agentfs-csi` is a CSI driver. It lets a cluster hand an agentfs volume to a
 pod the way it hands out any other volume: a StorageClass, a claim, a mount.
@@ -377,6 +377,41 @@ as for a crashed host, for every volume, from `<node-state>/published/`. The
 procedures are in [CSI](../csi.md#8-recovery), the [CSI recovery
 runbook](../runbooks/csi-recovery.md) and the [upgrade
 runbook](../runbooks/upgrading-the-csi-driver.md).
+
+## The Kubernetes client (`agentfs-kube`)
+
+`agentfs-kube` is the layer's Kubernetes API client, with no agentfs
+object in it, at rank `leaf`: the driver and the files bridge both use it.
+`Kube::in_cluster()` reads the pod's service-account token and CA at every
+request, so a rotated token is picked up with no restart. Each call is one
+request on a path: `create`, `get` (a 404 is `None`), `list`, `watch` and
+`watch_for` (from a resource version, for a number of seconds; an empty
+version first lists what exists as `Added` events, so a watch needs only the
+`watch` verb), `replace`, `delete` with a uid precondition, `apply`, and
+`create_secret`; `secret_bytes` and `data_of` read a Secret's data.
+`https::https_request` is its one HTTPS request (hyper's HTTP/1 client over
+rustls, a CA file read at each request, a timeout), which the driver's git
+server client uses too; `Unreached` is a request known never to have left.
+
+## The files bridge (`agentfs-bridge-kube`)
+
+`agentfs-bridge-kube` is the files bridge in a cluster
+([files bridge](../bridge.md)): the binary `agentfs-bridge run --config
+FILE --state DIR` runs the service's loop
+([service](service.md#the-files-bridges-loop)) on its adapters, each a
+module:
+
+| Module | Adapter |
+|---|---|
+| `config` | The settings file, read with `git config --list -z`: every key of [configuration](../configuration.md#the-files-bridge-agentfs-bridge) checked, an unknown key refused |
+| `github` | `GitHub`, the `Forge` port and `ForgeObjects`: REST over `ureq` with ETags and the token read from its file at every request; the App's id and bot read at start (`discover`); Check Runs created completed (`external_id` the preview's key or the check's input), comments, the files branch fetched and pushed with `git --force-with-lease` |
+| `validator` | `JobValidator`, the `Validator` port: each check a Job and its input ConfigMap in the checks namespace, polled to its end, its verdict the check container's termination message; the canary (`canary_if_due`), run when the namespace's NetworkPolicies or ResourceQuotas change, and no check while the sandbox is not closed |
+| `volume` | The volume as the cluster names it: its PersistentVolume checked (`from_pv`), the producer login and the server's CA written into the state directory, `VolumeBridge` opened and the ref watch bound (`open`) |
+| `metrics` | The `agentfs.bridge.*` instruments ([telemetry](../telemetry.md#the-files-bridge)) and the loop's `Signals` |
+
+The binary retries the volume and the forge every 30 s until both answer,
+then loops: the canary when due, a cycle, and the volume's ref watch until
+the next 60-second poll of the forge.
 
 ## What this layer does not do
 

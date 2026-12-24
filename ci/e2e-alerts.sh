@@ -35,11 +35,16 @@ PROM=http://127.0.0.1:9090
 # (deploy/alerts/agentfs.rules.test.yml) check their rules. And
 # agentfs_telemetry_export_failures_total: a tree mount exports metrics only,
 # so the one export that could fail is the one that would carry the count.
+# And the files bridge's gauges: agentfs-bridge runs only in a cluster
+# beside a forge, and promtool's unit tests check their rules.
 RECORDING="agentfs_record_failures_total agentfs_commit_failures_total agentfs_journal_backlog
 agentfs_repack_failures_total agentfs_reconcile_failures_total agentfs_front_service_failures_total
 agentfs_push_oldest_unpushed_age_seconds agentfs_push_diverged agentfs_remote_misconfigured
 agentfs_patch_blocked"
-NOT_CAUSED=$(echo $RECORDING agentfs_telemetry_export_failures_total)
+BRIDGE="agentfs_bridge_oldest_approved_seconds agentfs_bridge_projection_lag_seconds
+agentfs_bridge_moved_in_a_row agentfs_bridge_volume_unreadable agentfs_bridge_forge_unreachable
+agentfs_bridge_forge_skew_seconds agentfs_bridge_files_branch_diverged agentfs_bridge_canary"
+NOT_CAUSED=$(echo $RECORDING $BRIDGE agentfs_telemetry_export_failures_total)
 for name in $NOT_CAUSED; do
   grep -w "$name" "$RULES" >/dev/null || fail "NOT_CAUSED names $name, which no rule names"
 done

@@ -38,14 +38,14 @@ are under [Future designs](#future-designs).
 | [The library: `agentfs`](library/agentfs.md) | The one crate a consumer depends on: the tree engine, the shared kernel, the domains and the service under one name, the consumer API and what it leaves out |
 | [The library: the shared kernel and the domains](library/domains.md) | The Volume, Clients and Trees domains over the shared kernel's ports: their services, rows, events and invariants |
 | [The library: `agentfs-service`](library/service.md) | One tree volume composed: its domains wired onto one store from the capabilities its caller mints, their events dispatched, the drain at a stop |
-| [The library: the files bridge](library/bridge.md) | A forge's reviewed request turned into a live patch: the values and ports, the request's machine and the approval rule (`agentfs-bridge`), the volume side (`agentfs_service::bridge`) and the inbox push (`agentfs_transport::inbox`) |
+| [The library: the files bridge](library/bridge.md) | A forge's reviewed request turned into a live patch: the values and ports, the request's machine and the approval rule (`agentfs-bridge`), the volume side and the loop (`agentfs_service::bridge`) and the inbox push (`agentfs_transport::inbox`) |
 | [The library: `agentfs-core`](library/core.md) | The recording engine: recording, history, pushing, restore, patches, forks and the history service, for building another front end or tooling |
 | [The library: `agentfs-engine`](library/engine.md) | The tree engine: git-backed tree views, their sessions, the domains' rows and the state area, for building another front end over tree views or tooling |
 | [The library: `agentfs-transport`](library/transport.md) | Git remotes for both engines: binding a remote, the push with its claim judged in the negotiation, credentials and host keys, failure kinds and the push stop |
 | [The tree engine's storage forms: `agentfs-forms`](library/forms.md) | When a tracked file is recorded and where its bytes are served: the forms, the triggers every call asks, the receipt every durability wait takes, the stores (lines, and a database member's pieces) and what a third form costs |
 | [The tree engine's landing rules: `agentfs-referee`](library/referee.md) | The tree views' landing rules, pure: how a fork's change lands in its upstream and what a sync shows, the queue's order and locks, and how their purity is checked |
 | [The filesystem: `agentfs-fuse` and `agentfs-cli`](library/filesystem.md) | The FUSE operations, the `agentfs` binary's commands, exit codes and control socket |
-| [The Kubernetes adapter: `agentfs-csi`](library/kubernetes.md) | The CSI driver as the adapter layer, and how to build on it |
+| [The Kubernetes adapter: `agentfs-csi`, `agentfs-kube` and `agentfs-bridge-kube`](library/kubernetes.md) | The CSI driver as the adapter layer, and how to build on it; the Kubernetes client; the files bridge's adapters |
 
 ## Deploying
 
@@ -54,7 +54,8 @@ are under [Future designs](#future-designs).
 | [Docker](docker.md) | The agentfs container and workload containers, with `docker run` and Compose |
 | [Kubernetes sidecar](deployment.md) | The container image and the privileged native sidecar on tree views, with the alert rules and Hermes |
 | [CSI driver](csi.md) | Tree volumes as claims for unprivileged pods: one `agentfs host` per volume, one pod per claim, fork claims landing in their source, kept volumes |
-| [Helm charts](helm.md) | The CSI driver chart, the remote chart (one remote of the driver) and the sidecar library chart |
+| [Helm charts](helm.md) | The CSI driver chart, the remote chart (one remote of the driver), the files bridge's chart and the sidecar library chart |
+| [The files bridge](bridge.md) | One volume's files as a branch on a forge, and an approved, checked pull request landed as a live patch: the loop, the GitHub App, the isolated checks and the canary, rights and what it gives up |
 
 ## Runbooks
 
@@ -73,6 +74,7 @@ that point to it.
 | [A crashed sidecar](runbooks/crashed-sidecar.md) | The daemon died in a pod |
 | [Upgrading the sidecar](runbooks/upgrading-the-sidecar.md) | Rolling out a new image for the sidecar, and moving a recording volume onto a tree volume |
 | [The history service is down](runbooks/history-service-down.md) | Fronts failing with `EIO` (`HistoryServiceUnavailable`) |
+| [The files bridge](runbooks/files-bridge.md) | An `AgentfsBridge*` alert: an approved request not landed, the files branch behind or moved, the volume or the forge unreachable, the check sandbox open |
 | [The chart's git server as a home](runbooks/home-server.md) | A server-homed volume's repository and login: attaching or removing a kept volume, re-issuing or rotating a login, rotating the certificate, adding an install |
 | [Recovering CSI volumes](runbooks/csi-recovery.md) | Incidents under the CSI driver: a crashed host, a lost hosts pod, a pod that will not mount, a claim that will not delete |
 | [A remote object refused](runbooks/remote-objects.md) | A CSI remote's Secret or grant that a claim or a host start refuses, by kind: missing, not granted, a bad config, a path in the config, an unknown key, a claim namespace left out |

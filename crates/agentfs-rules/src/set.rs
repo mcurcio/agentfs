@@ -111,6 +111,33 @@ pub const SQLITE_GROUP_ATTRIBUTES: &str = "\
 *.sqlite3-* agentfs.commit=fsync agentfs.group=sqlite
 ";
 
+/// A volume's `info/attributes` as a claim's settings compose it: the
+/// SQLite lines ([`SQLITE_GROUP_ATTRIBUTES`]) when `sqlite` is on, else a
+/// `-agentfs` line for each of their patterns, then the claim's own
+/// `attributes`, so a claim's line wins attribute by attribute. The CSI
+/// driver writes it into each volume; the files bridge judges names by it.
+pub fn claim_attributes(sqlite: bool, attributes: &str) -> String {
+    let mut text = if sqlite {
+        SQLITE_GROUP_ATTRIBUTES.to_owned()
+    } else {
+        SQLITE_GROUP_ATTRIBUTES
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(|pattern| format!("{pattern} -agentfs\n"))
+            .collect()
+    };
+    if !attributes.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(attributes);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
 /// The record attribute: `-agentfs` keeps a path out of history.
 const RECORD: &str = "agentfs";
 /// Git's merge attribute: `-merge` (or `binary`, git's macro for

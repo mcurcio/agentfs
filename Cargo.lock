@@ -71,6 +71,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentfs-bridge-kube"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
+ "agentfs-kube",
+ "agentfs-repo",
+ "agentfs-rules",
+ "agentfs-service",
+ "agentfs-transport",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "ureq",
+]
+
+[[package]]
 name = "agentfs-cli"
 version = "0.1.0"
 dependencies = [
@@ -200,6 +224,7 @@ dependencies = [
  "agentfs-contracts",
  "agentfs-engine",
  "agentfs-fuse",
+ "agentfs-kube",
  "agentfs-os",
  "agentfs-repo",
  "agentfs-rules",
@@ -319,6 +344,25 @@ dependencies = [
  "libc",
  "libgit2-sys",
  "tempfile",
+]
+
+[[package]]
+name = "agentfs-kube"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
 ]
 
 [[package]]

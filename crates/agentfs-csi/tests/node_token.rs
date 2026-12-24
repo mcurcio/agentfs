@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use agentfs_csi::kube::SERVICE_ACCOUNT_DIR;
+use agentfs_kube::SERVICE_ACCOUNT_DIR;
 
 fn read(path: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR"))

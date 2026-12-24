@@ -1,0 +1,128 @@
+{{- $labels := include "agentfs-common.labels" . }}
+{{- $ns := .Values.check.namespace }}
+{{- $tar := include "agentfs-bridge.cel" .Values.check.tarImage }}
+{{- $check := include "agentfs-bridge.cel" .Values.check.image }}
+{{- $account := include "agentfs-bridge.cel" (include "agentfs-bridge.checkAccount" .) }}
+{{- $prefix := printf "agentfs-bridge-%s" $ns | trunc 200 }}
+# Two admission policies on the checks namespace (docs/bridge.md,
+# "Checks"). The first, keyed on the bridge's account, admits only Jobs and
+# ConfigMaps of a check's shape, and no Pod. The second, keyed on the
+# namespace, admits only the Pods a check's Job makes. Both match CREATE and
+# UPDATE on pods, their ephemeral containers, jobs and configmaps, and fail
+# closed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}-bridge
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers, configmaps]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs]
+  matchConditions:
+    - name: the-bridge
+      expression: request.userInfo.username == {{ include "agentfs-bridge.cel" (include "agentfs-bridge.username" .) }}
+  variables:
+    - name: named
+      expression: >-
+        object.metadata.name.startsWith('agentfs-check-') ||
+        object.metadata.name.startsWith('agentfs-canary-')
+  validations:
+    - expression: request.resource.resource != 'pods'
+      message: the bridge makes no Pod; its checks are Jobs
+    - expression: >-
+        request.resource.resource != 'configmaps' || (variables.named &&
+        (!has(object.data) || size(object.data) == 0) &&
+        has(object.binaryData) && size(object.binaryData) == 1 &&
+        'input.tgz' in object.binaryData)
+      message: a check's ConfigMap holds its input archive, input.tgz, alone
+    - expression: >-
+        request.resource.resource != 'jobs' || (variables.named &&
+        has(object.spec.template.spec.initContainers) &&
+        size(object.spec.template.spec.initContainers) == 1 &&
+        object.spec.template.spec.initContainers[0].image == {{ $tar }} &&
+        size(object.spec.template.spec.containers) == 1 &&
+        object.spec.template.spec.containers[0].image == {{ $check }} &&
+        object.spec.template.spec.serviceAccountName == {{ $account }} &&
+        has(object.spec.template.spec.automountServiceAccountToken) &&
+        object.spec.template.spec.automountServiceAccountToken == false &&
+        object.spec.template.spec.volumes.all(v, has(v.emptyDir) ||
+          (has(v.configMap) && v.configMap.name == object.metadata.name)))
+      message: >-
+        a check's Job runs the tar image's one init container and the check
+        image's one container, as the check account with no token, with its
+        own ConfigMap and an emptyDir only
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $prefix }}-bridge
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  policyName: {{ $prefix }}-bridge
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}-pods
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers, configmaps]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs]
+  validations:
+    - expression: request.resource.resource != 'pods' || request.subResource == ''
+      message: no ephemeral container joins a check's pod
+    - expression: >-
+        request.resource.resource != 'pods' || (
+        has(object.spec.initContainers) && size(object.spec.initContainers) == 1 &&
+        object.spec.initContainers[0].image == {{ $tar }} &&
+        size(object.spec.containers) == 1 &&
+        object.spec.containers[0].image == {{ $check }} &&
+        (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0) &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, o.apiVersion == 'batch/v1' && o.kind == 'Job') &&
+        object.spec.volumes.all(v, has(v.emptyDir) || (has(v.configMap) &&
+          (v.configMap.name.startsWith('agentfs-check-') || v.configMap.name.startsWith('agentfs-canary-')))))
+      message: >-
+        a pod here is a check's: the tar image's one init container, the
+        check image's one container, a Job owner, its ConfigMap and an
+        emptyDir only
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $prefix }}-pods
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  policyName: {{ $prefix }}-pods
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}

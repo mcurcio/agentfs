@@ -1,0 +1,120 @@
+# The bridge: one replica, replaced whole (Recreate), with no lease: every
+# write it makes is leased or deduplicated (docs/bridge.md). Its state is
+# a cache of what the forge and the volume hold, kept in an emptyDir.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agentfs-bridge.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentfs-bridge
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentfs-bridge.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentfs-common.labels" . | nindent 4 }}
+    app.kubernetes.io/name: agentfs-bridge
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentfs-bridge
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentfs-bridge
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "agentfs-bridge.name" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bridge
+          image: {{ include "agentfs-bridge.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - agentfs-bridge
+            - run
+            - --config
+            - /etc/agentfs-bridge/bridge.conf
+            - --state
+            - /var/lib/agentfs-bridge
+          env:
+            - name: HOME
+              value: /var/lib/agentfs-bridge
+            {{- with .Values.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/agentfs-bridge
+              readOnly: true
+            - name: token
+              mountPath: /var/run/agentfs-bridge/token
+              readOnly: true
+            {{- if .Values.forge.ca.configMapName }}
+            - name: ca
+              mountPath: /var/run/agentfs-bridge/ca
+              readOnly: true
+            {{- end }}
+            - name: state
+              mountPath: /var/lib/agentfs-bridge
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "agentfs-bridge.name" . }}
+        # A projected Secret is refreshed in place when it rotates: the
+        # bridge reads the file at every request.
+        - name: token
+          secret:
+            secretName: {{ .Values.forge.token.secretName }}
+            items:
+              - key: {{ .Values.forge.token.key }}
+                path: {{ .Values.forge.token.key }}
+        {{- if .Values.forge.ca.configMapName }}
+        - name: ca
+          configMap:
+            name: {{ .Values.forge.ca.configMapName }}
+        {{- end }}
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -311,6 +311,28 @@ A queue take that fails stays queued and is tried again at each built event
 | `failed_takes` | Takes whose decision or land failed since the volume opened, each attempt counted |
 | `failing_takes` | Trees with a queue entry whose last take failed and that is still queued; `tree TakeFailed` on stderr names the entry |
 
+### The files bridge
+
+`agentfs-bridge` ([bridge.md](bridge.md)) exports its own instruments, as
+the service `agentfs-bridge`, over OTLP http/protobuf when an
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set. Each gauge is set at every cycle.
+
+| Metric | Type | Use |
+|---|---|---|
+| `agentfs.bridge.requests` | gauge, by `state` | Requests the bridge follows, by their state (every state, 0 when none) |
+| `agentfs.bridge.oldest_approved_seconds` | gauge (s) | How long the earliest approval not yet landed has waited; 0 when none |
+| `agentfs.bridge.projection_lag_seconds` | gauge (s) | How long the volume's root has moved without a projection on the files branch; 0 when shown |
+| `agentfs.bridge.checks` | counter, by `result` | Checks run: `pass`, `fail` |
+| `agentfs.bridge.live_verdicts` | counter, by `verdict` | Verdicts read of the bridge's live patches: `landed`, a held reason (`moved`, ...), `skipped`, `duplicate`, `waiting` |
+| `agentfs.bridge.moved_in_a_row` | gauge | The bridge's patches held `moved` in a row |
+| `agentfs.bridge.forge_reads` | counter, by `answer` | Forge API requests: `ok`, `not_modified` (an ETag's 304, which costs no rate limit), `not_found`, `refused`, `error` |
+| `agentfs.bridge.forge_skew_seconds` | gauge (s) | The forge's clock less the bridge's, from its `Date` header |
+| `agentfs.bridge.reviews_refused` | counter, by `reason` | Approval rule refusals, by the rule's reason (`by_author`, `by_app`, `not_at_head`, ...) |
+| `agentfs.bridge.canary` | gauge, by `result` | 1 at the last canary's result: `closed`, `open`, `failed` |
+| `agentfs.bridge.volume_unreadable` | gauge | 1 while the volume's refs or its PersistentVolume cannot be read |
+| `agentfs.bridge.forge_unreachable` | gauge | 1 while the forge's API cannot be read |
+| `agentfs.bridge.files_branch_diverged` | gauge | 1 while the files branch has moved under a projection's lease |
+
 ## Spans
 
 Spans `agentfs.record` (trigger, inputs, caller uid and pid, the
@@ -513,6 +535,15 @@ promtool's unit tests check when it fires. The other
 rules but `AgentfsTelemetryExportFailing` are on the recording engine's
 metrics, which no launcher emits any more; promtool's unit tests check
 them.
+
+The `agentfs-bridge` group is for the files bridge, each alert on one of
+its gauges and linking its procedure in
+[files-bridge.md](runbooks/files-bridge.md): `AgentfsBridgeApprovedNotLanded`,
+`AgentfsBridgeProjectionLag`, `AgentfsBridgeMovedRepeatedly`,
+`AgentfsBridgeVolumeUnreadable`, `AgentfsBridgeForgeUnreachable`,
+`AgentfsBridgeForgeClockSkew`, `AgentfsBridgeFilesBranchDiverged` and
+`AgentfsBridgeCheckSandboxOpen`. promtool's unit tests check when they
+fire; the `alerts` workflow does not run a bridge.
 
 `AgentfsGitServerDiskLow` is for the chart's git server, which exports no
 metric of its own: it reads the kubelet's

@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | `agentfs.mcurcio.github.io/exclude` | `exclude` | gitignore lines: `info/exclude` |
 //! | `agentfs.mcurcio.github.io/attributes` | `attributes` | gitattributes lines, after the SQLite lines: `info/attributes` |
-//! | `agentfs.mcurcio.github.io/sqlite` | `sqlite` | `"true"` (default): the SQLite lines ([`SQLITE_GROUP_ATTRIBUTES`]) first; `"false"`: those names left out (`-agentfs`) |
+//! | `agentfs.mcurcio.github.io/sqlite` | `sqlite` | `"true"` (default): the SQLite lines ([`agentfs_rules::SQLITE_GROUP_ATTRIBUTES`]) first; `"false"`: those names left out (`-agentfs`) |
 //!
 //! A fourth, `agentfs.mcurcio.github.io/live-patches` ([`live_patches`]),
 //! sets no recording: CreateVolume writes it into the volume's
@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use agentfs_rules::{RuleSet, RuleTexts, RulesError, SQLITE_GROUP_ATTRIBUTES};
+use agentfs_rules::{RuleSet, RuleTexts, RulesError, claim_attributes};
 use serde::{Deserialize, Serialize};
 
 /// The prefix of the driver's claim annotations.
@@ -247,25 +247,7 @@ impl ClaimSettings {
     /// `-agentfs` line for each of their patterns, then the claim's own
     /// lines, so a claim's line wins attribute by attribute.
     pub fn attributes_file(&self) -> String {
-        let mut text = if self.sqlite {
-            SQLITE_GROUP_ATTRIBUTES.to_owned()
-        } else {
-            SQLITE_GROUP_ATTRIBUTES
-                .lines()
-                .filter_map(|line| line.split_whitespace().next())
-                .map(|pattern| format!("{pattern} -agentfs\n"))
-                .collect()
-        };
-        if !self.attributes.is_empty() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&self.attributes);
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-        }
-        text
+        claim_attributes(self.sqlite, &self.attributes)
     }
 }
 
@@ -316,7 +298,7 @@ mod tests {
         let s = ClaimSettings::from_annotations(&BTreeMap::new()).unwrap();
         assert_eq!(s, ClaimSettings::default());
         assert!(s.sqlite);
-        assert_eq!(s.attributes_file(), SQLITE_GROUP_ATTRIBUTES);
+        assert_eq!(s.attributes_file(), agentfs_rules::SQLITE_GROUP_ATTRIBUTES);
         assert_eq!(s.exclude_file(), "");
     }
 
@@ -406,7 +388,10 @@ mod tests {
             ..ClaimSettings::default()
         };
         let file = s.attributes_file();
-        assert!(file.starts_with(SQLITE_GROUP_ATTRIBUTES), "{file}");
+        assert!(
+            file.starts_with(agentfs_rules::SQLITE_GROUP_ATTRIBUTES),
+            "{file}"
+        );
         assert!(file.ends_with("x.db -agentfs\n"), "{file}");
         let r = rules(&s);
         assert_eq!(

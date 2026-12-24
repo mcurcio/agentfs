@@ -3,7 +3,7 @@
 **Proposed, not built.** Live patches are built: a patch an integrator asks to land now lands in a served volume only
 as a fast-forward of the root, woken by the ref watch, as [patches](../../patches.md#live-patches) describes. This page
 holds the parts not built yet. The commit that lands the last of them deletes this page and moves the behaviour into
-the library and operator docs. Their consumer on a forge is the [files bridge](files-bridge.md).
+the library and operator docs. Their consumer on a forge is the [files bridge](../../bridge.md).
 
 ## The producer Secret
 

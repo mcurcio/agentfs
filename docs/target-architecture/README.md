@@ -54,7 +54,6 @@ Smaller slices, one page each:
 | Faster saves and landings with large files or many saves | [Save and take speed](future/save-and-take-speed.md) |
 | Upkeep still under the volume lock: the catch-up's overlay walk, a dead client's closes, the fork copy (gated on a figure) | [Latency and upkeep](future/latency-upkeep.md) |
 | Live patches, the rest: the producer Secret, `patch diff --dir`, the home model's and Phase 1's live cases | [Live landing](future/live-landing.md) |
-| A volume's files as pull requests on a forge, landed as live patches after review | [Files bridge](future/files-bridge.md) |
 | Recovery tooling beyond restore and revert | [Recovery tooling](future/recovery-tooling.md) |
 | The rest of the crate split: M4's replication and transport crates, M9's deletion of agentfs-core and the front's `fuse` feature | [Crate split](future/crate-split.md) |
 | Sandbox overlay: shared locks, inode gaps, hosting on a front | [Overlay gaps](future/sandbox-overlay-gaps.md) |

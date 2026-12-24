@@ -1,0 +1,18 @@
+# chart-testing's lint values (ci/ct.yaml): a bridge with every required
+# value. ci/e2e-bridge.sh installs the chart on kind (f8.yml).
+volume:
+  name: app
+  pv: pvc-0b3d8ef6
+  claim: apps/config
+forge:
+  repository: example/config
+  branch: files
+  approver: "42"
+  app: example-bridge
+  token:
+    secretName: example-bridge-token
+check:
+  image: registry.example.com/validator@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  tarImage: registry.example.com/busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  command: [validate, --strict]
+  namespace: example-checks

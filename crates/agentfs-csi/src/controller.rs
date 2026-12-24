@@ -101,7 +101,6 @@ use crate::csi::v1::{
 };
 use crate::error::Error;
 use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
-use crate::kube::{Kube, KubeError, Made};
 use crate::layout::{Layout, validate_handle};
 use crate::params::{
     ForkClass, PVC_NAME, PVC_NAMESPACE, ParamError, VolumeContext, VolumeParams, is_fork_class,
@@ -110,11 +109,12 @@ use crate::params::{
 use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord};
 use crate::server_home::{
     AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
-    REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached, VolumeLogins,
-    secret_name,
+    REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, VolumeLogins, secret_name,
 };
 use crate::supervisor::{StartGuard, Supervisor};
 use crate::volume;
+use agentfs_kube::https::Unreached;
+use agentfs_kube::{Kube, KubeError, Made};
 
 #[derive(Clone)]
 pub struct ControllerService {

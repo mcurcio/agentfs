@@ -443,6 +443,37 @@ which 4.6 s is P (`the_previews_cost_on_a_large_root` in
 `AGENTFS_BRIDGE_PREVIEW_FILES=120000`, an unoptimized test build on one
 machine; a release build was not measured).
 
+## The files bridge's loop
+
+`bridge::driver::Driver` is the loop that runs the bridge
+([files bridge](../bridge.md#the-loop)): generic over the three ports
+`Forge`, `VolumeSide` and `Validator`, it holds the requests it follows and
+steps each one's machine (`agentfs_bridge::machine::step`), so an adapter
+supplies only the ports. The `agentfs-bridge` binary runs it with GitHub, a
+Kubernetes Job and a `VolumeBridge` ([kubernetes](kubernetes.md#the-files-bridge-agentfs-bridge-kube)).
+
+| Call | What it does |
+|---|---|
+| `Driver::new(forge, volume, validator, approver, signals)` | A loop with nothing followed yet: the first cycle steps every open request from `Published` |
+| `cycle(poll_forge)` | The volume's refs; when `poll_forge`, the files branch's tip, the root it projects and the open requests; each request's machine stepped and its actions carried out through the ports; then the root's projection. A side that cannot be read is the cycle's error, and nothing is decided |
+| `states()` | Each followed request's state |
+
+Beyond the ports it needs two small traits: `ForgeObjects` (fetch the files
+branch and a request's head into the volume side's repository, read the root
+a projection names, the bridge's bot account) and `VolumeExtra` (the `moved`
+count, and whether an error is the inbox's answer to a leased push, which
+`VolumeBridge` implements). It reports through `Signals`, an adapter's
+metrics, every method a no-op by default (`NoSignals`).
+
+Each action is deduplicated by what the forge or the volume already shows:
+a preview by its key, a check by its input, a submit by its tip, a report
+by its text (in memory: a restart may repeat the last report). Submits go
+one at a time, the earliest approval first. A request's approval is judged
+with `Clock::Forge`, the times the forge set. A projection is pushed leased
+on the branch's last tip; a refused lease sets `files_branch_diverged` and is
+never forced. The loop's tests run it against fakes of all three ports
+(`src/bridge/driver/tests.rs`).
+
 ## Dispatch
 
 Each domain publishes its event once its step is durable. After the call

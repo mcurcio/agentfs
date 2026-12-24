@@ -171,7 +171,7 @@ jobs:
           REGISTRY: ghcr.io/mcurcio/charts
         run: |
           set -u
-          charts=(agentfs-sidecar agentfs-remote agentfs-csi)
+          charts=(agentfs-sidecar agentfs-remote agentfs-bridge agentfs-csi)
           stage=127.0.0.1:5000/charts
           errors=$(mktemp)
           # Every crane call is bounded: 60 s each (timeout's exit 124), and
@@ -326,13 +326,15 @@ jobs:
           }
 
           # Packaged once and staged: the digest copied is the staged one.
-          # agentfs-csi and agentfs-remote bundle charts/agentfs-common, the
+          # agentfs-csi, agentfs-remote and agentfs-bridge bundle charts/agentfs-common, the
           # library linked at their charts/agentfs-common: it is not
           # published on its own.
           mkdir dist
           declare -A digest how
           for name in "${charts[@]}"; do
-            if [ "$name" = agentfs-csi ]; then
+            # The CSI and bridge charts run the agentfs image, its tag
+            # their appVersion.
+            if [ "$name" = agentfs-csi ] || [ "$name" = agentfs-bridge ]; then
               helm package "charts/$name" --version "$VERSION" --app-version "$APP" -d dist
             else
               helm package "charts/$name" --version "$VERSION" -d dist

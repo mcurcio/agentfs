@@ -29,6 +29,8 @@ use agentfs_contracts::volume::VOLUME_ID_TRAILER;
 use agentfs_engine::layout;
 use agentfs_transport::inbox::{InboxError, Lease, Producer, Queued};
 
+pub mod driver;
+
 /// Where the bridge keeps the root's head it last fetched.
 const ROOT_REF: &str = "refs/bridge/root";
 /// Where the bridge keeps the Patches row it last fetched.

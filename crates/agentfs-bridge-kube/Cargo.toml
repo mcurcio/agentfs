@@ -1,0 +1,49 @@
+[package]
+name = "agentfs-bridge-kube"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The files bridge in a cluster: agentfs-bridge, its GitHub forge, its Job checks and its loop"
+
+[package.metadata.agentfs]
+rank = "kubernetes"
+
+[[bin]]
+name = "agentfs-bridge"
+path = "src/main.rs"
+
+[dependencies]
+# The bridge's values and ports.
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
+# The volume side (VolumeBridge) and the loop that drives the bridge's
+# machine on the ports (bridge::driver).
+agentfs-service = { version = "0.1.0", path = "../agentfs-service" }
+# The inbox's errors, `git` in the bridge's repository, and the ref watch of
+# the volume's inbox location (its `https` feature: native-tls, OpenSSL).
+agentfs-transport = { version = "0.1.0", path = "../agentfs-transport", features = ["https"] }
+# The Kubernetes API: the PV, the volume's Secret, the CA, the checks' Jobs.
+agentfs-kube = { version = "0.1.0", path = "../agentfs-kube" }
+# The volume's rules as its claim froze them.
+agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
+base64 = "0.22"
+# The forge's times (RFC 3339) and its Date header.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4.6.7", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
+tokio-stream = "0.1.19"
+# GitHub's REST API: one blocking request at a time over native-tls
+# (OpenSSL), as the ref watch.
+ureq = { version = "3.4", default-features = false, features = ["native-tls"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"] }
+# OTLP over http/protobuf with a blocking client, as the `agentfs` binary.
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics"] }
+
+[dev-dependencies]
+# The markdown reader of the documentation tests (src/main.rs).
+agentfs-repo = { version = "0.0.0", path = "../agentfs-repo" }
+tempfile = "3.27.0"

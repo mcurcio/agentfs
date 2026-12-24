@@ -2,7 +2,8 @@
 
 Three charts install what [`deploy/`](../deploy) holds, for clusters run
 with Helm. They render the same objects as the kustomize bases, and CI
-checks that they do (§5).
+checks that they do (§5). A fourth, `agentfs-bridge`, installs the files
+bridge, which has no kustomize base.
 
 - [1. What is here](#1-what-is-here)
 - [2. Install the CSI driver](#2-install-the-csi-driver)
@@ -19,11 +20,12 @@ checks that they do (§5).
 |---|---|---|
 | [`charts/agentfs-csi`](../charts/agentfs-csi) | application | The CSI driver ([csi.md](csi.md)): CSIDriver, RBAC with the provisioner and node switch admission policies that narrow it, the node plugin DaemonSet with its per-node csi-provisioner, the hosts DaemonSet, the claim and class admission policies and StorageClasses; optionally a minimal git server (§2) |
 | [`charts/agentfs-remote`](../charts/agentfs-remote) | application | One remote of the driver, installed once per remote: its remote object and grant; optionally a StorageClass on the git server mirroring it, and a GitHub App token minted into it by the External Secrets Operator ([Remotes](#remotes)) |
+| [`charts/agentfs-bridge`](../charts/agentfs-bridge) | application | The files bridge of one volume ([bridge.md](bridge.md)): its Deployment, config and rights, and the isolated namespace its checks run in, with its admission policies, deny-all NetworkPolicy, quota and canary's account |
 | [`charts/agentfs-sidecar`](../charts/agentfs-sidecar) | library | Helpers that add the sidecar ([deployment.md](deployment.md)) to a workload's own chart |
-| [`charts/agentfs-common`](../charts/agentfs-common) | library, not published | The one home of what the CSI and remote charts share: the driver's name, the node plugin's account, the git server's remote name and secret parameters, the labels. Each of the two links it at `charts/agentfs-common` (a symbolic link, so every render from the tree has it without `helm dependency build`) and `helm package` bundles it |
+| [`charts/agentfs-common`](../charts/agentfs-common) | library, not published | The one home of what the CSI, remote and bridge charts share: the driver's name, the node plugin's account, the git server's remote name and secret parameters, the labels. Each of them links it at `charts/agentfs-common` (a symbolic link, so every render from the tree has it without `helm dependency build`) and `helm package` bundles it |
 | [`deploy/examples/helm-sidecar`](../deploy/examples/helm-sidecar) | application, not published | A workload using the helpers: `deploy/sidecar` as Helm renders it |
 
-The three published charts are at `oci://ghcr.io/mcurcio/charts` (§7).
+The four published charts are at `oci://ghcr.io/mcurcio/charts` (§7).
 
 ## 2. Install the CSI driver
 
@@ -532,7 +534,8 @@ The `helm` workflow ([`.github/workflows/helm.yml`](../.github/workflows/helm.ym
 on every push and pull request:
 
 - **lint:** `helm lint --strict` of the charts and the example (the
-  remote chart with each of its `ci/*-values.yaml`), `ct lint`
+  remote chart with each of its `ci/*-values.yaml`, the bridge chart with
+  its `ci/lint-values.yaml`), `ct lint`
   (chart-testing, [`ci/ct.yaml`](../ci/ct.yaml): Chart.yaml schema,
   yamllint, the values in each chart's `ci/`), the READMEs current
   with helm-docs ([`ci/install-helm-docs.sh`](../ci/install-helm-docs.sh)),
@@ -647,12 +650,12 @@ volume is made on it).
 
 The `charts-publish` workflow
 ([`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml))
-packages the three charts and pushes them (`agentfs-csi` and
-`agentfs-remote` each with `charts/agentfs-common` bundled inside) with the workflow's `GITHUB_TOKEN`
+packages the four charts and pushes them (`agentfs-csi`,
+`agentfs-remote` and `agentfs-bridge` each with `charts/agentfs-common` bundled inside) with the workflow's `GITHUB_TOKEN`
 (`packages: write`) to `oci://ghcr.io/mcurcio/charts`, for a push to `main`
 or a `v*` tag:
 
-| Push | Chart version | `agentfs-csi` appVersion | Images image.yml publishes |
+| Push | Chart version | `agentfs-csi` and `agentfs-bridge` appVersion | Images image.yml publishes |
 |---|---|---|---|
 | `main` | `<Chart.yaml version>-main.<image.yml's run number>` | the commit | `:<commit>` and `:latest` |
 | tag `vX.Y.Z` | `X.Y.Z` | `X.Y.Z` | `:<commit>` and `:X.Y.Z` |
@@ -674,14 +677,14 @@ the images do not depend on; a cancelled run, superseded by a newer push,
 publishes nothing.
 
 A version is released only when its run's summary says
-`<version> published`, listing the three charts with their digests.
+`<version> published`, listing the four charts with their digests.
 Until then a version may be partly in the registry; nothing announces it.
 The run packages each chart once and `helm push`es it to a registry it
 starts on the runner (`crane registry serve`), then copies each chart from
 there to GHCR with `crane copy`, in the order `agentfs-sidecar`,
-`agentfs-remote`, `agentfs-csi`. `agentfs-csi` and `agentfs-remote` are
+`agentfs-remote`, `agentfs-bridge`, `agentfs-csi`. `agentfs-csi` and `agentfs-remote` are
 installed at one version (§2), so for a version this workflow publishes,
-once `agentfs-csi` is there, the other two are already there. That holds
+once `agentfs-csi` is there, the other three are already there. That holds
 only for versions published in this order: `0.1.0-main.1958`, published by
 an earlier copy of the workflow, stays partial. Before each copy the chart
 is looked up: a chart already at the version is kept, with its digest, and
@@ -704,7 +707,7 @@ it are not copied. Each crane call is cut off after 60 seconds, and the
 step stops retrying at a 20-minute deadline, so a slow GHCR fails the run
 with an error inside the job's 25 minutes rather than having it cancelled. Each copy must then resolve, by its tag,
 to the digest copied within 60 seconds before the next chart starts; once
-all three are in place, each is looked up again at the digest the run
+all four are in place, each is looked up again at the digest the run
 copied or kept, and only then is the summary written.
 
 Why the charts are staged and copied: helm 3.22.1's `helm push` (oras-go

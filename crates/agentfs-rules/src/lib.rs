@@ -11,5 +11,5 @@ mod set;
 pub use operator::{AttrState, OperatorRules};
 pub use set::{
     NewKind, PathFacts, Placement, RuleSet, RuleTexts, RulesError, SQLITE_GROUP_ATTRIBUTES,
-    Untracked,
+    Untracked, claim_attributes,
 };

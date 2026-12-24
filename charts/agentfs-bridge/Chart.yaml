@@ -1,0 +1,24 @@
+apiVersion: v2
+name: agentfs-bridge
+description: >-
+  The agentfs files bridge for one volume: agentfs-bridge, which turns
+  approved requests on a forge repository's files branch into live patches
+  of the volume and projects the volume's saves onto that branch, and the
+  isolated namespace its checks run in.
+type: application
+# The repository's version; CI publishes it like charts/agentfs-csi
+# (docs/helm.md), its appVersion the agentfs image's tag.
+version: 0.1.0
+appVersion: 0.1.0
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/mcurcio/agentfs
+sources:
+  - https://github.com/mcurcio/agentfs
+keywords: [git, forge, github, review, patches]
+# The shared names and helpers (charts/agentfs-common), linked at
+# charts/agentfs-common so every render from the tree has it with no
+# `helm dependency build`; `helm package` bundles it.
+dependencies:
+  - name: agentfs-common
+    version: 0.1.0
+    repository: file://../agentfs-common

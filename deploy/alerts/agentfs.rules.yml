@@ -332,3 +332,103 @@ groups:
             The claim's size is fixed at install; see
             docs/runbooks/home-server.md.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/home-server.md
+  # The files bridge (agentfs-bridge, docs/bridge.md): one instance per
+  # bridged volume, its gauges set at every cycle.
+  - name: agentfs-bridge
+    rules:
+      - alert: AgentfsBridgeApprovedNotLanded
+        expr: agentfs_bridge_oldest_approved_seconds > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "an approved request has not landed in {{ $value | humanizeDuration }} ({{ $labels.instance }})"
+          description: >-
+            The bridge holds an approved request that is not yet a landed live
+            patch: its submit, the volume's verdict or its re-read is stuck.
+            The bridge's log names the request and its state.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#approved-not-landed
+      - alert: AgentfsBridgeProjectionLag
+        expr: agentfs_bridge_projection_lag_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the volume's saves are not on the files branch ({{ $labels.instance }})"
+          description: >-
+            The volume's root moved {{ $value | humanizeDuration }} ago and
+            the files branch does not show it yet. Requests based on the
+            branch are refused until it does.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#projection-lag
+      - alert: AgentfsBridgeMovedRepeatedly
+        expr: agentfs_bridge_moved_in_a_row >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "the bridge's patches were held moved {{ $value }} times in a row ({{ $labels.instance }})"
+          description: >-
+            Each live patch the bridge submitted found the volume's root moved
+            before it landed: the workload saves faster than requests land.
+            Each is re-queued with no review, or refused if it touches what
+            moved.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#moved-repeatedly
+      - alert: AgentfsBridgeVolumeUnreadable
+        expr: agentfs_bridge_volume_unreadable == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the bridge cannot read its volume ({{ $labels.instance }})"
+          description: >-
+            The volume's refs on the git server, or its PersistentVolume,
+            cannot be read: nothing is previewed, submitted or projected
+            until they can.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#volume-unreadable
+      - alert: AgentfsBridgeForgeUnreachable
+        expr: agentfs_bridge_forge_unreachable == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the bridge cannot read the forge ({{ $labels.instance }})"
+          description: >-
+            The forge's API refused or did not answer the bridge's last poll:
+            its token, the network or a rate limit. Requests wait; nothing is
+            lost.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#forge-unreachable
+      - alert: AgentfsBridgeForgeClockSkew
+        expr: abs(agentfs_bridge_forge_skew_seconds) > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the forge's clock is {{ $value }}s off the bridge's ({{ $labels.instance }})"
+          description: >-
+            The forge's Date header and the bridge's node disagree by more than
+            10 seconds. The bridge orders previews and reviews by the forge's
+            own times; a skew this wide means one of the two clocks is wrong.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#forge-clock-skew
+      - alert: AgentfsBridgeFilesBranchDiverged
+        expr: agentfs_bridge_files_branch_diverged == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the files branch moved under the bridge's projection ({{ $labels.instance }})"
+          description: >-
+            The files branch is not where the bridge left it, so its
+            projection's lease was refused and the volume's saves are not
+            shown. Only the bridge's App may push the branch.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#files-branch-diverged
+      - alert: AgentfsBridgeCheckSandboxOpen
+        expr: agentfs_bridge_canary{result=~"open|failed"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "the bridge's check sandbox is not closed: canary {{ $labels.result }} ({{ $labels.instance }})"
+          description: >-
+            The canary pod of the checks namespace reached the network
+            (open), or could not run (failed). Every check is refused until a
+            canary finds the sandbox closed; the bridge's log names what it
+            reached.
+          runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/files-bridge.md#check-sandbox-open

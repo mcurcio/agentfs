@@ -28,7 +28,7 @@
 - [The tree engine's storage forms: agentfs-forms](library/forms.md)
 - [The tree engine's landing rules: agentfs-referee](library/referee.md)
 - [The filesystem: agentfs-fuse and agentfs-cli](library/filesystem.md)
-- [The Kubernetes adapter: agentfs-csi](library/kubernetes.md)
+- [The Kubernetes adapter: agentfs-csi, agentfs-kube and agentfs-bridge-kube](library/kubernetes.md)
 
 # Deploying
 
@@ -36,6 +36,7 @@
 - [Kubernetes sidecar](deployment.md)
 - [CSI driver](csi.md)
 - [Helm charts](helm.md)
+- [The files bridge](bridge.md)
 
 # Runbooks
 
@@ -50,6 +51,7 @@
 - [Upgrading the sidecar](runbooks/upgrading-the-sidecar.md)
 - [The history service is down](runbooks/history-service-down.md)
 - [The chart's git server as a home](runbooks/home-server.md)
+- [The files bridge](runbooks/files-bridge.md)
 - [Recovering CSI volumes](runbooks/csi-recovery.md)
 - [A remote object refused](runbooks/remote-objects.md)
 - [Upgrading the CSI driver](runbooks/upgrading-the-csi-driver.md)
@@ -94,7 +96,6 @@
   - [Save and take speed](target-architecture/future/save-and-take-speed.md)
   - [Latency and upkeep](target-architecture/future/latency-upkeep.md)
   - [Live landing](target-architecture/future/live-landing.md)
-  - [Files bridge](target-architecture/future/files-bridge.md)
   - [Recovery tooling](target-architecture/future/recovery-tooling.md)
   - [Overlay gaps](target-architecture/future/sandbox-overlay-gaps.md)
   - [Power-loss coverage](target-architecture/future/power-loss-coverage.md)

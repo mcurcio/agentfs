@@ -16,8 +16,8 @@ use tokio_stream::StreamExt as _;
 
 use crate::DRIVER_NAME;
 use crate::error::Error;
-use crate::kube::{Kube, WatchEvent};
 use crate::layout::Layout;
+use agentfs_kube::{Kube, WatchEvent};
 
 /// The PersistentVolumes, cluster-wide.
 const PVS: &str = "/api/v1/persistentvolumes";
@@ -54,7 +54,7 @@ enum Watching {
 fn follow(
     live: &mut BTreeSet<VolumeId>,
     version: &mut String,
-    event: Result<WatchEvent, crate::kube::KubeError>,
+    event: Result<WatchEvent, agentfs_kube::KubeError>,
 ) -> Watching {
     let pv = match event {
         Ok(WatchEvent::Added(pv) | WatchEvent::Modified(pv)) => {
@@ -124,7 +124,7 @@ impl EvictWatch {
     ///
     /// [`Error`]: the API server refused the list (its RBAC, say).
     pub async fn run(self) -> Result<(), Error> {
-        let unavailable = |e: crate::kube::KubeError| Error::Unavailable(e.to_string());
+        let unavailable = |e: agentfs_kube::KubeError| Error::Unavailable(e.to_string());
         loop {
             let (items, mut version) = self.kube.list(PVS).await.map_err(unavailable)?;
             let mut live: BTreeSet<VolumeId> = items.iter().filter_map(volume_of).collect();
@@ -234,7 +234,7 @@ mod tests {
             follow(
                 &mut live,
                 &mut version,
-                Err(crate::kube::KubeError::Unreached("down".into()))
+                Err(agentfs_kube::KubeError::Unreached("down".into()))
             ),
             Watching::Relist
         );

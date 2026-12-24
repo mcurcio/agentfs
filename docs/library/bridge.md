@@ -2,7 +2,7 @@
 
 The files bridge turns a reviewed pull request on a forge into a [live
 patch](../patches.md#live-patches) of one volume, and shows the volume's files
-on the forge as a branch, the **files branch**. Three pieces are built, each in
+on the forge as a branch, the **files branch**. Its library pieces are built, each in
 the lowest layer that can own it:
 
 | Piece | Crate, module | What it holds |
@@ -11,11 +11,12 @@ the lowest layer that can own it:
 | The request's machine | `agentfs-bridge` (`agentfs::bridge`) | Pure and `no_std` outside its tests: the base rule, the table, the binding, the approval rule, the withdrawal triggers, the `moved` count, the order and the dedup by tip |
 | The volume side | `agentfs_service::bridge` | `VolumeBridge`, the producer-side client of a volume's history, which implements `VolumeSide` ([service](service.md#the-files-bridge)) |
 | The inbox push | `agentfs_transport::inbox` | The layout-free push of a tip to a volume's inbox, which `patch submit` uses too ([transport](transport.md#the-inbox-push)) |
+| The loop | `agentfs_service::bridge::driver` | `Driver`, which steps each request's machine and carries out its actions through the three ports ([service](service.md#the-files-bridges-loop)) |
 
-The forge's adapter (GitHub), the validator's (a Kubernetes Job), the bridge
-binary and its chart are not built
-([design](../target-architecture/future/files-bridge.md)). Nothing on a forge
-reaches a volume yet.
+The forge's adapter (GitHub), the validator's (a Kubernetes Job) and the
+`agentfs-bridge` binary are `agentfs-bridge-kube`
+([kubernetes](kubernetes.md#the-files-bridge-agentfs-bridge-kube)); running it
+in a cluster is [the files bridge](../bridge.md).
 
 ## Terms
 
