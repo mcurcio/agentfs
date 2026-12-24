@@ -153,3 +153,73 @@ fn the_fsck_list_is_this_gits() {
     ok(&repo, &args, None);
     assert!(list.contains("fsckObjects = true"));
 }
+
+/// The packs of `repo`, by file name.
+fn packs(repo: &Path) -> Vec<String> {
+    std::fs::read_dir(repo.join("objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".pack"))
+        .collect()
+}
+
+/// The server's clean-up (examples/docker/git-server/homes.gitconfig): a
+/// push packs the loose objects, though the repository turns git's own gc
+/// off; the packs already there are not rewritten and nothing unreachable
+/// is dropped.
+/// Mutations: drop the `loose-objects` section, or `maintenance.gc.enabled`
+/// (the repository's `gc.auto` unset) → red.
+#[test]
+fn a_push_packs_loose_objects_and_rewrites_nothing() {
+    for gc_off in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = bare(&dir.path().join("work.git"));
+        let server = bare(&dir.path().join("server.git"));
+        let config = root().join("examples/docker/git-server/homes.gitconfig");
+        let settings = [
+            ("include.path", config.to_str().unwrap()),
+            // After the include, so these win: no hooks here, a clean-up
+            // after every push, and the push waits for it.
+            ("core.hooksPath", "/dev/null"),
+            ("maintenance.loose-objects.auto", "1"),
+            ("maintenance.autoDetach", "false"),
+        ];
+        for (name, value) in settings {
+            ok(&server, &["config", name, value], None);
+        }
+        let base = server.join("objects/pack/pack");
+        // Two packs, over the limit at which gc would make them one.
+        for n in 0..2 {
+            let blob = ok(
+                &server,
+                &["hash-object", "-w", "--stdin"],
+                Some(&format!("packed {n}")),
+            );
+            ok(
+                &server,
+                &["pack-objects", "-q", base.to_str().unwrap()],
+                Some(&format!("{blob}\n")),
+            );
+            ok(&server, &["prune-packed", "-q"], None);
+        }
+        let before = packs(&server);
+        assert_eq!(before.len(), 2);
+        ok(&server, &["config", "gc.autoPackLimit", "1"], None);
+        if gc_off {
+            ok(&server, &["config", "gc.auto", "0"], None);
+        }
+        let unreachable = ok(&server, &["hash-object", "-w", "--stdin"], Some("loose"));
+
+        let [_, directory, _] = commits(&work);
+        assert!(lands(&work, &server, &directory, "main"));
+
+        let after = packs(&server);
+        assert!(before.iter().all(|pack| after.contains(pack)), "{after:?}");
+        assert!(
+            after.iter().any(|pack| pack.starts_with("loose-")),
+            "gc.auto=0 set: {gc_off}: {after:?}"
+        );
+        ok(&server, &["cat-file", "-e", &unreachable], None);
+        ok(&server, &["fsck", "--strict", "--connectivity-only"], None);
+    }
+}

@@ -289,6 +289,18 @@ every planned move of its volumes waits
 kubectl -n agentfs-csi exec agentfs-git-server-0 -c admin -- du -s /srv/git/repos/local/* | sort -n | tail
 ```
 
+The server packs loose objects by itself, after a push that finds 10,000 of
+them (`examples/docker/git-server/homes.gitconfig`). It never rewrites or
+merges packs and never drops an unreachable object. A repository's own
+`maintenance.auto` or `maintenance.loose-objects.*` setting overrides that;
+its `gc.auto` does not. A repository whose loose objects stay above 10,000
+while it takes pushes is not being cleaned:
+
+```sh
+kubectl -n agentfs-csi exec agentfs-git-server-0 -c git-server -- sh -c \
+  'for r in /srv/git/repos/local/*.git; do echo "$r"; git -c safe.directory="*" -C "$r" count-objects -v; done'
+```
+
 Grow the claim where its StorageClass allows expansion, or remove kept
 volumes no longer wanted (above). A producer's push is bounded by
 `server.producerMaxBytes`.
