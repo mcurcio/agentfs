@@ -10,11 +10,14 @@
 //! ([`connection::check_rules`]), the credential and known_hosts files,
 //! proxies, URL redaction and the push stop at shutdown. The recording
 //! engine's libgit2 transports, its SSH transport and the fast-forward
-//! claim are `agentfs_core::remote`.
+//! claim are `agentfs_core::remote`. A producer's push to a volume's inbox
+//! (numbering, leases, `--replace` and `--skip`) is [`inbox`], free of the
+//! volume's layout.
 
 pub mod connection;
 pub mod credentials;
 pub mod failure;
+pub mod inbox;
 pub mod known_hosts;
 pub mod program;
 pub mod proxy;

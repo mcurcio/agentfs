@@ -408,6 +408,41 @@ no network, as `patch status` does: the row as `history.git` built it
 (`patch_store::read_built`, an empty row before any run) and the inbox's
 patches (`InboxRepo::open`, none before any run), with their `counts`.
 
+## The files bridge
+
+`bridge::VolumeBridge` is the files bridge's volume side
+([the files bridge](bridge.md)): the producer-side client of one volume's
+history, implementing the port `agentfs_contracts::bridge::VolumeSide`. It
+holds no state area and serves no view. Every call runs `git` in one bare
+repository the bridge owns (`VolumeBridge::open(dir, settings, rules)`, made
+when missing), with that repository's own credentials: its objects are the
+volume's commits it fetched, the forge's commits its caller fetched into it
+(`fetch(remote, refspecs)`), and the tips and projections it made.
+`BridgeSettings` names the volume, its id, its remote, the volume's
+directory the files branch holds (`path`) and the identity the bridge's
+commits carry. `rules` are the volume's `info/exclude` and
+`info/attributes` as its claim froze them (`agentfs_rules::RuleTexts`);
+`None`, or rules that do not build, fail safe: every preview is refused
+`RulesUnreadable`.
+
+| Call | What it does |
+|---|---|
+| `refs()` | Lists the volume's refs on its remote: the root's head, the Patches row's tip and each `inbox/<n>`; fetches the root and the row into `refs/bridge/root` and `refs/bridge/rows/patches` |
+| `preview(ask)` | The request's tip on `H`, or its refusal, from history objects only: the merge bases and the projections they are, each commit's names, the touched names' entries in `B`, `H` and the head, `agentfs_bridge::base` over them, then the tip (a scratch index read from `H`, only the `files/` entries written), R, P, the binding's digest (the git blob id of `Binding::canonical`) and the diff of the touched names as the files branch names them |
+| `submit(tip, slot)` | The tip pushed to the inbox through `agentfs_transport::inbox`: `Slot::Next`, or `Slot::Replace(n)` leased on what the remote lists; a tip an inbox patch or a row record already holds is not pushed again, and its number is the answer. `Slot::Skip(n)` pushes an empty live patch on the root's head as last fetched, leased on `tip`, the patch it withdraws |
+| `verdict(n, tip)` | The row's verdict for `n` at `tip`, as last fetched; a landed number keeps its landing, so a withdrawn tip that landed reads landed |
+| `project(root, previous, merged)` | One deterministic commit: the tree of `root`'s projected names at the files branch's root, first parent `previous`, second `merged`, the bridge's identity at `root`'s committer date, the trailers `Agentfs-Root` and `Agentfs-Volume-Id`. The same inputs give the same commit in any repository |
+| `projection_tree(root)` | The check input of `root`: its projected names as the files branch holds them |
+| `moved_in_a_row()` | The `moved` holds of the bridge's tips in a row, from the row's chain as last fetched: each step's changed records, a tip the bridge's when its repository holds it with the `Agentfs-Bridge-Request` trailer |
+
+The preview's cost is one listing of R's `files/` tree, each name judged by
+the rules, and one tree written for P; the touched names' entries are read
+by path. On a root of 120,000 files with one file changed, it took 5.8 s, of
+which 4.6 s is P (`the_previews_cost_on_a_large_root` in
+`crates/agentfs-service/tests/bridge.rs` at
+`AGENTFS_BRIDGE_PREVIEW_FILES=120000`, an unoptimized test build on one
+machine; a release build was not measured).
+
 ## Dispatch
 
 Each domain publishes its event once its step is durable. After the call

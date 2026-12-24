@@ -32,15 +32,14 @@ use clap::{Args, Subcommand};
 
 use agentfs_contracts::caps::{IntegratorCap, Minter};
 use agentfs_contracts::name::VolumeName;
-use agentfs_contracts::patches::{
-    PatchNumber, PatchesRow, QueueCounts, QueueStop, StopReason, Verdict,
-};
+use agentfs_contracts::patches::{PatchesRow, QueueCounts, QueueStop, StopReason, Verdict};
 use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::replication::{CarriedRef, Prefix};
 use agentfs_engine::layout;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::tree_actor::rules_dir;
 use agentfs_service::{Domains, Fetch, QueueRun};
+use agentfs_transport::inbox::{Producer, Queued};
 use agentfs_transport::remote_url::without_userinfo;
 
 use crate::launcher;
@@ -51,10 +50,6 @@ use crate::pod_args::PodArgs;
 const BARRIER: &str = "Agentfs-Barrier: yes";
 /// The trailer that makes a patch live (ledger R19).
 const LIVE: &str = "Agentfs-Land: live";
-
-/// How many inbox numbers `patch submit` tries when other submitters take
-/// the next one first.
-const ATTEMPTS: u32 = 10;
 
 #[derive(Subcommand)]
 pub enum PatchCommand {
@@ -404,85 +399,11 @@ fn print_status(row: &PatchesRow, counts: &QueueCounts) {
     }
 }
 
-/// `git` in the producer's repository.
-struct Producer {
-    repo: PathBuf,
-}
-
-impl Producer {
-    /// `git -C <repo> args`, with `index` as its index and `stdin` fed to
-    /// it: its stdout, trimmed.
-    fn git(&self, args: &[&str], index: Option<&Path>, stdin: &[u8]) -> Result<String> {
-        let out = self.output(args, index, stdin)?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    }
-
-    /// `git -C <repo> args` as [`Producer::git`] runs it: its output,
-    /// whatever its status.
-    fn output(
-        &self,
-        args: &[&str],
-        index: Option<&Path>,
-        stdin: &[u8],
-    ) -> Result<std::process::Output> {
-        let mut command = Command::new("git");
-        command.arg("-C").arg(&self.repo).args(args);
-        if let Some(index) = index {
-            command.env("GIT_INDEX_FILE", index);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("running git")?;
-        if let Some(mut input) = child.stdin.take() {
-            input.write_all(stdin).context("writing to git")?;
-        }
-        child.wait_with_output().context("running git")
-    }
-
-    /// The commit `rev` names.
-    fn commit(&self, rev: &str) -> Result<String> {
-        self.git(
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{rev}^{{commit}}"),
-            ],
-            None,
-            b"",
-        )
-    }
-
-    /// Each ref under `pattern` the remote lists: `(name, oid)`.
-    fn listed(&self, remote: &str, pattern: &str) -> Result<Vec<(String, String)>> {
-        let out = self.git(&["ls-remote", "--refs", remote, pattern], None, b"")?;
-        Ok(out
-            .lines()
-            .filter_map(|line| {
-                let (oid, name) = line.split_once('\t')?;
-                Some((name.to_owned(), oid.to_owned()))
-            })
-            .collect())
-    }
-}
-
 /// `patch submit`.
 fn submit(args: SubmitArgs) -> Result<ExitCode> {
     let volume = VolumeName::parse(&args.volume).context("reading --volume")?;
     let prefix = Prefix::of(&volume);
-    let producer = Producer {
-        repo: args.repo.clone(),
-    };
+    let producer = Producer::new(args.repo.clone());
     if args.tip.is_some() && (!args.puts.is_empty() || !args.deletes.is_empty()) {
         bail!("give either TIP or --put/--delete, not both");
     }
@@ -506,31 +427,14 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
             producer.commit("FETCH_HEAD")?
         }
     };
-    let queued = producer.listed(&args.remote, &format!("{}*", prefix.inbox_refs()))?;
-    let last = queued
-        .iter()
-        .filter_map(|(name, _)| name.strip_prefix(&prefix.inbox_refs()))
-        .filter_map(|n| n.parse::<PatchNumber>().ok())
-        .max()
-        .map_or(0, PatchNumber::get);
     // A listed number is leased on what the remote lists; a gap (a number
     // below the next that is not listed) on its absence, so it is filled.
-    let leased = match args.replace.or(args.skip) {
-        Some(n) => {
-            let n = PatchNumber::new(n).with_context(|| format!("{n} is not a patch number"))?;
-            let name = prefix.inbox(n);
-            match queued.iter().find(|(r, _)| r == name.as_str()) {
-                Some((_, oid)) => Some((n, oid.clone())),
-                None if n.get() < last => Some((n, String::new())),
-                None => bail!(
-                    "patch {n} is not queued on {} and is no gap (the next number is {})",
-                    args.remote,
-                    last + 1
-                ),
-            }
-        }
-        None => None,
-    };
+    let queued = Queued::list(&producer, &args.remote, &prefix)?;
+    let leased = args
+        .replace
+        .or(args.skip)
+        .map(|n| queued.lease(n))
+        .transpose()?;
     let tip = if args.skip.is_some() {
         let tree = producer.git(&["rev-parse", &format!("{base}^{{tree}}")], None, b"")?;
         let message = with_trailers(
@@ -550,89 +454,9 @@ fn submit(args: SubmitArgs) -> Result<ExitCode> {
         }
         build(&producer, &args, &base)?
     };
-    let number = match leased {
-        Some((n, oid)) => push(
-            &producer,
-            &args.remote,
-            &tip,
-            prefix.inbox(n).as_str(),
-            &oid,
-        )?
-        .then_some(n)
-        .with_context(|| format!("patch {n} moved on {} meanwhile", args.remote))?,
-        None => {
-            let mut pushed = None;
-            for next in (last + 1..).take(ATTEMPTS as usize) {
-                let n = PatchNumber::new(next).context("the inbox's numbers are used up")?;
-                if push(&producer, &args.remote, &tip, prefix.inbox(n).as_str(), "")? {
-                    pushed = Some(n);
-                    break;
-                }
-            }
-            pushed.with_context(|| {
-                format!("other submitters took {ATTEMPTS} inbox numbers first: submit again")
-            })?
-        }
-    };
+    let number = queued.push(&producer, &tip, leased.as_ref())?;
     println!("queued {number}");
     Ok(ExitCode::SUCCESS)
-}
-
-/// Pushes `tip` to `name` on `remote`, leased on `expect` (empty: the ref
-/// must not exist). `false` when the lease is refused, here or at the
-/// remote's lock ([`lease_refused`]).
-fn push(producer: &Producer, remote: &str, tip: &str, name: &str, expect: &str) -> Result<bool> {
-    let lease = format!("--force-with-lease={name}:{expect}");
-    let refspec = format!("{tip}:{name}");
-    let args = ["push", "--porcelain", &lease, remote, &refspec];
-    let out = producer.output(&args, None, b"")?;
-    if out.status.success() {
-        return Ok(true);
-    }
-    if lease_refused(
-        &String::from_utf8_lossy(&out.stdout),
-        &String::from_utf8_lossy(&out.stderr),
-        name,
-    ) {
-        return Ok(false);
-    }
-    bail!(
-        "git {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
-}
-
-/// Whether `git push --porcelain` says `name` was taken first. Its stdout
-/// line for `name` is `!\t<src>:<name>\t<summary>`, where the summary is
-/// git's local refusal, `[rejected] (<why>)` (a stale lease or a ref that
-/// moved), or the remote's, `[remote rejected] (<why>)`. A remote that
-/// could not lock a ref another push made or moved after git's check says
-/// `(failed to update ref)`, and why only on `stderr`: `remote: error:
-/// cannot lock ref '<name>': reference already exists` or `... is at <a>
-/// but expected <b>`. Any other remote refusal (a hook's, no rights, a
-/// full disk) is not a lost race.
-fn lease_refused(stdout: &str, stderr: &str, name: &str) -> bool {
-    let locked_first = || {
-        let lock = format!("cannot lock ref '{name}': ");
-        stderr.lines().any(|line| {
-            line.split_once(&lock).is_some_and(|(_, why)| {
-                why.starts_with("reference already exists") || why.contains(" but expected ")
-            })
-        })
-    };
-    stdout.lines().any(|line| {
-        let mut fields = line.split('\t');
-        fields.next() == Some("!")
-            && fields
-                .next()
-                .and_then(|spec| spec.rsplit_once(':'))
-                .is_some_and(|(_, dst)| dst == name)
-            && fields.next().is_some_and(|summary| {
-                summary.starts_with("[rejected]")
-                    || (summary.starts_with("[remote rejected]") && locked_first())
-            })
-    })
 }
 
 /// `text` with the user information (a user, a password or a token) of
@@ -715,7 +539,7 @@ fn squash(producer: &Producer, tip: &str, head: &str, args: &SubmitArgs) -> Resu
     let mut command = Command::new("git");
     command
         .arg("-C")
-        .arg(&producer.repo)
+        .arg(producer.repo())
         .args(["commit-tree", &tree, "-p", &base, "-F", "-"])
         .env("GIT_AUTHOR_NAME", name)
         .env("GIT_AUTHOR_EMAIL", email)
@@ -754,7 +578,7 @@ fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) ->
     if let Some(dir) = &args.dir {
         producer.git(&["read-tree", base], Some(index), b"")?;
         let rules = patch_dir::rules(args.exclude.as_deref(), args.attributes.as_deref())?;
-        let built = patch_dir::write_index(&producer.repo, index, dir, &rules)?;
+        let built = patch_dir::write_index(producer.repo(), index, dir, &rules)?;
         for (path, why) in &built.left_out {
             eprintln!("left out {path}: {why}");
         }
@@ -812,11 +636,11 @@ fn build_in(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) ->
 fn commit(producer: &Producer, args: &SubmitArgs, base: &str, index: &Path) -> Result<String> {
     let tree = producer.git(&["write-tree"], Some(index), b"")?;
     let message = with_trailers(&args.message, args);
-    producer.git(
+    Ok(producer.git(
         &["commit-tree", &tree, "-p", base, "-F", "-"],
         None,
         message.as_bytes(),
-    )
+    )?)
 }
 
 /// `path`'s `files/` entry in the volume's layout.
@@ -828,117 +652,12 @@ fn entry_of(path: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentfs_contracts::patches::PatchNumber;
 
     #[test]
     fn a_merge_driver_is_found_and_unset_merge_is_not() {
         let text = "# merge=x\n*.json merge=union\n*.bin -merge\n*.db binary\n";
         assert_eq!(merge_drivers(text), ["*.json merge=union"]);
-    }
-
-    /// Two submitters race for one number: the loser's leased push of a
-    /// ref that now exists is a refused lease (`false`), read from git's
-    /// porcelain stdout, so it tries the next number.
-    #[test]
-    fn a_lost_race_for_a_number_is_a_refused_lease() {
-        let dir = tempfile::tempdir().unwrap();
-        let remote = dir.path().join("remote.git");
-        let repo = dir.path().join("producer");
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "p")
-                .env("GIT_AUTHOR_EMAIL", "p@example.invalid")
-                .env("GIT_COMMITTER_NAME", "p")
-                .env("GIT_COMMITTER_EMAIL", "p@example.invalid")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {out:?}");
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
-        git(&["init", "-q", repo.to_str().unwrap()]);
-        let tree = git(&["-C", repo.to_str().unwrap(), "mktree"]);
-        let commit = |m: &str| git(&["-C", repo.to_str().unwrap(), "commit-tree", &tree, "-m", m]);
-        let (first, second, third) = (commit("first"), commit("second"), commit("third"));
-        let producer = Producer { repo };
-        let remote = remote.to_str().unwrap();
-        let name = "refs/agentfs/v/v0/inbox/0000000001";
-        assert!(push(&producer, remote, &first, name, "").unwrap());
-        assert!(!push(&producer, remote, &second, name, "").unwrap());
-        assert!(
-            push(
-                &producer,
-                remote,
-                &second,
-                "refs/agentfs/v/v0/inbox/0000000002",
-                ""
-            )
-            .unwrap()
-        );
-        assert!(push(&producer, "/nonexistent/remote.git", &first, name, "").is_err());
-        // Another push makes or moves the ref after git's lease check and
-        // before the remote's lock (the remote's `update` hook does it
-        // here): the remote refuses to lock it, which is a lost race too.
-        let hook = Path::new(remote).join("hooks/update");
-        std::fs::write(
-            &hook,
-            format!("#!/bin/sh\nexec git update-ref \"$1\" {first}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let made = "refs/agentfs/v/v0/inbox/0000000003";
-        assert!(!push(&producer, remote, &second, made, "").unwrap());
-        let moved = "refs/agentfs/v/v0/inbox/0000000002";
-        assert!(!push(&producer, remote, &third, moved, &second).unwrap());
-    }
-
-    /// What git 2.47's `push --porcelain` prints, on stdout and stderr.
-    #[test]
-    fn a_remote_refusal_is_not_a_lost_race() {
-        let name = "refs/x/1";
-        assert!(lease_refused(
-            "To r\n!\tHEAD:refs/x/1\t[rejected] (stale info)\nDone\n",
-            "error: failed to push some refs to 'r'\n",
-            name
-        ));
-        // A hook's refusal, or no rights.
-        assert!(!lease_refused(
-            "To r\n!\tHEAD:refs/x/1\t[remote rejected] (hook declined)\nDone\n",
-            "remote: no\nerror: failed to push some refs to 'r'\n",
-            name
-        ));
-        // Another push made or moved the ref between git's check and the
-        // remote's lock: a lost race, so the next number is tried.
-        let refused = "To r\n!\tHEAD:refs/x/1\t[remote rejected] (failed to update ref)\nDone\n";
-        assert!(lease_refused(
-            refused,
-            "remote: error: cannot lock ref 'refs/x/1': reference already exists        \n\
-             error: failed to push some refs to 'r'\n",
-            name
-        ));
-        assert!(lease_refused(
-            refused,
-            "remote: error: cannot lock ref 'refs/x/1': is at bf5d29f7 but expected 5f67e64b        \n\
-             error: failed to push some refs to 'r'\n",
-            name
-        ));
-        // A ref update that failed for another reason (a full disk).
-        assert!(!lease_refused(
-            refused,
-            "remote: error: unable to write file refs/x/1.lock: No space left on device\n",
-            name
-        ));
-        // Another ref's lock.
-        assert!(!lease_refused(
-            refused,
-            "remote: error: cannot lock ref 'refs/x/10': reference already exists\n",
-            name
-        ));
-        assert!(!lease_refused(
-            "!\tHEAD:refs/x/2\t[rejected] (stale info)\n",
-            "",
-            name
-        ));
     }
 
     #[test]

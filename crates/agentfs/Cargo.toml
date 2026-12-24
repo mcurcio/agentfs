@@ -14,6 +14,7 @@ rank = "umbrella"
 # No feature, no FUSE and no recording engine until M9
 # (docs/target-architecture/future/crate-split.md).
 [dependencies]
+agentfs-bridge = { version = "0.1.0", path = "../agentfs-bridge" }
 agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }

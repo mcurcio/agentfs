@@ -7,7 +7,8 @@
 //! (`agentfs-contracts`), [`volume`], [`clients`] and [`trees`] the Volume,
 //! Clients and Trees domains (`agentfs-volume`, `agentfs-clients`,
 //! `agentfs-trees`), [`patches`] the Patches domain (`agentfs-patches`),
-//! [`rules`] the Rules domain (`agentfs-rules`),
+//! [`rules`] the Rules domain (`agentfs-rules`), [`bridge`] the files
+//! bridge's domain (`agentfs-bridge`),
 //! [`replication`] the Replication domain (`agentfs-replication`), and
 //! [`service`] one volume composed: its domains wired onto one store
 //! (`agentfs-service`).
@@ -64,6 +65,7 @@
 //! # }
 //! ```
 
+pub use agentfs_bridge as bridge;
 pub use agentfs_clients as clients;
 pub use agentfs_contracts as contracts;
 pub use agentfs_engine as engine;

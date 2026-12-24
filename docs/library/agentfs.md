@@ -17,6 +17,7 @@ it uses but the recording engine ([ranks](../architecture.md#ranks)).
 | `agentfs::patches` | `agentfs-patches` | The Patches domain: the patch queue's order at mount and its verdicts ([domains](domains.md#patches), [patches](../patches.md)) |
 | `agentfs::replication` | `agentfs-replication` | The Replication domain: one mirror of a volume's carried refs on one remote ([page](domains.md#replication)) |
 | `agentfs::service` | `agentfs-service` | One volume composed: its domains wired onto one store, their events dispatched, the drain ([page](service.md)) |
+| `agentfs::bridge` | `agentfs-bridge` | The files bridge's domain: a forge request's machine, the approval rule and the base rule ([page](bridge.md)) |
 | `agentfs::rules` | `agentfs-rules` | The Rules domain: where each new name of a tree lives, recorded or untracked ([trees](../trees.md#rules-and-the-untracked-area)) |
 
 ## Depending on it

@@ -120,6 +120,22 @@ remote's stop cancels it (`RemoteFailure::Cancelled`). The answer,
 `FetchedInbox`, names each patch whose ref was created or moved, with its new
 tip, in number order.
 
+## The inbox push
+
+`inbox` is a producer's push to a volume's inbox, free of the volume's
+layout: the caller builds the tip. `Producer` runs `git` in the producer's
+own repository, with that repository's configuration and credentials.
+`Queued::list(producer, remote, prefix)` lists the remote's `inbox/<n>`;
+`lease(n)` is `--replace n` or `--skip n`, leased on the tip listed, or on
+absence for a gap (a number below the next that is not listed), and refuses
+any other number; `Lease::on(n, tip)` leases on a given tip, as a
+withdrawal does. `push(producer, tip, lease)` pushes the tip at the lease's
+number, or at the next free number, trying the next while another submitter
+takes it first (at most `ATTEMPTS`, 10). A lost race is read from `git push
+--porcelain`: a local `[rejected]`, or a remote that could not lock a ref
+another push made or moved (`lease_refused`); any other refusal is an error.
+`agentfs patch submit` and the files bridge's volume side push through it.
+
 ## The ref watch
 
 `RefWatch::bind(&spec)` binds a remote's ref watch

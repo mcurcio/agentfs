@@ -11,6 +11,9 @@ description = "One agentfs tree volume composed: its domains wired onto one stor
 rank = "service"
 
 [dependencies]
+# The files bridge's domain: the base rule, the table, the dedup and the
+# moved count its volume side carries out (bridge.rs).
+agentfs-bridge = { version = "0.1.0", path = "../agentfs-bridge" }
 agentfs-clients = { version = "0.1.0", path = "../agentfs-clients" }
 agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine" }
@@ -36,6 +39,9 @@ thiserror = "2.0.21"
 # test makes is checked against the judge's whole reading
 # (docs/library/engine.md, "Test builds").
 agentfs-engine = { version = "0.1.0", path = "../agentfs-engine", features = ["oracle"] }
+# The volume's rules as the files bridge's tests hand them to its volume
+# side (tests/bridge.rs).
+agentfs-rules = { version = "0.1.0", path = "../agentfs-rules" }
 # A home on real git for the host of a cache's tests (tests/home_host.rs).
 agentfs-test-home = { version = "0.0.0", path = "../agentfs-test-home" }
 tempfile = "3.27.0"
