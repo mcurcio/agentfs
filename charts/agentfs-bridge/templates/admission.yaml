@@ -95,7 +95,7 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [jobs]
   validations:
-    - expression: request.resource.resource != 'pods' || request.subResource == ''
+    - expression: request.resource.resource != 'pods' || !has(request.subResource) || request.subResource == ''
       message: no ephemeral container joins a check's pod
     - expression: >-
         request.resource.resource != 'pods' || (
