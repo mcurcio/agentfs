@@ -313,7 +313,7 @@ VOL=$(pv_identity "$PV" .volume.name)
 ID=$(kubectl get pv "$PV" -o jsonpath='{.spec.csi.volumeHandle}')
 REPO=$INSTALL/$ID
 WRITER="$(secret_field "agentfs-home-$PV" username):$(secret_field "agentfs-home-$PV" password)"
-PRODUCER="$(secret_field "agentfs-home-$PV" producerUsername):$(secret_field "agentfs-home-$PV" producerPassword)"
+PRODUCER="$(secret_field "agentfs-producer-$PV" username):$(secret_field "agentfs-producer-$PV" password)"
 leave seed "$ID"
 
 step "(b) a seed of $SEED_FILES files"

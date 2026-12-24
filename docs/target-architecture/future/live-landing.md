@@ -5,16 +5,6 @@ as a fast-forward of the root, woken by the ref watch, as [patches](../../patche
 holds the parts not built yet. The commit that lands the last of them deletes this page and moves the behaviour into
 the library and operator docs. Their consumer on a forge is the [files bridge](files-bridge.md).
 
-## The producer Secret
-
-Today CreateVolume keeps a remote-backed volume's producer login beside its writer login, in `agentfs-home-<pv>` in
-the driver's namespace ([csi](../../csi.md)), so whoever may read the producer login may read the writer's too.
-
-- CreateVolume writes the producer login into its own Secret, `agentfs-producer-<pv>`, in the driver's namespace;
-  `agentfs-home-<pv>` keeps the writer login alone.
-- An integrator's account is given `get` on that one Secret by `resourceNames`.
-- The login's rotation, and DeleteVolume's removal, cover both Secrets.
-
 ## What a directory differs in
 
 `patch diff --dir DIR --on REV` (`agentfs-cli`): what a directory and a root commit differ in, under the volume's

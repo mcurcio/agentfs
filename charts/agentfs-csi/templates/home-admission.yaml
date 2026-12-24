@@ -7,7 +7,8 @@
 #   login for NodePublish, exactly (csi-provisioner strips these keys
 #   before CreateVolume, so the driver cannot check them);
 # - agentfs-home-secrets: the node plugin's account creates only an Opaque
-#   `agentfs-home-<pv>` naming its repository;
+#   `agentfs-home-<pv>` (the writer login) or `agentfs-producer-<pv>` (the
+#   producer login) naming its repository;
 # - agentfs-git-server-writes: the server's setup creates only the CA's
 #   ConfigMap and the install's Secret.
 apiVersion: admissionregistration.k8s.io/v1
@@ -75,13 +76,14 @@ spec:
   validations:
     - expression: >-
         (!has(object.type) || object.type == 'Opaque') &&
-        object.metadata.name.startsWith('agentfs-home-') &&
+        (object.metadata.name.startsWith('agentfs-home-') ||
+        object.metadata.name.startsWith('agentfs-producer-')) &&
         has(object.metadata.annotations) &&
         'agentfs.mcurcio.github.io/repository' in object.metadata.annotations
       message: >-
         the node plugin's account may only create an Opaque Secret
-        agentfs-home-<pv> annotated with its repository
-        (agentfs.mcurcio.github.io/repository)
+        agentfs-home-<pv> or agentfs-producer-<pv> annotated with its
+        repository (agentfs.mcurcio.github.io/repository)
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -192,8 +192,8 @@ alerts:
 # remote-backed volumes (docs/csi.md "Remote-backed volumes"): a class with
 # `homeRemote: agentfs-server` makes each claim's volume a repository of its
 # own there, `<install>/<id>.git` (`<id>` the volume's id, its CSI handle),
-# with random logins of its own, kept in the Secret `agentfs-home-<pv>` in
-# this namespace.
+# with random logins of its own, kept in this namespace: the writer's in the
+# Secret `agentfs-home-<pv>`, the producer's in `agentfs-producer-<pv>`.
 homeServer:
   # -- The server's URL, `https://host:port`. Empty: the chart's own server
   # (`https://agentfs-git-server.<namespace>.svc:<server.service.port>`) when

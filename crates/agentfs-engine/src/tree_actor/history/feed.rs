@@ -272,10 +272,11 @@ impl Feed {
     /// file in `objects/pack` (pack, rev, idx) and the directory. Each mark's
     /// object.
     pub fn finish(mut self) -> Result<BTreeMap<u64, Oid>, BuildError> {
-        if let Some(mut out) = self.stdin.take() {
-            out.write_all(b"done\n").map_err(packer)?;
-            out.flush().map_err(packer)?;
-        }
+        // A child that died breaks this pipe: its status, below, says why.
+        let done = match self.stdin.take() {
+            Some(mut out) => out.write_all(b"done\n").and_then(|()| out.flush()),
+            None => Ok(()),
+        };
         let mut stderr = String::new();
         if let Some(mut err) = self.child.take_stderr() {
             let _ = err.read_to_string(&mut stderr);
@@ -288,6 +289,7 @@ impl Feed {
             }
             return Err(BuildError::Packer(format!("{status}: {first}")));
         }
+        done.map_err(packer)?;
         let mut marks = BTreeMap::new();
         if self.next > 1 {
             let text = fs::read_to_string(&self.marks).map_err(BuildError::from)?;
@@ -331,12 +333,12 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        // A batch dropped before `finish`: end the child, which writes nothing
-        // anything names.
-        if self.stdin.take().is_some() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        // A batch dropped before `finish` waited for the child: end it, which
+        // writes nothing anything names, and reap it. After `finish` both are
+        // no-ops.
+        let _ = self.child.kill();
+        self.stdin = None;
+        let _ = self.child.wait();
     }
 }
 
@@ -431,6 +433,25 @@ mod tests {
             .output()
             .unwrap();
         assert!(fsck.status.success(), "{fsck:?}");
+    }
+
+    /// A fast-import that died before `done` reached it is waited for, and
+    /// its own status is the batch's error, not the pipe it left broken.
+    #[test]
+    fn a_packer_that_died_is_reaped_and_its_status_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = TreeGit::init(dir.path().join("r.git")).unwrap();
+        let mut feed = Feed::start(&repo, &dir.path().join("build.marks")).unwrap();
+        let pid = feed.child.id();
+        feed.child.kill().unwrap();
+        // Dead before the write, so the pipe has no reader.
+        agentfs_os::inherited_lock::exited(pid).unwrap();
+        let error = feed.finish().unwrap_err().to_string();
+        assert!(error.contains("signal: 9"), "{error}");
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "{pid} is left unreaped"
+        );
     }
 
     /// Two chains' first event commits in one batch, on the one rows ref:

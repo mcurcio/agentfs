@@ -43,7 +43,9 @@
 //! adds (each attempt's logins of its own generation, a held user never
 //! overwritten), so whichever create's Secret the Kubernetes API makes,
 //! the server holds its logins. That create's commit then removes every
-//! other attempt's, and from then on ensure adds none; so does a seal, by a
+//! other attempt's (a create that found a producer Secret an earlier
+//! attempt made names only its writer and asks to keep every producer
+//! login, `keep`), and from then on ensure adds none; so does a seal, by a
 //! create that found the Secret made, which removes nothing and leaves the
 //! removal to the Secret's own commit, whichever comes first. Only a revoke
 //! (the claim deleted) uncommits. At the server's start, before it serves, the setup
@@ -699,9 +701,11 @@ impl Admin {
 
     /// The answer to one commit request ([`CommitRequest`]): every login it
     /// names must be held with its hash, and the logins are committed. The
-    /// first commit that names logins (the Secret's) removes every other
-    /// login, even after a seal; a seal, and any commit after that first,
-    /// removes nothing.
+    /// first commit that names logins (the Secrets') removes every other
+    /// login, even after a seal, but those of a kind it keeps
+    /// ([`CommitRequest::keep`]); a seal, and any commit after that first,
+    /// removes nothing. A commit that names a login of a kind it keeps is
+    /// refused.
     pub fn commit(&self, authorization: Option<&str>, body: &[u8]) -> CommitResult {
         match self.try_commit(authorization, body) {
             Ok(result) => result,
@@ -741,6 +745,15 @@ impl Admin {
             Ok(named) => named,
             Err(why) => return Ok(CommitResult::BadRequest { why }),
         };
+        let kept: Vec<LoginKind> = request.keep.iter().map(|k| k.kind()).collect();
+        if let Some((user, _)) = named.iter().find(|(u, _)| kept.contains(&u.kind)) {
+            return Ok(CommitResult::BadRequest {
+                why: format!(
+                    "the commit names login {user} and keeps every {} login",
+                    user.kind.as_str()
+                ),
+            });
+        }
         let names: Vec<String> = named.iter().map(|(user, _)| user.to_string()).collect();
         let _lock = self.lock(&path)?;
         let dir = self.root.repo(&path);
@@ -759,7 +772,9 @@ impl Admin {
                     return Ok(CommitResult::NotHeld { user: name });
                 }
             }
-            if done || named.is_empty() {
+            // A kind the commit keeps (`keep`) keeps every login: a
+            // producer Secret an earlier attempt made holds one of them.
+            if done || named.is_empty() || kept.contains(&kind) {
                 continue;
             }
             let mine: LoginLines = lines
@@ -1522,7 +1537,7 @@ mod tests {
     use agentfs_contracts::identity::claim_id;
     use agentfs_contracts::volume::VolumeId;
 
-    use crate::server_home::{EnsureLogin, VolumeLogins};
+    use crate::server_home::{EnsureLogin, KeptKind, VolumeLogins};
 
     use super::*;
 
@@ -1608,6 +1623,7 @@ mod tests {
             install: "east".into(),
             path: path("east", id).to_string(),
             logins: logins.hashes().unwrap(),
+            keep: vec![],
         };
         assert_eq!(
             f.admin
@@ -1736,6 +1752,7 @@ mod tests {
                 install: "east".into(),
                 path: p.to_string(),
                 logins: logins.map(|l| l.hashes().unwrap()).unwrap_or_default(),
+                keep: vec![],
             };
             f.admin
                 .commit(Some(&auth), &serde_json::to_vec(&request).unwrap())
@@ -1806,6 +1823,149 @@ mod tests {
         assert_eq!(users().len(), 2);
     }
 
+    /// A commit that names only a writer removes every other login, of
+    /// both kinds, unless it asks to keep the producers (`keep`, sent by a
+    /// create that found the producer Secret an earlier attempt made): then
+    /// it removes the other writers and keeps every producer, so the
+    /// producer Secret's login stays valid. Which kinds the commit names
+    /// decides nothing by itself.
+    ///
+    /// Mutation: ignore `keep`, or keep a kind the commit names no login of
+    /// without it → red.
+    #[test]
+    fn a_commit_keeps_the_producers_only_when_it_says_so() {
+        let f = fixture();
+        let auth = header(&f.east);
+        for (claim, keep) in [("pvc-1", vec![]), ("pvc-2", vec![KeptKind::Producer])] {
+            let id = claim_id(claim);
+            let p = path("east", id);
+            let first = VolumeLogins::generate(id).unwrap();
+            let second = VolumeLogins::generate_at(id, 2).unwrap();
+            for (logins, answer) in [
+                (&first, EnsureResult::Created),
+                (&second, EnsureResult::Exists),
+            ] {
+                assert_eq!(
+                    f.admin
+                        .ensure(Some(&auth), &body(&request("east", id, logins))),
+                    answer
+                );
+            }
+            let writer_only = CommitRequest {
+                install: "east".into(),
+                path: p.to_string(),
+                logins: second
+                    .hashes()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|l| l.user == second.writer.username)
+                    .collect(),
+                keep: keep.clone(),
+            };
+            assert_eq!(
+                f.admin
+                    .commit(Some(&auth), &serde_json::to_vec(&writer_only).unwrap()),
+                CommitResult::Committed
+            );
+            let held = |kind| -> Vec<String> {
+                read_logins(&f.admin.root().login_file(&p, kind))
+                    .unwrap()
+                    .into_iter()
+                    .map(|(user, _)| user)
+                    .collect()
+            };
+            assert_eq!(
+                held(LoginKind::Writer),
+                std::slice::from_ref(&second.writer.username)
+            );
+            let producers: Vec<String> = if keep.is_empty() {
+                vec![]
+            } else {
+                vec![
+                    first.producer.username.clone(),
+                    second.producer.username.clone(),
+                ]
+            };
+            assert_eq!(held(LoginKind::Producer), producers, "keep {keep:?}");
+        }
+    }
+
+    /// A commit that both names a login of a kind and asks to keep that
+    /// kind is a contradiction, refused before anything changes.
+    #[test]
+    fn a_commit_naming_a_kind_it_keeps_is_refused() {
+        let f = fixture();
+        let auth = header(&f.east);
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        assert_eq!(
+            f.admin
+                .ensure(Some(&auth), &body(&request("east", id, &logins))),
+            EnsureResult::Created
+        );
+        let both = CommitRequest {
+            install: "east".into(),
+            path: path("east", id).to_string(),
+            logins: logins.hashes().unwrap(),
+            keep: vec![KeptKind::Producer],
+        };
+        assert!(matches!(
+            f.admin
+                .commit(Some(&auth), &serde_json::to_vec(&both).unwrap()),
+            CommitResult::BadRequest { .. }
+        ));
+    }
+
+    /// The skew guard: a commit with `keep` reaches a server of the release
+    /// before it as a field it does not know, refused (400) by its
+    /// `deny_unknown_fields`, never read as a writer-only commit that
+    /// removes the producer Secret's login; every request without `keep`
+    /// reads there as before.
+    ///
+    /// Mutation: always serialize `keep`, or drop `deny_unknown_fields` →
+    /// red.
+    #[test]
+    fn an_older_server_refuses_keep_and_reads_the_rest() {
+        /// `CommitRequest` as the release before `keep` reads it.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Older {
+            install: String,
+            path: String,
+            logins: Vec<EnsureLogin>,
+        }
+        let id = claim_id("pvc-1");
+        let logins = VolumeLogins::generate(id).unwrap();
+        let mut request = CommitRequest {
+            install: "east".into(),
+            path: path("east", id).to_string(),
+            logins: logins.hashes().unwrap(),
+            keep: vec![],
+        };
+        let plain = serde_json::to_vec(&request).unwrap();
+        assert!(serde_json::from_slice::<Older>(&plain).is_ok());
+        request.keep = vec![KeptKind::Producer];
+        let kept = serde_json::to_vec(&request).unwrap();
+        assert!(
+            String::from_utf8_lossy(&kept).contains(r#""keep":["producer"]"#),
+            "{}",
+            String::from_utf8_lossy(&kept)
+        );
+        assert!(serde_json::from_slice::<Older>(&kept).is_err());
+        // This release still refuses a field it does not know.
+        let f = fixture();
+        let mut unknown: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        unknown["later"] = serde_json::json!(true);
+        assert!(matches!(
+            f.admin.commit(
+                Some(&header(&f.east)),
+                &serde_json::to_vec(&unknown).unwrap()
+            ),
+            CommitResult::BadRequest { .. }
+        ));
+    }
+
     /// A seal that comes before the Secret's own commit (two creates racing,
     /// the loser's seal first) refuses further ensures and removes nothing;
     /// the Secret's commit still removes the other attempt's logins; a
@@ -1831,6 +1991,7 @@ mod tests {
                 install: "east".into(),
                 path: p.to_string(),
                 logins: logins.map(|l| l.hashes().unwrap()).unwrap_or_default(),
+                keep: vec![],
             };
             f.admin
                 .commit(Some(&auth), &serde_json::to_vec(&request).unwrap())

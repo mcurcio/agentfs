@@ -109,9 +109,9 @@ use crate::params::{
 };
 use crate::records::{self, CLAIM_RECORD_VERSION, ClaimKind, ClaimRecord};
 use crate::server_home::{
-    AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, Login,
-    REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached, VolumeLogins,
-    secret_name,
+    AdminClient, CommitRequest, CommitResult, EnsureLogin, EnsureRequest, EnsureResult, KeptKind,
+    Login, REPOSITORY_ANNOTATION, RevokeRequest, RevokeResult, ServerConfig, Unreached,
+    VolumeLogins, producer_secret_name, secret_name,
 };
 use crate::supervisor::{StartGuard, Supervisor};
 use crate::volume;
@@ -318,8 +318,9 @@ pub const NO_CLAIM_RECORD: &str = "no claim record on this node; nothing removed
 
 /// What CreateVolume and DeleteVolume do on the chart's git server, as
 /// ports: the volume's start lock, the admin's three requests, the volume's
-/// Secret (probed and created, never read), and `agentfs init --home` with
-/// the volume's writer login ([`create_on_server`]).
+/// two Secrets (created, the writer's also probed, never read), and
+/// `agentfs init --home` with the volume's writer login
+/// ([`create_on_server`]).
 #[tonic::async_trait]
 pub trait ServerOps: Send + Sync {
     /// The volume's start lock, held.
@@ -345,8 +346,12 @@ pub trait ServerOps: Send + Sync {
     /// Whether the Secret `agentfs-home-<pv>` exists, asked with a dry-run
     /// create: it is never read.
     async fn secret_exists(&self, pv: &str) -> Result<bool, Error>;
-    /// The Secret `agentfs-home-<pv>` created with `logins`.
+    /// The Secret `agentfs-home-<pv>` created with the writer login of
+    /// `logins` alone.
     async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error>;
+    /// The Secret `agentfs-producer-<pv>` created with the producer login
+    /// of `logins` alone.
+    async fn create_producer_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error>;
     /// The volume made on the chart's git server, under `start`.
     async fn init(
         &self,
@@ -370,8 +375,9 @@ fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
 
 /// CreateVolume on the chart's git server, for a claim homed or mirrored
 /// there, under the volume's start lock from first call to last. The
-/// server is the one record of which logins the volume's Secret
-/// `agentfs-home-<pv>` may name, and the Secret is the create's last
+/// server is the one record of which logins the volume's Secrets
+/// `agentfs-home-<pv>` (the writer's) and `agentfs-producer-<pv>` (the
+/// producer's) may name, and the writer's Secret is the create's last
 /// write: one a dry-run create finds is a finished create, answered OK
 /// once the server's logins are sealed ([`seal`]). Otherwise new logins are
 /// generated, of generation 1, and each of the volume's repositories is
@@ -379,10 +385,16 @@ fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
 /// (another attempt's); a generation the server holds for another login
 /// (`LoginMismatch`) is passed over for the next, with new logins. A
 /// server-homed claim's volume is made on its home with the writer login;
-/// then the Secret is created, and the server commits its logins,
-/// removing every other attempt's, even when another create's seal came
-/// first. A Secret another create made first is that create's, whose
-/// logins the server holds: this create seals and answers OK. Logins the server holds committed when this create's are not
+/// then the producer's Secret is created, then the writer's, and the server
+/// commits the logins this create's Secrets hold, removing every other
+/// attempt's, even when another create's seal came first. A producer
+/// Secret an earlier attempt made is that attempt's, whose producer login
+/// the server holds, since only a commit removes one: the commit then
+/// names the writer alone and asks the server to keep every producer login
+/// ([`KeptKind::Producer`]), which a server too old to know it refuses. A
+/// writer Secret another create made first is that
+/// create's, whose logins the server holds: this create seals and answers
+/// OK. Logins the server holds committed when this create's are not
 /// among them (`Committed`) are another create's finished one: OK when its
 /// Secret exists. Another volume's repository, a refused install login or a
 /// refused request is `FAILED_PRECONDITION`; no answer is `UNAVAILABLE`,
@@ -459,12 +471,30 @@ pub async fn create_on_server<O: ServerOps>(
             )));
         }
     }
+    let producer = ops.create_producer_secret(pv, &logins).await?;
+    if producer == Made::AlreadyExists {
+        eprintln!(
+            "volume {}: Secret {} was made by an earlier attempt of the volume's create, whose \
+             producer login the chart's git server holds; it is kept",
+            id.0.hyphenated(),
+            producer_secret_name(pv)
+        );
+    }
     match ops.create_secret(pv, &logins).await? {
         Made::Created => {
-            let hashes = logins
+            let mut hashes = logins
                 .hashes()
                 .map_err(|e| Error::Internal(e.to_string()))?;
-            commit_repos(ops, install, &repos, &hashes).await
+            let mut keep = Vec::new();
+            if producer == Made::AlreadyExists {
+                // The producer Secret is another attempt's: the commit
+                // names the writer alone and keeps every producer login,
+                // explicitly, so a server too old to know `keep` refuses
+                // it rather than removing the Secret's producer.
+                hashes.retain(|login| login.user == logins.writer.username);
+                keep.push(KeptKind::Producer);
+            }
+            commit_repos(ops, install, &repos, &hashes, &keep).await
         }
         Made::AlreadyExists => {
             eprintln!(
@@ -560,15 +590,17 @@ fn install_refused(install: &Login) -> Error {
 /// removing none, so no ensure adds one beside the logins the Secret names;
 /// the Secret's own commit, if it comes later, still removes the others.
 async fn seal<O: ServerOps>(ops: &O, install: &Login, repos: &[&ServerRepo]) -> Result<(), Error> {
-    commit_repos(ops, install, repos, &[]).await
+    commit_repos(ops, install, repos, &[], &[]).await
 }
 
-/// Each of `repos` commits `hashes` (none: a seal).
+/// Each of `repos` commits `hashes` (none: a seal), keeping every login of
+/// the kinds in `keep`.
 async fn commit_repos<O: ServerOps>(
     ops: &O,
     install: &Login,
     repos: &[&ServerRepo],
     hashes: &[EnsureLogin],
+    keep: &[KeptKind],
 ) -> Result<(), Error> {
     for repo in repos {
         let path = repo.path();
@@ -576,6 +608,7 @@ async fn commit_repos<O: ServerOps>(
             install: repo.install().as_str().to_owned(),
             path: path.to_string(),
             logins: hashes.to_vec(),
+            keep: keep.to_vec(),
         };
         let answer = ops
             .commit(install, &request)
@@ -672,22 +705,22 @@ impl LiveServer<'_> {
         Ok(namespace)
     }
 
-    /// The Secret `agentfs-home-<pv>` created with `logins`, or with none
-    /// a dry run of that create (the probe, with no data): the same
-    /// annotations and labels either way, so the admission policy on the
-    /// node plugin's Secrets (deploy/csi/home-admission.yaml) judges the
-    /// probe as it judges the create ([`secret_write`]).
-    async fn put_secret(&self, pv: &str, logins: Option<&VolumeLogins>) -> Result<Made, Error> {
-        let (data, dry_run) = secret_write(logins);
+    /// The login Secret `name` created with `login`, or with none a dry run
+    /// of that create (the probe, with no data): the same annotations and
+    /// labels either way, so the admission policy on the node plugin's
+    /// Secrets (deploy/csi/home-admission.yaml) judges the probe as it
+    /// judges the create ([`secret_write`]).
+    async fn put_secret(&self, name: &str, login: Option<&Login>) -> Result<Made, Error> {
         let namespace = self.namespace()?;
         let repository = server_repos(&self.params()?.identity)
             .first()
             .map(|repo| repo.path().to_string())
             .unwrap_or_default();
+        let (data, dry_run) = secret_write(login);
         let kube = Kube::in_cluster().map_err(|e| Error::Unavailable(e.to_string()))?;
         kube.create_secret(
             namespace,
-            &secret_name(pv),
+            name,
             &data,
             &BTreeMap::from([(REPOSITORY_ANNOTATION.to_owned(), repository)]),
             &BTreeMap::from([(
@@ -765,7 +798,7 @@ impl ServerOps for LiveServer<'_> {
     }
 
     async fn secret_exists(&self, pv: &str) -> Result<bool, Error> {
-        let exists = self.put_secret(pv, None).await? == Made::AlreadyExists;
+        let exists = self.put_secret(&secret_name(pv), None).await? == Made::AlreadyExists;
         if exists {
             eprintln!(
                 "volume {}: Secret {} exists, so its create finished; nothing redone",
@@ -777,12 +810,28 @@ impl ServerOps for LiveServer<'_> {
     }
 
     async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
-        let made = self.put_secret(pv, Some(logins)).await?;
+        let made = self
+            .put_secret(&secret_name(pv), Some(&logins.writer))
+            .await?;
         if made == Made::Created {
             eprintln!(
                 "volume {}: Secret {} made, its create's last write",
                 self.handle,
                 secret_name(pv)
+            );
+        }
+        Ok(made)
+    }
+
+    async fn create_producer_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
+        let made = self
+            .put_secret(&producer_secret_name(pv), Some(&logins.producer))
+            .await?;
+        if made == Made::Created {
+            eprintln!(
+                "volume {}: Secret {} made with the producer login",
+                self.handle,
+                producer_secret_name(pv)
             );
         }
         Ok(made)
@@ -807,12 +856,12 @@ impl ServerOps for LiveServer<'_> {
     }
 }
 
-/// A volume Secret's write: with `logins`, their data, created; with none,
-/// no data and a dry run, the probe of whether the Secret exists. A write
-/// with no logins is never a real create, so no empty Secret is ever made.
-fn secret_write(logins: Option<&VolumeLogins>) -> (BTreeMap<String, String>, bool) {
-    match logins {
-        Some(logins) => (logins.to_secret().into_iter().collect(), false),
+/// A login Secret's write: with `login`, its data, created; with none, no
+/// data and a dry run, the probe of whether the Secret exists. A write with
+/// no login is never a real create, so no empty Secret is ever made.
+fn secret_write(login: Option<&Login>) -> (BTreeMap<String, String>, bool) {
+    match login {
+        Some(login) => (login.to_secret().into_iter().collect(), false),
         None => (BTreeMap::new(), true),
     }
 }
@@ -1550,9 +1599,11 @@ mod tests {
         assert_eq!(super::secret_write(None), (BTreeMap::new(), true));
         let logins =
             VolumeLogins::generate(agentfs_contracts::identity::claim_id("pvc-1")).unwrap();
-        let (data, dry_run) = super::secret_write(Some(&logins));
-        assert!(!dry_run);
-        assert_eq!(data, logins.to_secret().into_iter().collect());
+        for login in [&logins.writer, &logins.producer] {
+            let (data, dry_run) = super::secret_write(Some(login));
+            assert!(!dry_run);
+            assert_eq!(data, login.to_secret().into_iter().collect());
+        }
     }
 
     use super::*;
@@ -1608,6 +1659,8 @@ mod tests {
         answer: Result<EnsureResult, Unreached>,
         exists: bool,
         made: Made,
+        /// The producer Secret's create answered this.
+        producer_made: Made,
         /// Each commit answered this.
         commit: Result<CommitResult, Unreached>,
         init_failures: std::sync::Mutex<usize>,
@@ -1630,6 +1683,7 @@ mod tests {
                 answer,
                 exists: false,
                 made: Made::Created,
+                producer_made: Made::Created,
                 commit: Ok(CommitResult::Committed),
                 init_failures: std::sync::Mutex::new(0),
                 calls: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1673,7 +1727,16 @@ mod tests {
             _install: &Login,
             request: &CommitRequest,
         ) -> Result<CommitResult, Unreached> {
-            self.call(format!("commit {} {}", request.path, request.logins.len()));
+            let keep = if request.keep.is_empty() {
+                String::new()
+            } else {
+                format!(" keep {:?}", request.keep)
+            };
+            self.call(format!(
+                "commit {} {}{keep}",
+                request.path,
+                request.logins.len()
+            ));
             self.commit.clone()
         }
         async fn revoke(
@@ -1691,6 +1754,14 @@ mod tests {
         async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
             self.call(format!("secret {pv} {}", logins.writer.username));
             Ok(self.made)
+        }
+        async fn create_producer_secret(
+            &self,
+            pv: &str,
+            logins: &VolumeLogins,
+        ) -> Result<Made, Error> {
+            self.call(format!("producer {pv} {}", logins.producer.username));
+            Ok(self.producer_made)
         }
         async fn init(
             &self,
@@ -1734,7 +1805,8 @@ mod tests {
     }
 
     /// A server-homed create's calls, all of them: the start lock held
-    /// from the probe to the commit of the Secret's two logins.
+    /// from the probe to the commit of the two Secrets' logins, the
+    /// producer's Secret made before the writer's.
     fn made(identity: &ClaimIdentity, pv: &str) -> Vec<String> {
         let id = identity.volume.id.0.hyphenated().to_string();
         vec![
@@ -1742,6 +1814,7 @@ mod tests {
             format!("probe {pv}"),
             format!("ensure east/{id}.git home"),
             format!("init {id}-writer.1"),
+            format!("producer {pv} {id}-producer.1"),
             format!("secret {pv} {id}-writer.1"),
             format!("commit east/{id}.git 2"),
             "unlock".to_owned(),
@@ -1784,6 +1857,7 @@ mod tests {
                 "lock".to_owned(),
                 "probe pvc-1".to_owned(),
                 format!("ensure east/{id}.git plain"),
+                format!("producer pvc-1 {id}-producer.1"),
                 format!("secret pvc-1 {id}-writer.1"),
                 format!("commit east/{id}.git 2"),
                 "unlock".to_owned(),
@@ -1901,7 +1975,9 @@ mod tests {
         );
         let first = fake.calls();
         assert!(
-            !first.iter().any(|call| call.starts_with("secret")),
+            !first
+                .iter()
+                .any(|call| call.starts_with("secret") || call.starts_with("producer")),
             "no Secret after a failed init: {first:?}"
         );
         create_on_server(&fake, &install(), &identity, "pvc-1", false)
@@ -1939,17 +2015,57 @@ mod tests {
         assert_eq!(calls[calls.len() - 2], format!("commit east/{id}.git 0"));
     }
 
+    /// A producer Secret an earlier attempt made is kept, with its login:
+    /// the create that makes the writer's Secret commits the writer alone,
+    /// so the server removes no producer login.
+    ///
+    /// Mutation: commit this create's producer over another attempt's
+    /// producer Secret, or leave out `keep` → red.
+    #[tokio::test]
+    async fn an_earlier_producer_secret_is_kept() {
+        let identity = server_claim("pvc-1");
+        let id = identity.volume.id.0.hyphenated().to_string();
+        let mut fake = Fake::new(Ok(EnsureResult::Created));
+        fake.producer_made = Made::AlreadyExists;
+        assert_eq!(
+            create_on_server(&fake, &install(), &identity, "pvc-1", false).await,
+            Ok(())
+        );
+        let calls = fake.calls();
+        assert_eq!(
+            calls[calls.len() - 2],
+            format!("commit east/{id}.git 1 keep [Producer]")
+        );
+    }
+
     /// Two node plugins' creates of one claim on the real admin service:
     /// one server, one Secret store that creates only what is absent and
     /// is never read.
+    /// The Kubernetes API's Secrets in the driver's namespace, by name:
+    /// created only when absent, never read by a create.
+    type Store = std::sync::Mutex<std::collections::HashMap<String, Login>>;
+
+    /// The logins `pv`'s two Secrets hold.
+    fn secret_of(secrets: &Store, pv: &str) -> VolumeLogins {
+        let secrets = secrets.lock().unwrap();
+        VolumeLogins {
+            writer: secrets.get(&secret_name(pv)).cloned().unwrap(),
+            producer: secrets.get(&producer_secret_name(pv)).cloned().unwrap(),
+        }
+    }
+
     struct Node<'a> {
         admin: &'a crate::server_admin::Admin,
         install: Login,
-        secrets: &'a std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+        secrets: &'a Store,
         /// Waited on before the node's first request to the server.
         before_server: Option<Arc<tokio::sync::Notify>>,
         /// Notified after each ensure the server answered.
         ensured: Arc<tokio::sync::Notify>,
+        /// Waited on before the node creates the producer Secret.
+        before_producer: Option<Arc<tokio::sync::Notify>>,
+        /// Notified once the node's producer Secret create was answered.
+        after_producer: Option<Arc<tokio::sync::Notify>>,
         /// Waited on before the node creates the Secret.
         before_secret: Option<Arc<tokio::sync::Notify>>,
         /// Notified once the node's Secret create was answered.
@@ -1966,7 +2082,7 @@ mod tests {
         fn plain(
             admin: &'a crate::server_admin::Admin,
             install: &Login,
-            secrets: &'a std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+            secrets: &'a Store,
         ) -> Self {
             Node {
                 admin,
@@ -1974,6 +2090,8 @@ mod tests {
                 secrets,
                 before_server: None,
                 ensured: Arc::new(tokio::sync::Notify::new()),
+                before_producer: None,
+                after_producer: None,
                 before_secret: None,
                 after_secret: None,
                 before_commit: None,
@@ -1993,6 +2111,17 @@ mod tests {
                     self.install.username, self.install.password
                 ))
             )
+        }
+
+        /// The Secret `name` created with `login`, unless it exists.
+        fn put(&self, name: &str, login: &Login) -> Made {
+            let mut secrets = self.secrets.lock().unwrap();
+            if secrets.contains_key(name) {
+                Made::AlreadyExists
+            } else {
+                secrets.insert(name.to_owned(), login.clone());
+                Made::Created
+            }
         }
 
         async fn first_request(&self) {
@@ -2075,22 +2204,28 @@ mod tests {
             Ok(self.admin.revoke(Some(&self.header()), &body))
         }
         async fn secret_exists(&self, pv: &str) -> Result<bool, Error> {
-            Ok(self.secrets.lock().unwrap().contains_key(pv))
+            Ok(self.secrets.lock().unwrap().contains_key(&secret_name(pv)))
         }
         async fn create_secret(&self, pv: &str, logins: &VolumeLogins) -> Result<Made, Error> {
             if let Some(gate) = &self.before_secret {
                 gate.notified().await;
             }
-            let made = {
-                let mut secrets = self.secrets.lock().unwrap();
-                if secrets.contains_key(pv) {
-                    Made::AlreadyExists
-                } else {
-                    secrets.insert(pv.to_owned(), logins.clone());
-                    Made::Created
-                }
-            };
+            let made = self.put(&secret_name(pv), &logins.writer);
             if let Some(done) = &self.after_secret {
+                done.notify_one();
+            }
+            Ok(made)
+        }
+        async fn create_producer_secret(
+            &self,
+            pv: &str,
+            logins: &VolumeLogins,
+        ) -> Result<Made, Error> {
+            if let Some(gate) = &self.before_producer {
+                gate.notified().await;
+            }
+            let made = self.put(&producer_secret_name(pv), &logins.producer);
+            if let Some(done) = &self.after_producer {
                 done.notify_one();
             }
             Ok(made)
@@ -2181,7 +2316,7 @@ mod tests {
             create_on_server(&retry, &install, &identity, "pvc-1", false).await,
             Ok(())
         );
-        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        let secret = secret_of(&secrets, "pvc-1");
         for login in [&secret.writer, &secret.producer] {
             assert!(
                 held(&admin, &path, login),
@@ -2234,10 +2369,10 @@ mod tests {
     fn only_the_secrets(
         admin: &crate::server_admin::Admin,
         path: &ServerPath,
-        secrets: &std::sync::Mutex<std::collections::HashMap<String, VolumeLogins>>,
+        secrets: &Store,
         pv: &str,
     ) {
-        let secret = secrets.lock().unwrap().get(pv).cloned().unwrap();
+        let secret = secret_of(secrets, pv);
         for login in [&secret.writer, &secret.producer] {
             assert!(
                 held(admin, path, login),
@@ -2296,7 +2431,7 @@ mod tests {
         .await;
         assert_eq!(made_b, Ok(()), "B made the Secret");
         assert_eq!(made_a, Ok(()), "A found it and sealed");
-        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        let secret = secret_of(&secrets, "pvc-1");
         assert!(secret.writer.username.ends_with("-writer.1"), "B's");
         only_the_secrets(&admin, &path, &secrets, "pvc-1");
     }
@@ -2327,9 +2462,121 @@ mod tests {
             create_on_server(&node, &install, &identity, "pvc-1", false).await,
             Ok(())
         );
-        let secret = secrets.lock().unwrap().get("pvc-1").cloned().unwrap();
+        let secret = secret_of(&secrets, "pvc-1");
         assert!(secret.writer.username.ends_with("-writer.2"), "{secret:?}");
         only_the_secrets(&admin, &path, &secrets, "pvc-1");
+    }
+
+    /// A create that stopped after its producer Secret and before the
+    /// writer's: the next create finds the producer Secret made, makes the
+    /// writer's with its own generation, and commits the writer alone. The
+    /// server then holds both Secrets' logins: the producer Secret's login
+    /// pushes, whoever made it.
+    ///
+    /// Mutation: commit both kinds whatever the producer Secret's answer,
+    /// or prune every kind at the server → red.
+    #[tokio::test]
+    async fn a_stopped_creates_producer_secret_keeps_its_login() {
+        let (_dir, admin, install) = server();
+        let identity = server_claim("pvc-1");
+        let path = home_path(&identity);
+        let secrets = Store::default();
+        let stopped = Node::plain(&admin, &install, &secrets);
+        let logins = VolumeLogins::generate_at(identity.volume.id, 1).unwrap();
+        let hashes = logins.hashes().unwrap();
+        let repos = server_repos(&identity);
+        assert!(matches!(
+            ensure_repos(&stopped, &install, &identity, &repos, &hashes, false).await,
+            Ok(Ensured::Held)
+        ));
+        assert_eq!(
+            stopped.create_producer_secret("pvc-1", &logins).await,
+            Ok(Made::Created)
+        );
+        let node = Node::plain(&admin, &install, &secrets);
+        assert_eq!(
+            create_on_server(&node, &install, &identity, "pvc-1", false).await,
+            Ok(())
+        );
+        let secret = secret_of(&secrets, "pvc-1");
+        assert!(secret.writer.username.ends_with("-writer.2"), "{secret:?}");
+        assert_eq!(secret.producer, logins.producer, "the earlier attempt's");
+        for login in [&secret.writer, &secret.producer] {
+            assert!(
+                held(&admin, &path, login),
+                "the server holds {}: {:?}",
+                login.username,
+                users(&admin, &path)
+            );
+        }
+        assert!(
+            !users(&admin, &path).contains(&logins.writer.username),
+            "the stopped create's writer is removed: {:?}",
+            users(&admin, &path)
+        );
+    }
+
+    /// The split race: two creates of one claim, A's producer Secret made
+    /// first, B's writer Secret made first. B's commit names its writer
+    /// alone and keeps every producer (B found A's producer Secret), so A's
+    /// producer login, the one the producer Secret holds, stays; A then
+    /// finds B's writer Secret and seals. The server holds both Secrets'
+    /// logins; A's writer is removed, and B's producer login, which no
+    /// Secret holds, is the accepted orphan a rotation clears.
+    ///
+    /// Mutation: commit B's producer too, or drop `keep` at the server, or
+    /// let A's seal remove anything → red.
+    #[tokio::test]
+    async fn a_split_race_keeps_each_secrets_login() {
+        let (_dir, admin, install) = server();
+        let identity = server_claim("pvc-1");
+        let path = home_path(&identity);
+        let secrets = Store::default();
+        let a_ensured = Arc::new(tokio::sync::Notify::new());
+        let a_producer = Arc::new(tokio::sync::Notify::new());
+        let b_committed = Arc::new(tokio::sync::Notify::new());
+        let a = Node {
+            ensured: a_ensured.clone(),
+            after_producer: Some(a_producer.clone()),
+            before_secret: Some(b_committed.clone()),
+            ..Node::plain(&admin, &install, &secrets)
+        };
+        let b = Node {
+            before_server: Some(a_ensured),
+            before_producer: Some(a_producer),
+            committed: Some(b_committed),
+            ..Node::plain(&admin, &install, &secrets)
+        };
+        let (made_a, made_b) = bounded(async {
+            tokio::join!(
+                create_on_server(&a, &install, &identity, "pvc-1", false),
+                create_on_server(&b, &install, &identity, "pvc-1", false)
+            )
+        })
+        .await;
+        assert_eq!(made_b, Ok(()), "B made the writer's Secret and committed");
+        assert_eq!(made_a, Ok(()), "A found it and sealed");
+        let secret = secret_of(&secrets, "pvc-1");
+        assert!(secret.producer.username.ends_with("-producer.1"), "A's");
+        assert!(secret.writer.username.ends_with("-writer.2"), "B's");
+        for login in [&secret.writer, &secret.producer] {
+            assert!(
+                held(&admin, &path, login),
+                "the server holds the Secrets' {}: {:?}",
+                login.username,
+                users(&admin, &path)
+            );
+        }
+        let id = identity.volume.id.0.hyphenated().to_string();
+        assert_eq!(
+            users(&admin, &path),
+            [
+                secret.writer.username.clone(),
+                format!("{id}-producer.1"),
+                format!("{id}-producer.2"),
+            ],
+            "A's writer removed; B's producer the orphan"
+        );
     }
 
     /// Logins the server holds committed without this create's: OK while
