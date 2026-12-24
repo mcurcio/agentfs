@@ -1,7 +1,7 @@
 //! A file saved many times costs the memory of its last version, not of
 //! every version: a replaced version's line history is let go with its name,
 //! and a batch holds no version longer than it takes to build it
-//! (docs/trees.md, "History trails the files").
+//! (docs/trees.md, "Limits").
 //!
 //! In a binary of their own: the counting allocator is process-wide, so the
 //! tests take turns.

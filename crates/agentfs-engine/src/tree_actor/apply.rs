@@ -1760,4 +1760,38 @@ mod tests {
         assert!(root.is_some());
         assert_eq!(point.root().unwrap(), root);
     }
+
+    /// A restore that removes a file lets its line map go: the builder's own
+    /// check, at each batch of the unit tests (`check_unnamed_lines`), fails
+    /// the batch otherwise.
+    #[test]
+    fn a_file_a_restore_removes_lets_its_lines_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        let w = writer("w");
+        let save = |v: &mut TreeActor, path: &str| {
+            let h = v.write_open(TreeId::Root, path, &w, Some(ATTRS)).unwrap();
+            v.write(h, 0, b"one\n", false).unwrap();
+            v.close(h).unwrap();
+        };
+        save(&mut v, "kept");
+        let from = commit_id(v.head(TreeId::Root).unwrap());
+        save(&mut v, "removed");
+        v.settle().unwrap();
+        let plan = ApplyPlan {
+            entries: vec![ApplyEntry::Remove {
+                path: TreeName::new("removed").unwrap(),
+            }],
+            store: v.history.snapshot().repo().path().to_path_buf(),
+            inbox: None,
+        };
+        let source = Source::Restore {
+            from,
+            scope: RestoreScope::Whole,
+        };
+        v.apply_plan(TreeId::Root, &plan, &source, &w).unwrap();
+        v.settle().unwrap();
+        assert!(v.read(TreeId::Root, "removed").is_err());
+        assert_eq!(v.read(TreeId::Root, "kept").unwrap(), b"one\n");
+    }
 }

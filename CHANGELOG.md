@@ -17,7 +17,8 @@ design was reviewed on 2026-10-12.
   renaming it over the old one left the old version's line map in the
   host's memory until the host restarted, and each version's map is longer
   than the last. A batch of saves of one file also held every version's map
-  until it ended. Both are let go now ([trees](docs/trees.md#limits)).
+  until it ended. Both are let go now; about 2 KB of each replaced version
+  still stays until the host restarts ([trees](docs/trees.md#limits)).
 
 - **The chart's git server's disk filled with small files.** Each save of a
   server-homed volume left loose objects, several times their packed size on

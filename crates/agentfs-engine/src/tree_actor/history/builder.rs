@@ -1139,7 +1139,7 @@ impl BuildState {
             Change::Create { tree, path, .. } => {
                 let id = tree.parse::<TreeId>()?;
                 let t = self.tree_mut(id)?;
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let object = event.object();
                 let map = saved_map(FileMap::empty(), seq);
                 let value = derive(
@@ -1170,7 +1170,7 @@ impl BuildState {
             Change::Symlink { tree, path, .. } => {
                 let id = tree.parse::<TreeId>()?;
                 let t = self.tree_mut(id)?;
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let object = event.object();
                 let map = link_map(tail, seq)?;
                 let value = derive(
@@ -1201,7 +1201,7 @@ impl BuildState {
             | Change::Rmdir { tree, .. }
             | Change::SetMeta { tree, .. } => {
                 let id = tree.parse::<TreeId>()?;
-                let keys = self.tree_mut(id)?.shape.apply(change, event, at_ns)?;
+                let keys = self.tree_mut(id)?.apply(change, event, at_ns)?;
                 let action = match change {
                     Change::Mkdir { .. } => Action::Mkdir,
                     Change::Rmdir { .. } => Action::Rmdir,
@@ -1215,14 +1215,14 @@ impl BuildState {
             // Times are each tree's own: no commit.
             Change::SetTimes { tree, .. } => {
                 let id = tree.parse::<TreeId>()?;
-                self.tree_mut(id)?.shape.apply(change, event, at_ns)?;
+                self.tree_mut(id)?.apply(change, event, at_ns)?;
             }
             Change::Link {
                 tree, object, path, ..
             } => {
                 let id = tree.parse::<TreeId>()?;
                 let t = self.tree_mut(id)?;
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let identity = t.identity_of(*object).ok_or_else(|| disagrees(seq))?;
                 t.namespace
                     .insert(identity, NameHistory::created(event, path.clone()));
@@ -1271,7 +1271,7 @@ impl BuildState {
                         .ok_or(Error::Format)?
                         .advance(event, Some(format!("{to}{}", &path[from.len()..])), None);
                 }
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let message = direct(Action::Rename, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
                 owner = true;
@@ -1282,8 +1282,7 @@ impl BuildState {
                 let t = self.tree_mut(id)?;
                 let object = *t.names.get(from.as_str()).ok_or_else(|| disagrees(seq))?;
                 let source = t.identity_of(object).ok_or_else(|| disagrees(seq))?;
-                let over = t.names.get(to.as_str()).copied();
-                match over {
+                match t.names.get(to.as_str()).copied() {
                     Some(replaced) if t.is_fresh(object) => {
                         t.namespace
                             .get_mut(&source)
@@ -1321,10 +1320,7 @@ impl BuildState {
                         );
                     }
                 }
-                let keys = t.shape.apply(change, event, at_ns)?;
-                if let Some(replaced) = over {
-                    t.let_lines_go(replaced);
-                }
+                let keys = t.apply(change, event, at_ns)?;
                 let message = direct(Action::Rename, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, record.at_ns, batch)?);
                 owner = true;
@@ -1339,8 +1335,7 @@ impl BuildState {
                     .get_mut(&identity)
                     .ok_or(Error::Format)?
                     .advance(event, None, None);
-                let keys = t.shape.apply(change, event, at_ns)?;
-                t.let_lines_go(object);
+                let keys = t.apply(change, event, at_ns)?;
                 let message = direct(Action::Unlink, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, record.at_ns, batch)?);
                 owner = true;
@@ -1439,7 +1434,7 @@ impl BuildState {
                         ApplyRecord::File { .. } | ApplyRecord::Dir { .. } => {}
                     }
                 }
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let files = entries.iter().filter_map(|e| match e {
                     ApplyRecord::File { path, .. } => Some(path),
                     _ => None,
@@ -1503,7 +1498,7 @@ impl BuildState {
                 let map = chunk_map(&chunks, *len, record.seq)?;
                 let t = self.tree_mut(id)?;
                 let existing = t.names.get(path.as_str()).copied();
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 let object = existing.unwrap_or(event.object());
                 let form = t.form(object);
                 let from = match existing {
@@ -1557,7 +1552,7 @@ impl BuildState {
                 let members: Vec<&PointMember> = change.point_members().collect();
                 let t = self.tree_mut(id)?;
                 let before = members_before(t, groups, &members, event)?;
-                let keys = t.shape.apply(change, event, at_ns)?;
+                let keys = t.apply(change, event, at_ns)?;
                 members_after(t, (&members, images, before), (event, ctx), (id, batch))?;
                 let message = direct(Action::Point, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, at_ns, batch)?);
@@ -1911,7 +1906,7 @@ impl BuildState {
         let mut t = current.clone();
         // What the commit rewrites: each identity the take changed, the
         // paths it had and has, and its directories.
-        let changed = t.shape.apply_take(take, event, at_ns)?;
+        let changed = t.apply_take(take, event, at_ns)?;
         // A file the take leaves reads its bytes from the record's tail.
         let mut maps: BTreeMap<u64, FileMap> = take
             .maps(&chunks, RecordNo::new(seq))?
@@ -1975,9 +1970,6 @@ impl BuildState {
                 );
                 taken.push(file.object);
             }
-        }
-        for object in t.shape.objects_changed_since(&current.shape) {
-            t.let_lines_go(object);
         }
         batch
             .files
@@ -2099,21 +2091,23 @@ impl BuildState {
     }
 
     /// The unit tests' check, at every batch: a file no name reaches, but an
-    /// anonymous one, holds no line map ([`Tree::let_lines_go`]), whatever
-    /// step took its name.
+    /// anonymous one, holds no line map ([`Tree::apply`]), whatever step took
+    /// its name. The batch fails otherwise, so a test's `settle` does.
     #[cfg(test)]
-    fn check_unnamed_lines(&self) {
+    fn check_unnamed_lines(&self) -> Result<()> {
         for (id, t) in &self.trees {
             for (object, file) in &t.files {
-                assert!(
-                    t.shape.is_named(*object)
-                        || t.shape.anonymous.contains(object)
-                        || file.value.needs_record()
-                        || file.value == Stores::new().store(file.value.keep()).empty(),
-                    "{id}: object {object} has no name and keeps its lines"
-                );
+                let kept = !t.shape.is_named(*object)
+                    && !t.shape.anonymous.contains(object)
+                    && !file.value.needs_record()
+                    && file.value != Stores::new().store(file.value.keep()).empty();
+                if kept {
+                    eprintln!("{id}: object {object} has no name and keeps its lines");
+                    return Err(Error::Format);
+                }
             }
         }
+        Ok(())
     }
 
     /// The unit tests' check, at every batch: `framed` holds every built map
@@ -2597,7 +2591,7 @@ impl Builder {
         #[cfg(test)]
         next.check_framed();
         #[cfg(test)]
-        next.check_unnamed_lines();
+        next.check_unnamed_lines().map_err(to_build_error)?;
         for tree in &batch.moved {
             let after = &next.tree(*tree).map_err(to_build_error)?.shape;
             // A tree this batch made (a fork) has none to start from.
