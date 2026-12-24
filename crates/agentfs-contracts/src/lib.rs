@@ -8,6 +8,7 @@
 
 pub mod apply;
 pub mod audit;
+pub mod bridge;
 pub mod caps;
 pub mod clients;
 pub mod forms;

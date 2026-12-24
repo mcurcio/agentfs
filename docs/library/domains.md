@@ -9,10 +9,12 @@ Each domain, the Rules domain (`agentfs-rules`) among them, is `no_std`
 outside its tests, so the compiler refuses its code naming the file system,
 a process or the network ([ranks](../architecture.md#ranks)). A fourth,
 Replication (`agentfs-replication`), keeps no rows: it decides what a
-volume's mirror sends to each remote ([Replication](#replication)). A
-consumer reaches them as `agentfs::contracts`, `agentfs::volume`,
-`agentfs::clients`, `agentfs::trees` and `agentfs::replication` ([the
-library](agentfs.md)).
+volume's mirror sends to each remote ([Replication](#replication)). The
+files bridge's domain (`agentfs-bridge`) keeps no rows either: it judges a
+forge's request from its preview to its live patch's verdict ([the files
+bridge](bridge.md)). A consumer reaches them as `agentfs::contracts`, `agentfs::volume`,
+`agentfs::clients`, `agentfs::trees`, `agentfs::replication` and
+`agentfs::bridge` ([the library](agentfs.md)).
 
 The kernel's values are each named from it alone, never through a crate
 that uses them: a tree's identity (`agentfs_contracts::TreeId`, with

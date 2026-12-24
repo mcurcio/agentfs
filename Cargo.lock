@@ -43,6 +43,7 @@ dependencies = [
 name = "agentfs"
 version = "0.1.0"
 dependencies = [
+ "agentfs-bridge",
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
@@ -60,6 +61,13 @@ name = "agentfs-align"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "agentfs-bridge"
+version = "0.1.0"
+dependencies = [
+ "agentfs-contracts",
 ]
 
 [[package]]
@@ -400,6 +408,7 @@ dependencies = [
 name = "agentfs-service"
 version = "0.1.0"
 dependencies = [
+ "agentfs-bridge",
  "agentfs-clients",
  "agentfs-contracts",
  "agentfs-engine",
@@ -407,6 +416,7 @@ dependencies = [
  "agentfs-git",
  "agentfs-patches",
  "agentfs-replication",
+ "agentfs-rules",
  "agentfs-test-home",
  "agentfs-transport",
  "agentfs-trees",

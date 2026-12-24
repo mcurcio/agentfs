@@ -1,13 +1,17 @@
 # The files bridge: a volume's files as pull requests
 
-**Proposed, not built.** This page proposes a service between one volume and a repository on a forge: it shows the
-volume's root as a branch, and lands a reviewed pull request as a [live patch](live-landing.md). The commit that
-lands this slice deletes this page and moves the behaviour into the library and operator docs.
+**Partly built.** This page proposes a service between one volume and a repository on a forge: it shows the
+volume's root as a branch, and lands a reviewed pull request as a [live patch](../../patches.md#live-patches). Its
+library is built ([the files bridge](../../library/bridge.md)): the values and ports, the request's machine, the
+approval rule and the base rule, the volume side and the inbox push. This page holds what is not built: the
+service that runs them, its forge and check adapters, its chart and its tests in a cluster. The commit that lands
+the rest deletes this page and moves the behaviour into the library and operator docs.
 
 ## What stands until then
 
 A producer pushes patches to a volume's inbox with its producer login; nothing on a forge reaches a volume. A forge
-mirror of a volume is read-only history ([remotes](../../remotes.md)).
+mirror of a volume is read-only history ([remotes](../../remotes.md)). The library can preview a request, build its
+tip and project a root, but nothing runs it against a forge.
 
 ## The problem
 
@@ -21,7 +25,7 @@ only if the files it produces pass the consumer's own check, and with no outage.
 |---|---|
 | files branch | The forge branch the bridge writes: the volume's files under a configured `path` |
 | projection | One commit the bridge writes to the files branch: the root's files under `path` at one root commit |
-| preview | The bridge's dry run of a request on the home's current root, in a scratch state area |
+| preview | The bridge's dry run of a request on the root's head, from history objects only ([built](../../library/bridge.md#the-patch)) |
 | request | A pull request on the forge |
 | approver | The forge account, by numeric user id, whose review approves a request |
 
@@ -32,35 +36,22 @@ review, read from the forge's API by numeric user id, and the volume's producer 
 once a seed is done. Nothing on the forge is trusted as an inbox.
 
 - **Projection.** A ref watch on the home, with the producer login. When `root` moves, the bridge pushes one
-  fast-forward commit to the files branch: the root's files under `path`, the rest of the branch kept, trailers
-  `Agentfs-Root` and `Agentfs-Volume-Id`. Database members, empty directories and modes other than the execute bit are
-  left out.
-- **Preview.** A request must target the files branch. Its base is the newest projection on the branch's
-  first-parent chain that its head reaches; its change is the net change from that base to its head, and any path
-  outside `path` refuses it. The bridge lays a scratch state area out at the home's current root `H`, makes a fork at
-  the base's root and lands the change into `H` through the same entry point a host uses: the referee judges it
-  there, and a collision refuses the request, naming the lines. The result is one tree, `R`. The consumer's check runs
-  on `R` in a pod with no token and no network. The bridge posts a commit status and a comment with the diff from `H`
-  to `R`, and records the preview (request, head commit, `H`, `R`) in its own state, never reading its comments back.
-  When `root` moves, every open request is previewed again.
-- **Approval binds to the tree** (owner, 2026-12-23, Q1 A). Among the approver's reviews of the request, the latest
-  that is not a comment must be `APPROVED`, not dismissed, with `commit_id` equal to the request's head. Everything
-  after uses that `commit_id`, fetched by id, never the branch name. A request lands with no new review only if every
-  file it touches has the same bytes before and after as in the preview reviewed. A review the forge shows as made by
-  an App acting for the approver is refused.
-- **Apply.** With an approval and a passing check of `R` on `H`, the bridge squashes `R` onto `H` (one commit, parent
-  `H`, trailer `Agentfs-Land: live`), submits it to the inbox (`patch submit --live`), and holds a ref watch until the
-  row names the patch.
-  - **Landed:** for each file the patch touches it compares the root's bytes with `R`'s. All equal: it projects the
-    landed root with the approved `commit_id` as second parent, so the forge shows the request merged. Any differs (a
-    later save, such as an editor's rename-over): it still projects, comments naming each file, the commit that
-    changed it and its writer, and counts it.
-  - **Held `moved`:** it previews again on the new root `H'`, giving `R'`, and replaces the patch (`--replace N`) with
-    no new review only if the approval rule allows it and the check passes on `R'`; otherwise it comments and waits
-    for a fresh review.
-  - **Held for any other reason,** or `PatchWaiting reason=at_start`: it comments and alerts.
-
-  Requests apply one at a time.
+  commit to the files branch, leased on its previous tip and never forced; a branch that moved under it raises an
+  alarm and is not overwritten. The commit itself is built (`VolumeBridge::project`,
+  [service](../../library/service.md#the-files-bridge)): the root's projected names under `path`, deterministic,
+  trailers `Agentfs-Root` and `Agentfs-Volume-Id`, and on a landing the request's approved head as second parent.
+- **Preview, approval and apply.** Built as a library ([the files bridge](../../library/bridge.md)): the base rule,
+  the table against the root's head with no merge, the tip on `H`, the approval rule bound to the tree (owner,
+  2026-12-23, Q1 A), the request's states, withdrawal, the `moved` count and re-queue with `--replace N`. Not built:
+  the loop that drives them, which lives in `agentfs-service` over the four ports, so the binary only polls the
+  forge and adapts it. It posts each preview and check as a Check Run created completed and never updated
+  (`agentfs-bridge/preview`, `agentfs-bridge/check`), polls the forge every 60 s with conditional reads, holds a
+  ref watch on the home for `root`, `inbox/*` and `rows/patches`, and submits one request at a time in the order of
+  approval.
+- **Checks, isolated.** The consumer's check runs on the check input P in a Job in a dedicated empty namespace: no
+  network, no Secret, no service-account token, a gzip tar of P unpacked by a digest-pinned init container,
+  admission policies binding the Job's and its Pods' shape, and a canary that fails every check while the
+  namespace can reach the network. Its result is the container's termination message.
 - **Landed is not live.** An optional live probe, an HTTP GET whose JSON names the version the workload loaded and
   whether its last reload succeeded, lets the bridge comment `live` or `landed, not live: <error>`. With no probe it
   says `landed; not confirmed live`.
@@ -79,14 +70,17 @@ once a seed is done. Nothing on the forge is trusted as an inbox.
 
 ## Where each piece lives
 
-| Piece | Where |
-|---|---|
-| Projection, preview, the forge port, the GitHub adapter | a crate `agentfs-bridge`, run by `agentfs bridge run` |
-| The Deployment, a Lease for one active replica, the check pods' Role, admission policy and deny-all NetworkPolicy, the Role and ClusterRole above, the producer label, the forge token from the External Secrets Operator | a chart `charts/agentfs-bridge` |
-| A fake forge with pulls, reviews, timelines, comments, statuses and branch refs | `ci/git-http-server.sh` |
-| Metrics (the oldest approved request not landed, the projection's lag, `moved` holds, failed checks, landed-overwritten, landed-not-live), alerts and a runbook | `deploy/alerts`, `docs/runbooks/files-bridge.md` |
+| Piece | Where | Built |
+|---|---|---|
+| Values and ports, the request's machine, the volume side, the inbox push | `agentfs_contracts::bridge`, `agentfs-bridge`, `agentfs_service::bridge`, `agentfs_transport::inbox` | yes ([library](../../library/bridge.md)) |
+| A domain-free Kubernetes client, extracted from `agentfs-csi`'s `kube.rs` | a crate `agentfs-kube`, rank `leaf` | no |
+| The driver loop: every request's machine stepped from what the ports read, the actions carried out, the order of submits | `agentfs-service`, over the four ports | no |
+| The bridge binary: the GitHub `Forge` (REST), the Job `Validator`, the canary; it only polls and adapts, every decision is the driver loop's | a crate `agentfs-bridge-kube`, rank `kubernetes`, run as `agentfs-bridge run --config FILE` | no |
+| The Deployment (one replica, `Recreate`), the checks' namespace, its admission policies and deny-all NetworkPolicy, the Role and ClusterRole above, the forge token from the External Secrets Operator | a chart `charts/agentfs-bridge` | no |
+| A fake forge with pulls, reviews, immutable Check Runs, suites and ETags | `ci/` | no |
+| Metrics, alerts and a runbook | `deploy/alerts`, `docs/runbooks/files-bridge.md` | no |
 
-The forge's merge button is not used. GitHub is the one adapter built; others plug in behind the forge port.
+The forge's merge button is not used. GitHub is the one adapter planned; others plug in behind the forge port.
 
 ## What it gives up
 

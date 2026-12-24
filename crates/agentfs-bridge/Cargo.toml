@@ -1,0 +1,14 @@
+[package]
+name = "agentfs-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The files bridge's domain of agentfs: a forge request's machine, the approval rule and the base rule, pure, over the values in agentfs-contracts"
+
+[package.metadata.agentfs]
+rank = "domain"
+
+[dependencies]
+agentfs-contracts = { version = "0.1.0", path = "../agentfs-contracts" }

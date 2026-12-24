@@ -408,6 +408,48 @@ no network, as `patch status` does: the row as `history.git` built it
 (`patch_store::read_built`, an empty row before any run) and the inbox's
 patches (`InboxRepo::open`, none before any run), with their `counts`.
 
+## The files bridge
+
+`bridge::VolumeBridge` is the files bridge's volume side
+([the files bridge](bridge.md)): the producer-side client of one volume's
+history, implementing the port `agentfs_contracts::bridge::VolumeSide`. It
+holds no state area and serves no view. Every call runs `git` in one bare
+repository the bridge owns (`VolumeBridge::open(dir, settings, rules)`, made
+when missing), with that repository's own credentials: its objects are the
+volume's commits it fetched, the forge's commits its caller fetched into it
+(`fetch(remote, refspecs)`), and the tips and projections it made.
+`BridgeSettings` names the volume, its id, its remote, the volume's
+directory the files branch holds (`path`) and the identity the bridge's
+commits carry. `rules` judge each name through the port `Recorded`: an
+`agentfs_rules::RuleSet` built from the volume's `info/exclude` and
+`info/attributes` as its claim froze them. `None`, which the caller passes
+when the rules cannot be read or do not build, fails safe: every preview is
+refused `RulesUnreadable`. Every commit the bridge makes runs `git
+commit-tree` with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`,
+so no machine's or user's configuration changes it.
+
+| Call | What it does |
+|---|---|
+| `refs()` | Lists the volume's refs on its remote: the root's head, the Patches row's tip and each `inbox/<n>`; fetches the root and the row into `refs/bridge/root` and `refs/bridge/rows/patches` |
+| `preview(ask)` | The request's tip on `H`, or its refusal, from history objects only: the merge bases and whether each is on the files branch's first-parent chain (a walk of `--ancestry-path base..tip` only, never the whole chain), the commits since the base (at most `MAX_REQUEST_COMMITS`, counted first) and each one's names and entries, the touched names' entries in `B`, `H` and the head, `agentfs_bridge::base` over them, then the tip (a scratch index read from `H`, only the `files/` entries written), R, P, the binding's digest (the git blob id of `Binding::canonical`) and the diff of the touched names as the files branch names them |
+| `submit(tip, slot)` | The tip pushed to the inbox through `agentfs_transport::inbox`, answering its number and the tip pushed: `Slot::Next`, or `Slot::Replace(n)` leased on what the remote lists; a tip an inbox patch or a row record already holds is not pushed again, and its number is the answer. `Slot::Skip(n)` fetches the root's head, then pushes an empty live patch on it, leased on `tip`, the patch it withdraws; the answer's tip is the skip |
+| `verdict(n, tip)` | The row's verdict for `n` at `tip`, as last fetched, a `duplicate` followed to the verdict of the patch it repeats; a landed number keeps its landing, so a withdrawn tip that landed reads landed |
+| `project(root, previous, merged)` | One deterministic commit: the tree of `root`'s projected names at the files branch's root, first parent `previous`, second `merged`, the bridge's identity at `root`'s committer date, the trailers `Agentfs-Root` and `Agentfs-Volume-Id`. The same inputs give the same commit in any repository |
+| `projection_tree(root)` | The check input of `root`: its projected names as the files branch holds them |
+| `moved_in_a_row()` | The `moved` holds of the bridge's tips in a row, from the row's chain as last fetched: each step's changed records, newest first, a tip the bridge's when its repository holds it with the `Agentfs-Bridge-Request` trailer; the walk stops at the first step holding a bridge tip's verdict that is not `moved` |
+
+P is `H`'s projected tree with the tip's writes applied. `H`'s projected
+tree is one listing of `H`'s `files/` tree, each name judged by the rules,
+made once per `H` and kept (so `project` and every preview on one `H` share
+it); each preview then reads it into a scratch index and writes only its
+own names. The touched names' entries are read by path. On a root of
+120,000 files with one file changed, the first preview on a root took
+4.6 s, of which the listing is about 3.7 s, and another preview on the same
+root 1.4 s (`the_previews_cost_on_a_large_root` in
+`crates/agentfs-service/tests/bridge.rs` at
+`AGENTFS_BRIDGE_PREVIEW_FILES=120000`, an unoptimized test build on one
+machine; a release build was not measured).
+
 ## Dispatch
 
 Each domain publishes its event once its step is durable. After the call

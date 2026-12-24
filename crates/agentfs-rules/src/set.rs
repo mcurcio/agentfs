@@ -230,6 +230,27 @@ impl RuleSet {
     }
 }
 
+/// The files bridge asks a volume's rules through this port: a name it
+/// projects is one these rules place in the tree with a form kept by lines
+/// or whole, never a database group's member.
+impl agentfs_contracts::bridge::Recorded for RuleSet {
+    fn records(&self, name: &str, kind: agentfs_contracts::bridge::NameKind) -> bool {
+        use agentfs_contracts::bridge::NameKind;
+        let kind = match kind {
+            NameKind::File => NewKind::File,
+            NameKind::Link => NewKind::Symlink,
+            NameKind::Dir => NewKind::Dir,
+        };
+        matches!(
+            self.place(name, kind, PathFacts::default()),
+            Placement::Tracked(Form {
+                when: When::Close,
+                ..
+            })
+        )
+    }
+}
+
 /// The group kind `agentfs.group=<value>` names.
 fn group_kind(value: &str) -> Option<GroupKind> {
     match value {
@@ -352,6 +373,22 @@ mod tests {
 
     fn untracked(why: Untracked) -> Placement {
         Placement::Untracked(why)
+    }
+
+    /// The files bridge's question: recorded and kept by lines or whole,
+    /// never untracked and never a database group's member.
+    #[test]
+    fn the_bridge_asks_whether_a_name_is_recorded() {
+        use agentfs_contracts::bridge::{NameKind, Recorded};
+        let rules = set("secret.env\nbuild/\n", SQLITE_GROUP_ATTRIBUTES);
+        assert!(rules.records("a.yaml", NameKind::File));
+        assert!(rules.records("l", NameKind::Link));
+        assert!(rules.records("d", NameKind::Dir));
+        assert!(!rules.records("secret.env", NameKind::File));
+        assert!(!rules.records("build", NameKind::Dir));
+        assert!(!rules.records("db.sqlite", NameKind::File), "a member");
+        let whole = set("", "*.bin -merge\n");
+        assert!(whole.records("x.bin", NameKind::File), "kept whole");
     }
 
     #[test]

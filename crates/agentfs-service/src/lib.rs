@@ -16,10 +16,14 @@
 //! served by the one [`HomeHost`] holding the cache's lock: laid out on a
 //! publish (or reopened, when it was kept at the line its home still
 //! holds), its line held, and kept on the node on an unpublish once its
-//! home holds every recorded change, until [`evict`] removes it.
+//! home holds every recorded change, until [`evict`] removes it. And the
+//! producer-side client of a volume's history, the files bridge's volume
+//! side ([`bridge`]): a root and its rows read from a remote, a patch tip
+//! and a projection built.
 //!
 //! See docs/library/service.md.
 
+pub mod bridge;
 mod domains;
 mod error;
 mod events;
