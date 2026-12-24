@@ -185,9 +185,9 @@ impl JobValidator {
         Ok(&self.sandbox)
     }
 
-    /// Each NetworkPolicy and ResourceQuota of the namespace, as
-    /// `<kind>/<name>@<resourceVersion>`: read with the `watch` right, from
-    /// a short watch's `Added` events.
+    /// Each NetworkPolicy and ResourceQuota of the namespace, as its
+    /// [`fingerprint`]: read with the `watch` right, from a short watch's
+    /// `Added` events.
     async fn policies(&self) -> Result<BTreeSet<String>, KubeError> {
         let ns = &self.config.namespace;
         let mut out = BTreeSet::new();
@@ -204,11 +204,7 @@ impl JobValidator {
             let mut events = self.kube.watch_for(&path, "", 1).await?;
             while let Some(event) = events.next().await {
                 if let WatchEvent::Added(object) | WatchEvent::Modified(object) = event? {
-                    out.insert(format!(
-                        "{kind}/{}@{}",
-                        str_at(&object, "/metadata/name"),
-                        str_at(&object, "/metadata/resourceVersion")
-                    ));
+                    out.insert(fingerprint(kind, &object));
                 }
             }
         }
@@ -382,6 +378,17 @@ fn host_port(url: &str) -> (String, u16) {
         ),
         _ => (authority.to_owned(), 443),
     }
+}
+
+/// A NetworkPolicy's or ResourceQuota's `<kind>/<name>@<spec>`: what it
+/// asks, not its `resourceVersion`, which a quota's usage moves at every
+/// Job, so the canary's own Job would make the next canary due.
+fn fingerprint(kind: &str, object: &Value) -> String {
+    format!(
+        "{kind}/{}@{}",
+        str_at(object, "/metadata/name"),
+        object.pointer("/spec").unwrap_or(&Value::Null)
+    )
 }
 
 fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
@@ -700,6 +707,20 @@ mod tests {
         assert!(!unpacked.passed && unpacked.output.contains("could not be unpacked"));
         let never = ended(&pod(0, None));
         assert!(!never.passed && never.output.contains("timed out"));
+    }
+
+    #[test]
+    fn a_quota_s_usage_does_not_make_the_canary_due() {
+        let quota = |version: &str, used: &str, jobs: &str| {
+            json!({
+                "metadata": {"name": "checks", "resourceVersion": version},
+                "spec": {"hard": {"count/jobs.batch": jobs}},
+                "status": {"used": {"count/jobs.batch": used}},
+            })
+        };
+        let before = fingerprint("resourcequota", &quota("1", "0", "10"));
+        assert_eq!(before, fingerprint("resourcequota", &quota("2", "1", "10")));
+        assert_ne!(before, fingerprint("resourcequota", &quota("3", "1", "20")));
     }
 
     #[test]
