@@ -159,3 +159,93 @@ fn a_slow_transfer_after_an_answer_is_fetched_whole() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(fetched.updated, [(n1, tip.parse::<CommitId>().unwrap())]);
 }
+
+/// A front on a loopback port that holds its first connection open and
+/// silent (a connection lost on the way: a dropped handshake, a stalled
+/// proxy) and passes every later one to `to`'s port. It runs until the
+/// test ends.
+fn losing_first_connection(to: &str) -> String {
+    use std::io::copy;
+    use std::net::{TcpListener, TcpStream};
+    let to = to
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(addr, path)| (addr.to_owned(), path.to_owned()))
+        .unwrap();
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/{}", front.local_addr().unwrap(), to.1);
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for client in front.incoming() {
+            let Ok(client) = client else { return };
+            if held.is_empty() {
+                held.push(client);
+                continue;
+            }
+            let Ok(server) = TcpStream::connect(&to.0) else {
+                return;
+            };
+            let (mut c_in, mut s_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = copy(&mut c_in, &mut s_out);
+                let _ = s_out.shutdown(std::net::Shutdown::Write);
+            });
+            let (mut s_in, mut c_out) = (server, client);
+            std::thread::spawn(move || {
+                let _ = copy(&mut s_in, &mut c_out);
+                let _ = c_out.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    url
+}
+
+/// One lost connection does not spend the whole timeout: a listing that
+/// has not answered by a third of it is asked again beside it, on a
+/// connection of its own, and the first answer wins. Mutation: one listing
+/// only → the held connection spends the timeout, `Unreachable`, red.
+#[test]
+fn a_lost_listing_is_asked_again_within_the_timeout() {
+    let home = TestHome::new().unwrap();
+    let back = home.http(None).unwrap();
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let tip = commit(home.path(), None, "one");
+    let n1 = PatchNumber::FIRST;
+    home.operator_write(prefix().inbox(n1).as_str(), &tip)
+        .unwrap();
+    let mut program = node.open(&losing_first_connection(back.url()));
+    let fetched = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(6))
+        .unwrap();
+    assert_eq!(fetched.updated, [(n1, tip.parse::<CommitId>().unwrap())]);
+}
+
+/// A listing the remote answers with a refusal is final: no listing is
+/// asked again, and the refusal is the failure, at once. Mutation: ask
+/// again after a refusal → the fetch waits for the next listing, red on
+/// the elapsed time.
+#[test]
+fn a_refused_listing_is_not_asked_again() {
+    let home = TestHome::new().unwrap();
+    let front = home.http(Some(("someone", "else"))).unwrap();
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let mut program = node.open(front.url());
+    let started = Instant::now();
+    let failed = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !matches!(&failed, RemoteFailure::NotSent { message, .. } if message.contains("patchFetchTimeout")),
+        "{failed:?}"
+    );
+    assert_eq!(front.logins_seen().len(), 1, "{:?}", front.logins_seen());
+}

@@ -129,7 +129,10 @@ A run goes in this order:
 1. finish each integration a crash left open;
 2. fetch `inbox/*` from the patch remote. The remote must list its inbox
    within `agentfs.patchFetchTimeout` (default 30s; `0` or `off` skips the
-   fetch); the patches it lists are then fetched with no time limit, only
+   fetch). A listing that has not answered by a third of it is asked again
+   beside it on a connection of its own, at most three at once, and the
+   first answer wins, so one lost connection does not spend the timeout;
+   the patches it lists are then fetched with no time limit, only
    the stall limits of every remote call (nothing moving for 5 minutes),
    so a large patch, a seed from a directory above all, is fetched whole
    however long it takes, and the run waits for it. A failure logs
