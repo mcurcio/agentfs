@@ -51,10 +51,10 @@ impl FileBytes {
         Arc::as_ptr(&self.blob)
     }
 
-    /// Notes the bytes' stored blob.
-    pub(super) fn set_blob(&self, oid: Oid) {
-        // Content-addressed: whoever set it first set the same id.
-        let _ = self.blob.set(oid);
+    /// Where the bytes' stored blob is noted: every map made from these by
+    /// [`FileBytes::with_map`] shares it.
+    pub(super) fn blob_slot(&self) -> Arc<OnceLock<Oid>> {
+        Arc::clone(&self.blob)
     }
 }
 
@@ -2387,6 +2387,30 @@ impl Tree {
     pub(super) fn drop_object(&mut self, object: u64) {
         self.shape.drop_object(object);
         self.files.remove(&object);
+    }
+
+    /// Lets the line map of `object` go once no name reaches it (unlinked, or
+    /// renamed over): an open of it reads its bytes, which stay, and its
+    /// close saves nothing, so nothing derives from its lines again. A line
+    /// map lists every version its file's lines ever had, so keeping each
+    /// replaced version's costs the square of the saves. An anonymous
+    /// object's stays: a link may name it. So does a value its store keeps a
+    /// record beside: it holds no line map, and a take may read the record.
+    pub(super) fn let_lines_go(&mut self, object: u64) {
+        if self.shape.is_named(object) || self.shape.anonymous.contains(&object) {
+            return;
+        }
+        let Some(file) = self.files.get(&object) else {
+            return;
+        };
+        if file.value.needs_record() {
+            return;
+        }
+        let bare = TreeFile {
+            bytes: file.bytes.with_map((*file.bytes).clone()),
+            value: Stores::new().store(file.value.keep()).empty(),
+        };
+        self.files.insert(object, Arc::new(bare));
     }
 
     /// `object`'s form: Rules' answer kept in its state, [`Form::LINES`]

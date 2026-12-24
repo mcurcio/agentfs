@@ -12,6 +12,13 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A tree volume's host grew by a copy of a file's line history at each
+  save that replaced it.** A program that saves by writing a new file and
+  renaming it over the old one left the old version's line map in the
+  host's memory until the host restarted, and each version's map is longer
+  than the last. A batch of saves of one file also held every version's map
+  until it ended. Both are let go now ([trees](docs/trees.md#limits)).
+
 - **The chart's git server's disk filled with small files.** Each save of a
   server-homed volume left loose objects, several times their packed size on
   disk, and git's own gc, which would pack them, also rewrites the

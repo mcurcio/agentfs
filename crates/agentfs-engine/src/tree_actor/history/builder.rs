@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agentfs_contracts::pod::{PodContext, WriterAt};
 use agentfs_contracts::volume::VolumeIdentity;
@@ -313,8 +313,10 @@ struct Batch<'a> {
     repo: &'a TreeGit,
     marks: &'a Path,
     feed: Option<Feed>,
-    /// Blobs fed this batch, by the file whose bytes they hold.
-    blobs: HashMap<*const std::sync::OnceLock<Oid>, (Arc<TreeFile>, u64)>,
+    /// Blobs fed this batch, by the bytes they hold: where each one's id goes
+    /// and its mark. Never the file: a batch may save one file many times,
+    /// and each version's line map is as long as its history.
+    blobs: HashMap<*const OnceLock<Oid>, (Arc<OnceLock<Oid>>, u64)>,
     /// Every `Target::Step` the batch's records name, resolved.
     values: Vec<(RecordNo, String, Parent)>,
     /// The last commit each scratch ref got.
@@ -375,7 +377,7 @@ impl Batch<'_> {
             .feed()?
             .blob_from(file.bytes.len(), file.bytes.reader())
             .map_err(build_error)?;
-        self.blobs.insert(key, (Arc::clone(file), mark));
+        self.blobs.insert(key, (file.bytes.blob_slot(), mark));
         Ok(BlobRef::Mark(mark))
     }
 }
@@ -1280,7 +1282,8 @@ impl BuildState {
                 let t = self.tree_mut(id)?;
                 let object = *t.names.get(from.as_str()).ok_or_else(|| disagrees(seq))?;
                 let source = t.identity_of(object).ok_or_else(|| disagrees(seq))?;
-                match t.names.get(to.as_str()).copied() {
+                let over = t.names.get(to.as_str()).copied();
+                match over {
                     Some(replaced) if t.is_fresh(object) => {
                         t.namespace
                             .get_mut(&source)
@@ -1319,6 +1322,9 @@ impl BuildState {
                     }
                 }
                 let keys = t.shape.apply(change, event, at_ns)?;
+                if let Some(replaced) = over {
+                    t.let_lines_go(replaced);
+                }
                 let message = direct(Action::Rename, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, record.at_ns, batch)?);
                 owner = true;
@@ -1334,6 +1340,7 @@ impl BuildState {
                     .ok_or(Error::Format)?
                     .advance(event, None, None);
                 let keys = t.shape.apply(change, event, at_ns)?;
+                t.let_lines_go(object);
                 let message = direct(Action::Unlink, id, None)?;
                 head = Some(self.commit_direct(id, &keys, &message, record.at_ns, batch)?);
                 owner = true;
@@ -1969,6 +1976,9 @@ impl BuildState {
                 taken.push(file.object);
             }
         }
+        for object in t.shape.objects_changed_since(&current.shape) {
+            t.let_lines_go(object);
+        }
         batch
             .files
             .extend(taken.into_iter().map(|object| (id, object)));
@@ -2086,6 +2096,24 @@ impl BuildState {
         let chunks = take_chunks(&mut pending, seq, n)?;
         self.bytes = pending.into_iter().collect();
         Ok(chunks)
+    }
+
+    /// The unit tests' check, at every batch: a file no name reaches, but an
+    /// anonymous one, holds no line map ([`Tree::let_lines_go`]), whatever
+    /// step took its name.
+    #[cfg(test)]
+    fn check_unnamed_lines(&self) {
+        for (id, t) in &self.trees {
+            for (object, file) in &t.files {
+                assert!(
+                    t.shape.is_named(*object)
+                        || t.shape.anonymous.contains(object)
+                        || file.value.needs_record()
+                        || file.value == Stores::new().store(file.value.keep()).empty(),
+                    "{id}: object {object} has no name and keeps its lines"
+                );
+            }
+        }
     }
 
     /// The unit tests' check, at every batch: `framed` holds every built map
@@ -2568,6 +2596,8 @@ impl Builder {
         next.note_framed(&batch.files);
         #[cfg(test)]
         next.check_framed();
+        #[cfg(test)]
+        next.check_unnamed_lines();
         for tree in &batch.moved {
             let after = &next.tree(*tree).map_err(to_build_error)?.shape;
             // A tree this batch made (a fork) has none to start from.
@@ -2586,9 +2616,10 @@ impl Builder {
             next.objects.insert(*tree, objects);
         }
         let objects = next.objects.clone();
-        for (file, mark) in batch.blobs.values() {
+        for (blob, mark) in batch.blobs.values() {
             if let Some(oid) = marks.get(mark) {
-                file.bytes.set_blob(*oid);
+                // Content-addressed: whoever set it first set the same id.
+                let _ = blob.set(*oid);
             }
         }
         let mut values = Vec::with_capacity(batch.values.len());
