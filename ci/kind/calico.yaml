@@ -1,0 +1,12 @@
+# One node without kind's own CNI, for the files bridge job (f8.yml): its
+# network plugin is Calico, installed by ci/kind-calico.sh. kindnet admits a
+# new pod's first packets before its NetworkPolicy reaches the node, which
+# the bridge's canary catches (docs/bridge.md, "Checks"). The node image is
+# pinned by digest on the command line (ci/install-kind.sh).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  podSubnet: 10.244.0.0/16
+nodes:
+  - role: control-plane

@@ -136,7 +136,11 @@ NetworkPolicy both ways, a quota, a LimitRange, no Secret, and the account
   quota change, the bridge runs a canary Job of the same shape whose init
   container tries DNS, the API server, the git server, the node's kubelet
   and SSH ports and the metadata address. If any answers, every check is
-  refused and `AgentfsBridgeCheckSandboxOpen` fires.
+  refused and `AgentfsBridgeCheckSandboxOpen` fires. The checks namespace's
+  deny-all must also cover pod-to-host egress (the API server, the node's
+  DNS and kubelet), from a pod's first packet, or every check is refused:
+  kind's kindnet admits a new pod's first second or so of traffic, so the
+  `e2e-bridge` job runs on Calico.
 
 ## Rights
 
@@ -195,8 +199,8 @@ The machine, the rules and the loop run against fakes of their ports in
 their unit tests (`crates/agentfs-bridge`,
 `crates/agentfs-service/src/bridge/driver/tests.rs`); the volume side
 against a real volume (`crates/agentfs-service/tests/bridge.rs`). The `f8`
-workflow's `e2e-bridge` job (`ci/e2e-bridge.sh`) runs the chart on kind
-against a fake GitHub (`ci/fake-github.py`, with immutable Check Runs,
+workflow's `e2e-bridge` job (`ci/e2e-bridge.sh`) runs the chart on kind,
+with Calico as its network plugin (`ci/kind-calico.sh`), against a fake GitHub (`ci/fake-github.py`, with immutable Check Runs,
 suites, server-set `started_at` and ETags): a save projected; a request
 landed live, read by the pod, merged, its files on the branch; approvals by
 the author, the bridge, an App and another user refused; a check that fails,

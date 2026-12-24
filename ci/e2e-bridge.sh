@@ -20,7 +20,8 @@
 # (crates/agentfs-bridge, crates/agentfs-service/src/bridge/driver/tests.rs)
 # and not yet here; docs/bridge.md says which.
 #
-# Needs: a kind cluster from ci/kind-cluster.sh with agentfs:ci and
+# Needs: a kind cluster from ci/kind-cluster.sh on ci/kind/calico.yaml, its
+# network plugin Calico (ci/kind-calico.sh), with agentfs:ci and
 # agentfs-git-server:ci loaded, helm, kubectl, docker, git, jq, openssl and
 # python3.
 #
