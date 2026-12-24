@@ -357,9 +357,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- git's smart HTTP ------------------------------------------------
 
+    def request_body(self):
+        """The request's body: by Content-Length, or chunked, as git sends
+        a push over http.postBuffer (1 MiB)."""
+        if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(n) if n else b""
+        chunks = []
+        while True:
+            size = int(self.rfile.readline().split(b";")[0].strip(), 16)
+            if size == 0:
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                return b"".join(chunks)
+            chunks.append(self.rfile.read(size))
+            self.rfile.readline()
+
     def git_http(self, path, query):
-        n = int(self.headers.get("Content-Length") or 0)
-        data = self.rfile.read(n) if n else b""
+        data = self.request_body()
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "GIT_PROJECT_ROOT": ARGS.repos,
