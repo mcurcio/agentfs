@@ -160,6 +160,7 @@ fn every_environment_variable_is_documented() {
         .chain([
             agentfs_engine::tree_actor::COMPACT_GATE_VAR,
             agentfs_engine::tree_actor::POINT_AFTER_VAR,
+            agentfs_engine::tree_actor::REPACK_FROM_VAR,
         ])
         .filter(|var| !spans.iter().any(|s| s == var))
         .collect();

@@ -501,7 +501,8 @@ What a replay decides, each reported rather than hidden:
   agentfs.group=sqlite`. A failed `unlink`, `rename` or `link` is recorded with the errno a program reads (`ENOENT`,
   `EEXIST` from the kernel, then the view's `EXDEV`). Group traces with forks, landings and syncs are in scope;
   rule 16's two transaction scenarios stay out with every transaction trace. The library and the mounts replay
-  the model's scaled byte trigger (24 bytes) as theirs (`Upkeep::point_after`; a mount's `AGENTFS_POINT_AFTER`).
+  the model's scaled byte trigger (24 bytes) as theirs (`Upkeep::point_after`; a mount's `AGENTFS_POINT_AFTER`), and
+  repack any two packs (`Upkeep::repack_from`; `AGENTFS_REPACK_FROM`), so that a short trace runs the repack.
   Every `groups` seed ends its forks (`drop`), so no seed of that generator is in scope; the root scenarios of rule
   16 are.
   Patches (rules 18 and 19) are out: a producer's patch, its run's `TreeStep::Apply` and a start's `TreeStep::Serve`

@@ -1276,6 +1276,9 @@ groups' byte trigger in place of 64 MiB: a point before the write that takes a g
 that many bytes written since its last point
 ([forms](library/forms.md)). The model's replay on mounts sets the model's
 own; a value that is not a positive number aborts the binary.
+`AGENTFS_REPACK_FROM`, a number of packs, sets the fewest packs a roll-up of those volumes'
+history takes in place of 50, unless they are 64 MiB together ([trees](trees.md#history-trails-the-files)), so that a short test runs
+the repack; a value that is not a positive number aborts the binary.
 
 **Tests only.** `AGENTFS_TEST_VOLUMES` is read by the test programs, never
 by a binary: it picks the slow tree tests' volume sizes

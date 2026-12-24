@@ -89,6 +89,12 @@ pub use live::{LiveOutcome, LivePatch, LiveRows, LiveWrites};
 /// model's replay on mounts sets the model's. Release builds ignore it.
 #[cfg(any(test, feature = "test-util"))]
 pub const POINT_AFTER_VAR: &str = "AGENTFS_POINT_AFTER";
+
+/// The variable the same builds read a roll-up's fewest packs from
+/// ([`Upkeep::repack_from`]): a test that kills or cuts a mount sets a few,
+/// so that the repack runs in it. Release builds ignore it.
+#[cfg(any(test, feature = "test-util"))]
+pub const REPACK_FROM_VAR: &str = "AGENTFS_REPACK_FROM";
 use journal::compaction::{Checkpoint, JournalCompaction, Published};
 pub use journal::durable::{Durability, DurableError, RecordNo, Recorded};
 use journal::segment::SEGMENT_BYTES;
@@ -155,6 +161,11 @@ pub struct Upkeep {
     /// `POINT_AFTER`, 64 MiB, by default). Another value is a test's
     /// parameter: the model's replay sets its own, scaled down.
     pub point_after: u64,
+    /// The fewest packs a roll-up of the history's small packs takes: fewer
+    /// wait for more, unless they are 64 MiB together, because each roll-up
+    /// writes the index over every object twice, however few it rolls up. Default 50, as git's
+    /// `gc.autoPackLimit`. Another value is a test's parameter.
+    pub repack_from: usize,
 }
 
 impl Default for Upkeep {
@@ -164,6 +175,7 @@ impl Default for Upkeep {
             compact_from: COMPACT_FROM,
             gate: None,
             point_after: agentfs_forms::when::at_points::POINT_AFTER,
+            repack_from: history::repack::REPACK_FROM,
         }
     }
 }
@@ -175,6 +187,7 @@ impl std::fmt::Debug for Upkeep {
             .field("compact_from", &self.compact_from)
             .field("gate", &self.gate.as_ref().map(|_| ".."))
             .field("point_after", &self.point_after)
+            .field("repack_from", &self.repack_from)
             .finish()
     }
 }
@@ -1302,6 +1315,7 @@ impl TreeActor {
             volume.history.clone(),
             root.join("history.git"),
             lock,
+            upkeep.repack_from,
         )?);
         volume.areas.sweep(&volume.trees())?;
         let recovering = !folded.opens.is_empty();

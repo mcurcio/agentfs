@@ -676,11 +676,12 @@ pub fn mount(state: &Path, args: MountArgs, minter: Minter) -> Result<ExitCode> 
 /// aborts, as the take gate's does: a test must not pass with the compactor
 /// running by itself. `AGENTFS_POINT_AFTER` in such a build sets the
 /// groups' byte trigger, in bytes; a value that is not a positive number
-/// aborts too. Any other build, or no variable: the defaults.
+/// aborts too, and so for `AGENTFS_REPACK_FROM`, the fewest packs a roll-up
+/// of the history takes. Any other build, or no variable: the defaults.
 pub(crate) fn upkeep() -> Upkeep {
     #[cfg(feature = "failpoints")]
     {
-        use agentfs_engine::tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR};
+        use agentfs_engine::tree_actor::{COMPACT_GATE_VAR, POINT_AFTER_VAR, REPACK_FROM_VAR};
         use agentfs_failpoints::FifoGate;
         let mut upkeep = Upkeep::default();
         if let Some(dir) = std::env::var_os(COMPACT_GATE_VAR) {
@@ -697,6 +698,15 @@ pub(crate) fn upkeep() -> Upkeep {
                 Some(bytes) if bytes > 0 => upkeep.point_after = bytes,
                 _ => {
                     eprintln!("{POINT_AFTER_VAR}: {bytes:?} is not a positive number of bytes");
+                    std::process::abort();
+                }
+            }
+        }
+        if let Some(packs) = std::env::var_os(REPACK_FROM_VAR) {
+            match packs.to_str().and_then(|p| p.parse::<usize>().ok()) {
+                Some(packs) if packs > 0 => upkeep.repack_from = packs,
+                _ => {
+                    eprintln!("{REPACK_FROM_VAR}: {packs:?} is not a positive number of packs");
                     std::process::abort();
                 }
             }

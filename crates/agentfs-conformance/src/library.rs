@@ -93,6 +93,9 @@ pub fn create(dir: &Path, upkeep: Upkeep) -> Result<TreeActor, Error> {
 fn upkeep(turns: &Arc<Turns>) -> Upkeep {
     let mut upkeep = Upkeep::gated(turns.clone());
     upkeep.point_after = agentfs_model::groups::POINT_AFTER as u64;
+    // A roll-up as soon as two packs wait, so that a trace's few batches run
+    // the repack beside its readers.
+    upkeep.repack_from = 2;
     upkeep
 }
 

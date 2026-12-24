@@ -1397,9 +1397,14 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   history built through its last record. After a kill the builder builds what
   was left unbuilt, behind the reopened views.
 - **The repack.** Each batch is one pack, and a read's cost grows with the pack
-  count, so at each built event a task of its own rolls the small packs up,
-  one run at a time, beside `git fast-import` and never stopping the builder;
-  events that come while one runs make one more run after it. Only a built
+  count, so a task of its own rolls the small packs up at a built event. It
+  waits until 50 of them do, the count git's own automatic repack waits for
+  (`gc.autoPackLimit`), or until they are 64 MiB together: a roll-up and its
+  expiry each write the index over every object of the history again, about 28
+  bytes an object, however few packs they take. Until then each version of a
+  changed file waits whole; the roll-up keeps versions as deltas of one
+  another. One run goes at a time, beside `git fast-import` and never stopping
+  the builder; events that come while one runs make one more run after it. Only a built
   event starts a run: a failed batch, or a view's shutdown, does not. A run is
   git's incremental repack, with the deletion deferred to a later run:
   1. `git multi-pack-index expire`, once a built event came after the last
@@ -2069,7 +2074,8 @@ What the tree views do not support:
   grow with the file (17 MiB for a 1 GiB save in one local run, its history
   built in about 40 s; see [performance.md](performance.md)). Still: the
   state area needs about three times a large file while history builds (its
-  journal segments, its blob, its checkout); an edit that is not an append
+  journal segments, its blob, its checkout), and its next versions wait whole,
+  64 MiB of them or one more version, for the [repack](#history-trails-the-files); an edit that is not an append
   runs `git diff`, which holds both versions; a take expands its files' line
   maps line by line and reads the files it merges, through `git cat-file` for
   any over 8 MiB; and a line map keeps every deleted line, so maps of files
