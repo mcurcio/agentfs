@@ -2078,8 +2078,12 @@ What the tree views do not support:
   64 MiB of them or one more version, for the [repack](#history-trails-the-files); an edit that is not an append
   runs `git diff`, which holds both versions; a take expands its files' line
   maps line by line and reads the files it merges, through `git cat-file` for
-  any over 8 MiB; and a line map keeps every deleted line, so maps of files
-  edited often grow with their edits.
+  any over 8 MiB; and a line map keeps every deleted line and what each line
+  was written over, so maps of files edited often grow with their edits, in
+  the host's memory too, where each named file has one: a removed file's, or
+  a replaced version's, goes with its name. About 2 KB of each removed file or
+  replaced version (its identity, times and name history) stays until the host
+  restarts.
 - **A call can wait.** A call that starts new work in a tree waits while that
   tree's lag or overlay is over its limit
   (see [History trails the files](#history-trails-the-files)); every call

@@ -1435,3 +1435,24 @@ fn git_server_builds_without_their_agentfs_image_are_found() {
         );
     }
 }
+
+/// A push whose client died is still handed to `git http-backend` whole:
+/// cut short, http-backend spins for ever on the bytes that never come and
+/// keeps its fcgiwrap process, so a server with one answers every later
+/// request 504. Each nginx configuration here that runs it says so.
+#[test]
+fn every_git_server_outlives_a_client_that_dies_mid_push() {
+    for file in [
+        "ci/git-http-server.sh",
+        "examples/docker/git-server/nginx.conf",
+        "examples/docker/git-server/nginx-homes.conf",
+    ] {
+        let text = std::fs::read_to_string(root().join(file)).unwrap();
+        assert!(text.contains("fastcgi_pass "), "{file} runs no git server");
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == "fastcgi_ignore_client_abort on;"),
+            "{file}: a client that dies mid-push leaves http-backend spinning"
+        );
+    }
+}

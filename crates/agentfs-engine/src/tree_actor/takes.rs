@@ -1894,4 +1894,30 @@ mod tests {
         while v.take_next(fork).unwrap() == Took::Taken {}
         assert_eq!(v.read(fork, "b").unwrap(), b"new\n");
     }
+
+    /// A landing that removes a file, and one that puts another over it, let
+    /// its line map go: the builder's own check, at each batch of the unit
+    /// tests (`BuildState::check_unnamed_lines`), fails the batch otherwise.
+    #[test]
+    fn a_file_a_landing_removes_or_replaces_lets_its_lines_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = new_actor(tmp.path());
+        put(&mut v, ROOT, "removed", b"one\n");
+        put(&mut v, ROOT, "replaced", b"two\n");
+        let fork = rowless_fork(&mut v);
+        v.unlink(fork, "removed", &writer("w")).unwrap();
+        put(&mut v, fork, "new", b"three\n");
+        v.rename(
+            fork,
+            "new",
+            "replaced",
+            super::super::RenameMode::Replace,
+            &writer("w"),
+        )
+        .unwrap();
+        while v.take_next(ROOT).unwrap() == Took::Taken {}
+        v.settle().unwrap();
+        assert!(v.read(ROOT, "removed").is_err());
+        assert_eq!(v.read(ROOT, "replaced").unwrap(), b"three\n");
+    }
 }

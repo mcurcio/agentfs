@@ -187,6 +187,10 @@ $github_api
     location ~ ^/git(/.*)\$ {
       auth_basic "git";
       auth_basic_user_file $dir/htpasswd;
+      # A client killed mid-push: nginx still hands the backend the whole
+      # body. Cut short, git http-backend waits for the rest for ever and
+      # holds the one fcgiwrap process, so every later request answers 504.
+      fastcgi_ignore_client_abort on;
       fastcgi_pass unix:$dir/fcgiwrap.sock;
       include /etc/nginx/fastcgi_params;
       fastcgi_param SCRIPT_FILENAME $backend;
