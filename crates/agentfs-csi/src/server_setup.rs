@@ -9,9 +9,6 @@
 //!   key is never written: `tls/tls.crt`, `tls/tls.key` and `tls/ca.crt`,
 //!   made again when the names change; the CA is published in the
 //!   ConfigMap `agentfs-git-server-ca` (`ca.crt`), which the nodes mount;
-//! - every ref lock a killed receive-pack left in a repository removed,
-//!   each printed ([`ServerRoot::clear_stale_locks`]): the server is one
-//!   replica and has not started, so no push holds one;
 //! - this install's login, random, its install added when missing, in the
 //!   Secret `agentfs-git-server-install` (`username`, `password`), which
 //!   csi-provisioner hands to CreateVolume and DeleteVolume. The server
@@ -25,6 +22,7 @@ use std::path::PathBuf;
 use crate::kube::Kube;
 use crate::server_admin::{Admin, AdminError, ServerRoot, write_atomic};
 use agentfs_contracts::identity::InstallId;
+use agentfs_os::durable::{self, Durable};
 
 use crate::server_home::{CA_CONFIGMAP, INSTALL_SECRET, Login};
 
@@ -156,12 +154,6 @@ fn labels() -> BTreeMap<String, String> {
 /// [`SetupError`].
 pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
     setup.root.prepare()?;
-    for lock in setup.root.clear_stale_locks()? {
-        eprintln!(
-            "server-setup: removed {}, a ref lock a stopped push left",
-            lock.display()
-        );
-    }
     if setup.tls == TlsSource::Generated {
         let ca = certificate(&setup.root, &setup.names)?;
         kube.apply(
@@ -174,7 +166,12 @@ pub async fn run(setup: &Setup, kube: &Kube) -> Result<(), SetupError> {
         .await?;
         eprintln!("server-setup: the CA is in ConfigMap {CA_CONFIGMAP}");
     }
-    let admin = Admin::open(setup.root.clone(), setup.git.clone())?;
+    let admin = Admin::open(
+        setup.root.clone(),
+        setup.git.clone(),
+        // Before the server starts: it makes no repository and lists no ref.
+        Durable::at(durable::SHARED),
+    )?;
     let current = kube
         .install_secret_data(&setup.namespace)
         .await?

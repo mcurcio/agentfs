@@ -10,6 +10,11 @@
 //!   refs is a trigger that fetches. A remote that offers no watch (a forge,
 //!   `ssh://`) is logged once: its live patches land at the next start.
 //!
+//! A remote-backed volume's home is watched for its `line` too, whichever
+//! remote its patches come from: a value the host did not land says the home
+//! lost writes, or that another pod took the volume, and an idle host hears
+//! of it no other way ([`HomeEvent::HomeLine`]).
+//!
 //! Each source is a thread of its own, which ends when the loop's channel
 //! closes. Both are level-triggered: the first answer, and every change
 //! after it, is a trigger, and a run finds the inbox as it is.
@@ -18,8 +23,10 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use agentfs_contracts::replication::{Prefix, RemoteSpec};
+use agentfs_contracts::name::RemoteName;
+use agentfs_contracts::replication::{CommitId, Prefix, RemoteSpec};
 use agentfs_engine::operator_settings::OperatorSettings;
+use agentfs_service::HomeEvent;
 use agentfs_transport::ref_watch::{MAX_WAIT, RefWatch, WatchError, Watched};
 use anyhow::{Context as _, Result};
 
@@ -33,9 +40,7 @@ const BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// Starts the inbox's watch of the volume `prefix` names, whose state area
 /// is `state`, its source chosen by `settings`' patch remote; its changes
 /// sent on `sender`. Settings the patch run refuses watch nothing (the boot
-/// logged `tree PatchBlocked`), and so does a volume with no patch remote
-/// whose `inbox.git` nothing beside it writes (`local`: false, a
-/// remote-backed host's cache).
+/// logged `tree PatchBlocked`).
 ///
 /// # Errors
 ///
@@ -45,24 +50,79 @@ pub(super) fn start<T: Send + 'static>(
     state: &Path,
     prefix: &Prefix,
     settings: &OperatorSettings,
-    local_inbox: bool,
     sender: mpsc::Sender<Trigger<T>>,
 ) -> Result<()> {
     let Ok(patches) = settings.patches() else {
         return Ok(());
     };
     match patches.remote {
-        None if local_inbox => local(state, prefix, sender),
-        None => Ok(()),
-        Some(remote) => {
-            let prefix = prefix.clone();
-            std::thread::Builder::new()
-                .name("inbox-watch".into())
-                .spawn(move || remote_watch(&remote, &prefix, &sender))
-                .context("starting the inbox's ref watch")?;
-            Ok(())
-        }
+        None => local(state, prefix, sender),
+        Some(remote) => spawn(remote, prefix, Wants::INBOX, sender),
     }
+}
+
+/// Starts the watches of the remote-backed volume `prefix` names: its
+/// `home`'s, for the line, and its patch remote's, for the inbox, one watch
+/// when they are one remote. Nothing beside its cache writes an `inbox.git`
+/// there, so none is watched.
+///
+/// # Errors
+///
+/// A thread's start.
+pub(super) fn start_home<T: Send + 'static>(
+    prefix: &Prefix,
+    settings: &OperatorSettings,
+    home: &RemoteName,
+    sender: mpsc::Sender<Trigger<T>>,
+) -> Result<()> {
+    let patches = settings.patches().ok().and_then(|patches| patches.remote);
+    let one = patches.as_ref().is_some_and(|remote| remote.name == *home);
+    if let Some(remote) = patches.filter(|_| !one) {
+        spawn(remote, prefix, Wants::INBOX, sender.clone())?;
+    }
+    let Some(remote) = settings
+        .remotes()
+        .mirrored
+        .into_iter()
+        .find(|r| r.name == *home)
+    else {
+        return Ok(());
+    };
+    let wants = Wants {
+        inbox: one,
+        line: true,
+    };
+    spawn(remote, prefix, wants, sender)
+}
+
+/// What a remote's watch looks for in its ref list.
+#[derive(Debug, Clone, Copy)]
+struct Wants {
+    /// The inbox's refs: [`Trigger::Inbox`].
+    inbox: bool,
+    /// The volume's `line`: [`HomeEvent::HomeLine`].
+    line: bool,
+}
+
+impl Wants {
+    const INBOX: Self = Self {
+        inbox: true,
+        line: false,
+    };
+}
+
+fn spawn<T: Send + 'static>(
+    remote: RemoteSpec,
+    prefix: &Prefix,
+    wants: Wants,
+    sender: mpsc::Sender<Trigger<T>>,
+) -> Result<()> {
+    let prefix = prefix.clone();
+    std::thread::Builder::new()
+        .name("inbox-watch".into())
+        .spawn(move || remote_watch(&remote, &prefix, wants, &sender))
+        .context("starting the remote's ref watch")?;
+    Ok(())
 }
 
 /// The inbox refs' directory of `<state>/inbox.git` and the repository's
@@ -157,11 +217,17 @@ fn is_ref(name: Option<&str>) -> bool {
 
 /// The ref watch of `remote`, until the loop's channel closes or the
 /// remote offers none: a trigger that fetches at the first answer and at
-/// each change of the inbox refs under `prefix`. A busy answer is asked
+/// each change of the inbox refs under `prefix`, and the line's value at
+/// each change of it and each time the remote comes back, as `wants` asks. A busy answer is asked
 /// again after its `Retry-After`, else the backoff. A failed request, or a
 /// `404` (no repository there yet), is asked again after a backoff, the
 /// watch bound again first, so a rotated `agentfsCAInfo` is read anew.
-fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<Trigger<T>>) {
+fn remote_watch<T>(
+    remote: &RemoteSpec,
+    prefix: &Prefix,
+    wants: Wants,
+    sender: &mpsc::Sender<Trigger<T>>,
+) {
     let name = remote.name.as_str();
     let mut watch = match RefWatch::bind(remote) {
         Ok(watch) => Some(watch),
@@ -174,6 +240,8 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
     let inbox = prefix.inbox_refs();
     let mut etag: Option<String> = None;
     let mut seen: Option<Vec<(String, String)>> = None;
+    let line = prefix.line();
+    let mut line_at: Option<CommitId> = None;
     let mut backoff = BACKOFF;
     let mut absent_logged = false;
     loop {
@@ -189,12 +257,23 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
             Ok(Watched::Changed { etag: next, refs }) => {
                 etag = Some(next);
                 backoff = BACKOFF;
+                let at = refs
+                    .iter()
+                    .find(|r| r.name == line.as_str())
+                    .and_then(|r| r.oid.parse::<CommitId>().ok());
+                if wants.line
+                    && let Some(at) = at
+                    && line_at.replace(at) != Some(at)
+                    && sender.send(Trigger::Home(HomeEvent::HomeLine(at))).is_err()
+                {
+                    return;
+                }
                 let now: Vec<(String, String)> = refs
                     .into_iter()
                     .filter(|r| r.name.starts_with(&inbox))
                     .map(|r| (r.name, r.oid))
                     .collect();
-                if seen.as_ref() != Some(&now) {
+                if wants.inbox && seen.as_ref() != Some(&now) {
                     seen = Some(now);
                     if sender.send(Trigger::Inbox { fetch: true }).is_err() {
                         return;
@@ -234,6 +313,10 @@ fn remote_watch<T>(remote: &RemoteSpec, prefix: &Prefix, sender: &mpsc::Sender<T
                 backoff = (backoff * 2).min(BACKOFF_CAP);
                 // Bound again at the next request: its CA file is read anew.
                 watch = None;
+                // A home that comes back may hold less than it did: asked
+                // whole, and its line told again though it is the one seen.
+                etag = None;
+                line_at = None;
             }
         }
     }
@@ -312,14 +395,23 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/git/east/v.git", listener.local_addr().unwrap());
         let prefix = Prefix::of(&VolumeName::parse("v").unwrap());
-        let body = format!("aaaa {}1\n", prefix.inbox_refs());
-        let answers = vec![
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-            format!(
-                "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: {}\r\nConnection: \
+        let at = "ab".repeat(20);
+        let line = prefix.line();
+        let body = format!("aaaa {}1\n{at} {}\n", prefix.inbox_refs(), line.as_str());
+        let listed = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: {}\r\nConnection: \
                  close\r\n\r\n{body}",
-                body.len()
-            ),
+            body.len()
+        );
+        let status = |status: &str| {
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        // Absent, there, down, and there again as it was.
+        let answers = vec![
+            status("404 Not Found"),
+            listed.clone(),
+            status("500 Internal Server Error"),
+            listed,
         ];
         std::thread::spawn(move || {
             for answer in answers {
@@ -343,10 +435,22 @@ mod tests {
             proxy: None,
         };
         let (sender, triggers) = mpsc::channel::<Trigger<()>>();
-        std::thread::spawn(move || remote_watch(&remote, &prefix, &sender));
+        let wants = Wants {
+            inbox: true,
+            line: true,
+        };
+        std::thread::spawn(move || remote_watch(&remote, &prefix, wants, &sender));
+        // The line's value for the host, and the inbox's change.
+        let next = || triggers.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(
-            triggers.recv_timeout(Duration::from_secs(10)).unwrap(),
-            Trigger::Inbox { fetch: true }
+            next(),
+            Trigger::Home(HomeEvent::HomeLine(line)) if line.to_string() == at
+        ));
+        assert!(matches!(next(), Trigger::Inbox { fetch: true }));
+        // Mutation: the line is told only when it changes → red.
+        assert!(matches!(
+            next(),
+            Trigger::Home(HomeEvent::HomeLine(line)) if line.to_string() == at
         ));
     }
 

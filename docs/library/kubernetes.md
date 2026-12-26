@@ -91,7 +91,7 @@ Every multi-node access mode is refused.
 | `kube` | `Kube`: the pod's own Kubernetes API client (list, watch, a Secret's create and its dry run, the install login's and the remote objects' reads, a delete with a uid precondition) |
 | `server_home` | The chart's git server on the driver's side: every name on the server, the volumes' random logins (`Login`, `VolumeLogins`, `LoginHash`), the admin's `ensure` and `revoke` requests and their answers, and the settings a host includes (`home_settings`) |
 | `server_admin` | `agentfs-csi server-admin`: `Admin`, which makes repositories and holds their logins' hashes (`ensure`, `revoke`), rotates a login by generation (`rotate_begin`, `rotate_finish`), resolves a save (`resolve`), and serves the admin socket |
-| `server_setup` | `agentfs-csi server-setup`: the server pod's init step (the install login, the default certificate, stale ref locks cleared, the CA ConfigMap and install Secret published) |
+| `server_setup` | `agentfs-csi server-setup`: the server pod's init step (the install login, the default certificate, the CA ConfigMap and install Secret published) |
 
 ## How a CSI call maps onto agentfs
 

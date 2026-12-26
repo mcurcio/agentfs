@@ -1,0 +1,6 @@
+#!/bin/sh
+# The chart's git server's fourth hook (homes.gitconfig; docs/csi.md "The
+# git server"): git runs it at each step of a change of refs. Before the
+# refs move, agentfs makes all they will name survive a power cut, and lets
+# none move when it cannot (`agentfs server-hook reference-transaction`).
+exec agentfs server-hook reference-transaction "$1"

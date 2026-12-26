@@ -13,6 +13,13 @@
 //!   (docs/remotes.md, "Ref watch"). The watch is level-triggered, so a
 //!   notice that fails delays a watch's answer by one wait at most: it is
 //!   logged and the push stands.
+//! - `reference-transaction`: git runs it for each step of a change of refs.
+//!   Before the refs move, all they will name is made to survive a power
+//!   cut; when it cannot be, nothing moves.
+//! - `receive-report`: run once the refs have moved, it writes the report the
+//!   client gets, and only once those moves survive a power cut too. When
+//!   they do not, git reports every ref as failed, and the client keeps what
+//!   it holds (docs/csi.md, "The git server").
 //! - `pre-auto-gc`: git asks it before each clean-up after a push. It
 //!   removes what an earlier clean-up left unfinished and refuses one the
 //!   disk has no room for: a merge that fills the disk would fail every
@@ -23,6 +30,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use agentfs_os::durable::Durable;
 use anyhow::Context as _;
 
 /// The hook, run by `git receive-pack` in the repository `git_dir`: exit 0
@@ -102,6 +110,44 @@ fn notify(git_dir: &Path, socket: &Path) -> anyhow::Result<()> {
         anyhow::bail!("the admin service answered {status:?} for {body}");
     }
     Ok(())
+}
+
+/// The hook, run by git in the repository `git_dir` at `state` of a change
+/// of refs: exit 1 at `prepared` lets no ref move.
+pub(crate) fn reference_transaction(git_dir: &Path, state: &str, durable: &Durable) -> ExitCode {
+    // git writes the updates to the hook's input; read them so it never
+    // writes to a closed pipe.
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    if state != "prepared" {
+        return ExitCode::SUCCESS;
+    }
+    synced(git_dir, durable)
+}
+
+/// The hook, run by `git receive-pack` in the repository `git_dir` with its
+/// report on standard input; what it writes is what the client reads.
+pub(crate) fn receive_report(git_dir: &Path, durable: &Durable) -> anyhow::Result<ExitCode> {
+    let mut report = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut report)
+        .context("reading git's report")?;
+    let code = synced(git_dir, durable);
+    if code == ExitCode::SUCCESS {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&report)?;
+        stdout.flush()?;
+    }
+    Ok(code)
+}
+
+fn synced(git_dir: &Path, durable: &Durable) -> ExitCode {
+    match durable.sync(git_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("agentfs: git server closed: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The part of the filesystem a clean-up leaves free, for the pushes that

@@ -2265,6 +2265,7 @@ mod tests {
         let admin = crate::server_admin::Admin::open(
             crate::server_admin::ServerRoot(dir.path().to_path_buf()),
             std::path::PathBuf::from("git"),
+            agentfs_os::durable::Durable::at(dir.path()),
         )
         .unwrap();
         let install = admin
@@ -2349,6 +2350,7 @@ mod tests {
         let admin = crate::server_admin::Admin::open(
             crate::server_admin::ServerRoot(dir.path().to_path_buf()),
             std::path::PathBuf::from("git"),
+            agentfs_os::durable::Durable::at(dir.path()),
         )
         .unwrap();
         let install = admin

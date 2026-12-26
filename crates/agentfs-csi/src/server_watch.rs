@@ -333,7 +333,14 @@ mod tests {
     async fn a_held_watch_answers_when_a_notice_follows_a_push() {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::server_admin::ServerRoot(dir.path().join("srv"));
-        let admin = Arc::new(Admin::open(root.clone(), std::path::PathBuf::from("git")).unwrap());
+        let admin = Arc::new(
+            Admin::open(
+                root.clone(),
+                std::path::PathBuf::from("git"),
+                agentfs_os::durable::Durable::at(dir.path()),
+            )
+            .unwrap(),
+        );
         let path = ServerPath::parse("east/0b3fa1c8-27a4-4b8e-9d55-5b6f1b2a9c01.git").unwrap();
         let repo = root.repo(&path);
         std::fs::create_dir_all(&repo).unwrap();
@@ -431,11 +438,30 @@ mod tests {
     /// An admin over a server root holding one bare repository at `path`.
     fn admin_with_repo(dir: &std::path::Path, path: &ServerPath) -> Arc<Admin> {
         let root = crate::server_admin::ServerRoot(dir.join("srv"));
-        let admin = Arc::new(Admin::open(root.clone(), std::path::PathBuf::from("git")).unwrap());
+        let admin = Arc::new(
+            Admin::open(
+                root.clone(),
+                std::path::PathBuf::from("git"),
+                agentfs_os::durable::Durable::at(dir),
+            )
+            .unwrap(),
+        );
         let repo = root.repo(path);
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "--quiet", "--bare"]);
         admin
+    }
+
+    /// Mutation: answer a list without the sync → red.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_list_is_answered_once_the_disk_lost_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ServerPath::parse("east/0b3fa1c8-27a4-4b8e-9d55-5b6f1b2a9c01.git").unwrap();
+        let admin = admin_with_repo(dir.path(), &path);
+        std::fs::write(dir.path().join("closed"), "lost\n").unwrap();
+        let watches = Watches::default();
+        let answer = watches.answer(admin, path, None, Duration::ZERO).await;
+        assert_eq!((answer.status, answer.body), (500, Vec::new()));
     }
 
     /// While [`MAX_HELD`] requests are answered, another is answered `503`

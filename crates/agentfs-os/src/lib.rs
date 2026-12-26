@@ -2,12 +2,13 @@
 //! too: advisory file locks, a file lock its holder's child processes
 //! share, atomic files and directory syncs, confined
 //! access to a directory tree, the mount table, the shared-filesystem check,
-//! listening Unix sockets, and the allocator's arenas (docs/library/core.md
+//! a filesystem sync several processes share, listening Unix sockets, and the allocator's arenas (docs/library/core.md
 //! explains each). Linux system calls only: nothing here knows git, a volume
 //! or a tree.
 
 pub mod allocator;
 pub mod confined;
+pub mod durable;
 pub mod file_lock;
 pub mod fsutil;
 pub mod inherited_lock;

@@ -1,0 +1,8 @@
+#!/bin/sh
+# The chart's git server's fifth hook (homes.gitconfig; docs/csi.md "The git
+# server"): git hands it the report of a push whose refs have moved, and
+# sends the client what it writes. agentfs writes the report only once those
+# moves survive a power cut; when they do not, git reports every ref as
+# failed and the volume keeps what it pushed (`agentfs server-hook
+# receive-report`).
+exec agentfs server-hook receive-report

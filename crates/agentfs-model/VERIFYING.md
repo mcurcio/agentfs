@@ -22,7 +22,10 @@ After every step its checks read the home's refs and each node's record and judg
 printed `home_i<N>: ...`; each test ends with a fair schedule (`HomeWorld::finish`) that must settle every planned
 stop and serve a new start, `home_liveness` when it does not. Its tests are `tests/home.rs`: a scenario for each way a
 volume moves, and the seeded random runs `random_home_runs` (`home::run`), whose regression seeds are
-`home::REGRESSION` in `src/home.rs` (the seed variables below apply to it too). It shares no code with the landing
+`home::REGRESSION` in `src/home.rs` (the seed variables below apply to it too). HomeBack takes back the last
+write the home reported, as a disk that did not keep it, and only while the hold that wrote it still has its cache.
+The runs with it are `random_runs_on_a_home_that_goes_back`, apart from the others so their seeds keep their
+steps. It shares no code with the landing
 model, so the digest and the phase 1 replay do not cover it; its own replay on the real service does (below, "The home
 traces replayed on the service").
 
@@ -593,7 +596,8 @@ and the request still applies at `apply`. Fetches, the advertisement and a lone-
   flight not yet lost. PluginRestart, Crash and a power cut that lost nothing lose every flight of the node, then open
   its host again on the same root; Die drops it until Return. A lay-out not yet begun agrees with no record, so the
   real Publish is made at the model's first Attempt of it.
-- HomeDown and HomeUp move the home's directory away and back; MirrorAttempt feeds the host's followers (two more
+- HomeBack sets each ref the last landed write moved back to its value before it, in the home itself, and tells the
+  watching host. HomeDown and HomeUp move the home's directory away and back; MirrorAttempt feeds the host's followers (two more
   `TestHome`s); ProducerPush pushes an `inbox/<n>` with `git`; OperatorWrite moves a tip with
   `TestHome::operator_write`.
 
@@ -606,6 +610,8 @@ its replay ends.
 | Test | Mutation that turns it red |
 |---|---|
 | `home_regression_seeds_replay`: every seed of `home::REGRESSION` replays with no disagreement to its end or a power cut that lost records, past its first serving step | in `agentfs-service`, treat a send's `JudgeNext` as landed; or answer `Unpublish` OK at `Serving`; or send a stage without `line` |
+| `home_regression_seeds_replay_on_a_home_that_goes_back`: five of those seeds on a home that loses its last write, the host going on from the older value | in `agentfs-replication`, judge a value of its own hold overtaken |
+| `a_home_that_goes_back_replays`: the same as one hand trace | as above |
 | `the_scenarios_replay`: `tests/home.rs`'s six scenarios as traces, the lost reply among them | as above |
 | `a_send_refused_before_the_front_is_the_models_flight` | hand a refused send's answer to the host at once |
 | `a_fenced_save_waits_for_the_model_to_save` | deliver a save at once |

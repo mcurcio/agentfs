@@ -297,6 +297,9 @@ pub enum Judgment {
     /// `line` is still the pending's previous value: send the same pending
     /// again.
     NotLanded,
+    /// `line` is another value this same hold wrote: the home lost the
+    /// writes after it, and the next one is built from it.
+    Behind(LineValue),
     /// `line` is anything else: another hold, `by`, wrote.
     Overtaken { by: Option<Label> },
 }

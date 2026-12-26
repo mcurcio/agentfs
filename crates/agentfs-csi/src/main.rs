@@ -44,6 +44,7 @@ use agentfs_csi::server;
 use agentfs_csi::server_admin::{Admin, ServerRoot};
 use agentfs_csi::server_home::ServerConfig;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor};
+use agentfs_os::durable::Durable;
 
 /// The agentfs CSI driver.
 #[derive(Debug, Parser)]
@@ -141,6 +142,9 @@ struct AdminArgs {
     /// The `git` program.
     #[arg(long, default_value = "git")]
     git: PathBuf,
+    /// The directory the git server's containers share.
+    #[arg(long, default_value = agentfs_os::durable::SHARED)]
+    shared: PathBuf,
     #[command(subcommand)]
     command: AdminCommand,
 }
@@ -767,7 +771,8 @@ async fn server_setup(args: SetupArgs) -> Result<(), String> {
 
 /// `agentfs-csi server-admin`.
 async fn server_admin(args: AdminArgs) -> Result<(), String> {
-    let admin = Admin::open(ServerRoot(args.root), args.git).map_err(|e| e.to_string())?;
+    let admin = Admin::open(ServerRoot(args.root), args.git, Durable::at(args.shared))
+        .map_err(|e| e.to_string())?;
     match args.command {
         AdminCommand::Serve { socket } => {
             agentfs_csi::server_admin::serve(Arc::new(admin), &socket, shutdown_signal())

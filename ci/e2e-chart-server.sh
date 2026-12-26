@@ -54,7 +54,10 @@
 #      attaches the kept volume to a new claim whose pod reads the write;
 #   i. a new default certificate is published and a new claim is made
 #      with it; ref locks planted in a repository are gone after the
-#      server's restart, and its setup names each;
+#      server's restart, and its log names each; a repository that lost
+#      its objects stays closed while the others serve, its log line says
+#      so, and a repair and `agentfs server-gate check` open it; a server
+#      whose disk lost a write names no ref and takes no push;
 #   j. admission: a class without its secret parameters is refused (the
 #      shared class, its parameters from charts/agentfs-common, was
 #      admitted at the install), and the node plugin's account may create
@@ -743,22 +746,46 @@ step "(i) a new default certificate"
 # A new default certificate: its names' record removed, the pod restarted.
 OLD_CA=$(cat "$CA")
 kd exec "$SERVER-0" -c admin -- rm /srv/git/tls/names
-# Ref locks a push cut short by a stop would leave: the restart's setup
-# removes them before the server serves.
+# Ref locks a push cut short by a stop would leave: the restart's
+# check removes them before the repository opens.
 LOCKS="/srv/git/repos/$REPO2.git/refs/agentfs/$VOL2/v0/root.lock /srv/git/repos/$REPO2.git/packed-refs.lock"
 kd exec "$SERVER-0" -c admin -- sh -c "touch $LOCKS"
+# Damage in the mirror's repository, whose pod is gone: its objects away.
+MIRROR_GIT=/srv/git/repos/$REPOM.git
+kd exec "$SERVER-0" -c admin -- sh -c "mv $MIRROR_GIT/objects $MIRROR_GIT/objects.away && mkdir -m 2775 $MIRROR_GIT/objects"
 kd delete pod "$SERVER-0" --wait=true
 kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=180s >/dev/null || fail "the server never came back"
+server_says() { kd logs "$SERVER-0" -c git-server | grep -F "$1" >/dev/null; }
+until_ok 60 "volume 2's repository is found whole and open" server_says "agentfs: $REPO2.git is whole and open"
 kd exec "$SERVER-0" -c admin -- sh -c "for l in $LOCKS; do test ! -e \$l || exit 1; done" ||
   fail "a planted ref lock outlived the server's restart"
-setup_log=$(kd logs "$SERVER-0" -c setup)
 for lock in $LOCKS; do
-  assert_contains "$setup_log" "server-setup: removed $lock" "the setup removed and named $lock"
+  server_says "agentfs: $REPO2.git: removed $lock" || fail "the check did not name $lock"
 done
+pass "the check removed and named each planted ref lock"
 fetch_ca
 [ "$(cat "$CA")" != "$OLD_CA" ] || fail "the setup did not publish a new CA"
 pass "the setup made a new certificate and published its CA"
 port_forward
+until_ok 60 "the mirror's repository, its objects gone, is found damaged" \
+  server_says "agentfs: repository damaged: $REPOM.git: "
+refused "a damaged repository answers nobody" g "$LOGINM" ls-remote "$(repo_url "$REPOM")"
+grep -q 503 "$WORK/refused.log" || fail "the refusal is not a 503: $(cat "$WORK/refused.log")"
+g "$LOGIN2" ls-remote "$(repo_url "$REPO2")" >/dev/null || fail "volume 2's repository does not serve beside the damaged one"
+pass "volume 2's repository serves beside it"
+gate_check() { kd exec "$SERVER-0" -c git-server -- agentfs server-gate check "$REPOM"; }
+refused "a check by hand leaves it closed" gate_check
+kd exec "$SERVER-0" -c admin -- sh -c "rmdir $MIRROR_GIT/objects && mv $MIRROR_GIT/objects.away $MIRROR_GIT/objects"
+gate_check || fail "the repaired repository did not open"
+g "$LOGINM" ls-remote "$(repo_url "$REPOM")" >/dev/null || fail "the repaired repository does not serve"
+pass "repaired and checked by hand, it serves again"
+# What the first failed sync of the disk leaves, in either container.
+CLOSED=/run/git-server/admin/closed
+kd exec "$SERVER-0" -c admin -- sh -c "echo planted >$CLOSED"
+refused "a server whose disk lost a write answers nobody" g "$LOGIN2" ls-remote "$(repo_url "$REPO2")"
+grep -q 503 "$WORK/refused.log" || fail "the refusal is not a 503: $(cat "$WORK/refused.log")"
+kd exec "$SERVER-0" -c git-server -- rm "$CLOSED"
+g "$LOGIN2" ls-remote "$(repo_url "$REPO2")" >/dev/null || fail "volume 2's repository does not serve once the server is open"
 claim_and_pod three agentfs-server-home
 pass "a claim is made and served once the nodes read the new CA"
 PV3=$(pv_of three)
@@ -1024,8 +1051,8 @@ for left in $LEFT; do
 done
 pass "the restart removed a cut clean-up's lock and a cut push's quarantine"
 port_forward
-[ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root after the restart"
-pass "volume 2's login reads its repository after the restart"
+reads2() { [ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ]; }
+until_ok 60 "volume 2's login reads its repository after the restart, once checked" reads2
 
 step "(q) live patches"
 # A claim that asks for live patches. Its pod appends to a log its claim

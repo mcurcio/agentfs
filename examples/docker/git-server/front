@@ -1,0 +1,7 @@
+#!/bin/sh
+# The CGI program nginx runs for each git request of the chart's git server
+# (nginx-homes.conf; docs/csi.md "The git server"), in place of `git
+# http-backend`: agentfs answers 503 for a repository not yet found whole,
+# gives a ref list only once what it names survives a power cut, and hands
+# every other request to `git http-backend`.
+exec agentfs server-gate front

@@ -66,12 +66,13 @@ use agentfs_contracts::name::{ClientLabel, Label, LauncherId, RemoteName, Volume
 use agentfs_contracts::patches::PatchNumber;
 use agentfs_contracts::phase::{Phase, PhaseRecord};
 use agentfs_contracts::pod::PodContext;
-use agentfs_contracts::replication::line::decode;
-use agentfs_contracts::replication::{CarriedRef, Prefix, RetrySchedule};
+use agentfs_contracts::replication::line::{LineCommit, LineKind, decode};
+use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RetrySchedule};
 use agentfs_contracts::volume::{StartPoint, VolumeId, VolumeIdentity, VolumeSpec};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{self, OperatorSettings};
+use agentfs_model::home::check::Violation;
 use agentfs_model::home::{self, Action, HomeWorld, NodeId};
 use agentfs_replication::HomeLease;
 use agentfs_service::{
@@ -248,6 +249,10 @@ pub struct HomeReplay {
     last: Option<Action>,
     patches: u32,
     writes: u32,
+    /// What each write of the line the home can still lose moved.
+    before: Vec<home::Lost>,
+    /// The values of the line the home lost.
+    lost: BTreeSet<String>,
 }
 
 /// A replay is its own composition root: each host's launcher and publish
@@ -411,6 +416,8 @@ impl HomeReplay {
             last: None,
             patches: 0,
             writes: 0,
+            before: Vec::new(),
+            lost: BTreeSet::new(),
         })
     }
 
@@ -433,7 +440,16 @@ impl HomeReplay {
             self.promote(n);
             made = made.and_then(|()| self.release_saves(n));
         }
+        let before = self.home.refs().ok();
         let made = made.and_then(|()| self.make(action, after));
+        if let (Some(before), Ok(now)) = (before, self.home.refs())
+            && *action != Action::HomeBack
+        {
+            let write = home::moved(&before, &now);
+            if write.contains_key(prefix().line().as_str()) {
+                self.before.push(write);
+            }
+        }
         self.steps += 1;
         made.map_err(|detail| self.disagree(detail))
     }
@@ -498,6 +514,7 @@ impl HomeReplay {
                 self.home_up = true;
                 Ok(())
             }
+            Action::HomeBack => self.go_back(),
         };
         made?;
         for n in 0..self.nodes.len() {
@@ -734,10 +751,24 @@ impl HomeReplay {
             // staged.
             return Ok(());
         };
-        BuiltRefs::new(domains.sessions().recording())
-            .built_all()
-            .map(drop)
-            .map_err(|e| e.to_string())
+        let refs = BuiltRefs::new(domains.sessions().recording());
+        let built = refs.built_all().map_err(|e| e.to_string())?;
+        // The journal builds on its own, so a stage sent before this step may
+        // carry the records it builds. The model's next stage carries them:
+        // one record more gives the host's next stage something to carry.
+        let Some(Phase::Serving { line, pending, .. }) = self.real_phase(n)? else {
+            return Ok(());
+        };
+        let kept =
+            CacheDir::at(self.nodes[n].root.path(), self.id, label("node")).kept(&home_name());
+        let last = pending.unwrap_or(line).commit().to_string();
+        let last = line_commit(&kept, &last)?;
+        // A take's point is another cache's numbering.
+        if last.kind() != LineKind::Take && last.tips().at >= built.at {
+            self.record(n)?;
+            refs.built_all().map(drop).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Whether `n`, fenced, has yet to save a ref under its hold that the
@@ -884,7 +915,39 @@ impl HomeReplay {
         }
     }
 
+    /// The home loses its last write of the line: every ref the write moved is
+    /// back at its value before it, as the model's are, and each host's watch
+    /// on its home reads the line.
+    fn go_back(&mut self) -> Result<(), String> {
+        let write = self
+            .before
+            .pop()
+            .ok_or("the model lost a write never made")?;
+        self.lost.insert(write[prefix().line().as_str()].1.clone());
+        for (name, (was, _)) in &write {
+            let args = match was {
+                Some(was) => vec!["update-ref", name.as_str(), was.as_str()],
+                None => vec!["update-ref", "-d", name.as_str()],
+            };
+            git(self.home.path(), &args).map_err(|e| e.to_string())?;
+        }
+        let at: CommitId = write[prefix().line().as_str()]
+            .0
+            .as_ref()
+            .ok_or("the home had no line")?
+            .parse()
+            .map_err(|e| format!("the line's value: {e}"))?;
+        for n in 0..self.nodes.len() {
+            self.refuse_lost(n)?;
+            if self.nodes[n].host.is_some() {
+                self.on(n, HomeEvent::HomeLine(at))?;
+            }
+        }
+        Ok(())
+    }
+
     fn operator_write(&mut self) -> Result<(), String> {
+        self.before.clear();
         let root = format!("{}root", base());
         let at =
             git(self.home.path(), &["rev-parse", "--verify", &root]).map_err(|e| e.to_string())?;
@@ -1161,6 +1224,7 @@ impl HomeReplay {
                 event,
             } => {
                 let n = node;
+                let lost = is_send_answer(&event) && self.sends_from_lost(n)?;
                 let node = &mut self.nodes[n];
                 if node.generation != generation || node.host.is_none() {
                     return Ok(true);
@@ -1170,7 +1234,7 @@ impl HomeReplay {
                 } else if node.fronted > 0 {
                     node.fronted -= 1;
                     node.held.push_back(event);
-                } else if node.flights.len() < self.want[n] {
+                } else if node.flights.len() < self.want[n] && !lost {
                     // Refused before it reached the front: the model's
                     // flight.
                     node.flights.push_back(Flight::Refused {
@@ -1205,12 +1269,58 @@ impl HomeReplay {
         if push.updates().iter().any(|u| u.name == line.as_str()) {
             node.fronted += 1;
             node.early.push_back(push);
+            self.refuse_lost(n)?;
             self.promote(n);
             Ok(())
         } else {
             node.saves.push(push);
             self.release_saves(n)
         }
+    }
+
+    /// Whether `n`'s host writes from a value the home lost since: its client
+    /// refuses the send, which the model's host, reading the line first, never
+    /// makes.
+    fn sends_from_lost(&self, n: usize) -> Result<bool, String> {
+        if self.lost.is_empty() {
+            return Ok(false);
+        }
+        let from = match self.real_phase(n)? {
+            Some(Phase::LayingOut { line, .. }) => line,
+            Some(Phase::Serving { line, .. } | Phase::Leaving { line, .. }) => Some(line),
+            _ => None,
+        };
+        let at = self.home_line_at();
+        Ok(from
+            .map(|line| line.commit().to_string())
+            .is_some_and(|line| self.lost.contains(&line) && at.as_ref() != Some(&line)))
+    }
+
+    /// `n`'s early sends leased at a value the home lost since, handed over:
+    /// the model's host reads the line before it sends, so it never makes
+    /// them; the home refuses each, and its host judges and sends anew.
+    fn refuse_lost(&mut self, n: usize) -> Result<(), String> {
+        if self.lost.is_empty() {
+            return Ok(());
+        }
+        let line = prefix().line();
+        let at = self.home_line_at();
+        let (gone, kept): (VecDeque<HeldPush>, VecDeque<HeldPush>) =
+            std::mem::take(&mut self.nodes[n].early)
+                .into_iter()
+                .partition(|push| {
+                    push.updates().iter().any(|u| {
+                        u.name == line.as_str()
+                            && at.as_ref() != Some(&u.old)
+                            && self.lost.contains(&u.old)
+                    })
+                });
+        self.nodes[n].early = kept;
+        for push in gone {
+            push.deliver()
+                .map_err(|e| format!("node {n}'s send: {e}"))?;
+        }
+        Ok(())
     }
 
     /// `n`'s early sends made its flights while the model has more in
@@ -1257,16 +1367,18 @@ impl HomeReplay {
         Ok(out.lines().filter_map(real_name).collect())
     }
 
+    /// The home line's value.
+    fn home_line_at(&self) -> Option<String> {
+        let line = format!("{}line", base());
+        git(self.home_dir(), &["rev-parse", "--verify", "-q", &line]).ok()
+    }
+
     /// The home line's kind and hold.
     fn home_line(&self) -> Result<Option<(&'static str, Option<String>)>, String> {
-        let line = format!("{}line", base());
-        let Ok(at) = git(self.home_dir(), &["rev-parse", "--verify", "-q", &line]) else {
+        let Some(at) = self.home_line_at() else {
             return Ok(None);
         };
-        let text =
-            git(self.home_dir(), &["cat-file", "commit", at.trim()]).map_err(|e| e.to_string())?;
-        let message = text.split_once("\n\n").map_or("", |(_, m)| m);
-        let commit = decode(message).map_err(|e| e.to_string())?;
+        let commit = line_commit(self.home_dir(), &at)?;
         Ok(Some((
             commit.kind().as_str(),
             commit.hold().map(ToString::to_string),
@@ -1332,6 +1444,13 @@ fn written(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
 }
 
 /// The replay volume's prefix on its home.
+/// The line value `at`, read from the repository `dir`.
+fn line_commit(dir: &Path, at: &str) -> Result<LineCommit, String> {
+    let text = git(dir, &["cat-file", "commit", at]).map_err(|e| e.to_string())?;
+    let message = text.split_once("\n\n").map_or("", |(_, m)| m);
+    decode(message).map_err(|e| e.to_string())
+}
+
 fn prefix() -> Prefix {
     Prefix::of(&VolumeName::parse(VOLUME).expect("a volume name"))
 }
@@ -1461,6 +1580,27 @@ pub struct Replayed {
 ///
 /// The replay's home could not be made.
 pub fn replay_seed(seed: u64) -> Result<Replayed, Disagreement> {
+    replay_run(seed, home::run)
+}
+
+/// As [`replay_seed`], on a home that goes back
+/// (`agentfs_model::home::run_back`).
+///
+/// # Errors
+///
+/// As [`replay_seed`].
+///
+/// # Panics
+///
+/// As [`replay_seed`].
+pub fn replay_seed_back(seed: u64) -> Result<Replayed, Disagreement> {
+    replay_run(seed, home::run_back)
+}
+
+/// One of the model's random runs, each step handed to the recorder.
+type Run = fn(u64, &mut dyn FnMut(&Action, &HomeWorld)) -> Result<(), Violation>;
+
+fn replay_run(seed: u64, run: Run) -> Result<Replayed, Disagreement> {
     let mut replay = HomeReplay::new(3).expect("the replay's home");
     let mut replayed = Replayed {
         steps: 0,
@@ -1468,7 +1608,7 @@ pub fn replay_seed(seed: u64) -> Result<Replayed, Disagreement> {
     };
     let mut failed: Option<Disagreement> = None;
     let mut k = 0;
-    let model = home::run(seed, &mut |action, world| {
+    let model = run(seed, &mut |action, world| {
         let at = k;
         k += 1;
         if failed.is_some() || replayed.ended_at.is_some() {

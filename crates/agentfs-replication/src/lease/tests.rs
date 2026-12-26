@@ -31,6 +31,8 @@ struct Fake {
     /// Whether a fetch brings the `missing` commits (the home holds them).
     home_holds: bool,
     fetches: usize,
+    /// Each commit with an ancestor of it.
+    after: std::collections::BTreeSet<(CommitId, CommitId)>,
 }
 
 impl Remote for Fake {
@@ -116,7 +118,7 @@ impl LineObjects for Fake {
     }
 
     fn reaches(&mut self, tip: CommitId, of: CommitId) -> Result<bool, LocalFailure> {
-        Ok(tip == of && !self.missing.contains(&tip))
+        Ok((tip == of || self.after.contains(&(tip, of))) && !self.missing.contains(&tip))
     }
 
     fn owner(
@@ -394,4 +396,113 @@ fn a_missing_parent_with_no_line_to_fetch_is_local() {
         "a release once the home's line is gone"
     );
     assert_eq!(lease.remote().fetches, 0);
+}
+
+/// A lease of `pod-a` whose take, then a stage of each of `roots`, landed;
+/// each root follows the ones before it.
+fn staged(roots: &[u8]) -> (HomeLease<Fake>, Vec<Landed>) {
+    let (mut lease, _) = created("pod-a");
+    let seen = lease.read().unwrap().unwrap();
+    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), label("pod-a"));
+    let take = recorded(lease.prepare_take(&seen, &grant).unwrap());
+    let mut values = Vec::new();
+    let WriteResult::Landed { line, .. } = lease.send(&take) else {
+        panic!("the take lands");
+    };
+    values.push(line);
+    let mut before = vec![1];
+    for root in roots {
+        for of in &before {
+            let pair = (tips(*root).root, tips(*of).root);
+            lease.remote().after.insert(pair);
+        }
+        before.push(*root);
+        let from = values.last().unwrap().clone();
+        let stage = recorded(lease.prepare_stage(&from, &tips(*root)).unwrap());
+        let WriteResult::Landed { line, diverged } = lease.send(&stage) else {
+            panic!("stage {root} lands");
+        };
+        assert!(diverged.is_empty());
+        values.push(line);
+    }
+    (lease, values)
+}
+
+/// The home's line and root put back to `at`'s.
+fn put_back(lease: &mut HomeLease<Fake>, at: &Landed) {
+    let line = lease.prefix.line().as_str().to_owned();
+    let root = lease.prefix.carried(CarriedRef::Root).as_str().to_owned();
+    let refs = &mut lease.remote().refs;
+    refs.insert(line, at.value().commit());
+    refs.insert(root, at.line().tips().root);
+}
+
+/// A home that lost this hold's last writes is behind, whether the writer
+/// has a write pending or none, and the write built from the value it is at
+/// lands, moving the tip forward with nothing saved beside it. Mutation:
+/// judge the line another's, or save a tip the home holds an older value of
+/// under `diverged/` → red.
+#[test]
+fn a_home_that_lost_writes_is_behind_and_goes_forward() {
+    let (mut lease, values) = staged(&[2, 3]);
+    let [_, older, last] = &values[..] else {
+        panic!("a take and two stages");
+    };
+    let next = recorded(lease.prepare_stage(last, &tips(3)).unwrap());
+    put_back(&mut lease, older);
+    assert_eq!(
+        lease.confirm(last.value()).unwrap(),
+        Judged::Behind(older.clone())
+    );
+    assert!(matches!(lease.send(&next), WriteResult::JudgeNext { .. }));
+    assert_eq!(lease.judge(&next).unwrap(), Judged::Behind(older.clone()));
+    // The line went back and the root did not, or the reverse: either way
+    // the next write names the same root and the home ends at it.
+    for root in [1, 2, 3] {
+        put_back(&mut lease, older);
+        let name = lease.prefix.carried(CarriedRef::Root).as_str().to_owned();
+        let at = tips(root).root;
+        lease.remote().refs.insert(name.clone(), at);
+        let again = recorded(lease.prepare_stage(older, &tips(3)).unwrap());
+        let WriteResult::Landed { diverged, .. } = lease.send(&again) else {
+            panic!("the write from the older value lands, the root at {root}");
+        };
+        assert!(diverged.is_empty(), "the root at {root}: {diverged:?}");
+        assert_eq!(lease.remote().refs[&name], tips(3).root);
+    }
+    // A tip the line names already is brought forward too.
+    let (mut lease, values) = staged(&[2]);
+    let name = lease.prefix.carried(CarriedRef::Root).as_str().to_owned();
+    lease.remote().refs.insert(name.clone(), tips(1).root);
+    let release = recorded(lease.prepare_release(&values[1], &tips(2)).unwrap());
+    assert!(matches!(lease.send(&release), WriteResult::Landed { .. }));
+    assert_eq!(lease.remote().refs[&name], tips(2).root);
+}
+
+/// A save under `diverged/` that this writer's does not follow keeps its
+/// value: the writer's goes beside it, and later ones forward that one.
+/// Mutation: push over the save there → red (the real git refuses it for
+/// ever).
+#[test]
+fn a_save_that_is_not_this_writers_keeps_its_value() {
+    let (mut lease, values) = staged(&[2]);
+    let root = lease.prefix.carried(CarriedRef::Root).as_str().to_owned();
+    let (operator, stray) = (tips(50).root, tips(51).root);
+    lease.remote().refs.insert(root, operator);
+    let first = lease.prefix.diverged(CarriedRef::Root, operator);
+    let second = lease.prefix.diverged(CarriedRef::Root, stray);
+    lease.remote().refs.insert(first.as_str().to_owned(), stray);
+    let mut from = values[1].clone();
+    for tip in [3, 4] {
+        let pair = (tips(4).root, tips(3).root);
+        lease.remote().after.insert(pair);
+        let stage = recorded(lease.prepare_stage(&from, &tips(tip)).unwrap());
+        let WriteResult::Landed { line, diverged } = lease.send(&stage) else {
+            panic!("the line moves");
+        };
+        assert_eq!(diverged[0].saved_as.as_ref(), Some(&second));
+        assert_eq!(lease.remote().refs[first.as_str()], stray);
+        assert_eq!(lease.remote().refs[second.as_str()], tips(tip).root);
+        from = line;
+    }
 }

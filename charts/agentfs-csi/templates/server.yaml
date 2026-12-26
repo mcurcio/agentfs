@@ -10,12 +10,16 @@ agentfs-git-server, HTTPS only, with three containers:
   install's login in the Secret agentfs-git-server-install. Nothing is made
   by Helm's lookup, so a GitOps render is stable;
 - git-server (the examples/docker/git-server image, `serve-homes`): nginx
-  with TLS in front of git http-backend, each repository
-  <install>/<volume>.git checked against its own login file, and an update
-  hook keeping it to its volume's refs;
+  with TLS in front of agentfs's gate and git http-backend, each repository
+  <install>/<volume>.git checked against its own login file, hooks keeping
+  it to its volume's refs and syncing the disk before an answer;
 - admin (agentfs-csi server-admin serve): makes each repository and its
   login, on a Unix socket only nginx reaches. It holds no token, and nginx
   cannot read its key.
+
+The two share the emptyDir admin-socket: the socket, and the lock and state
+of the disk's syncs, so one container's failed sync closes the other's
+answers too, until the pod is replaced.
 
 A NetworkPolicy (server.networkPolicy) admits traffic to the pod only from
 this chart's node plugin and hosts pods, and server.networkPolicy.extraPeers, on its

@@ -1040,6 +1040,24 @@ section. A subcommand with its own subcommands lists them after it.
   or exits 1, which skips the clean-up, when the disk has no room for the
   packs it would merge
   ([runbook](runbooks/home-server.md#the-servers-disk)).
+- `server-hook` `reference-transaction`, given the step, runs at each step of a change
+  of refs. At `prepared` it syncs the repository's disk and exits 1, so no
+  ref moves, when the sync fails or an earlier one did; it does nothing at
+  the other steps.
+- `server-hook` `receive-report` runs once a push's refs have moved. It
+  syncs the disk, then prints git's report, which it reads on stdin, for the
+  client; it exits 1, and git reports every ref as failed, when the sync
+  fails or an earlier one did.
+- `server-gate`: what stands in front of each repository of the CSI chart's
+  git server ([csi](csi.md#10-security)), hidden from help.
+- `server-gate` `front` is the CGI program nginx runs for a git request: it
+  answers `503` for a repository not open or a closed server, holds a ref
+  list until the disk is synced, and becomes `git http-backend` for the rest.
+- `server-gate` `open-all` checks every repository, the smallest first, and
+  opens each whole one. It ends once all are open.
+- `server-gate` `check`, given `INSTALL/ID`, checks that repository after a repair and
+  opens it if it is whole: exit 0 open, 1 damaged, 2 the check could not run
+  ([runbook](runbooks/home-server.md#a-damaged-repository)).
 - `probe`: report what is mounted at a mount point: a live agentfs mount
   (exit 0), a stale one whose daemon died (exit 1, or 0 with
   `--allow-stale`), nothing, or another filesystem (exit 1). It takes no
@@ -1184,6 +1202,10 @@ working directory, which is the caller's, not the view's
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
 | `--live` | | off | `patch submit`: ask for live landing ([patches](patches.md#live-patches)): the volume lands the patch while it serves, only as a fast-forward of its parent (`--on REV`, else the root's head the remote holds), else holds it `moved`; the commit gets the trailer `Agentfs-Land: live`. The pusher needs the `live` right |
 | `--socket PATH` | | `/run/git-server/admin/admin.sock` | `server-hook post-receive`: the git server's admin socket; with nothing there, no notice is sent |
+| `--shared DIR` | | `/run/git-server/admin` | `server-hook reference-transaction`, `server-hook receive-report`, `server-gate front`, `server-gate open-all`, `server-gate check`: the directory the git server's containers share (`agentfs-csi server-admin --shared` names the same one): the lock of the disk's syncs, and `closed`, written when one failed |
+| `--repos DIR` | | `/srv/git/repos` | `server-gate front`, `server-gate open-all`, `server-gate check`: the repositories |
+| `--gate DIR` | | `/run/git-server/gate` | `server-gate front`, `server-gate open-all`, `server-gate check`: which repositories are open, emptied at each start of the server's container |
+| `--backend FILE` | | `/usr/lib/git-core/git-http-backend` | `server-gate front`: git's CGI program |
 | `--log FILE` | | none | `server-hook pre-auto-gc`: also append what it did to this file; the image's hook names the container's log |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |
@@ -1486,10 +1508,7 @@ once (the server keeps only its hash, and a login in the Secret that
 matches it is kept) and the default certificate when the names change,
 then writes the ConfigMap
 `agentfs-git-server-ca` and the Secret `agentfs-git-server-install`
-through the pod's token. Each start also removes every ref lock
-(`refs/**/*.lock`, `packed-refs.lock`) under the server's repositories,
-which only a push the last pod's stop cut short can have left, and
-prints each one it removed.
+through the pod's token.
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
@@ -1500,7 +1519,8 @@ prints each one it removed.
 | `--name NAME` | | none | a DNS name of the default certificate; repeatable |
 | `--git PATH` | | `git` | the `git` program |
 
-**`agentfs-csi server-admin`** (`--root DIR`, `--git PATH`, as above), run
+**`agentfs-csi server-admin`** (`--root DIR`, `--git PATH`, as above; `--shared DIR`,
+`/run/git-server/admin` by default, the directory it shares with the git server's container), run
 in the server's `admin` container ([home-server.md](runbooks/home-server.md)):
 
 | Subcommand | Does |

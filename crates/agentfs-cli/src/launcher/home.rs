@@ -119,6 +119,7 @@ pub(super) fn host(
             let _ = sender.send(Trigger::Home(event));
         })
     };
+    let watched = home.clone();
     let volume = HomeVolume {
         identity: identity.clone(),
         home,
@@ -149,11 +150,10 @@ pub(super) fn host(
             .ok()
             .map(|gauges| Box::new(gauges) as Box<dyn std::any::Any>)
     });
-    super::inbox_watch::start(
-        &state,
+    super::inbox_watch::start_home(
         &Prefix::of(&identity.name),
         &boot.settings,
-        false,
+        &watched,
         sender.clone(),
     )?;
     let home = HomeServing::new(host, by, boot.settings, state, observe, observe_history);
