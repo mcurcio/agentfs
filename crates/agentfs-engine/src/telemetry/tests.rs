@@ -324,6 +324,7 @@ fn the_homes_figures_are_observed_zero_included() {
     assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &refused), Some(0));
     assert_eq!(metrics.gauge_u64(names::HOME_FORKS_LEFT, &at), Some(0));
     assert_eq!(metrics.sum(names::HOME_REF_LOCKED, &at), Some(0));
+    assert_eq!(metrics.sum(names::HOME_WRITES_LOST, &at), Some(0));
     *home.lock().unwrap() = HomeReadings {
         unsettled_age: 42.5,
         fenced_saves: 2,
@@ -332,6 +333,7 @@ fn the_homes_figures_are_observed_zero_included() {
         stops_refused_refused: 5,
         forks_left: 4,
         ref_locked: 6,
+        writes_lost: 7,
     };
     assert_eq!(
         metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at),
@@ -346,6 +348,7 @@ fn the_homes_figures_are_observed_zero_included() {
     assert_eq!(metrics.sum(names::HOME_STOPS_REFUSED, &refused), Some(5));
     assert_eq!(metrics.gauge_u64(names::HOME_FORKS_LEFT, &at), Some(4));
     assert_eq!(metrics.sum(names::HOME_REF_LOCKED, &at), Some(6));
+    assert_eq!(metrics.sum(names::HOME_WRITES_LOST, &at), Some(7));
     drop(gauge);
     assert_eq!(metrics.gauge_f64(names::HOME_UNSETTLED_AGE, &at), None);
     assert_eq!(metrics.sum(names::HOME_FENCED_SAVES, &at), None);

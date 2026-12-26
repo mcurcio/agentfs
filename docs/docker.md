@@ -196,7 +196,7 @@ remote are in
 
 The same image, published as `ghcr.io/mcurcio/agentfs-git-server`, is the
 CSI chart's git server ([helm.md](helm.md#the-git-server)). Its
-pre-receive hook is the `agentfs` binary, copied from the agentfs image
+hooks and its gate are the `agentfs` binary, copied from the agentfs image
 the build argument `AGENTFS_IMAGE` names; it has no default, so build it
 on the agentfs image of the same commit or release:
 
@@ -226,7 +226,10 @@ on port 8443 with the certificate in `GIT_SERVER_TLS_DIR` (reloaded on a
 change when `GIT_SERVER_TLS_WATCH=true`), a repository per volume under
 `/srv/git/repos`, each taking only its own login from
 `/srv/git/logins/<install>/<volume>`, and the admin socket of `agentfs-csi
-server-admin`.
+server-admin`. In that mode `agentfs server-gate` stands in front of `git
+http-backend`, and the server syncs its disk before it confirms a push
+([csi.md](csi.md#10-security)); the other modes do not, so a power cut there
+can lose a push already confirmed.
 
 **Settings:** `VOLUME`, `AGENTFS_IMAGE`, `WORKLOAD_IMAGE` and
 `WORKLOAD_USER` are read from the environment or an `.env` file.

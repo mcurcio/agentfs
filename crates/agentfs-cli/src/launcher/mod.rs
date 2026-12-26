@@ -169,7 +169,7 @@ type PhaseGauge = Arc<dyn Fn() -> Option<telemetry::HostPhase> + Send + Sync>;
 /// A remote-backed volume's home figures, registered on `meter` and read
 /// from its host's `watch` while the returned handle lives
 /// (`agentfs.home.unsettled_age`, `.fenced_saves`, `.stops_refused`,
-/// `.forks_left`, `.ref_locked`), from the host's start to its end.
+/// `.forks_left`, `.ref_locked`, `.writes_lost`), from the host's start to its end.
 fn observe_home(meter: &Meter, watch: agentfs_service::HomeWatch) -> HomeGauge {
     let remote = watch.remote().as_str().to_owned();
     let read: HomeGauge = std::sync::Arc::new(move || {
@@ -182,6 +182,7 @@ fn observe_home(meter: &Meter, watch: agentfs_service::HomeWatch) -> HomeGauge {
             stops_refused_refused: refused.refused,
             forks_left: watch.forks_left(),
             ref_locked: watch.ref_locked(),
+            writes_lost: watch.writes_lost(),
         }
     });
     telemetry::observe_home(meter, &remote, std::sync::Arc::downgrade(&read));

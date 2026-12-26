@@ -238,8 +238,9 @@ rm "$REMOTE/$LOCK"
 The next attempt goes through: when the root moves, or at the volume's
 next start.
 
-The chart's git server removes every ref lock at its start, before it
-serves ([helm](../helm.md#the-git-server)): restart its pod instead.
+The chart's git server removes a repository's ref locks at its start,
+before it serves it ([helm](../helm.md#the-git-server)): restart its pod
+instead.
 
 ## Homes
 
@@ -270,6 +271,9 @@ released.
 - Alert `AgentfsHomeRefLocked`: `agentfs.home.ref_locked{remote}` counted a
   write refused by a stale ref lock: [A stale ref lock on a
   home](#a-stale-ref-lock-on-a-home).
+- Alert `AgentfsHomeLostWrites`: `agentfs.home.writes_lost{remote}` counted
+  a home found at an older value of the volume's own: [A home that lost
+  writes](#a-home-that-lost-writes).
 - Alert `AgentfsHomeForksLeft`: `agentfs.home.forks_left{remote}` is above
   zero: the serving host's lay-out left forks' rows on the home (below).
 - `agentfs.host.phase_age{phase="leaving"}` keeps growing with no alert
@@ -289,6 +293,7 @@ released.
   | `tree HomeRefused: <home>: the line names volume <id>, not this one` | Another volume's prefix: [divergence.md](divergence.md#tree-volumes) |
   | `tree HomeNoLine: <volume>: the home <home> holds no line of it` | The home's prefix lacks `line`: the volume was not made there, or its refs were removed. Restore the prefix ([divergence](divergence.md#tree-volumes)) |
   | `tree HomeForksLive: <volume>: <n> fork(s) not dropped; ...` | [A fork that keeps a stop from settling](#a-fork-that-keeps-a-stop-from-settling) |
+  | `tree HomeBehind: <volume>: the home <home> lost writes: ...` | [A home that lost writes](#a-home-that-lost-writes) |
   | `tree HomeOvertaken: <volume>: the home <home>'s line was written by pod <uid>` | Another pod took the line: this cache is fenced, and what the line lacks is saved under `fenced/<hold>/` ([divergence](divergence.md#a-dead-nodes-tail)) |
 
 - A pod that stays `Terminating`, its node plugin answering NodeUnpublish
@@ -356,8 +361,8 @@ cache.
    is mid-write (its node plugin's log shows no `tree HomeLanded` for a
    minute), and no operator push runs.
 2. Remove the lock the line names, on the home's machine (on the chart's
-   git server, restart its pod instead: its setup removes every ref lock
-   before it serves):
+   git server, restart its pod instead: its start's check removes every ref
+   lock before it serves):
 
    ```sh
    ls "$HOME_REPO"/refs/agentfs/<volume>/v0/*.lock
@@ -365,6 +370,30 @@ cache.
    ```
 
 3. The host's next retry lands; `agentfs.home.ref_locked` stops rising.
+
+### A home that lost writes
+
+A home's disk that did not keep what it confirmed (a power cut on a server
+that does not sync, a restored backup) shows its volume's `line` at an older
+value. When that value is one the same pod wrote, no other host has the
+volume, so the host goes on from it: it logs `tree HomeBehind`, counts
+`agentfs.home.writes_lost`, and sends again everything its cache holds. The
+host looks when a write does not land, at its restart, and when the home's
+[ref watch](../remotes.md#ref-watch) reports a change or comes back while it
+has nothing to send. Nothing is to be done for that volume once
+`AgentfsHomeUnsettled` stays quiet.
+
+Look at the rest of the home:
+
+1. Find why it lost writes. A home of your own must sync before it answers:
+   the chart's git server does ([csi](../csi.md#10-security)); a plain
+   `git http-backend` does not.
+2. A volume with no pod running has nobody to send its last changes again.
+   Its node's kept cache may hold more than the home: compare them as in
+   [Fix the home](#fix-the-home) before its next pod starts, which lays out
+   at what the home holds.
+3. A patch pushed to an inbox and not yet landed may be gone: its producer
+   lists the inbox and submits it again.
 
 ### A fork that keeps a stop from settling
 

@@ -12,6 +12,18 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A power cut on the chart's git server could lose saves it had
+  confirmed, and shut the volume out of its own home.** git synced a push's
+  objects but not the names it gave them, so after a cut the home could show an
+  older save, or refs whose objects were gone. The volume, which by then held
+  no other copy, took the older value for another pod's and stopped sending.
+  Now the server confirms a push, and lists a ref, only once it is on disk; it
+  checks every repository at each start and keeps a damaged one closed; and a
+  volume that finds its own older save on its home goes on from it, sending
+  again what its cache holds (`AgentfsHomeLostWrites`,
+  docs/runbooks/home-server.md, docs/runbooks/stuck-pushes.md). A push now waits for the
+  claim's disk to sync, twice for its objects and names and twice for its ref lists.
+
 - **A tree volume's host grew by a copy of a file's line history at each
   save that replaced it.** A program that saves by writing a new file and
   renaming it over the old one left the old version's line map in the

@@ -75,6 +75,7 @@ mod recovery;
 mod reference_tests;
 mod serve_git;
 mod serve_history;
+mod server_gate;
 mod server_hook;
 mod start_cmd;
 
@@ -236,6 +237,14 @@ enum Command {
         #[command(subcommand)]
         hook: ServerHookCommand,
     },
+    /// The chart's git server's gate (docs/csi.md, "The git server"): the
+    /// program nginx runs for each git request, and the check a repository
+    /// passes before it is served. It needs no state area.
+    #[command(hide = true)]
+    ServerGate {
+        #[command(subcommand)]
+        command: ServerGateCommand,
+    },
     /// Push the volume's refs to its remotes once. With a daemon running
     /// (`run`, `serve-history`), asks it to commit and push now
     /// over its control socket; otherwise pushes directly. Exits 1 unless
@@ -344,12 +353,74 @@ enum ServerHookCommand {
         #[arg(long, default_value = server_hook::ADMIN_SOCKET)]
         socket: PathBuf,
     },
+    /// `reference-transaction`: before refs move, all they will name is made
+    /// to survive a power cut (exit 1 when it cannot be: none moves).
+    ReferenceTransaction {
+        /// The step of the change git is at; all but `prepared` pass.
+        step: String,
+        /// The directory the server's processes share.
+        #[arg(long, default_value = agentfs_os::durable::SHARED)]
+        shared: PathBuf,
+    },
+    /// `receive-report`: git's report handed to the client once the refs
+    /// moved survive a power cut (exit 1 when they do not: every ref is
+    /// reported failed).
+    ReceiveReport {
+        /// The directory the server's processes share.
+        #[arg(long, default_value = agentfs_os::durable::SHARED)]
+        shared: PathBuf,
+    },
     /// `pre-auto-gc`: before a clean-up, remove what an earlier one left
     /// unfinished; exit 1 skips a clean-up the disk has no room for.
     PreAutoGc {
         /// Also append what it did to this file.
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+}
+
+/// Where the chart's git server keeps its repositories, and what it knows of
+/// them since its start.
+#[derive(clap::Args)]
+struct ServerDirs {
+    /// The repositories, `<install>/<id>.git` each.
+    #[arg(long, default_value = server_gate::REPOS)]
+    repos: PathBuf,
+    /// Which are open, for one start of the server's container.
+    #[arg(long, default_value = server_gate::STATE)]
+    gate: PathBuf,
+    /// The directory the server's processes share for the pod's life.
+    #[arg(long, default_value = agentfs_os::durable::SHARED)]
+    shared: PathBuf,
+}
+
+/// What stands between the chart's git server's repositories and every git
+/// request.
+#[derive(Subcommand)]
+enum ServerGateCommand {
+    /// The CGI program nginx runs for each git request: `git http-backend`
+    /// for a repository found whole, its ref lists answered once they
+    /// survive a power cut; 503 for any other.
+    Front {
+        #[command(flatten)]
+        dirs: ServerDirs,
+        /// git's own CGI program.
+        #[arg(long, default_value = server_gate::BACKEND)]
+        backend: PathBuf,
+    },
+    /// Check every repository not open and open each whole one; ends once
+    /// all are.
+    OpenAll {
+        #[command(flatten)]
+        dirs: ServerDirs,
+    },
+    /// Check one repository, after a repair, and open it if it is whole.
+    /// Exits 1 when it is damaged, 2 when the check could not run.
+    Check {
+        /// `<install>/<id>`.
+        repository: String,
+        #[command(flatten)]
+        dirs: ServerDirs,
     },
 }
 
@@ -662,6 +733,25 @@ fn real_main() -> Result<ExitCode> {
             return Ok(server_hook::post_receive(&git_dir, &socket));
         }
         Command::ServerHook {
+            hook: ServerHookCommand::ReferenceTransaction { step, shared },
+        } => {
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let durable = agentfs_os::durable::Durable::at(shared);
+            return Ok(server_hook::reference_transaction(
+                &git_dir, &step, &durable,
+            ));
+        }
+        Command::ServerHook {
+            hook: ServerHookCommand::ReceiveReport { shared },
+        } => {
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let durable = agentfs_os::durable::Durable::at(shared);
+            return server_hook::receive_report(&git_dir, &durable);
+        }
+        Command::ServerGate { command } => return server_gate::run(command),
+        Command::ServerHook {
             hook: ServerHookCommand::PreAutoGc { log },
         } => {
             let git_dir =
@@ -782,6 +872,7 @@ fn recording_command(command: &Command) -> Option<&'static str> {
         | Command::Patch { .. }
         | Command::ServeGit { .. }
         | Command::ServerHook { .. }
+        | Command::ServerGate { .. }
         | Command::Evict(_)
         | Command::Probe { .. } => None,
         Command::Fork {

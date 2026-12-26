@@ -8,10 +8,10 @@
 # values (docs/helm.md), published as ghcr.io/mcurcio/agentfs-git-server.
 # A git remote, not a forge: no web UI. `serve-homes` is the CSI chart's
 # home of remote-backed volumes: HTTPS only, one repository per volume
-# with its writers' and producers' logins, agentfs's pre-receive hook
-# judging each push and its post-receive hook waking the ref watches
-# (nginx-homes.conf, homes.gitconfig, fsck.gitconfig, hooks/). The hooks
-# are the `agentfs` binary, copied from the
+# with its writers' and producers' logins, agentfs's gate in front of each
+# repository, its hooks judging each push, syncing the disk before it is
+# answered and waking the ref watches (front, nginx-homes.conf,
+# homes.gitconfig, fsck.gitconfig, hooks/). Both are the `agentfs` binary, copied from the
 # agentfs image AGENTFS_IMAGE names, which every build must pass: the
 # agentfs image of the same commit or release (image.yml builds both from
 # one commit; compose.remote.yaml passes the image its agentfs runs). It
@@ -55,7 +55,8 @@ RUN apt-get update \
 COPY --from=git /out/usr/ /usr/
 COPY --from=agentfs /usr/local/bin/agentfs /usr/local/bin/agentfs
 COPY nginx.conf nginx-homes.conf homes.gitconfig fsck.gitconfig /etc/git-server/
-COPY hooks/pre-receive hooks/post-receive hooks/pre-auto-gc /etc/git-server/hooks/
+COPY front /etc/git-server/
+COPY hooks/pre-receive hooks/post-receive hooks/pre-auto-gc hooks/reference-transaction hooks/receive-report /etc/git-server/hooks/
 RUN agentfs --version \
  && test "$(git --version)" = "git version $(sed -n '1s/^# git //p' /etc/git-server/fsck.gitconfig)"
 COPY entrypoint.sh /usr/local/bin/git-server

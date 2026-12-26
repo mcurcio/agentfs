@@ -35,7 +35,8 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A home repository whose hooks are the image's, and the `PATH` that finds
-/// this build's `agentfs` before any other.
+/// this build's `agentfs` before any other, told of a shared directory of
+/// the test's.
 fn server(dir: &Path) -> (PathBuf, String) {
     let repo = dir.join("repo.git");
     std::fs::create_dir_all(&repo).unwrap();
@@ -50,7 +51,23 @@ fn server(dir: &Path) -> (PathBuf, String) {
     ] {
         ok(&repo, &["config", key, value]);
     }
-    let bin = Path::new(env!("CARGO_BIN_EXE_agentfs")).parent().unwrap();
+    // The hooks that sync the disk find the pod's shared directory here.
+    let bin = dir.join("bin");
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    let agentfs = bin.join("agentfs");
+    std::fs::write(
+        &agentfs,
+        format!(
+            "#!/bin/sh\ncase $2 in reference-transaction | receive-report) \
+             set -- \"$@\" --shared '{}' ;; esac\nexec '{}' \"$@\"\n",
+            shared.display(),
+            env!("CARGO_BIN_EXE_agentfs")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agentfs, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!(
         "{}:{}",
         bin.display(),

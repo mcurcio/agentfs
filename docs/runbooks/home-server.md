@@ -323,6 +323,88 @@ Grow the claim where its StorageClass allows expansion, or remove kept
 volumes no longer wanted (above). A producer's push is bounded by
 `server.producerMaxBytes`.
 
+## A damaged repository
+
+At each start of its container the server checks every repository, the
+smallest first, and opens each one it finds whole. Until then a repository
+answers `503`, which its volume takes for a home it cannot reach: its pod
+keeps reading and writing, and its changes wait in the node's cache. The
+`git-server` container logs one line for each:
+
+| Line | Means |
+|---|---|
+| `agentfs: <install>/<id>.git is whole and open: ...` | it is served |
+| `agentfs: repository not checked: <install>/<id>.git: <why>` | the check could not run (an unreadable disk, a git that was killed). It is tried again by itself, after 5 s and at most every 5 minutes |
+| `agentfs: repository damaged: <install>/<id>.git: <why>; it stays closed ...` | an object or a ref its history needs is gone or unreadable. It stays closed until someone acts; the line is repeated every 5 minutes |
+| `agentfs: <install>/<id>.git: the loose object <id> does not read as its name says; it was moved to agentfs-damaged/<id>` | the file was no use to git, and would have stood for the object if a push sent it again. The next line says whether a ref needs it |
+| `agentfs: git server closed: <why>` | [the disk lost a write](#a-closed-server) |
+
+The check of a repository takes memory with its number of objects, beside
+the pushes the server answers: about 0.8 GB for three million. Under a limit
+too small for it, Kubernetes kills the whole container, not the check alone,
+and each restart closes every repository again: `kubectl describe pod` says
+`OOMKilled` over and over. Raise `server.resources`.
+
+The server exports no metric of its own, and neither the chart nor the
+[example rules](../telemetry.md) alert on its log. Add an alert to your log
+store: every `repository damaged` and `git server closed` line is urgent. The
+volume's own `AgentfsHomeUnsettled` fires 15 minutes later, but only for a
+volume that is running and has something to send.
+
+A damaged repository is never repaired by itself, because every way out
+loses or replaces something. Keep the node caches of its volume
+(`/var/lib/agentfs-csi/node/caches/<id>`) and a copy of the repository
+first. Then, in the order to try:
+
+1. **Bring back what is missing**, from the storage's snapshot or backup of
+   the claim, or from the cache of the last node that served the volume: it
+   holds the history up to its last write there. git keeps an object it
+   has under the same name, damaged or not, so first move a pack the damage
+   line names, with its `.idx`, out of the repository (a bad loose object is
+   out of the way already, in its `agentfs-damaged/`). Then copy the cache's objects in, which changes no
+   ref:
+
+   ```sh
+   # on a machine with the cache's history.git
+   git --git-dir history.git pack-objects --all --stdout </dev/null >cache.pack
+   kubectl -n agentfs-csi exec -i agentfs-git-server-0 -c git-server -- \
+     git --git-dir /srv/git/repos/<install>/<id>.git unpack-objects -q <cache.pack
+   ```
+
+2. **Restore the whole repository** from a snapshot, one taken after the
+   volume's running pod started. The volume then goes on from the older value
+   and sends again what its cache holds
+   ([a home that lost writes](stuck-pushes.md#a-home-that-lost-writes)). An
+   older snapshot names another pod as the holder: the running pod is
+   [fenced](divergence.md), its changes are saved under `fenced/`, and the
+   next pod starts from the snapshot. Then take the changes over by hand, as
+   that runbook says.
+
+Then check it. Exit 0 opens it, and its volume goes on by itself; exit 1
+prints what is still damaged:
+
+```sh
+kubectl -n agentfs-csi exec agentfs-git-server-0 -c git-server -- agentfs server-gate check <install>/<id>
+```
+
+A bad object no ref needs closes nothing.
+
+### A closed server
+
+`agentfs: git server closed: <why>` means the server's disk could not be
+synced. The kernel reports a lost write once, so no later answer can be
+trusted: every push is refused, every other git request answered `503`, and
+no volume's repository made, until the pod is replaced. Nothing a volume was told is
+saved is lost by it: each keeps in its cache what was not confirmed. Find why
+the disk failed (`kubectl describe pod`, the node's kernel log, the storage),
+then start a new pod. Its checks read the disk, not what memory kept of it:
+
+```sh
+kubectl -n agentfs-csi delete pod agentfs-git-server-0
+```
+
+A restart of the container alone does not open it.
+
 ## The server down or its claim lost
 
 The server runs one replica, with no standby: while it is down, every
@@ -381,8 +463,8 @@ kubectl -n agentfs-csi logs agentfs-git-server-0 -c git-server
   once (16 by default), of every volume together; more wait for a free
   one, and nginx waits up to an hour for each. Raise `server.cgiWorkers`,
   with `server.resources` for one git process per running request.
-- **A push cut short** by the stop leaves a ref lock; the `setup` container
-  removes every one at the pod's start. One left while the pod runs is
+- **A push cut short** by the stop leaves a ref lock; each start's check
+  removes every one before the repository opens. One left while the pod runs is
   [A stale ref lock on a home](stuck-pushes.md#a-stale-ref-lock-on-a-home).
 
 **The claim lost.** The claim `repos-agentfs-git-server-0` holds every

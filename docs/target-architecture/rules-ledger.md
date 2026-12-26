@@ -656,17 +656,25 @@ tips; a *release* frees the line at a planned stop. What is built is in [remotes
 - **H2** · approved · Rule L: every write to a home moves `line`, leased at the value its writer last landed, in one
   atomic push with every tip it changes, each tip sent plain, so the home's compare-and-swap is the lock and a writer
   that no longer holds the line lands nothing. A take needs the grant a Publish carries (or an operator's command
-  naming the hold it replaces), and no take is resumed from disk. A tip another writer moved keeps its value; the
-  writer's goes to `diverged/<ref>/<found>`, create or forward, and the line still moves. Followers (mirrors, the
+  naming the hold it replaces), and no take is resumed from disk. A tip the home holds at an ancestor of
+  the writer's moves forward: the home went behind. One another writer moved elsewhere keeps its value; the
+  writer's goes to `diverged/<ref>/<found>`, create or forward, or, where a save it does not follow is there,
+  beside that one (`diverged/<ref>/<that save>`), and the line still moves. Followers (mirrors, the
   published branch) get landed values only. Owner, 2026-12-09, of the design and its slice plan: "Approved".
   Tests: `a_forced_detach_and_a_return`, `a_death_while_laying_out_never_resumes_the_take`,
   `a_divergence_is_saved_and_forwarded`, `a_follower_gets_only_landed_values`, `random_home_runs`
 - **H3** · approved · One pending, sent again until resolved: a writer records its next `line` value in its phase
   record before sending it. A write not reported landed is judged by reading `line`: equal to the pending, landed;
-  equal to the pending's previous value, sent again; anything else, overtaken. No new pending is made while one is
-  unresolved, so a push that lands late is the one awaited. Owner, 2026-12-09: "Approved".
+  equal to the pending's previous value, sent again; any other value of the writer's own hold, *behind*; anything
+  else, overtaken. Behind means the home lost writes it had taken: one host at a time writes as a hold, so the
+  writer goes on from that value, its pending dropped (it is leased at a value the home does not hold), and sends its
+  cache's tips again. No new pending is made while one is unresolved, so a push that lands late is the one awaited.
+  Owner, 2026-12-09: "Approved"; for behind, 2026-12-26, a volume resumes over its own older save: approved.
   Tests: `a_lost_reply_is_sent_again_and_lands_once`,
-  `a_plugin_restart_and_host_crashes_resume_from_the_record`, `random_home_runs`
+  `a_plugin_restart_and_host_crashes_resume_from_the_record`,
+  `a_home_that_goes_back_under_an_idle_writer_is_brought_forward`,
+  `a_home_that_goes_back_under_a_write_is_brought_forward`, `random_home_runs`,
+  `random_runs_on_a_home_that_goes_back`
 - **H4** · approved · The NodeUnpublish table: a serving or leaving cache, or one laying out after its take landed
   or while one is pending, answers `Aborted` until it settles; a fenced cache answers `Aborted` until its view is
   closed and every recorded change is saved under `fenced/`; a cache laying out with no take, a settled or removed

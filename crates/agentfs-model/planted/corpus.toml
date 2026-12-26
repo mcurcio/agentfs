@@ -1098,6 +1098,34 @@ replace = '''
         let built = true;'''
 
 [[bug]]
+id = "home_own_older_line_is_a_takeover"
+rule = "H3"
+seeds = 64
+find = '''
+        } else if seen.hold == self.known(p).hold {
+            Judged::Behind(seen)'''
+replace = '''
+        } else if false {
+            Judged::Behind(seen)'''
+
+[[bug]]
+id = "home_keep_the_pending_a_lost_write_left"
+rule = "H3"
+seeds = 64
+find = '''
+            Some(Phase::Serving { hold, .. }) => Phase::Serving {
+                hold,
+                line: at,
+                pending: None,
+            },'''
+replace = '''
+            Some(Phase::Serving { hold, pending, .. }) => Phase::Serving {
+                hold,
+                line: at,
+                pending,
+            },'''
+
+[[bug]]
 id = "home_plugin_restart_keeps_the_host"
 rule = "H3"
 seeds = 64

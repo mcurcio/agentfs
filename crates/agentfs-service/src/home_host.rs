@@ -239,6 +239,7 @@ struct Stats {
     stops_refused: StopsRefused,
     forks_left: u64,
     ref_locked: u64,
+    writes_lost: u64,
     /// The phase's name, why it waits, and since when; none with no cache.
     phase: Option<(&'static str, &'static str, Instant)>,
     /// What the host waits for, each since when.
@@ -376,6 +377,12 @@ impl HomeWatch {
     /// (`AlarmLabel::RefLocked`; the `agentfs.home.ref_locked` counter).
     pub fn ref_locked(&self) -> u64 {
         self.read(|stats| stats.ref_locked)
+    }
+
+    /// How often the home was found to have lost writes it had taken
+    /// ([`Judged::Behind`]; the `agentfs.home.writes_lost` counter).
+    pub fn writes_lost(&self) -> u64 {
+        self.read(|stats| stats.writes_lost)
     }
 }
 
@@ -1373,6 +1380,7 @@ impl HomeHost {
                     line.line().kind().as_str()
                 );
                 self.stats.update(|stats| {
+                    stats.writes_lost += 1;
                     stats.unsettled_since.get_or_insert_with(Instant::now);
                 });
                 self.landed = Some(line);

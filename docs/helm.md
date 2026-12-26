@@ -260,13 +260,17 @@ chart, and off by default.
   - `setup`, an init container of the agentfs image (`agentfs-csi
     server-setup`), the only one holding the pod's Kubernetes token. It makes
     the install's random login once (the server keeps only its hash), the
-    default certificate when no other is given, removes every ref lock a
-    push the last pod's stop cut short left in a repository, and publishes
-    the server's CA in the ConfigMap `agentfs-git-server-ca` and the install
+    default certificate when no other is given, and publishes the server's CA in the ConfigMap `agentfs-git-server-ca` and the install
     login in the Secret `agentfs-git-server-install`.
   - `git-server`, the image `ghcr.io/mcurcio/agentfs-git-server`
     ([`examples/docker/git-server`](../examples/docker/git-server), mode
-    `serve-homes`): nginx on HTTPS port 8443 and `git http-backend`, as uid 33.
+    `serve-homes`): nginx on HTTPS port 8443, agentfs's gate (`agentfs
+    server-gate`) and `git http-backend`, as uid 33. The gate checks every
+    repository at each start, the smallest first, removes the ref locks a
+    stop left, and answers `503` for one until it is found whole: every object its
+    refs reach is looked up, and each pack is read whole once. A check of 3 million objects takes about half a minute and
+    0.8 GB of memory, and a clean-up that rewrites a repository of 4 million
+    objects 0.9 GB: `server.resources` must hold either beside the pushes.
     Each repository has two locations: `/git/<install>/<id>.git` takes only
     the volume's writer logins, with no bound on a push, and
     `/inbox/<install>/<id>.git` only its producer logins, each push bounded
@@ -288,13 +292,18 @@ chart, and off by default.
     with their parents' trees rather than by walking every file
     (`transfer.connectivityCheck auto`), so a push costs what it changes,
     merges small packs after pushes
-    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs three
+    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs five
     hooks: `pre-receive` (`agentfs server-hook pre-receive`), which judges each push whole by its login and
     the repository's role and refuses every deletion
     ([csi](csi.md#10-security)), `post-receive` (`agentfs server-hook
     post-receive`), which wakes the repository's held ref watches once git
-    has moved its refs, and `pre-auto-gc` (`agentfs server-hook
-    pre-auto-gc`), which skips a clean-up the disk has no room for.
+    has moved its refs, `pre-auto-gc` (`agentfs server-hook
+    pre-auto-gc`), which skips a clean-up the disk has no room for, and
+    `reference-transaction` and `receive-report` (`agentfs server-hook`),
+    which sync the disk before a push's refs move and before the client hears
+    that they did ([csi](csi.md#10-security)). A sync flushes the whole
+    claim's disk, every volume's writes together, so a push waits longer on a
+    slow one.
     The image takes the `agentfs` binary from the agentfs image named by
     its build argument `AGENTFS_IMAGE`, and builds its own `git` from source,
     the release in `examples/docker/git-server/git-release`, because Debian's
@@ -637,7 +646,11 @@ on every push and pull request:
   `server.networkPolicy.extraPeers`.
 - **git server image**, in the image workflow: the image is built, then
   takes a push and refuses a wrong password in its `serve` mode, run as
-  uid 33 with a read-only root filesystem.
+  uid 33 with a read-only root filesystem. Then `serve-homes` runs on ext4
+  and on XFS and its disk is copied at the moment a push, a ref list or the
+  ref watch has named a save ([`ci/e2e-server-power-cut.sh`](../ci/e2e-server-power-cut.sh)):
+  the copy holds the save whole, 12 times of 12 each, and without the syncs
+  it does not.
 
 Not tested: the forks e2e (`ci/e2e-csi-forks.sh`) against the chart,
 `helm upgrade` between chart versions, the `PrometheusRule` against a

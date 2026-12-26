@@ -984,6 +984,22 @@ anyone who holds a login:
 | the server's `setup` | the pod's token | create or update the CA ConfigMap and the install Secret, nothing else (admission policy `agentfs-git-server-writes`) |
 | the server's `admin` | the logins' hashes, never a password | answer `ensure`, `commit` and `revoke` on a unix socket |
 
+The server names a ref only once it is on disk. A push is answered "ok"
+after its objects, and then the refs it moved, were synced (its
+`reference-transaction` and `receive-report` hooks); a ref list, a fetch's, a
+push's or a [ref watch](remotes.md#ref-watch)'s, is given after a sync too,
+so no volume drops its copy of what a power cut on the server would take. The
+kernel reports a failed write to one sync only, so the first sync that fails
+closes the server until a new pod: every push is refused, every other git
+request answered `503`, and no ref watch answered or repository made. At each
+start of its container the server serves a repository once it has checked that
+everything its refs reach is there and reads as it should; one it finds
+damaged stays closed until someone acts, the others serve
+([home-server.md](runbooks/home-server.md#a-damaged-repository)). A closed
+server or repository is to a volume a home it cannot reach. A ref watch does
+not wait for the check: it says only that a ref moved, and what the volume
+then fetches or pushes does.
+
 Every push runs the repository's `pre-receive` hook, `agentfs server-hook
 pre-receive`, which judges the push whole by the login nginx passed and the
 repository's role, and refuses a push with no login, a login of another
@@ -1251,7 +1267,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   without `line`, a deletion and a writer's inbox ref, a move whose cache
   stays settled on the old node, a deleted claim's logins revoked and its
   cache evicted, the kept volume attached again through a static PV, stale
-  ref locks cleared at the server's restart, a writer's rotation finishing
+  ref locks cleared at the server's restart, a damaged repository kept
+  closed until it is repaired and a server whose disk lost a write closed to
+  all, a writer's rotation finishing
   only once the restarted pod serves with the new generation, a producer's
   patch landing through `/inbox`, many blobs past the producer's bound in
   one writer's stage, the shared class mirroring a claim to its namespace's
@@ -1805,6 +1823,7 @@ figures ([telemetry](telemetry.md#metrics)):
 | `agentfs.home.stops_refused{reason}` | `AgentfsHomeStopRefused`, at its first count | a leaving cache could not release its line yet, the cache kept: `forks_live`, a fork not dropped ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)); `home_unreachable`; `refused`, the home refused the write |
 | `agentfs.home.forks_left` | `AgentfsHomeForksLeft` | the lay-out left forks' rows on the home: their unlanded changes are not in the cache ([stuck-pushes.md](runbooks/stuck-pushes.md#a-fork-that-keeps-a-stop-from-settling)) |
 | `agentfs.home.ref_locked` | `AgentfsHomeRefLocked`, at its first count | a ref lock a killed push left on the home refuses every write ([stuck-pushes.md](runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home)) |
+| `agentfs.home.writes_lost` | `AgentfsHomeLostWrites`, at its first count | the home lost writes it had taken; this volume sends them again ([stuck-pushes.md](runbooks/stuck-pushes.md#a-home-that-lost-writes)) |
 
 Beside them, `agentfs.host.phase_age{phase,blocked}` and
 `agentfs.host.step_age{step}` say where the host stands and what it waits

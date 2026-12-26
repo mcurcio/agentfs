@@ -48,9 +48,7 @@
 //! login, `keep`), and from then on ensure adds none; so does a seal, by a
 //! create that found the Secret made, which removes nothing and leaves the
 //! removal to the Secret's own commit, whichever comes first. Only a revoke
-//! (the claim deleted) uncommits. At the server's start, before it serves, the setup
-//! removes every ref lock a killed receive-pack left
-//! ([`ServerRoot::clear_stale_locks`]): one replica, so none is live then.
+//! (the claim deleted) uncommits.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -65,6 +63,7 @@ use agentfs_contracts::identity::{
 use agentfs_contracts::name::VolumeName;
 use agentfs_contracts::replication::line::{self, LineState};
 use agentfs_contracts::replication::{CommitId, HomeName, Prefix};
+use agentfs_os::durable::Durable;
 use base64::Engine as _;
 
 use crate::server_home::{
@@ -154,70 +153,6 @@ impl ServerRoot {
         self.logins()
             .join(path.install().as_str())
             .join(format!("{id}.{}", kind.as_str()))
-    }
-
-    /// Removes every ref lock a killed receive-pack left in a repository
-    /// (each `*.lock` under its `refs/`, and its `packed-refs.lock`), which
-    /// would refuse every later write: run at the server's start, before it
-    /// serves, when no receive-pack runs (one replica). The paths removed.
-    ///
-    /// # Errors
-    ///
-    /// [`AdminError::Io`].
-    pub fn clear_stale_locks(&self) -> Result<Vec<PathBuf>, AdminError> {
-        fn locks_under(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), AdminError> {
-            let entries = match fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(io_error(format!("reading {}", dir.display()))(e)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
-                let path = entry.path();
-                let kind = entry
-                    .file_type()
-                    .map_err(io_error(format!("reading {}", path.display())))?;
-                if kind.is_dir() {
-                    locks_under(&path, found)?;
-                } else if path.extension().is_some_and(|e| e == "lock") {
-                    found.push(path);
-                }
-            }
-            Ok(())
-        }
-        let mut found = Vec::new();
-        let installs = match fs::read_dir(self.repos()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-            Err(e) => return Err(io_error(format!("reading {}", self.repos().display()))(e)),
-        };
-        for install in installs {
-            let install = install
-                .map_err(io_error("reading the repositories"))?
-                .path();
-            if !install.is_dir() {
-                continue;
-            }
-            for repo in fs::read_dir(&install)
-                .map_err(io_error(format!("reading {}", install.display())))?
-            {
-                let repo = repo
-                    .map_err(io_error(format!("reading {}", install.display())))?
-                    .path();
-                if !repo.join("HEAD").exists() {
-                    continue;
-                }
-                locks_under(&repo.join("refs"), &mut found)?;
-                let packed = repo.join("packed-refs.lock");
-                if packed.exists() {
-                    found.push(packed);
-                }
-            }
-        }
-        for lock in &found {
-            remove_file(lock)?;
-        }
-        Ok(found)
     }
 
     /// The directories, each made when missing with its mode: the
@@ -334,6 +269,7 @@ pub struct Listed {
 pub struct Admin {
     root: ServerRoot,
     git: PathBuf,
+    durable: Durable,
 }
 
 /// A parsed ensure request.
@@ -352,14 +288,15 @@ fn now() -> String {
 }
 
 impl Admin {
-    /// The service over `root`, running `git`.
+    /// The service over `root`, running `git`, saying what is on disk by
+    /// `durable`.
     ///
     /// # Errors
     ///
     /// [`AdminError`].
-    pub fn open(root: ServerRoot, git: PathBuf) -> Result<Self, AdminError> {
+    pub fn open(root: ServerRoot, git: PathBuf, durable: Durable) -> Result<Self, AdminError> {
         root.prepare()?;
-        Ok(Self { root, git })
+        Ok(Self { root, git, durable })
     }
 
     pub fn root(&self) -> &ServerRoot {
@@ -403,11 +340,12 @@ impl Admin {
 
     /// The ref list of `path`'s repository, one `<oid> <ref>` line each in
     /// ref order: what its watch answers (`crate::server_watch`). None when
-    /// the repository is absent.
+    /// the repository is absent. A ref is named only once it is on disk, as
+    /// in the lists git's clients get (`agentfs server-gate front`).
     ///
     /// # Errors
     ///
-    /// [`AdminError`] when git fails.
+    /// [`AdminError`] when git fails, or the disk could not be synced.
     pub fn refs(&self, path: &ServerPath) -> Result<Option<String>, AdminError> {
         let dir = self.root.repo(path);
         if !dir.join("HEAD").exists() {
@@ -421,7 +359,14 @@ impl Admin {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
+        self.sync(&dir)?;
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    }
+
+    fn sync(&self, on: &Path) -> Result<(), AdminError> {
+        self.durable
+            .sync(on)
+            .map_err(|e| AdminError::Refused(e.to_string()))
     }
 
     /// Whether the repository gives its producer logins the `live` right
@@ -838,6 +783,9 @@ impl Admin {
         if asked.live {
             self.set_live_patches(&tmp, true)?;
         }
+        // On disk before it has its name: a power cut leaves the whole of it
+        // or nothing.
+        self.sync(&tmp)?;
         fs::rename(&tmp, &dir).map_err(io_error(format!("renaming {tmp_text} in")))?;
         sync_dir(parent)
     }
@@ -1276,6 +1224,7 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), AdminError> {
     let listener = bind(socket)?;
+    // The socket's directory is the one the pod's containers share.
     serve_on(
         admin,
         listener,
@@ -1542,7 +1491,7 @@ mod tests {
     use super::*;
 
     struct Fixture {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         admin: Admin,
         east: Login,
     }
@@ -1550,15 +1499,11 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = ServerRoot(dir.path().to_path_buf());
-        let admin = Admin::open(root, PathBuf::from("git")).unwrap();
+        let admin = Admin::open(root, PathBuf::from("git"), Durable::at(dir.path())).unwrap();
         let east = admin
             .install_add(&InstallId::parse("east").unwrap())
             .unwrap();
-        Fixture {
-            _dir: dir,
-            admin,
-            east,
-        }
+        Fixture { dir, admin, east }
     }
 
     fn header(login: &Login) -> String {
@@ -1587,6 +1532,18 @@ mod tests {
 
     fn body(request: &EnsureRequest) -> Vec<u8> {
         serde_json::to_vec(request).unwrap()
+    }
+
+    /// Mutation: a repository named before it is on disk → red.
+    #[test]
+    fn no_repository_is_made_on_a_disk_that_lost_a_write() {
+        let f = fixture();
+        std::fs::write(f.dir.path().join("closed"), "lost\n").unwrap();
+        let id = claim_id("pvc-1");
+        let asked = request("east", id, &VolumeLogins::generate(id).unwrap());
+        let made = f.admin.ensure(Some(&header(&f.east)), &body(&asked));
+        assert!(matches!(made, EnsureResult::Failed { .. }), "{made:?}");
+        assert!(!f.admin.root().repo(&path("east", id)).exists());
     }
 
     /// A claim that asks for live patches has its repository say so, at
@@ -2459,27 +2416,6 @@ mod tests {
                 ],
             );
         }
-    }
-
-    /// Mutation: skip `packed-refs.lock` → red.
-    #[test]
-    fn stale_locks_cleared_at_start() {
-        let h = home();
-        let lock = h.dir.join("refs/agentfs/apps.data.pvc-1/v0/line.lock");
-        fs::create_dir_all(lock.parent().unwrap()).unwrap();
-        fs::write(&lock, "").unwrap();
-        let packed = h.dir.join("packed-refs.lock");
-        fs::write(&packed, "").unwrap();
-        let root = h.commit("root");
-        h.git("t", &["update-ref", "refs/heads/main", &root.to_string()]);
-        let mut cleared = h.f.admin.root().clear_stale_locks().unwrap();
-        cleared.sort();
-        let mut expected = vec![lock.clone(), packed.clone()];
-        expected.sort();
-        assert_eq!(cleared, expected);
-        assert!(!lock.exists() && !packed.exists());
-        assert!(h.dir.join("refs/heads/main").exists(), "refs are kept");
-        assert!(h.f.admin.root().clear_stale_locks().unwrap().is_empty());
     }
 
     /// A writer rotation finishes only once the home needs nothing the old

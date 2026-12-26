@@ -13,10 +13,15 @@ const N0: NodeId = NodeId(0);
 const N1: NodeId = NodeId(1);
 const N2: NodeId = NodeId(2);
 
-fn seeds() -> Vec<u64> {
+/// Of the regression seeds, those replayed on a home that goes back: in each
+/// a writer goes on from an older value one to three times (`w.behind()`).
+/// The model runs them all; five here keep the replay short.
+const GOING_BACK: &[u64] = &[1, 5, 7, 8, 17];
+
+fn seeds(of: &[u64]) -> Vec<u64> {
     match std::env::var("AGENTFS_MODEL_SEED") {
         Ok(s) => vec![s.parse().expect("AGENTFS_MODEL_SEED is a number")],
-        Err(_) => REGRESSION.to_vec(),
+        Err(_) => of.to_vec(),
     }
 }
 
@@ -37,7 +42,7 @@ fn first_serving(seed: u64) -> Option<usize> {
 #[test]
 fn home_regression_seeds_replay() {
     let mut failures = Vec::new();
-    for seed in seeds() {
+    for seed in seeds(REGRESSION) {
         match replay_seed(seed) {
             Ok(r) => {
                 let serving = first_serving(seed).expect("every seed serves");
@@ -60,7 +65,7 @@ fn home_regression_seeds_replay() {
 /// another hold's → red (the real host is fenced).
 #[test]
 fn home_regression_seeds_replay_on_a_home_that_goes_back() {
-    let failures: Vec<String> = seeds()
+    let failures: Vec<String> = seeds(GOING_BACK)
         .into_iter()
         .filter_map(|seed| replay_seed_back(seed).err())
         .map(|d| d.to_string())

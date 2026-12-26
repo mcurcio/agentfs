@@ -261,6 +261,31 @@ tests:
         alertname: AgentfsHomeRefLocked
         exp_alerts: []
 
+  # A home that lost writes: critical from the counter's first sample above
+  # zero, quiet again once ten minutes pass with no other, never for a home
+  # that lost none.
+  - interval: 1m
+    input_series:
+      - series: 'agentfs_home_writes_lost_total{job="agentfs",instance="node-a",agentfs_volume="v",remote="home"}'
+        values: '0x3 1x26'
+      - series: 'agentfs_home_writes_lost_total{job="agentfs",instance="node-a",agentfs_volume="w",remote="home"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AgentfsHomeLostWrites
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: AgentfsHomeLostWrites
+        exp_alerts:
+          - exp_labels: {severity: critical, job: agentfs, instance: node-a, agentfs_volume: v, remote: home}
+            exp_annotations:
+              summary: "home home lost writes it had taken from a remote-backed volume (node-a)"
+              description: "The volume's line on home home was found at an older value of the volume's own. The volume goes on and sends again what its cache holds, but the home's disk lost or went back on what it had confirmed, so other volumes on it may have lost what no cache holds any more. The host's log has the tree HomeBehind line."
+              runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-home-that-lost-writes
+      - eval_time: 25m
+        alertname: AgentfsHomeLostWrites
+        exp_alerts: []
+
   # The push backlog: an hour old warns, six hours is critical; the age is 0
   # when nothing is unpushed.
   - interval: 1m

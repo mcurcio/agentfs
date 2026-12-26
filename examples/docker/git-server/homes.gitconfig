@@ -6,9 +6,11 @@
 	# receive.denyDeletes guards only refs/heads/, never a volume's refs.
 	# Its post-receive (hooks/post-receive) wakes the repository's ref
 	# watches, and its pre-auto-gc skips a clean-up the disk has no room
-	# for.
+	# for. Its reference-transaction syncs the disk before refs move, and
+	# its receive-report before the client hears that they did.
 	hooksPath = /etc/git-server/hooks
-	# Loose objects are synced before a ref names them (entrypoint.sh).
+	# Loose objects are synced before a ref names them (entrypoint.sh); the
+	# hooks sync what this does not, the directories that name them.
 	fsync = committed
 	# The admin service makes the repositories; git http-backend, in the
 	# same group, writes them.

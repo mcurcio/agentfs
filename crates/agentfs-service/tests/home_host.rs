@@ -1593,3 +1593,28 @@ fn a_home_that_lost_writes_gets_them_again() {
         "{refs:?}"
     );
 }
+
+/// A pod whose volume was stopped and published again, on a home that then
+/// goes back to its own release: a freed line, though the volume is served.
+/// The host takes hold of it again with a stage, though no file changed.
+#[test]
+fn a_served_volume_is_not_left_on_its_own_release() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"kept\n");
+    node.settle();
+    let (release, line) = made.line();
+    assert_eq!(line.kind(), LineKind::Release);
+    node.restart(&made);
+    node.serve();
+    put_back(&made, &release.to_string());
+    let turn = node
+        .host()
+        .on(HomeEvent::HomeLine(release.to_string().parse().unwrap()))
+        .unwrap();
+    node.handle(turn);
+    node.until("staged", |n| {
+        n.serving() && made.line().1.kind() == LineKind::Stage
+    });
+}

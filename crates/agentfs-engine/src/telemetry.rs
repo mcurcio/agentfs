@@ -7,7 +7,8 @@
 //! the patch queue (`agentfs.patch.queue_depth`, `.held`, `.blocked`), and
 //! the mirrors a host was started without (`agentfs.remote.dropped`), and
 //! a remote-backed volume's home (`agentfs.home.unsettled_age`,
-//! `.fenced_saves`, `.stops_refused`, `.forks_left`, `.ref_locked`).
+//! `.fenced_saves`, `.stops_refused`, `.forks_left`, `.ref_locked`,
+//! `.writes_lost`).
 //! docs/telemetry.md lists them. Telemetry that is off is the API's no-op
 //! meter, which drops every callback: no caller branches.
 
@@ -43,6 +44,7 @@ mod names {
     pub const HOME_STOPS_REFUSED: &str = "agentfs.home.stops_refused";
     pub const HOME_FORKS_LEFT: &str = "agentfs.home.forks_left";
     pub const HOME_REF_LOCKED: &str = "agentfs.home.ref_locked";
+    pub const HOME_WRITES_LOST: &str = "agentfs.home.writes_lost";
     pub const LOCK_HOLD: &str = "agentfs.lock.hold";
     pub const LOCK_HOLDS: &str = "agentfs.lock.holds";
     pub const LOCK_HOLD_LONGEST: &str = "agentfs.lock.hold.longest";
@@ -768,6 +770,8 @@ pub struct HomeReadings {
     pub forks_left: u64,
     /// The home's writes a stale ref lock refused.
     pub ref_locked: u64,
+    /// How often the home was found to have lost writes it had taken.
+    pub writes_lost: u64,
 }
 
 /// Registers a remote-backed volume's home figures on `meter`, read from
@@ -785,13 +789,16 @@ pub struct HomeReadings {
 /// - `agentfs.home.forks_left` (gauge, unit `{fork}`): the forks whose rows
 ///   the cache's lay-out left on the home;
 /// - `agentfs.home.ref_locked` (counter, unit `{write}`): the home's writes
-///   a ref lock left by a killed push refused (docs/runbooks).
+///   a ref lock left by a killed push refused (docs/runbooks);
+/// - `agentfs.home.writes_lost` (counter, unit `{occurrence}`): how often
+///   the home's line was found at an older value of this volume's own hold.
 ///
 /// Call once per served remote-backed volume.
 pub fn observe_home(meter: &Meter, home: &str, read: Weak<dyn Fn() -> HomeReadings + Send + Sync>) {
     let attrs = [KeyValue::new("remote", home.to_owned())];
     let readings = move || read.upgrade().map(|read| read());
-    let (age, fenced, refused, left, locked) = (
+    let (age, fenced, refused, left, locked, lost) = (
+        readings.clone(),
         readings.clone(),
         readings.clone(),
         readings.clone(),
@@ -849,6 +856,17 @@ pub fn observe_home(meter: &Meter, home: &str, read: Weak<dyn Fn() -> HomeReadin
         .with_callback(move |observer| {
             if let Some(now) = locked() {
                 observer.observe(now.ref_locked, &at);
+            }
+        })
+        .build();
+    let at = attrs.clone();
+    meter
+        .u64_observable_counter(names::HOME_WRITES_LOST)
+        .with_unit("{occurrence}")
+        .with_description("How often a remote-backed volume's home was found to have lost writes")
+        .with_callback(move |observer| {
+            if let Some(now) = lost() {
+                observer.observe(now.writes_lost, &at);
             }
         })
         .build();

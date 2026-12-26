@@ -218,7 +218,7 @@ fn is_ref(name: Option<&str>) -> bool {
 /// The ref watch of `remote`, until the loop's channel closes or the
 /// remote offers none: a trigger that fetches at the first answer and at
 /// each change of the inbox refs under `prefix`, and the line's value at
-/// each change of it, as `wants` asks. A busy answer is asked
+/// each change of it and each time the remote comes back, as `wants` asks. A busy answer is asked
 /// again after its `Retry-After`, else the backoff. A failed request, or a
 /// `404` (no repository there yet), is asked again after a backoff, the
 /// watch bound again first, so a rotated `agentfsCAInfo` is read anew.
@@ -313,6 +313,10 @@ fn remote_watch<T>(
                 backoff = (backoff * 2).min(BACKOFF_CAP);
                 // Bound again at the next request: its CA file is read anew.
                 watch = None;
+                // A home that comes back may hold less than it did: asked
+                // whole, and its line told again though it is the one seen.
+                etag = None;
+                line_at = None;
             }
         }
     }
@@ -394,13 +398,20 @@ mod tests {
         let at = "ab".repeat(20);
         let line = prefix.line();
         let body = format!("aaaa {}1\n{at} {}\n", prefix.inbox_refs(), line.as_str());
-        let answers = vec![
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
-            format!(
-                "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: {}\r\nConnection: \
+        let listed = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: {}\r\nConnection: \
                  close\r\n\r\n{body}",
-                body.len()
-            ),
+            body.len()
+        );
+        let status = |status: &str| {
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        // Absent, there, down, and there again as it was.
+        let answers = vec![
+            status("404 Not Found"),
+            listed.clone(),
+            status("500 Internal Server Error"),
+            listed,
         ];
         std::thread::spawn(move || {
             for answer in answers {
@@ -436,6 +447,11 @@ mod tests {
             Trigger::Home(HomeEvent::HomeLine(line)) if line.to_string() == at
         ));
         assert!(matches!(next(), Trigger::Inbox { fetch: true }));
+        // Mutation: the line is told only when it changes → red.
+        assert!(matches!(
+            next(),
+            Trigger::Home(HomeEvent::HomeLine(line)) if line.to_string() == at
+        ));
     }
 
     /// A busy answer waits its `Retry-After`, longer or shorter than the

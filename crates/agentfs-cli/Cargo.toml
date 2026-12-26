@@ -71,6 +71,10 @@ git2 = { version = "0.21.0", default-features = false }
 # serve-git's scratch repositories, each made under a new name created
 # exclusively and removed when dropped.
 tempfile = "3.27.0"
+# A compressed git request and the loose objects a repository's check reads
+# (server_gate/), hashed as git names them.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+sha1_smol = "1"
 
 [dev-dependencies]
 # The engine's test-only surface: the store read by cli_verify.rs and the

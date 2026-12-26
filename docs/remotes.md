@@ -327,6 +327,16 @@ listing shows, so a push in flight cannot tear what a node reads.
   line for that pod's uid, leased at the value it read. A take of a line
   another pod still holds (a forced move, after a node's death) saves that
   value under `fenced/<its hold>/line`, so it is never lost.
+- **A home that lost writes is brought forward.** One whose `line` is an
+  older value of this very hold went back on what it had confirmed: a power
+  cut, a restored disk. Only this host writes as its hold, so it is not a
+  takeover. The host goes on from that value and sends again every tip its
+  cache holds (`tree HomeBehind`), never the write it had pending, which was
+  leased at a value the home no longer holds. A tip the home holds at an
+  older commit moves forward; only one with commits of its own keeps them, and
+  this volume's value goes to `diverged/<ref>/<found>`, or, where a save this
+  value does not follow is there already, to one named by that save. What the home lost of a volume whose pod is gone is not found
+  this way ([runbook](runbooks/stuck-pushes.md#a-home-that-lost-writes)).
 - **A writer that no longer holds the line is fenced.** A write that finds
   `line` written by another hold lands nothing (`tree HomeOvertaken`). The
   cache is fenced: what it recorded that the line lacks is saved under
@@ -392,8 +402,9 @@ listing shows, so a push in flight cannot tear what a node reads.
   [runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes). Beside it,
   `agentfs.home.fenced_saves` counts fenced saves, `agentfs.home.stops_refused{reason}`
   a leaving cache's waits, `agentfs.home.forks_left` the forks the lay-out
-  left on the home, and `agentfs.home.ref_locked` writes a stale ref lock
-  refused. `agentfs.host.phase_age` and `agentfs.host.step_age` say where the
+  left on the home, `agentfs.home.ref_locked` writes a stale ref lock
+  refused, and `agentfs.home.writes_lost` how often the home was found to
+  have lost writes. `agentfs.host.phase_age` and `agentfs.host.step_age` say where the
   host stands and what it waits for
   ([telemetry](telemetry.md#a-hosts-phase-and-step)).
 
@@ -461,7 +472,7 @@ nginx: `/watch/git/<install>/<id>.git` for the volume's writers and
 the same login file as `/git/` and `/inbox/`. Its `post-receive` hook
 wakes every request held on the repository once git has moved the refs;
 a held request takes no git process, and the requests one notice wakes
-share one read of the refs ([helm](helm.md#the-git-server)). It holds at
+share one read of the refs, answered once the disk is synced ([helm](helm.md#the-git-server)). It holds at
 most 1,024 requests at once, and nginx at most 4 per login and 16 per
 repository; a request over either is answered `503` (with `Retry-After`
 from the admin service), which the host retries after that wait, else
@@ -480,7 +491,7 @@ attempt:
 | `tree PushDiverged: <remote>: <ref> holds <found>; saved as <save>` | Another writer moved `<ref>` ([A diverged ref](#a-diverged-ref)); `; left as it is` for one only reported |
 | `tree PushFenced: <home>: another start holds the volume's line; <n> value(s) it lacks are saved under fenced/` | A home's writer [no longer holds the line](#homes) |
 | `tree HomeLanded: <volume>: the home <home>'s line is <kind> at <value>` | A home's take, stage or release landed on its `line` ([Homes](#homes)) |
-| `tree HomeUnreachable`, `tree HomeWriteUnresolved`, `tree HomeRetry`, `tree HomeRefLocked`, `tree HomeOvertaken`, `tree HomeForksLive` | A home's write did not land, and why ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes)) |
+| `tree HomeUnreachable`, `tree HomeWriteUnresolved`, `tree HomeRetry`, `tree HomeRefLocked`, `tree HomeBehind`, `tree HomeOvertaken`, `tree HomeForksLive` | A home's write did not land, or was lost, and why ([runbooks/stuck-pushes.md](runbooks/stuck-pushes.md#homes)) |
 | `tree PushRefused: <remote>: <ref>: <message>` | The remote refused that ref: a hook, a protected branch. Only a smart HTTP or SSH server refuses: a path or `file://` remote runs no hooks ([how a push is made](#the-layout-on-a-remote)). A home's published branch refused or not reached reads `<ref>: <kind>: <message>; the line holds every value; ...` |
 | `tree MirrorHeldBack: <remote>: held back: <why>` | A remote-backed volume's other mirror is sent nothing more: its home found this hold fenced ([Homes](#homes)) |
 | `tree PushHeldBy: <remote>: <ref> holds volume <uuid>'s history; nothing is pushed there` | [Held by another volume](#held-by-another-volume) |

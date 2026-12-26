@@ -22,6 +22,8 @@
 #                      /run/git-server/admin/admin.sock (nginx-homes.conf).
 #                      A producer's push is bounded by
 #                      $GIT_SERVER_PRODUCER_MAX_BYTES (default 64 MiB).
+#                      Each repository is checked at every start and
+#                      served once it is whole (agentfs server-gate).
 #                      The certificate's directory is $GIT_SERVER_TLS_DIR
 #                      (default /srv/git/tls, the setup's); with
 #                      GIT_SERVER_TLS_WATCH=true nginx reloads when the
@@ -243,6 +245,18 @@ clear_leftovers() {
   done
 }
 
+# Checks every repository and opens each whole one, beside the server: a
+# repository closed answers 503 (`agentfs server-gate`). It ends once all are
+# open.
+start_gate() {
+  (
+    until agentfs server-gate open-all; do
+      echo "git-server: the repositories' check stopped; starting it again" >&2
+      sleep 5
+    done
+  ) &
+}
+
 serve_homes() {
   ! $root || die "serve-homes runs as the server's own user, never root (the chart runs it as uid 33)"
   mkdir -p "$run" || die "$run must be writable"
@@ -262,7 +276,13 @@ fastcgi_param GIT_CONFIG_KEY_0 receive.maxInputSize;
 fastcgi_param GIT_CONFIG_VALUE_0 $max;
 CONF
   clear_leftovers
+  # What an earlier start found whole says nothing of what a kill left: every
+  # repository is closed until its check passes. The admin directory is the
+  # pod's: a disk that lost a write stays closed until a new pod.
+  rm -rf "$run/gate"
+  mkdir -p "$run/gate" "$run/admin"
   start_fcgiwrap
+  start_gate
   if [ "${GIT_SERVER_TLS_WATCH:-false}" = true ]; then
     # A mounted Secret changes by swapping its ..data link: one event.
     inotifywait -q -m -e moved_to -e create "$tls" | while read -r _; do

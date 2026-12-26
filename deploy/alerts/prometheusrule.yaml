@@ -193,6 +193,22 @@ spec:
               stops wait. The host's log has tree HomeRefLocked lines naming
               the lock.
             runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-stale-ref-lock-on-a-home
+        - alert: AgentfsHomeLostWrites
+          expr: |
+            increase(agentfs_home_writes_lost_total[10m]) > 0
+              or (agentfs_home_writes_lost_total > 0 unless agentfs_home_writes_lost_total offset 10m)
+          labels:
+            severity: critical
+          annotations:
+            summary: "home {{ $labels.remote }} lost writes it had taken from a remote-backed volume ({{ $labels.instance }})"
+            description: >-
+              The volume's line on home {{ $labels.remote }} was found at an
+              older value of the volume's own. The volume goes on and sends
+              again what its cache holds, but the home's disk lost or went back
+              on what it had confirmed, so other volumes on it may have lost
+              what no cache holds any more. The host's log has the tree
+              HomeBehind line.
+            runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/stuck-pushes.md#a-home-that-lost-writes
         - alert: AgentfsRemoteMisconfigured
           expr: agentfs_remote_misconfigured > 0
           labels:
