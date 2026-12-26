@@ -760,7 +760,7 @@ until_ok 60 "volume 2's repository is found whole and open" server_says "agentfs
 kd exec "$SERVER-0" -c admin -- sh -c "for l in $LOCKS; do test ! -e \$l || exit 1; done" ||
   fail "a planted ref lock outlived the server's restart"
 for lock in $LOCKS; do
-  server_says "agentfs: $REPO2: removed $lock" || fail "the check did not name $lock"
+  server_says "agentfs: $REPO2.git: removed $lock" || fail "the check did not name $lock"
 done
 pass "the check removed and named each planted ref lock"
 fetch_ca
