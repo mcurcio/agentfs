@@ -1035,6 +1035,11 @@ section. A subcommand with its own subcommands lists them after it.
   the admin service one notice naming the repository, which answers the
   ref watches held on it ([remotes](remotes.md#ref-watch)). It always
   exits 0: a notice that fails is one line on stderr, and the push stands.
+- `server-hook` `pre-auto-gc` runs before each clean-up after a push. It
+  removes the unfinished packs an interrupted clean-up left, then exits 0,
+  or exits 1, which skips the clean-up, when the disk has no room for the
+  packs it would merge
+  ([runbook](runbooks/home-server.md#the-servers-disk)).
 - `probe`: report what is mounted at a mount point: a live agentfs mount
   (exit 0), a stale one whose daemon died (exit 1, or 0 with
   `--allow-stale`), nothing, or another filesystem (exit 1). It takes no
@@ -1179,6 +1184,7 @@ working directory, which is the caller's, not the view's
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
 | `--live` | | off | `patch submit`: ask for live landing ([patches](patches.md#live-patches)): the volume lands the patch while it serves, only as a fast-forward of its parent (`--on REV`, else the root's head the remote holds), else holds it `moved`; the commit gets the trailer `Agentfs-Land: live`. The pusher needs the `live` right |
 | `--socket PATH` | | `/run/git-server/admin/admin.sock` | `server-hook post-receive`: the git server's admin socket; with nothing there, no notice is sent |
+| `--log FILE` | | none | `server-hook pre-auto-gc`: also append what it did to this file; the image's hook names the container's log |
 | `--source-state DIR` | | none: required | `fork create`: the source volume's state area, read without its lock; its settings must be in included files, which the fork includes too |
 | `--name NAME` | | the source's name | `fork create`: the fork's name before its random suffix (`<name>-<8 hex digits>`) |
 | `--link linked\|unlinked` | | `linked` | `fork create`: whether the fork delivers back to its source (`agentfs.fork.link`, fixed at create); `unlinked` makes an independent fork, which `fork finish` refuses and which has no `fork status` |

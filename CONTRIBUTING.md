@@ -79,6 +79,13 @@ This image has the release of `git` that CI and the agentfs image run
 when a base image brings a new release, and say so in the commit: later saves
 align repeated lines differently (MODEL.md, finding 42).
 
+The chart's git server runs a newer release of its own
+(`examples/docker/git-server/git-release`), and agentfs-csi's `server_git`
+tests run that one. Outside CI, build it once:
+`ci/install-git.sh /opt/agentfs-server-git examples/docker/git-server/git-release`,
+or name another copy in `AGENTFS_SERVER_GIT`. An upgrade takes the list in
+`examples/docker/git-server/fsck.gitconfig` again.
+
 Then run any cargo command against your checkout, with the build and the
 registry in named volumes so they survive between runs:
 

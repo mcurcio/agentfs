@@ -344,6 +344,13 @@ enum ServerHookCommand {
         #[arg(long, default_value = server_hook::ADMIN_SOCKET)]
         socket: PathBuf,
     },
+    /// `pre-auto-gc`: before a clean-up, remove what an earlier one left
+    /// unfinished; exit 1 skips a clean-up the disk has no room for.
+    PreAutoGc {
+        /// Also append what it did to this file.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
 }
 
 /// `serve-git`'s git hook, run by `git receive-pack` in the inbox.
@@ -653,6 +660,13 @@ fn real_main() -> Result<ExitCode> {
             let git_dir =
                 std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
             return Ok(server_hook::post_receive(&git_dir, &socket));
+        }
+        Command::ServerHook {
+            hook: ServerHookCommand::PreAutoGc { log },
+        } => {
+            let git_dir =
+                std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            return Ok(server_hook::pre_auto_gc(&git_dir, log.as_deref()));
         }
         Command::Push {
             remotes,

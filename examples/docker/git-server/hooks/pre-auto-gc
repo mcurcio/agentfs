@@ -1,0 +1,8 @@
+#!/bin/sh
+# The chart's git server's third hook (homes.gitconfig;
+# docs/runbooks/home-server.md "The server's disk"): git asks it before each
+# clean-up after a push. It removes what an interrupted clean-up left, and
+# skips one the disk has no room for (`agentfs server-hook pre-auto-gc`).
+# The clean-up runs detached, with no standard error, so what the hook did
+# goes to the container's log: the first process's.
+exec agentfs server-hook pre-auto-gc --log /proc/1/fd/2

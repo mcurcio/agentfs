@@ -86,8 +86,8 @@
 #      gets its hook's answer, not nginx's timeout (its repository sends
 #      no keepalive meanwhile, so nginx reads nothing for 70 s);
 #   p. supervision: fcgiwrap killed, the container restarts (its log names
-#      fcgiwrap), the pod is Ready again and a writer's login reads its
-#      repository;
+#      fcgiwrap), removes what a cut clean-up and push left in a repository, the pod
+#      is Ready again and a writer's login reads its repository;
 #   q. live patches (docs/patches.md "Live patches"): a claim annotated
 #      live-patches: "true" has its repository give its producers the live
 #      right; the writer's ref watch answers the list with its tag, waits
@@ -1003,6 +1003,10 @@ kd exec "$SERVER-0" -c git-server -- rm -f "$HELD"
 step "(p) a dead fcgiwrap restarts the server"
 restarts() { kd get pod "$SERVER-0" -o jsonpath='{.status.containerStatuses[?(@.name=="git-server")].restartCount}'; }
 before=$(restarts)
+# What a clean-up and a push killed part way leave; the lock would stop every
+# later clean-up.
+LEFT="/srv/git/repos/$REPO2.git/objects/maintenance.lock /srv/git/repos/$REPO2.git/objects/tmp_objdir-incoming-cut"
+kd exec "$SERVER-0" -c git-server -- touch $LEFT
 # Every fcgiwrap process (the image has no pkill). The container exits with
 # fcgiwrap and may take this exec down with it, so its status is not read:
 # the restart below proves the kill.
@@ -1015,6 +1019,10 @@ assert_contains "$(kd logs "$SERVER-0" -c git-server --previous)" \
   "git-server: fcgiwrap exited" "its previous log names fcgiwrap"
 kd wait --for=condition=Ready "pod/$SERVER-0" --timeout=120s >/dev/null || fail "the server never became Ready again"
 pass "the server is Ready again"
+for left in $LEFT; do
+  kd exec "$SERVER-0" -c git-server -- test ! -e "$left" || fail "the restart left $left"
+done
+pass "the restart removed a cut clean-up's lock and a cut push's quarantine"
 port_forward
 [ -n "$(remote_ref "$LOGIN2" "$REPO2" "refs/agentfs/$VOL2/v0/root")" ] || fail "volume 2's login does not read its root after the restart"
 pass "volume 2's login reads its repository after the restart"

@@ -696,7 +696,8 @@ evidence. CI scripts judge the build:
   Prometheus, helm-docs, kubeconform and ESO's chart (the remote chart's
   schemas, and ESO installed by `ci/e2e-csi-remotes.sh`), resvg and the tools
   `taiki-e/install-action` fetches; kernel.org for git on a cache miss of
-  the pinned-git action; raw.githubusercontent.com in
+  the pinned-git or server-git action and at every build of the git server's
+  image; raw.githubusercontent.com in
   `ci/install-replay-log.sh` and for the Kubernetes API's schemas in
   `ci/install-kubeconform.sh`; ghcr.io for ESO's image, pulled by
   digest in `ci/e2e-csi-remotes.sh`; proxy.golang.org and sum.golang.org for

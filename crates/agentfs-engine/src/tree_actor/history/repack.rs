@@ -106,6 +106,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use agentfs_git::geometry::roll_up;
 use agentfs_git::git_child::GitChild;
 use agentfs_git::git_cli::PACK_CONFIG;
 use agentfs_os::inherited_lock::InheritedLock;
@@ -684,27 +685,6 @@ fn sweep(dir: &Path, earlier: &Strays) -> io::Result<()> {
     Ok(())
 }
 
-/// How many of `sizes`, sorted smallest first, `git repack --geometric=2`
-/// rolls up (git's `split_pack_geometry`): the smallest packs, up to where
-/// each larger pack is at least twice the one before it and twice all the
-/// packs rolled up together. Fewer than two is none.
-fn roll_up(sizes: &[u64]) -> usize {
-    const FACTOR: u64 = 2;
-    let mut split = sizes.len().saturating_sub(1);
-    while split > 0 && sizes[split] >= FACTOR.saturating_mul(sizes[split - 1]) {
-        split -= 1;
-    }
-    if split > 0 {
-        split += 1;
-    }
-    let mut total: u64 = sizes[..split].iter().sum();
-    while split < sizes.len() && sizes[split] < FACTOR.saturating_mul(total) {
-        total = total.saturating_add(sizes[split]);
-        split += 1;
-    }
-    if split < 2 { 0 } else { split }
-}
-
 /// Whether a roll-up of the packs [`roll_up`] picked, their sizes `picked`,
 /// is worth its index writes now: they are `from` or more, or
 /// [`REPACK_BYTES`] together. The packs not picked are a progression, each
@@ -1207,23 +1187,6 @@ exec git "$@""#;
             expire(Path::new("git"), git_dir, &slot, &lease).unwrap(),
             Ran::Done(())
         );
-    }
-
-    /// The packs picked are the ones `git repack --geometric=2` rolls up.
-    #[test]
-    fn a_roll_up_picks_as_geometric_repack_does() {
-        assert_eq!(roll_up(&[]), 0);
-        assert_eq!(roll_up(&[5]), 0);
-        assert_eq!(roll_up(&[1, 1]), 2);
-        // Already a progression: nothing.
-        assert_eq!(roll_up(&[1, 2, 4, 8]), 0);
-        assert_eq!(roll_up(&[10, 100, 1000]), 0);
-        // Small packs under a large one: the small ones only.
-        assert_eq!(roll_up(&[1, 1, 1, 100]), 3);
-        // The large one is under twice the small ones together: all.
-        assert_eq!(roll_up(&[3, 3, 10]), 3);
-        // A broken progression in the middle takes everything below it.
-        assert_eq!(roll_up(&[1, 2, 3, 100, 1000]), 3);
     }
 
     /// A roll-up is due at a count of packs or at their bytes together,

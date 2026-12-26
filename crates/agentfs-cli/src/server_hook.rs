@@ -13,6 +13,10 @@
 //!   (docs/remotes.md, "Ref watch"). The watch is level-triggered, so a
 //!   notice that fails delays a watch's answer by one wait at most: it is
 //!   logged and the push stands.
+//! - `pre-auto-gc`: git asks it before each clean-up after a push. It
+//!   removes what an earlier clean-up left unfinished and refuses one the
+//!   disk has no room for: a merge that fills the disk would fail every
+//!   volume's pushes (docs/runbooks/home-server.md, "The server's disk").
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -98,4 +102,133 @@ fn notify(git_dir: &Path, socket: &Path) -> anyhow::Result<()> {
         anyhow::bail!("the admin service answered {status:?} for {body}");
     }
     Ok(())
+}
+
+/// The part of the filesystem a clean-up leaves free, for the pushes that
+/// land while it runs: one part in this many.
+const RESERVE: u64 = 20;
+
+/// The hook, run by `git maintenance run --auto` in the repository
+/// `git_dir`, which holds its `maintenance.lock`: exit 0 lets the clean-up
+/// run, 1 skips it until the next push asks again. A clean-up git runs after
+/// a push has no standard error left, so what it did is appended to `log`
+/// too.
+pub(crate) fn pre_auto_gc(git_dir: &Path, log: Option<&Path>) -> ExitCode {
+    // git names the repository `.`.
+    let name = git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.to_owned());
+    let say = |line: String| {
+        let line = format!("agentfs: {}: {line}\n", name.display());
+        eprint!("{line}");
+        if let Some(log) = log
+            && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(log)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    };
+    match sweep(git_dir).and_then(|swept| {
+        for name in swept {
+            say(format!("removed {name}, left by an interrupted clean-up"));
+        }
+        room(git_dir)
+    }) {
+        Ok(Room { needed, free }) if needed <= free => ExitCode::SUCCESS,
+        Ok(Room { needed, free }) => {
+            say(format!(
+                "clean-up skipped: it needs {needed} bytes free and {free} are"
+            ));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            say(format!("clean-up skipped: {e:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Removes the unfinished packs and the multi-pack index's lock from the
+/// store, and returns their names. Only a clean-up writes them there, and
+/// this one holds the repository's lock and has not begun: a push writes
+/// its own in a quarantine directory.
+fn sweep(git_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let store = git_dir.join("objects/pack");
+    let mut swept = Vec::new();
+    for entry in
+        std::fs::read_dir(&store).with_context(|| format!("reading {}", store.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("tmp_") || name.starts_with(".tmp-") || name == "multi-pack-index.lock"
+        {
+            std::fs::remove_file(entry.path()).with_context(|| format!("removing {name}"))?;
+            swept.push(name);
+        }
+    }
+    Ok(swept)
+}
+
+/// The bytes a clean-up needs free, and the bytes that are.
+struct Room {
+    needed: u64,
+    free: u64,
+}
+
+/// What git's geometric repack will write at most, the packs it merges and
+/// the loose objects, whose copies it removes only once the new pack is
+/// whole, with [`RESERVE`] on top.
+fn room(git_dir: &Path) -> anyhow::Result<Room> {
+    let objects = git_dir.join("objects");
+    let mut packs = Vec::new();
+    let mut cruft = 0;
+    for entry in std::fs::read_dir(objects.join("pack"))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "pack") {
+            continue;
+        }
+        let bytes = path.metadata()?.len();
+        // git leaves a pack of unreachable objects out of the progression.
+        if path.with_extension("mtimes").exists() {
+            cruft += bytes;
+        } else {
+            let count = object_count(&path.with_extension("idx"))
+                .with_context(|| format!("reading the index of {}", path.display()))?;
+            packs.push((count, bytes));
+        }
+    }
+    packs.sort_unstable();
+    let counts: Vec<u64> = packs.iter().map(|(count, _)| *count).collect();
+    let merged = agentfs_git::geometry::roll_up(&counts);
+    let mut needed: u64 = packs[..merged].iter().map(|(_, bytes)| bytes).sum();
+    if merged == packs.len() {
+        needed += cruft;
+    }
+    for entry in std::fs::read_dir(&objects)? {
+        let entry = entry?;
+        // The loose objects' directories: `00` to `ff`.
+        if entry.file_name().len() == 2 {
+            for object in std::fs::read_dir(entry.path())? {
+                needed += object?.metadata()?.len();
+            }
+        }
+    }
+    let disk = rustix::fs::statvfs(&objects)?;
+    Ok(Room {
+        needed: needed.saturating_add(disk.f_blocks.saturating_mul(disk.f_frsize) / RESERVE),
+        free: disk.f_bavail.saturating_mul(disk.f_frsize),
+    })
+}
+
+/// How many objects a version 2 pack index holds: the last entry of its
+/// fan-out table.
+fn object_count(idx: &Path) -> anyhow::Result<u64> {
+    let mut head = [0; 8 + 256 * 4];
+    std::fs::File::open(idx)?.read_exact(&mut head)?;
+    anyhow::ensure!(
+        head.starts_with(b"\xfftOc\0\0\0\x02"),
+        "{} is no version 2 pack index",
+        idx.display()
+    );
+    let [.., a, b, c, d] = head;
+    Ok(u32::from_be_bytes([a, b, c, d]).into())
 }

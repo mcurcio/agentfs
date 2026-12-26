@@ -284,14 +284,21 @@ chart, and off by default.
     sets `core.fsync committed`, `core.sharedRepository group` and
     `core.logAllRefUpdates always` (the reflog names the login of each
     update), checks every pushed object with fsck (every message id ignored
-    but `hasDotgit`), and runs two hooks: `pre-receive` (`agentfs
-    server-hook pre-receive`), which judges each push whole by its login and
+    but `hasDotgit`), checks that a push is complete by comparing its trees
+    with their parents' trees rather than by walking every file
+    (`transfer.connectivityCheck auto`), so a push costs what it changes,
+    merges small packs after pushes
+    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs three
+    hooks: `pre-receive` (`agentfs server-hook pre-receive`), which judges each push whole by its login and
     the repository's role and refuses every deletion
-    ([csi](csi.md#10-security)), and `post-receive` (`agentfs server-hook
+    ([csi](csi.md#10-security)), `post-receive` (`agentfs server-hook
     post-receive`), which wakes the repository's held ref watches once git
-    has moved its refs.
+    has moved its refs, and `pre-auto-gc` (`agentfs server-hook
+    pre-auto-gc`), which skips a clean-up the disk has no room for.
     The image takes the `agentfs` binary from the agentfs image named by
-    its build argument `AGENTFS_IMAGE`.
+    its build argument `AGENTFS_IMAGE`, and builds its own `git` from source,
+    the release in `examples/docker/git-server/git-release`, because Debian's
+    has neither that check nor that clean-up.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
     65532: it creates repositories and holds their logins' hashes, on a unix
     socket that nginx serves at `/admin/v1/ensure`, `/admin/v1/commit` and

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The chart's git server's one hook (homes.gitconfig; docs/csi.md
+# The chart's git server's first hook (homes.gitconfig; docs/csi.md
 # "Security"): agentfs judges each push whole before git keeps it, by the
 # login nginx passed (REMOTE_USER) and the repository's role in its config
 # (`agentfs server-hook pre-receive`). A writer's push to a volume's home

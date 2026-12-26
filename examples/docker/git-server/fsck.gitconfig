@@ -1,4 +1,4 @@
-# git 2.47.3
+# git 2.98.0
 # The fsck checks the chart's git server ignores (homes.gitconfig): every
 # message id of the git release named on the first line, which a test
 # (agentfs-csi's tests/server_git.rs) and the image's build hold to the git
@@ -20,15 +20,33 @@
 [receive "fsck"]
 	badFilemode = ignore
 [receive "fsck"]
+	badGpgsig = ignore
+[receive "fsck"]
+	badHeadTarget = ignore
+[receive "fsck"]
+	badHeaderContinuation = ignore
+[receive "fsck"]
 	badName = ignore
 [receive "fsck"]
 	badObjectSha1 = ignore
 [receive "fsck"]
+	badPackedRefEntry = ignore
+[receive "fsck"]
+	badPackedRefHeader = ignore
+[receive "fsck"]
 	badParentSha1 = ignore
+[receive "fsck"]
+	badRefContent = ignore
 [receive "fsck"]
 	badRefFiletype = ignore
 [receive "fsck"]
 	badRefName = ignore
+[receive "fsck"]
+	badRefOid = ignore
+[receive "fsck"]
+	badReferentName = ignore
+[receive "fsck"]
+	badReftableTableName = ignore
 [receive "fsck"]
 	badTagName = ignore
 [receive "fsck"]
@@ -43,6 +61,8 @@
 	duplicateEntries = ignore
 [receive "fsck"]
 	emptyName = ignore
+[receive "fsck"]
+	emptyPackedRefsFile = ignore
 [receive "fsck"]
 	extraHeaderEntry = ignore
 [receive "fsck"]
@@ -117,6 +137,18 @@
 	nulInCommit = ignore
 [receive "fsck"]
 	nullSha1 = ignore
+[receive "fsck"]
+	packedRefEntryNotTerminated = ignore
+[receive "fsck"]
+	packedRefUnsorted = ignore
+[receive "fsck"]
+	refMissingNewline = ignore
+[receive "fsck"]
+	symlinkRef = ignore
+[receive "fsck"]
+	symrefTargetIsNotARef = ignore
+[receive "fsck"]
+	trailingRefContent = ignore
 [receive "fsck"]
 	treeNotSorted = ignore
 [receive "fsck"]
