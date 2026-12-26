@@ -32,8 +32,8 @@ design was reviewed on 2026-10-12.
   disk, and git's own gc, which would pack them, also rewrites the
   repository's large packs. The server now packs the loose objects after a
   push that finds 10,000 of them, and merges the small packs; a large pack
-  is rewritten only once the newer ones have grown to half its size, and
-  nothing is dropped (docs/runbooks/home-server.md).
+  is rewritten only once the newer ones hold half its number of objects,
+  nothing is dropped, and a clean-up the disk has no room for is skipped (docs/runbooks/home-server.md).
 
 - **A push to the chart's git server cost a walk of the whole volume.** git
   checked that a push was complete by listing every file of the pushed tree,

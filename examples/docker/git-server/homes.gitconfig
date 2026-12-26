@@ -5,7 +5,8 @@
 	# its login and the repository's role, and refuses every deletion:
 	# receive.denyDeletes guards only refs/heads/, never a volume's refs.
 	# Its post-receive (hooks/post-receive) wakes the repository's ref
-	# watches.
+	# watches, and its pre-auto-gc skips a clean-up the disk has no room
+	# for.
 	hooksPath = /etc/git-server/hooks
 	# Loose objects are synced before a ref names them (entrypoint.sh).
 	fsync = committed
@@ -19,7 +20,7 @@
 # After a push, git packs the loose objects once about 10,000 wait, and merges
 # packs so that each holds at least twice the objects of the next smaller:
 # a repository keeps few packs, and its large ones are rewritten only when
-# the newer ones have grown to half their size. That is the server's whole
+# the newer ones have grown to half their number of objects. That is the server's whole
 # clean-up. Each save leaves small loose files, several times their packed
 # size on disk, so it is what bounds the disk. No unreachable object is
 # dropped (gc.pruneExpire) and no reflog entry expires: only the task named

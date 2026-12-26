@@ -183,8 +183,8 @@ start_fcgiwrap() {
 }
 
 # Runs nginx with <config> and <directives> in the foreground beside
-# fcgiwrap, and exits when either does: the other is stopped first, and
-# the exit code is the first's. A TERM or INT lets nginx finish its
+# fcgiwrap, and exits when either does: the other is stopped first, at
+# once, and the exit code is the first's. A TERM or INT lets nginx finish its
 # requests, then stops fcgiwrap, and exits 0.
 supervise() { # config directives
   nginx -e stderr -c "$1" -g "$2" &
@@ -202,7 +202,10 @@ supervise() { # config directives
   fi
   if [ "$first" = "$fcgiwrap" ]; then
     echo "git-server: fcgiwrap exited ($code); stopping nginx so the container restarts" >&2
-    kill -QUIT "$nginx" 2>/dev/null || true
+    # TERM, not QUIT: no git request can be answered any more, and QUIT would
+    # keep the server down until the last held ref watch ends, a minute or
+    # more. Their clients ask again.
+    kill -TERM "$nginx" 2>/dev/null || true
     wait "$nginx" 2>/dev/null || true
   else
     echo "git-server: nginx exited ($code); stopping fcgiwrap so the container restarts" >&2
@@ -222,16 +225,20 @@ stop_fcgiwrap() {
 
 # Removes what the last stop cut short left in the repositories' objects,
 # before any git process of this container runs (the admin container beside
-# it writes no objects): a clean-up's locks, which would turn every later
-# clean-up away, the first without a word, its unfinished packs, and a cut
-# push's quarantine. Nothing else removes them.
+# it writes no objects): a clean-up's lock, which would turn every later
+# clean-up away without a word, and a cut push's quarantine. Nothing else
+# removes them; a cut clean-up's packs go at the next one
+# (hooks/pre-auto-gc). One that will not go costs disk or clean-ups, not
+# data, so the server starts all the same.
 clear_leftovers() {
   for objects in /srv/git/repos/*/*.git/objects; do
-    for left in "$objects"/maintenance.lock "$objects"/pack/multi-pack-index.lock \
-      "$objects"/pack/.tmp-* "$objects"/pack/tmp_* "$objects"/tmp_objdir-*; do
+    for left in "$objects"/maintenance.lock "$objects"/tmp_objdir-*; do
       [ -e "$left" ] || continue
-      rm -rf -- "$left" || die "cannot remove $left, left by an interrupted push or clean-up"
-      echo "git-server: removed $left, left by an interrupted push or clean-up"
+      if rm -rf -- "$left"; then
+        echo "git-server: removed $left, left by an interrupted push or clean-up"
+      else
+        echo "git-server: cannot remove $left, left by an interrupted push or clean-up" >&2
+      fi
     done
   done
 }

@@ -188,18 +188,24 @@ fn packs(repo: &Path) -> Vec<String> {
         .collect()
 }
 
-/// A server repository with the image's settings, less its hooks.
+/// A server repository with the image's settings, less its hooks. The
+/// repository's own settings come after them, as they do in the image, where
+/// they are git's system config: `git config` would write `core` above the
+/// include.
 fn server(dir: &Path) -> PathBuf {
+    use std::io::Write as _;
     let server = bare(dir);
-    let config = root().join("examples/docker/git-server/homes.gitconfig");
-    let settings = [
-        ("include.path", config.to_str().unwrap()),
-        // After the include, so it wins.
-        ("core.hooksPath", "/dev/null"),
-    ];
-    for (name, value) in settings {
-        ok(&server, &["config", name, value], None);
-    }
+    let settings = root().join("examples/docker/git-server/homes.gitconfig");
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(server.join("config"))
+        .unwrap();
+    write!(
+        config,
+        "[include]\n\tpath = {}\n[core]\n\thooksPath = /dev/null\n",
+        settings.display()
+    )
+    .unwrap();
     server
 }
 
@@ -304,26 +310,53 @@ fn a_push_merges_small_packs_and_drops_nothing() {
     }
 }
 
-/// What `git receive-pack` answers a push of `commit` to `refs/heads/main`
-/// that sends only `objects`, and its trace.
-fn push_of(work: &Path, server: &Path, commit: &str, objects: &[&str]) -> (String, String) {
+/// The server's `pre-auto-gc` hook decides on every clean-up: git asks it
+/// before a merge, and runs none it refuses (the hook itself:
+/// agentfs-cli's tests/server_hook.rs).
+#[test]
+fn a_refused_clean_up_does_not_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for refuse in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let work = bare(&dir.path().join("work.git"));
+        let server = server(&dir.path().join("server.git"));
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-auto-gc");
+        std::fs::write(&hook, format!("#!/bin/sh\nexit {}\n", u8::from(refuse))).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = hooks.to_str().unwrap();
+        ok(&server, &["config", "core.hooksPath", hooks], None);
+        ok(
+            &server,
+            &["config", "maintenance.autoDetach", "false"],
+            None,
+        );
+        let small = [0, 1].map(|n| pack(&server, std::iter::once(format!("small {n}"))));
+        let [_, commit, _] = commits(&work);
+        assert!(lands(&work, &server, &commit, "main"));
+        let after = packs(&server);
+        let kept = small.iter().all(|pack| after.contains(pack));
+        assert_eq!(kept, refuse, "{after:?}");
+    }
+}
+
+/// What `git receive-pack` answers a push of `new` over `old` on
+/// `refs/heads/main` that sends only `objects`, and its trace2 events.
+fn push_of(work: &Path, server: &Path, old: &str, new: &str, objects: &[&str]) -> [String; 2] {
     let list = objects.join("\n") + "\n";
     let packed = git(work, &["pack-objects", "-q", "--stdout"], Some(&list));
     assert!(packed.status.success(), "{packed:?}");
-    let zero = "0".repeat(40);
-    let command = format!("{zero} {commit} refs/heads/main\0report-status");
+    let command = format!("{old} {new} refs/heads/main\0report-status");
     let mut input = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
     input.extend(packed.stdout);
     let out = run(
-        Command::new(server_git()).env("GIT_TRACE", "2"),
+        Command::new(server_git()).env("GIT_TRACE2_EVENT", "2"),
         server,
         &["receive-pack", server.to_str().unwrap()],
         &input,
     );
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    [out.stdout, out.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The server checks a push against its parents' trees, not by walking
@@ -333,23 +366,34 @@ fn push_of(work: &Path, server: &Path, commit: &str, objects: &[&str]) -> (Strin
 fn the_connectivity_check_is_incremental_and_refuses_a_hole() {
     let dir = tempfile::tempdir().unwrap();
     let work = bare(&dir.path().join("work.git"));
-    let blob = ok(&work, &["hash-object", "-w", "--stdin"], Some("x"));
-    let entry = format!("100644 blob {blob}\tx\n");
-    let tree = ok(&work, &["mktree"], Some(&entry));
-    let commit = ok(&work, &["commit-tree", &tree, "-m", "t"], None);
+    let blob = |text: &str| ok(&work, &["hash-object", "-w", "--stdin"], Some(text));
+    let (kept, added) = (blob("kept"), blob("added"));
+    let base_tree = ok(
+        &work,
+        &["mktree"],
+        Some(&format!("100644 blob {kept}\tkept\n")),
+    );
+    let base = ok(&work, &["commit-tree", &base_tree, "-m", "base"], None);
+    let entries = format!("100644 blob {added}\tadded\n100644 blob {kept}\tkept\n");
+    let tree = ok(&work, &["mktree"], Some(&entries));
+    let args = ["commit-tree", &tree, "-p", &base, "-m", "next"];
+    let next = ok(&work, &args, None);
     for whole in [false, true] {
         let server = server(&dir.path().join(format!("server-{whole}.git")));
         // Unpacking a strict push finds the hole first: this is the check
         // of its own.
         ok(&server, &["config", "receive.fsckObjects", "false"], None);
-        let mut objects = vec![commit.as_str(), &tree];
+        assert!(lands(&work, &server, &base, "main"));
+        let mut objects = vec![next.as_str(), &tree];
         if whole {
-            objects.push(&blob);
+            objects.push(&added);
         }
-        let (answer, trace) = push_of(&work, &server, &commit, &objects);
-        assert!(trace.contains("--connectivity-check=auto"), "{trace}");
+        let [answer, trace] = push_of(&work, &server, &base, &next, &objects);
+        // git falls back to the full walk where it finds no parent to
+        // compare with; only the incremental check counts its trees.
+        assert!(trace.contains("tree-verify"), "{trace}");
         assert_eq!(answer.contains("ok refs/heads/main"), whole, "{answer}");
-        let landed = git(&server, &["rev-parse", "-q", "--verify", "main"], None);
-        assert_eq!(landed.status.success(), whole);
+        let landed = ok(&server, &["rev-parse", "main"], None);
+        assert_eq!(landed == next, whole);
     }
 }

@@ -55,7 +55,7 @@ RUN apt-get update \
 COPY --from=git /out/usr/ /usr/
 COPY --from=agentfs /usr/local/bin/agentfs /usr/local/bin/agentfs
 COPY nginx.conf nginx-homes.conf homes.gitconfig fsck.gitconfig /etc/git-server/
-COPY hooks/pre-receive hooks/post-receive /etc/git-server/hooks/
+COPY hooks/pre-receive hooks/post-receive hooks/pre-auto-gc /etc/git-server/hooks/
 RUN agentfs --version \
  && test "$(git --version)" = "git version $(sed -n '1s/^# git //p' /etc/git-server/fsck.gitconfig)"
 COPY entrypoint.sh /usr/local/bin/git-server

@@ -288,12 +288,13 @@ chart, and off by default.
     with their parents' trees rather than by walking every file
     (`transfer.connectivityCheck auto`), so a push costs what it changes,
     merges small packs after pushes
-    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs two hooks: `pre-receive` (`agentfs
-    server-hook pre-receive`), which judges each push whole by its login and
+    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs three
+    hooks: `pre-receive` (`agentfs server-hook pre-receive`), which judges each push whole by its login and
     the repository's role and refuses every deletion
-    ([csi](csi.md#10-security)), and `post-receive` (`agentfs server-hook
+    ([csi](csi.md#10-security)), `post-receive` (`agentfs server-hook
     post-receive`), which wakes the repository's held ref watches once git
-    has moved its refs.
+    has moved its refs, and `pre-auto-gc` (`agentfs server-hook
+    pre-auto-gc`), which skips a clean-up the disk has no room for.
     The image takes the `agentfs` binary from the agentfs image named by
     its build argument `AGENTFS_IMAGE`, and builds its own `git` from source,
     the release in `examples/docker/git-server/git-release`, because Debian's

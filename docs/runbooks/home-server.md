@@ -294,14 +294,25 @@ The server cleans a repository by itself, after a push that finds about
 (`examples/docker/git-server/homes.gitconfig`): it packs the loose objects
 and merges the small packs, so that each pack holds at least twice the
 objects of the next smaller. A large pack is rewritten only once the newer
-ones have grown to half its size; that run needs free space for a second
-copy of what it merges. It never drops an unreachable object. A repository's
-own `maintenance.*` settings override that; its `gc.auto` does not. A
-clean-up the server's stop cut short leaves locks and unfinished packs,
-which the next start removes, one log line each
-(`git-server: removed <file>, left by an interrupted push or clean-up`). A
-repository whose loose objects stay above 10,000 (`count`), or whose packs
-(`packs`) pass a few dozen, while it takes pushes is not being cleaned:
+ones hold half its number of objects. It never drops an unreachable object.
+A repository's own `maintenance.*` settings override that; its `gc.auto`
+does not.
+
+A clean-up writes the merged pack before it removes the old ones, so it
+needs their size free, with a twentieth of the disk to spare. Without that
+room it is skipped, and the `git-server` container logs
+
+```text
+agentfs: <repository>: clean-up skipped: it needs <n> bytes free and <m> are
+```
+
+at each push that asks again. Pushes still land, but the disk now fills
+faster: grow the claim (below), and the next push cleans up. What a stop cut
+short is removed too, one log line each: a clean-up's lock and a push's
+files at the next start, a clean-up's unfinished packs at the next clean-up
+(`left by an interrupted`). A repository whose loose objects stay above
+10,000 (`count`), or whose packs (`packs`) pass a few dozen, while it takes
+pushes is not being cleaned:
 
 ```sh
 kubectl -n agentfs-csi exec agentfs-git-server-0 -c git-server -- sh -c \
