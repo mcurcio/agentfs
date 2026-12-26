@@ -188,6 +188,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: git as both engines use it, and the remote timeouts libgit2 and the `git` program share |
 | `child_usage.rs` | What an exited child used (processor time, bytes written), read before it is reaped: the one home of the raw `waitid` that returns it |
+| `geometry.rs` | Which packs `git repack --geometric=2` merges (`roll_up`): what the tree history's roll-up picks, and what the git server's clean-up hook sizes |
 | `git_child.rs` | `GitChild`, a running `git` whose time, processor time and bytes written are counted under its command (`GitCommand`) when it is waited for: the tree engine's children, the repack's and the remotes' |
 | `git_cli.rs` | Running the `git` program on a state area's git directory, in an environment of its own: the one home for both engines' repacks and the patch merge; every repack's memory bounds (`PACK_CONFIG`); `counted`, the one site that starts the tree engine's Git children, and their count |
 | `setup.rs` | The `libgit2` feature (on by default; the transport turns it off): the process's one libgit2 setup (`init`): fsync, cleared config search paths and home directory, and the remote timeouts; `clippy.toml` disallows every libgit2 option setter elsewhere |
@@ -484,7 +485,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `front.rs` | `agentfs front`: a front of a history service, which only the CSI node plugin starts, and `record --history-service` |
 | `serve_history.rs` | `agentfs serve-history`: the history service of a volume |
 | `serve_git.rs` | `agentfs serve-git`: a tree volume as a git server for its patch queue (`git http-backend` behind an HTTP server), fetches from a scratch repository per request holding the refs a producer reads (`inbox::producer_refs`), pushes into `inbox.git`, and its `pre-receive` hook, which admits a whole push by the pushers' rights and `InboxRepo::read_patch` over the quarantined objects |
-| `server_hook.rs` | `agentfs server-hook pre-receive`: the chart's git server's hook, the push's input and `REMOTE_USER` handed to `agentfs_service::server_pre_receive`, a refusal relayed to the pusher |
+| `server_hook.rs` | `agentfs server-hook pre-receive`: the chart's git server's hook, the push's input and `REMOTE_USER` handed to `agentfs_service::server_pre_receive`, a refusal relayed to the pusher. `post-receive`: the ref watch's notice. `pre-auto-gc`: an interrupted clean-up's packs removed, and a clean-up the disk has no room for skipped |
 | `hold.rs` | `mount --on-stale-mount hold`: a restarted sidecar waiting out a stale mount (`recover`, which stacks over it, is the view host's) |
 | `control.rs` | The control socket of a running daemon (`run`, `serve-history`), through which `push`, `checkpoint` and `fork finish` act |
 | `push_now.rs` | `agentfs push` through a running daemon: the daemon's handler and the client |

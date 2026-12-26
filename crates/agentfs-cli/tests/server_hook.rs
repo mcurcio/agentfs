@@ -4,6 +4,7 @@
 //! server's config and the admin's keys (`agentfs.volume`,
 //! `agentfs.volumeId`, `agentfs.role`).
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -102,5 +103,83 @@ fn the_hook_is_the_binary() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Before a clean-up: an interrupted one's files go, and a clean-up runs
+/// only with room for the packs git would merge, never counting a large
+/// pack it would leave alone.
+/// Mutations: drop the sweep; count every pack; compare nothing → red.
+#[test]
+fn a_clean_up_without_room_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, path) = server(dir.path());
+    let store = repo.join("objects/pack");
+    let pack = |name: &str, count: u32| {
+        let blobs: String = (0..count)
+            .map(|n| {
+                let file = dir.path().join("blob");
+                std::fs::write(&file, format!("{name} {n}")).unwrap();
+                ok(&repo, &["hash-object", "-w", file.to_str().unwrap()]) + "\n"
+            })
+            .collect();
+        let list = dir.path().join("list");
+        std::fs::write(&list, blobs).unwrap();
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["pack-objects", "-q"])
+            .arg(store.join("pack"))
+            .stdin(std::fs::File::open(&list).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let hash = String::from_utf8(out.stdout).unwrap();
+        store.join(format!("pack-{}.pack", hash.trim()))
+    };
+    let hook = || {
+        Command::new(env!("CARGO_BIN_EXE_agentfs"))
+            .args(["server-hook", "pre-auto-gc", "--log"])
+            .arg(dir.path().join("log"))
+            .env("GIT_DIR", &repo)
+            .env("PATH", &path)
+            .status()
+            .unwrap()
+            .success()
+    };
+    // Sparse: larger than any disk these tests run on, and no space used.
+    let huge = |pack: &Path| {
+        std::fs::set_permissions(pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(pack).unwrap();
+        file.set_len(1 << 43).unwrap();
+    };
+    let log = dir.path().join("log");
+    std::fs::write(&log, "").unwrap();
+    let logged = || std::fs::read_to_string(&log).unwrap();
+
+    let large = pack("large", 20);
+    let small = pack("small", 1);
+    pack("smaller", 1);
+    for left in ["tmp_pack_x", ".tmp-1-pack-x.pack", "multi-pack-index.lock"] {
+        std::fs::write(store.join(left), "x").unwrap();
+    }
+    huge(&large);
+    assert!(hook(), "{}", logged());
+    for left in ["tmp_pack_x", ".tmp-1-pack-x.pack", "multi-pack-index.lock"] {
+        assert!(!store.join(left).exists(), "{left}");
+        assert!(
+            logged().contains(&format!("removed {left}")),
+            "{}",
+            logged()
+        );
+    }
+    assert!(large.exists() && small.exists());
+
+    huge(&small);
+    assert!(!hook(), "{}", logged());
+    assert!(
+        logged().contains("clean-up skipped: it needs"),
+        "{}",
+        logged()
     );
 }

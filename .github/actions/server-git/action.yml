@@ -1,0 +1,18 @@
+name: the git server's git
+description: >-
+  Builds the release of git the chart's git server runs
+  (examples/docker/git-server/git-release) in /opt/agentfs-server-git, off the path, for
+  the tests of the server's settings (agentfs-csi's tests/server_git.rs).
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/agentfs-server-git
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /opt/agentfs-server-git
+        key: server-git-${{ runner.os }}-${{ hashFiles('examples/docker/git-server/git-release', 'ci/install-git.sh') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: ci/install-git.sh /opt/agentfs-server-git examples/docker/git-server/git-release

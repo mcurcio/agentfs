@@ -87,6 +87,9 @@ jobs:
       # cli_lfs.rs runs `git lfs pull` when git-lfs is installed; make sure.
       # The model and the library align lines with the image's release of git.
       - uses: ./.github/actions/pinned-git
+      # The chart's git server runs a release of its own; its settings are
+      # tested on that one.
+      - uses: ./.github/actions/server-git
       - run: git lfs version
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
