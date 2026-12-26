@@ -3,7 +3,9 @@
 //! (examples/docker/git-server/fsck.gitconfig) ignores every fsck id of its
 //! git but `hasDotgit`, so the names agentfs's tree history writes land and
 //! a `.git` entry stays refused. The list names the git release it was
-//! taken from, which must be the one CI and the image run.
+//! taken from, which must be the one the image runs. That release is the
+//! server's own (examples/docker/git-server/git-release), built from source,
+//! not the one the rest of agentfs runs: these tests run it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -16,9 +18,32 @@ fn fsck_list() -> PathBuf {
     root().join("examples/docker/git-server/fsck.gitconfig")
 }
 
+/// The git the server's image runs, where CI builds it
+/// (.github/actions/server-git); `AGENTFS_SERVER_GIT` names another place.
+fn server_git() -> PathBuf {
+    let git = std::env::var_os("AGENTFS_SERVER_GIT")
+        .map_or_else(|| "/opt/agentfs-server-git/bin/git".into(), PathBuf::from);
+    assert!(
+        git.exists(),
+        "no {}: build it with `ci/install-git.sh /opt/agentfs-server-git \
+         examples/docker/git-server/git-release`, or set AGENTFS_SERVER_GIT",
+        git.display()
+    );
+    git
+}
+
 fn git(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    run(
+        &mut Command::new(server_git()),
+        dir,
+        args,
+        stdin.unwrap_or_default().as_bytes(),
+    )
+}
+
+fn run(program: &mut Command, dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
     use std::io::Write as _;
-    let mut child = Command::new("git")
+    let mut child = program
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "t")
@@ -33,11 +58,7 @@ fn git(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    input
-        .write_all(stdin.unwrap_or_default().as_bytes())
-        .unwrap();
-    drop(input);
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
     child.wait_with_output().unwrap()
 }
 
@@ -115,8 +136,8 @@ fn tree_history_names_land() {
     assert!(!lands(&work, &server, &dotgit, "dotgit"), ".git is refused");
 }
 
-/// The list's first line names the release `ci/git-release` pins and the
-/// `git` this test runs; every id it ignores is one that git knows.
+/// The list's first line names the release the image builds and this test
+/// runs; every id it ignores is one that git knows.
 /// Mutation: edit the list's first line → red.
 #[test]
 fn the_fsck_list_is_this_gits() {
@@ -126,9 +147,13 @@ fn the_fsck_list_is_this_gits() {
         .next()
         .and_then(|line| line.strip_prefix("# git "))
         .expect("the list's first line names its git release");
-    let pinned = std::fs::read_to_string(root().join("ci/git-release")).unwrap();
-    assert_eq!(Some(named), pinned.lines().next(), "ci/git-release");
-    let version = Command::new("git").arg("--version").output().unwrap();
+    let pin = "examples/docker/git-server/git-release";
+    let pinned = std::fs::read_to_string(root().join(pin)).unwrap();
+    assert_eq!(Some(named), pinned.lines().next(), "{pin}");
+    let version = Command::new(server_git())
+        .arg("--version")
+        .output()
+        .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&version.stdout).trim(),
         format!("git version {named}"),
@@ -163,63 +188,168 @@ fn packs(repo: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The server's clean-up (examples/docker/git-server/homes.gitconfig): a
-/// push packs the loose objects, though the repository turns git's own gc
-/// off; the packs already there are not rewritten and nothing unreachable
-/// is dropped.
-/// Mutations: drop the `loose-objects` section, or `maintenance.gc.enabled`
-/// (the repository's `gc.auto` unset) → red.
+/// A server repository with the image's settings, less its hooks.
+fn server(dir: &Path) -> PathBuf {
+    let server = bare(dir);
+    let config = root().join("examples/docker/git-server/homes.gitconfig");
+    let settings = [
+        ("include.path", config.to_str().unwrap()),
+        // After the include, so it wins.
+        ("core.hooksPath", "/dev/null"),
+    ];
+    for (name, value) in settings {
+        ok(&server, &["config", name, value], None);
+    }
+    server
+}
+
+/// Writes one blob per text as a pack of `repo`, and returns its name.
+fn pack(repo: &Path, texts: impl Iterator<Item = String>) -> String {
+    let blobs: String = texts
+        .map(|text| ok(repo, &["hash-object", "-w", "--stdin"], Some(&text)) + "\n")
+        .collect();
+    let base = repo.join("objects/pack/pack");
+    let args = ["pack-objects", "-q", base.to_str().unwrap()];
+    let name = ok(repo, &args, Some(&blobs));
+    ok(repo, &["prune-packed", "-q"], None);
+    format!("pack-{name}.pack")
+}
+
+/// The server's clean-up (examples/docker/git-server/homes.gitconfig),
+/// though the repository turns git's own gc off: a push packs the loose
+/// objects and merges the small packs, and leaves a pack more than twice
+/// their size as it is. Nothing unreachable is dropped, however old, not
+/// even when every pack is merged into one; no reflog entry expires; the
+/// git agentfs runs reads the result.
+/// Mutations: drop `maintenance.auto`, the `geometric-repack` section,
+/// `gc.pruneExpire` or `maintenance.strategy` → red.
 #[test]
-fn a_push_packs_loose_objects_and_rewrites_nothing() {
-    for gc_off in [true, false] {
+fn a_push_merges_small_packs_and_drops_nothing() {
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for (gc_off, large) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("gc.auto=0: {gc_off}, a large pack: {large}");
         let dir = tempfile::tempdir().unwrap();
         let work = bare(&dir.path().join("work.git"));
-        let server = bare(&dir.path().join("server.git"));
-        let config = root().join("examples/docker/git-server/homes.gitconfig");
-        let settings = [
-            ("include.path", config.to_str().unwrap()),
-            // After the include, so these win: no hooks here, a clean-up
-            // after every push, and the push waits for it.
-            ("core.hooksPath", "/dev/null"),
-            ("maintenance.loose-objects.auto", "1"),
+        let server = server(&dir.path().join("server.git"));
+        // A clean-up after every push, which waits for it.
+        for (name, value) in [
+            ("maintenance.geometric-repack.auto", "1"),
+            ("maintenance.reflog-expire.auto", "-1"),
             ("maintenance.autoDetach", "false"),
-        ];
-        for (name, value) in settings {
+        ] {
             ok(&server, &["config", name, value], None);
         }
-        let base = server.join("objects/pack/pack");
-        // Two packs, over the limit at which gc would make them one.
-        for n in 0..2 {
-            let blob = ok(
-                &server,
-                &["hash-object", "-w", "--stdin"],
-                Some(&format!("packed {n}")),
-            );
-            ok(
-                &server,
-                &["pack-objects", "-q", base.to_str().unwrap()],
-                Some(&format!("{blob}\n")),
-            );
-            ok(&server, &["prune-packed", "-q"], None);
-        }
-        let before = packs(&server);
-        assert_eq!(before.len(), 2);
-        ok(&server, &["config", "gc.autoPackLimit", "1"], None);
         if gc_off {
             ok(&server, &["config", "gc.auto", "0"], None);
         }
-        let unreachable = ok(&server, &["hash-object", "-w", "--stdin"], Some("loose"));
+        let [_, first, _] = commits(&work);
+        assert!(lands(&work, &server, &first, "main"), "{case}");
+        let reflog = server.join("logs/refs/heads/main");
+        let zero = "0".repeat(40);
+        let entry = format!("{zero} {first} t <t@example.invalid> 1000000000 +0000\tpush\n");
+        std::fs::write(&reflog, &entry).unwrap();
 
-        let [_, directory, _] = commits(&work);
-        assert!(lands(&work, &server, &directory, "main"));
+        let big = large.then(|| pack(&server, (0..100).map(|n| format!("large {n}"))));
+        let small = [0, 1].map(|n| pack(&server, std::iter::once(format!("small {n}"))));
+        let unreachable = ok(&server, &["hash-object", "-w", "--stdin"], Some("loose"));
+        let loose = server
+            .join("objects")
+            .join(&unreachable[..2])
+            .join(&unreachable[2..]);
+        let file = std::fs::File::open(&loose).unwrap();
+        file.set_modified(old).unwrap();
+        for name in &small {
+            let file = std::fs::File::open(server.join("objects/pack").join(name)).unwrap();
+            file.set_modified(old).unwrap();
+        }
+
+        let next = ok(
+            &work,
+            &[
+                "commit-tree",
+                &format!("{first}^{{tree}}"),
+                "-p",
+                &first,
+                "-m",
+                "next",
+            ],
+            None,
+        );
+        assert!(lands(&work, &server, &next, "main"), "{case}");
 
         let after = packs(&server);
-        assert!(before.iter().all(|pack| after.contains(pack)), "{after:?}");
+        if let Some(big) = big {
+            assert!(after.contains(&big), "{case}: {after:?}");
+        }
         assert!(
-            after.iter().any(|pack| pack.starts_with("loose-")),
-            "gc.auto=0 set: {gc_off}: {after:?}"
+            small.iter().all(|pack| !after.contains(pack)),
+            "{case}: {after:?}"
         );
+        assert!(!loose.exists(), "{case}: a loose object is packed");
         ok(&server, &["cat-file", "-e", &unreachable], None);
-        ok(&server, &["fsck", "--strict", "--connectivity-only"], None);
+        for n in 0..2 {
+            let blob = ok(
+                &work,
+                &["hash-object", "--stdin"],
+                Some(&format!("small {n}")),
+            );
+            ok(&server, &["cat-file", "-e", &blob], None);
+        }
+        let log = std::fs::read_to_string(&reflog).unwrap();
+        assert!(log.starts_with(&entry), "{case}: {log}");
+        // The admin container and the runbooks read it with agentfs's git.
+        let fsck = ["fsck", "--strict", "--connectivity-only"];
+        let read = run(&mut Command::new("git"), &server, &fsck, b"");
+        assert!(read.status.success(), "{case}: {read:?}");
+    }
+}
+
+/// What `git receive-pack` answers a push of `commit` to `refs/heads/main`
+/// that sends only `objects`, and its trace.
+fn push_of(work: &Path, server: &Path, commit: &str, objects: &[&str]) -> (String, String) {
+    let list = objects.join("\n") + "\n";
+    let packed = git(work, &["pack-objects", "-q", "--stdout"], Some(&list));
+    assert!(packed.status.success(), "{packed:?}");
+    let zero = "0".repeat(40);
+    let command = format!("{zero} {commit} refs/heads/main\0report-status");
+    let mut input = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    input.extend(packed.stdout);
+    let out = run(
+        Command::new(server_git()).env("GIT_TRACE", "2"),
+        server,
+        &["receive-pack", server.to_str().unwrap()],
+        &input,
+    );
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The server checks a push against its parents' trees, not by walking
+/// every file, and still refuses one that names an object neither side has.
+/// Mutation: drop `transfer.connectivityCheck` → red.
+#[test]
+fn the_connectivity_check_is_incremental_and_refuses_a_hole() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = bare(&dir.path().join("work.git"));
+    let blob = ok(&work, &["hash-object", "-w", "--stdin"], Some("x"));
+    let entry = format!("100644 blob {blob}\tx\n");
+    let tree = ok(&work, &["mktree"], Some(&entry));
+    let commit = ok(&work, &["commit-tree", &tree, "-m", "t"], None);
+    for whole in [false, true] {
+        let server = server(&dir.path().join(format!("server-{whole}.git")));
+        // Unpacking a strict push finds the hole first: this is the check
+        // of its own.
+        ok(&server, &["config", "receive.fsckObjects", "false"], None);
+        let mut objects = vec![commit.as_str(), &tree];
+        if whole {
+            objects.push(&blob);
+        }
+        let (answer, trace) = push_of(&work, &server, &commit, &objects);
+        assert!(trace.contains("--connectivity-check=auto"), "{trace}");
+        assert_eq!(answer.contains("ok refs/heads/main"), whole, "{answer}");
+        let landed = git(&server, &["rev-parse", "-q", "--verify", "main"], None);
+        assert_eq!(landed.status.success(), whole);
     }
 }

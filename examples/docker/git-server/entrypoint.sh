@@ -220,6 +220,22 @@ stop_fcgiwrap() {
   wait "$fcgiwrap" 2>/dev/null || true
 }
 
+# Removes what the last stop cut short left in the repositories' objects,
+# before any git process of this container runs (the admin container beside
+# it writes no objects): a clean-up's locks, which would turn every later
+# clean-up away, the first without a word, its unfinished packs, and a cut
+# push's quarantine. Nothing else removes them.
+clear_leftovers() {
+  for objects in /srv/git/repos/*/*.git/objects; do
+    for left in "$objects"/maintenance.lock "$objects"/pack/multi-pack-index.lock \
+      "$objects"/pack/.tmp-* "$objects"/pack/tmp_* "$objects"/tmp_objdir-*; do
+      [ -e "$left" ] || continue
+      rm -rf -- "$left" || die "cannot remove $left, left by an interrupted push or clean-up"
+      echo "git-server: removed $left, left by an interrupted push or clean-up"
+    done
+  done
+}
+
 serve_homes() {
   ! $root || die "serve-homes runs as the server's own user, never root (the chart runs it as uid 33)"
   mkdir -p "$run" || die "$run must be writable"
@@ -238,6 +254,7 @@ fastcgi_param GIT_CONFIG_COUNT 1;
 fastcgi_param GIT_CONFIG_KEY_0 receive.maxInputSize;
 fastcgi_param GIT_CONFIG_VALUE_0 $max;
 CONF
+  clear_leftovers
   start_fcgiwrap
   if [ "${GIT_SERVER_TLS_WATCH:-false}" = true ]; then
     # A mounted Secret changes by swapping its ..data link: one event.

@@ -2081,9 +2081,10 @@ What the tree views do not support:
   any over 8 MiB; and a line map keeps every deleted line and what each line
   was written over, so maps of files edited often grow with their edits, in
   the host's memory too, where each named file has one: a removed file's, or
-  a replaced version's, goes with its name. About 2 KB of each removed file or
-  replaced version (its identity, times and name history) stays until the host
-  restarts.
+  a replaced version's, goes with its name. Under 2 KB of each removed file or
+  replaced version (its identity, times and name history) stays: its name
+  history is stored in history and read again at every start, and only the
+  rest goes when the host restarts.
 - **A call can wait.** A call that starts new work in a tree waits while that
   tree's lag or overlay is over its limit
   (see [History trails the files](#history-trails-the-files)); every call

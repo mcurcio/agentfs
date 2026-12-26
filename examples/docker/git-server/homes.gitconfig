@@ -16,24 +16,39 @@
 	# (git http-backend names REMOTE_USER): which login last moved `line`,
 	# what a rotation's finish reads (agentfs-csi server-admin rotate).
 	logAllRefUpdates = always
-# After a push, git packs the loose objects once 10,000 wait. That is the
-# server's whole clean-up: each save leaves small loose files, several times
-# their packed size on disk. git's gc is off, so no existing pack is
-# rewritten and no unreachable object is dropped. maintenance.auto is
-# spelled out because newer git releases (2.98.0) otherwise let a repository's
-# own `gc.auto = 0` turn it off; 2.47.3 does not.
+# After a push, git packs the loose objects once about 10,000 wait, and merges
+# packs so that each holds at least twice the objects of the next smaller:
+# a repository keeps few packs, and its large ones are rewritten only when
+# the newer ones have grown to half their size. That is the server's whole
+# clean-up. Each save leaves small loose files, several times their packed
+# size on disk, so it is what bounds the disk. No unreachable object is
+# dropped (gc.pruneExpire) and no reflog entry expires: only the task named
+# here runs. The strategy is gc's, whose one task is off, because git's
+# default one also expires reflogs. maintenance.auto is spelled out because
+# git otherwise lets a repository's own `gc.auto = 0` turn all of it off.
 [maintenance]
 	auto = true
+	strategy = gc
 [maintenance "gc"]
 	enabled = false
-[maintenance "loose-objects"]
+[maintenance "geometric-repack"]
 	enabled = true
 	auto = 10000
+[gc]
+	pruneExpire = never
+[repack]
+	# A bitmap walks the whole history each time packs merge.
+	writeBitmaps = false
 # A bound on the memory a clean-up takes, beside the pushes served.
 [pack]
 	threads = 1
 	windowMemory = 64m
 	deltaCacheSize = 16m
+[transfer]
+	# A push is checked by comparing its trees with their parents' trees, not
+	# by walking every file of the volume: its cost does not grow with the
+	# volume. A push of more than 1,000 commits is walked whole.
+	connectivityCheck = auto
 [http]
 	receivepack = true
 [safe]

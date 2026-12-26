@@ -17,8 +17,8 @@ design was reviewed on 2026-10-12.
   renaming it over the old one left the old version's line map in the
   host's memory until the host restarted, and each version's map is longer
   than the last. A batch of saves of one file also held every version's map
-  until it ended. Both are let go now; about 2 KB of each replaced version
-  still stays until the host restarts ([trees](docs/trees.md#limits)).
+  until it ended. Both are let go now; under 2 KB of each replaced version
+  still stays, part of it across restarts ([trees](docs/trees.md#limits)).
 
 - **A client killed during a push left a git process spinning on the git
   server.** `git http-backend` never gives up on a request cut short, so
@@ -30,10 +30,16 @@ design was reviewed on 2026-10-12.
 - **The chart's git server's disk filled with small files.** Each save of a
   server-homed volume left loose objects, several times their packed size on
   disk, and git's own gc, which would pack them, also rewrites the
-  repository's large packs. The server now packs only the loose objects,
-  after a push that finds 10,000 of them; it rewrites no pack and drops
-  nothing. The packs it makes are not yet merged, so their number grows
-  (docs/runbooks/home-server.md).
+  repository's large packs. The server now packs the loose objects after a
+  push that finds 10,000 of them, and merges the small packs; a large pack
+  is rewritten only once the newer ones have grown to half its size, and
+  nothing is dropped (docs/runbooks/home-server.md).
+
+- **A push to the chart's git server cost a walk of the whole volume.** git
+  checked that a push was complete by listing every file of the pushed tree,
+  so a one-file save of a large volume took seconds. The server now compares
+  the pushed trees with their parents'. That check, and the merging of packs,
+  need git 2.98.0, so the server's image builds its own git from source.
 
 - **A tree volume no longer rewrites its whole history index at nearly every
   save.** The history's repack ran as soon as two small packs waited, and each
