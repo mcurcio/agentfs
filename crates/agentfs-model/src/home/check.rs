@@ -78,7 +78,7 @@ pub fn check(world: &HomeWorld) -> Result<(), Violation> {
 }
 
 /// Every commit some ref of the home reaches.
-fn holds(world: &HomeWorld) -> BTreeSet<String> {
+pub(super) fn holds(world: &HomeWorld) -> BTreeSet<String> {
     let o = try_git(&world.home, &["rev-list", "--all"], None);
     assert!(o.code == 0, "rev-list on the home: {}", o.stderr);
     o.stdout.lines().map(str::to_string).collect()
@@ -91,7 +91,10 @@ fn one_writer(world: &HomeWorld) -> Result<(), Violation> {
     let line = HomeWorld::ref_in(&world.home, LINE);
     let root = HomeWorld::ref_in(&world.home, ROOT);
     let mut seen = world.seen.borrow_mut();
-    if line != seen.line {
+    // A home that went back is at the value before: its next write is
+    // judged from there.
+    if world.last == Some(Action::HomeBack) {
+    } else if line != seen.line {
         let value = line.clone().ok_or_else(|| Violation {
             invariant: Invariant::I1,
             detail: "the home's line is gone".to_string(),
@@ -145,7 +148,12 @@ fn one_writer(world: &HomeWorld) -> Result<(), Violation> {
             live.entry(f.node).or_default().insert(f.value.as_str());
         }
     }
-    if let Some((node, values)) = live.iter().find(|(_, v)| v.len() > 1) {
+    // After the home went back, a copy of a write it lost can still be under
+    // way beside the one minted since: either lands, and the writer goes on
+    // from the one that did.
+    if world.backs == 0
+        && let Some((node, values)) = live.iter().find(|(_, v)| v.len() > 1)
+    {
         return broken(
             Invariant::I1,
             format!(
@@ -175,6 +183,7 @@ fn followers(world: &HomeWorld, held: &BTreeSet<String>) -> Result<(), Violation
     for (m, mirror) in world.mirrors.iter().enumerate() {
         if let Some(root) = HomeWorld::ref_in(mirror, ROOT)
             && !held.contains(&root)
+            && !world.took.contains(&root)
         {
             return broken(
                 Invariant::I2,

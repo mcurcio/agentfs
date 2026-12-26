@@ -15,8 +15,15 @@
 //!   landed, in one `git push --atomic` with the tip it changes sent plain.
 //! - One pending: the next line value is minted, recorded in the phase record,
 //!   then sent; a write whose reply is not "landed" is judged by reading
-//!   `line` (equal to the pending: landed; to its previous: sent again; else
-//!   overtaken), and no new pending is minted while one is unresolved.
+//!   `line` (equal to the pending: landed; to its previous: sent again; any
+//!   other value of the writer's own hold: the home went back, so the pending
+//!   is dropped and the next is minted from that value; else overtaken), and
+//!   no new pending is minted while one is unresolved.
+//! - A home can go back ([`Action::HomeBack`]): its disk loses the last write
+//!   it reported, the line and the tip. Only a world made to
+//!   ([`HomeWorld::going_back`]) does, and only while the hold that wrote it
+//!   still has its cache: what a settled cache's release put on a disk that
+//!   then lost it, no writer can put back.
 //! - A take needs the grant a Publish carries; no take is resumed from disk.
 //! - A divergence (a tip another writer moved) saves the writer's tip under
 //!   `diverged/root/<found>`, create or forward; followers get landed values
@@ -83,6 +90,24 @@ pub enum Action {
     ProducerPush,
     HomeDown,
     HomeUp,
+    /// The home's disk loses the last write to the line: it is back at the
+    /// value before it.
+    HomeBack,
+}
+
+/// One write of the line, every ref it moved with its value before it (none:
+/// it made the ref) and after it. A push is atomic, so a home that loses the
+/// line's move loses them all.
+pub type Lost = BTreeMap<String, (Option<String>, String)>;
+
+/// What a write that took a home's refs from `before` to `after` moved. No
+/// write of the line deletes a ref.
+pub fn moved(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Lost {
+    after
+        .iter()
+        .filter(|(name, at)| before.get(*name) != Some(at))
+        .map(|(name, at)| (name.clone(), (before.get(name).cloned(), at.clone())))
+        .collect()
 }
 
 /// The volume's id, named by every line value.
@@ -98,6 +123,7 @@ const OPERATOR_WRITES: u32 = 2;
 const PATCHES: u32 = 2;
 const DEATHS: u32 = 2;
 const CRASHES: u32 = 3;
+const BACKS: u32 = 3;
 /// The steps [`HomeWorld::finish`] may take for each of its two phases.
 const FAIR_STEPS: usize = 300;
 
@@ -228,6 +254,8 @@ struct Node {
     built: u32,
     /// The cache's tip: the laid-out root, patches, built records.
     tip: Option<String>,
+    /// How many of the producer's patches the tip holds.
+    patches: u32,
     /// The last built record's commit, none before the first.
     journal: Option<String>,
 }
@@ -241,6 +269,9 @@ struct Flight {
     value: String,
     previous: Option<String>,
     args: Vec<String>,
+    /// Each ref the push moves, with the home's value of it when it was sent
+    /// (none: the push makes it).
+    was: BTreeMap<String, Option<String>>,
 }
 
 /// What the last check saw on the home.
@@ -254,6 +285,8 @@ struct Seen {
 enum Judged {
     Landed,
     NotLanded,
+    /// The line is another value of the writer's own hold.
+    Behind(Line),
     Overtaken(Line),
 }
 
@@ -275,6 +308,16 @@ pub struct HomeWorld {
     patches: u32,
     deaths: u32,
     crashes: u32,
+    /// Whether the home may go back, how often it did, and what each write it
+    /// can still lose moved.
+    goes_back: bool,
+    backs: u32,
+    /// How often a writer went on from an older value of its own.
+    behind: u32,
+    before: Vec<Lost>,
+    /// What the home took and lost when it went back: a follower may hold it
+    /// before the home does once more.
+    took: std::collections::BTreeSet<String>,
     /// Records the last step's PowerCut dropped unbuilt.
     lost: u32,
     /// Each line value decoded once; a commit never changes.
@@ -414,6 +457,7 @@ impl HomeWorld {
                 records: 0,
                 built: 0,
                 tip: None,
+                patches: 0,
                 journal: None,
             });
         }
@@ -433,6 +477,11 @@ impl HomeWorld {
             patches: 0,
             deaths: 0,
             crashes: 0,
+            goes_back: false,
+            backs: 0,
+            behind: 0,
+            before: Vec::new(),
+            took: std::collections::BTreeSet::new(),
             lost: 0,
             lines: RefCell::new(BTreeMap::new()),
             last: None,
@@ -449,6 +498,67 @@ impl HomeWorld {
         ok(&w.home, &["update-ref", LINE, &line]);
         check::check(&w).map_err(|v| io::Error::other(v.to_string()))?;
         Ok(w)
+    }
+
+    /// This world, whose home can go back ([`Action::HomeBack`]).
+    #[must_use]
+    pub fn going_back(mut self) -> Self {
+        self.goes_back = true;
+        self
+    }
+
+    /// Whether the home can lose its last write now: one of the hold that
+    /// has the line, whose cache is still there to write it again, and that
+    /// no host has yet to hear of (a release heard of settles its cache).
+    fn may_go_back(&self) -> bool {
+        let Some(before) = self.before.last().and_then(|w| w[LINE].0.as_ref()) else {
+            return false;
+        };
+        let hold = self.known(before).hold;
+        self.goes_back
+            && self.home_up
+            && self.backs < BACKS
+            && self.nodes.iter().all(|n| n.host.reply.is_none())
+            && self.home_line().is_some_and(|line| line.hold == hold)
+            && self.nodes.iter().any(|n| match &n.phase {
+                Some(Phase::Serving { hold: h, .. } | Phase::Leaving { hold: h, .. }) => {
+                    Some(h) == hold.as_ref()
+                }
+                Some(Phase::LayingOut {
+                    pod, line: Some(_), ..
+                }) => Some(pod) == hold.as_ref(),
+                _ => false,
+            })
+    }
+
+    fn go_back(&mut self) {
+        self.backs += 1;
+        let write = self.before.pop().expect("a write to lose");
+        self.took.extend(check::holds(self));
+        for (name, (was, _)) in &write {
+            match was {
+                Some(was) => ok(&self.home, &["update-ref", name, was]),
+                None => ok(&self.home, &["update-ref", "-d", name]),
+            };
+        }
+        // Each host's ref watch on its home ends with it, and reads the line
+        // when it is back.
+        for node in &mut self.nodes {
+            if node.alive {
+                node.host.confirm |= matches!(
+                    node.phase,
+                    Some(
+                        Phase::Serving { pending: None, .. }
+                            | Phase::Leaving { pending: None, .. }
+                            | Phase::LayingOut {
+                                line: Some(_),
+                                pending: None,
+                                ..
+                            }
+                    )
+                );
+            }
+        }
     }
 
     /// The actions enabled now, in a fixed order a seed picks from.
@@ -516,6 +626,9 @@ impl HomeWorld {
         } else {
             out.push(Action::HomeUp);
         }
+        if self.may_go_back() {
+            out.push(Action::HomeBack);
+        }
         out
     }
 
@@ -576,6 +689,7 @@ impl HomeWorld {
             Action::ProducerPush => self.producer_push(),
             Action::HomeDown => self.home_up = false,
             Action::HomeUp => self.home_up = true,
+            Action::HomeBack => self.go_back(),
         }
         check::check(self)
     }
@@ -654,6 +768,12 @@ impl HomeWorld {
         self.lost
     }
 
+    /// How often a writer found the home at an older value of its own hold,
+    /// and went on from it.
+    pub fn behind(&self) -> u32 {
+        self.behind
+    }
+
     /// The pod the volume's attachment runs, whose uid a Publish carries.
     pub fn pod(&self) -> Option<&str> {
         self.kube.pod()
@@ -703,6 +823,18 @@ impl HomeWorld {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// The home's refs and their values.
+    fn home_values(&self) -> BTreeMap<String, String> {
+        ok(
+            &self.home,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        )
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(name, at)| (name.to_string(), at.to_string()))
+        .collect()
     }
 
     /// `node`'s phase, by its name in the design page (`none` without a
@@ -1079,6 +1211,17 @@ impl HomeWorld {
         self.node_mut(n).host.confirm = false;
         let seen = self.home_line().expect("the home has a line");
         match self.node(n).phase.clone() {
+            Some(
+                Phase::LayingOut {
+                    pod: hold,
+                    line: Some(line),
+                    ..
+                }
+                | Phase::Serving { hold, line, .. }
+                | Phase::Leaving { hold, line, .. },
+            ) if seen.value != line && seen.hold.as_ref() == Some(&hold) => {
+                self.go_on_from(n, seen.value);
+            }
             Some(Phase::LayingOut {
                 line: Some(line), ..
             }) if seen.value != line => self.remove(n),
@@ -1090,6 +1233,32 @@ impl HomeWorld {
             }
             _ => {}
         }
+    }
+
+    /// The home went back to `at`, an older value of this cache's hold: what
+    /// was pending is dropped, and the next write is minted from `at`.
+    fn go_on_from(&mut self, n: NodeId, at: String) {
+        self.behind += 1;
+        let phase = match self.node(n).phase.clone() {
+            // Nothing was served: laid out again from it.
+            Some(Phase::LayingOut { pod, .. }) => Phase::LayingOut {
+                pod,
+                line: Some(at),
+                pending: None,
+            },
+            Some(Phase::Serving { hold, .. }) => Phase::Serving {
+                hold,
+                line: at,
+                pending: None,
+            },
+            Some(Phase::Leaving { hold, .. }) => Phase::Leaving {
+                hold,
+                line: at,
+                pending: None,
+            },
+            phase => unreachable!("{phase:?} holds no line"),
+        };
+        self.set(n, phase);
     }
 
     fn laying_out(
@@ -1105,8 +1274,10 @@ impl HomeWorld {
                     // The take landed: fetch the history it reaches and lay
                     // the cache out at its tips.
                     self.fetch(n);
-                    let root = self.known(&p).root;
-                    self.node_mut(n).tip = Some(root);
+                    let laid = self.known(&p);
+                    let node = self.node_mut(n);
+                    node.tip = Some(laid.root);
+                    node.patches = laid.patches;
                     self.set(
                         n,
                         Phase::LayingOut {
@@ -1125,6 +1296,7 @@ impl HomeWorld {
                     },
                 ),
                 Judged::NotLanded => self.send(n, &p),
+                Judged::Behind(seen) => self.go_on_from(n, seen.value),
                 // Nothing was served: the cache holds nothing the home lacks.
                 Judged::Overtaken(_) => self.remove(n),
             }
@@ -1151,6 +1323,7 @@ impl HomeWorld {
         }
         let node = self.node_mut(n);
         node.tip = Some(tip.clone());
+        node.patches = applied;
         let message = encode(Kind::Stage, Some(&pod), Some(&line), None, &tip, applied);
         let value = self.mint(n, &[tip], &message);
         self.set(
@@ -1200,7 +1373,7 @@ impl HomeWorld {
                 Some(&line),
                 None,
                 &tip,
-                self.known(&line).patches,
+                self.node(n).patches,
             );
             let value = self.mint(n, &[tip], &message);
             self.set(
@@ -1225,6 +1398,7 @@ impl HomeWorld {
                 },
             ),
             Judged::NotLanded => self.send(n, &p),
+            Judged::Behind(seen) => self.go_on_from(n, seen.value),
             Judged::Overtaken(seen) => self.overtaken_serving(n, hold, seen),
         }
     }
@@ -1248,6 +1422,7 @@ impl HomeWorld {
                 // The release landed, its tips the cache's.
                 Judged::Landed => self.remove(n),
                 Judged::NotLanded => self.send(n, &p),
+                Judged::Behind(seen) => self.go_on_from(n, seen.value),
                 Judged::Overtaken(seen) => self.overtaken_leaving(n, hold, &seen),
             }
             return;
@@ -1263,7 +1438,7 @@ impl HomeWorld {
             Some(&line),
             None,
             &tip,
-            self.known(&line).patches,
+            self.node(n).patches,
         );
         let value = self.mint(n, &[tip], &message);
         self.set(
@@ -1366,6 +1541,8 @@ impl HomeWorld {
             Judged::Landed
         } else if seen.value.as_str() == self.known(p).previous.as_deref().unwrap_or_default() {
             Judged::NotLanded
+        } else if seen.hold == self.known(p).hold {
+            Judged::Behind(seen)
         } else {
             Judged::Overtaken(seen)
         }
@@ -1383,11 +1560,27 @@ impl HomeWorld {
     /// The pending `value` sent: its refs derived from a fresh listing.
     fn send(&mut self, n: NodeId, value: &str) {
         let line = self.known(value);
-        let args = self.push_args(&line);
+        let mut args = self.push_args(n, &line);
         let id = self.next_flight;
         self.next_flight += 1;
+        // Each ref whose value the push leaves alone is not in its request.
+        let mut was = BTreeMap::new();
+        args.retain(|arg| {
+            let Some((new, name)) = arg.split_once(":refs/").filter(|_| !arg.starts_with('-'))
+            else {
+                return true;
+            };
+            let name = format!("refs/{name}");
+            let at = Self::ref_in(&self.home, &name);
+            let moves = at.as_deref() != Some(new);
+            if moves {
+                was.insert(name, at);
+            }
+            moves
+        });
         self.flights.push(Flight {
             id,
+            was,
             node: n,
             value: value.to_string(),
             previous: line.previous.clone(),
@@ -1398,7 +1591,7 @@ impl HomeWorld {
 
     /// One atomic push: `line` leased at its previous value (Rule L), with
     /// the tip the write changes.
-    fn push_args(&self, line: &Line) -> Vec<String> {
+    fn push_args(&self, n: NodeId, line: &Line) -> Vec<String> {
         let previous = line
             .previous
             .clone()
@@ -1422,19 +1615,43 @@ impl HomeWorld {
             }
             Kind::Stage | Kind::Release => {
                 let found = Self::ref_in(&self.home, ROOT);
-                if found.as_deref() == Some(was.root.as_str()) {
+                let forward = found
+                    .as_deref()
+                    .is_some_and(|found| found != line.root && self.descends(n, &line.root, found));
+                if found.as_deref() == Some(was.root.as_str()) || forward {
+                    // The line's value of the tip, or, on a home that went
+                    // back, any older one of this writer's.
                     args.push(format!("{}:{ROOT}", line.root));
                 } else if line.root != was.root {
                     // A divergence: the ref keeps its value, the writer's
-                    // goes beside it, create or forward (F12).
-                    let found = found.unwrap_or_else(|| "none".to_string());
-                    let saved = format!("refs/v/diverged/root/{found}");
+                    // goes beside it, create or forward (F12). A save there
+                    // that this one does not follow (a write the home lost
+                    // the line of) keeps its value too.
+                    let mut found = found.unwrap_or_else(|| "none".to_string());
+                    let saved = loop {
+                        let saved = format!("refs/v/diverged/root/{found}");
+                        match Self::ref_in(&self.home, &saved) {
+                            Some(held) if !self.descends(n, &line.root, &held) => found = held,
+                            _ => break saved,
+                        }
+                    };
                     args.push(format!("{}:{saved}", line.root));
                 }
             }
             Kind::Create => unreachable!("hosts never create"),
         }
         args
+    }
+
+    /// Whether `tip` descends from `of`, in what `n`'s cache holds.
+    fn descends(&self, n: NodeId, tip: &str, of: &str) -> bool {
+        try_git(
+            &self.node(n).dir,
+            &["merge-base", "--is-ancestor", of, tip],
+            None,
+        )
+        .code
+            == 0
     }
 
     /// The oldest flight of `n` reaches the home.
@@ -1445,7 +1662,22 @@ impl HomeWorld {
             .position(|f| f.node == n)
             .expect("a flight to apply");
         let flight = self.flights.remove(at);
-        let landed = git_run(&self.node(n).dir, &flight.args, None).code == 0;
+        let before = self.goes_back.then(|| self.home_values());
+        // A push names each ref's value as its sender listed it, and lands
+        // whole or not at all: a copy that comes late lands only on a home
+        // that holds those values.
+        let landed = flight
+            .was
+            .iter()
+            .all(|(name, was)| Self::ref_in(&self.home, name) == *was)
+            && git_run(&self.node(n).dir, &flight.args, None).code == 0;
+        if let Some(before) = before {
+            let write = moved(&before, &self.home_values());
+            // A second copy of a write already applied changes nothing.
+            if write.contains_key(LINE) {
+                self.before.push(write);
+            }
+        }
         let node = self.node_mut(n);
         if node.alive && node.host.waiting == Some(flight.id) {
             node.host.waiting = None;
@@ -1492,6 +1724,8 @@ impl HomeWorld {
 
     fn operator_write(&mut self) {
         self.operator_writes += 1;
+        // A write past the line is no writer's to put back.
+        self.before.clear();
         let home = self.home.clone();
         let parents: Vec<String> = Self::ref_in(&home, ROOT).into_iter().collect();
         let c = self.commit(&home, &parents, "an operator's commit");
@@ -1554,6 +1788,7 @@ fn weight(a: &Action) -> u64 {
         | Action::OperatorWrite
         | Action::ProducerPush
         | Action::HomeDown => 1,
+        Action::HomeBack => 6,
     }
 }
 
@@ -1571,7 +1806,32 @@ fn weight(a: &Action) -> u64 {
 ///
 /// The world's repositories could not be made.
 pub fn run(seed: u64, record: &mut dyn FnMut(&Action, &HomeWorld)) -> Result<(), check::Violation> {
-    let mut w = HomeWorld::new(3).expect("the world's repositories");
+    let w = HomeWorld::new(3).expect("the world's repositories");
+    run_in(w, seed, record)
+}
+
+/// [`run`], its home one that goes back ([`HomeWorld::going_back`]).
+///
+/// # Errors
+///
+/// As [`run`].
+///
+/// # Panics
+///
+/// As [`run`].
+pub fn run_back(
+    seed: u64,
+    record: &mut dyn FnMut(&Action, &HomeWorld),
+) -> Result<(), check::Violation> {
+    let w = HomeWorld::new(3).expect("the world's repositories");
+    run_in(w.going_back(), seed, record)
+}
+
+fn run_in(
+    mut w: HomeWorld,
+    seed: u64,
+    record: &mut dyn FnMut(&Action, &HomeWorld),
+) -> Result<(), check::Violation> {
     let mut rng = Rng(seed);
     let mut trace = Vec::new();
     let traced = |v: check::Violation, k: usize, trace: &[String]| check::Violation {

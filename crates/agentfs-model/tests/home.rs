@@ -415,6 +415,81 @@ fn an_overtaken_leaving_cache_still_building_is_fenced() {
     overtaken_leaving(true, false);
 }
 
+/// The home loses the writer's last stage: the writer, its own older value on
+/// the line, goes on from it and is never fenced. `noticed` before its next
+/// record, or by the write it could not land.
+fn the_home_goes_back_under_a_writer(noticed: bool) {
+    let mut w = world().going_back();
+    serve(&mut w, N0);
+    write(&mut w, N0);
+    write(&mut w, N0);
+    steps(&mut w, &[Action::MirrorAttempt(N0, 0)]);
+    if noticed {
+        steps(&mut w, &[Action::HomeBack]);
+    } else {
+        // The next stage is under way, built from the value lost.
+        steps(
+            &mut w,
+            &[
+                Action::Record(N0),
+                Action::Build(N0),
+                Action::Attempt(N0),
+                Action::HomeBack,
+                Action::HomeBack,
+            ],
+        );
+    }
+    host(&mut w, N0);
+    assert_eq!(w.phase_name(N0), "serving");
+    assert!(
+        !has_ref(&w, "refs/v/diverged/") && !has_ref(&w, "refs/v/fenced/"),
+        "{:?}",
+        w.home_refs()
+    );
+    steps(&mut w, &[Action::Unpublish(N0)]);
+    host(&mut w, N0);
+    steps(&mut w, &[Action::Unpublish(N0)]);
+    serve(&mut w, N1);
+    finish(&mut w);
+}
+
+#[test]
+fn a_home_that_goes_back_under_an_idle_writer_is_brought_forward() {
+    the_home_goes_back_under_a_writer(true);
+}
+
+#[test]
+fn a_home_that_goes_back_under_a_write_is_brought_forward() {
+    the_home_goes_back_under_a_writer(false);
+}
+
+/// The home loses a leaving cache's last stage while its release is under
+/// way: the stop waits for a new release, so the node is freed only once the
+/// home holds everything again (R1).
+#[test]
+fn a_planned_move_waits_for_a_home_that_went_back() {
+    let mut w = world().going_back();
+    serve(&mut w, N0);
+    write(&mut w, N0);
+    steps(
+        &mut w,
+        &[
+            Action::Unpublish(N0),
+            Action::Attempt(N0),
+            Action::HomeBack,
+            Action::Apply(N0),
+            Action::Attempt(N0),
+            Action::Unpublish(N0),
+        ],
+    );
+    assert_eq!(w.phase_name(N0), "leaving");
+    host(&mut w, N0);
+    assert_eq!(w.phase_name(N0), "removing");
+    steps(&mut w, &[Action::Unpublish(N0)]);
+    serve(&mut w, N1);
+    finish(&mut w);
+}
+
 fn set(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
@@ -483,6 +558,35 @@ fn random_home_runs() {
             fenced >= 3 && leaving >= 8,
             "the regression seeds reached a fenced cache in {fenced} runs and a leaving one in \
              {leaving}: the generator moved, measure the cover again"
+        );
+    }
+}
+
+/// The same runs on a home that goes back: a writer brings it forward again,
+/// with every invariant kept.
+#[test]
+fn random_runs_on_a_home_that_goes_back() {
+    let (mut failures, mut back, mut behind) = (Vec::new(), 0, 0);
+    for seed in seeds() {
+        let (mut went, mut mended) = (false, false);
+        let run = home::run_back(seed, &mut |a, w| {
+            went |= *a == Action::HomeBack;
+            mended |= went && w.behind() > 0;
+        });
+        match run {
+            Ok(()) => {
+                back += usize::from(went);
+                behind += usize::from(mended);
+            }
+            Err(e) => failures.push(e.to_string()),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    if seeds() == REGRESSION {
+        assert!(
+            back >= 8 && behind >= 5,
+            "the regression seeds went back in {back} runs and a writer went on from an older \
+             value in {behind}: the generator moved, measure the cover again"
         );
     }
 }

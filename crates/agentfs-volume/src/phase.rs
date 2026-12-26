@@ -29,6 +29,11 @@
 //! - In `Serving`, each [`PhaseEvent::Built`] with no write pending stages
 //!   the new tips; one built while a stage is pending waits for the next,
 //!   and the release carries every tip in the end.
+//! - A line that is an older value of this cache's own hold
+//!   ([`Judgment::Behind`]: the home lost writes) is where it goes on: the
+//!   pending, which can no longer land, is dropped, and the cache's tips are
+//!   staged, or released, again from that value. A stop therefore settles
+//!   only once the home holds everything again.
 //! - A cache that settles is kept on its node: the step that settles
 //!   answers `Settled` with the line it settled at and [`Effect::Keep`],
 //!   and the host ends. A Publish from `Settled` lays out with that line as
@@ -335,8 +340,23 @@ fn laying_out(
         (PhaseEvent::Judged(Judgment::NotLanded), _, Some(_)) => {
             stay(now, vec![Effect::Send], None)
         }
-        // Nothing was served: the cache holds nothing the home lacks.
-        (PhaseEvent::Judged(Judgment::Overtaken { .. }), l, p) if l.is_some() || p.is_some() => {
+        // The home lost writes after the take. The cache is laid out and its
+        // stage pending: staged again from what the home holds. Not yet: laid
+        // out from it, as nothing was served.
+        (PhaseEvent::Judged(Judgment::Behind(value)), Some(_), Some(_)) => to(
+            with(Some(value), kept),
+            vec![Effect::Stage, Effect::Send],
+            None,
+        ),
+        (PhaseEvent::Judged(Judgment::Behind(value)), Some(_), None) => {
+            to(with(Some(value), kept), from_take(kept), None)
+        }
+        // Nothing was served: the cache holds nothing the home lacks. An
+        // older value of this pod's own hold, with no take landed, is one an
+        // earlier cache of it left: the next Publish reads it.
+        (PhaseEvent::Judged(Judgment::Overtaken { .. } | Judgment::Behind(_)), l, p)
+            if l.is_some() || p.is_some() =>
+        {
             settle(settled_at, None)
         }
         // A fork ended (a settle after a take, a `fork end`) changes
@@ -419,6 +439,11 @@ fn serving(
             stay(now, vec![Effect::OpenView], None)
         }
         (PhaseEvent::Judged(Judgment::NotLanded), Some(_)) => stay(now, vec![Effect::Send], None),
+        // The home lost writes: what the cache holds is staged again from
+        // the value it has.
+        (PhaseEvent::Judged(Judgment::Behind(value)), _) => {
+            staged(value, vec![Effect::OpenView, Effect::Stage, Effect::Send])
+        }
         (PhaseEvent::Judged(Judgment::Overtaken { .. }), _) => to(
             Phase::Fenced {
                 hold: hold.clone(),
@@ -516,6 +541,21 @@ fn leaving(now: &Phase, at: &Leaving<'_>, event: PhaseEvent) -> Decided {
         (PhaseEvent::Judged(Judgment::Landed(value)), None) if value == at.line => {
             if at.building() {
                 stay(now, vec![Effect::CloseView], None)
+            } else {
+                at.release()
+            }
+        }
+        // The home lost writes: the release is prepared again from the value
+        // it has.
+        (PhaseEvent::Judged(Judgment::Behind(line)), _) => {
+            let at = Leaving {
+                hold: at.hold,
+                line,
+                pending: None,
+                blocked: at.blocked,
+            };
+            if at.building() {
+                to(at.with(None, at.blocked), vec![Effect::CloseView], None)
             } else {
                 at.release()
             }

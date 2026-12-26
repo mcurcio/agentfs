@@ -276,7 +276,6 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
         state,
         &Prefix::of(&volume.name),
         &boot.settings,
-        true,
         sender.clone(),
     )?;
     let _files = super::observe_open_files(otel.meter(), serving.open_files());

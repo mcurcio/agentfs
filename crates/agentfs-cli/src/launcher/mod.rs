@@ -910,7 +910,7 @@ impl Mount {
         // Serving's start settles: what the reconcile let go drops there.
         let (mut serving, sender) = Serving::start(staged, state, self.metrics_output.as_deref())?;
         if let Some(prefix) = serving.prefix() {
-            inbox_watch::start(state, &prefix, &self.settings, true, sender.clone())?;
+            inbox_watch::start(state, &prefix, &self.settings, sender.clone())?;
         }
         let mut unopened: Vec<ClientId> = Vec::new();
         let mut opened: Vec<(PathBuf, TreeId)> = Vec::new();

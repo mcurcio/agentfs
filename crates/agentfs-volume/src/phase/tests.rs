@@ -176,6 +176,7 @@ fn events() -> Vec<(&'static str, PhaseEvent)> {
         ("judged pending", PhaseEvent::Judged(Judgment::Landed(p()))),
         ("judged line", PhaseEvent::Judged(Judgment::Landed(l()))),
         ("not landed", PhaseEvent::Judged(Judgment::NotLanded)),
+        ("behind", PhaseEvent::Judged(Judgment::Behind(value(7)))),
         (
             "overtaken",
             PhaseEvent::Judged(Judgment::Overtaken {
@@ -206,6 +207,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
         "judge next",
         "judged pending",
         "not landed",
+        "behind",
         "overtaken",
         "failed",
         "built",
@@ -216,6 +218,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
         "unpublished",
         "resumed",
         "judged line",
+        "behind",
         "overtaken",
         "reached",
         "not reached",
@@ -253,6 +256,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "unpublished",
             "resumed",
             "judged line",
+            "behind",
             "overtaken",
             "failed",
             "built",
@@ -266,6 +270,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "unpublished",
             "resumed",
             "judged line",
+            "behind",
             "overtaken",
             "failed",
             "built",
@@ -280,6 +285,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "judge next",
             "judged pending",
             "not landed",
+            "behind",
             "overtaken",
             "failed",
             "built",
@@ -295,6 +301,7 @@ fn decided(phase: &str) -> &'static [&'static str] {
             "judge next",
             "judged pending",
             "not landed",
+            "behind",
             "overtaken",
             "failed",
             "built",
@@ -774,6 +781,67 @@ fn a_cache_walks_from_publish_to_removal() {
         None,
     );
     walk(PhaseEvent::LaidOut, &[Effect::RunPatches], None);
+}
+
+/// A line that is an older value of the cache's own hold is where it goes
+/// on, never a takeover: its pending is dropped, and it stages, or releases,
+/// again from that value. Mutation: fence, or keep the pending → red.
+#[test]
+fn a_home_that_lost_writes_is_sent_them_again() {
+    let older = value(7);
+    let behind = |now: Phase| run(Some(&now), PhaseEvent::Judged(Judgment::Behind(older)));
+    for pending in [None, Some(p())] {
+        let stepped = behind(serving(pending));
+        assert_eq!(
+            stepped.next,
+            Some(Phase::Serving {
+                hold: pod(),
+                line: older,
+                pending: None
+            })
+        );
+        assert_eq!(
+            stepped.effects,
+            vec![Effect::OpenView, Effect::Stage, Effect::Send]
+        );
+    }
+    let left = |blocked| {
+        Some(Phase::Leaving {
+            hold: pod(),
+            line: older,
+            pending: None,
+            blocked,
+        })
+    };
+    // A stop settles only on a release that landed.
+    for (now, blocked) in [
+        (leaving(Some(p()), None), None),
+        (leaving(None, None), None),
+        (leaving(None, Some(Blocked::ForksLive)), None),
+    ] {
+        let stepped = behind(now);
+        assert_eq!(stepped.next, left(blocked));
+        assert_eq!(stepped.effects, vec![Effect::Release, Effect::Send]);
+    }
+    let building = behind(leaving(None, Some(Blocked::Building)));
+    assert_eq!(building.next, left(Some(Blocked::Building)));
+    assert_eq!(building.effects, vec![Effect::CloseView]);
+    // A lay-out goes on from the value: its stage again, or laid out again.
+    let staged = behind(laying_out(Some(l()), Some(p())));
+    assert_eq!(staged.next, Some(laying_out(Some(older), None)));
+    assert_eq!(staged.effects, vec![Effect::Stage, Effect::Send]);
+    let laid = behind(laying_out(Some(l()), None));
+    assert_eq!(laid.next, Some(laying_out(Some(older), None)));
+    assert_eq!(laid.effects, vec![Effect::FetchHistory, Effect::LayOut]);
+    assert_eq!(
+        behind(reopening(Some(l()), None)).effects,
+        vec![Effect::Reopen]
+    );
+    // No take landed: nothing was served, and the next Publish reads again.
+    assert_eq!(
+        behind(laying_out(None, Some(p()))).next,
+        Some(Phase::Settled { line: None })
+    );
 }
 
 /// A fork's end while a cache lays out (a settle after a take, a `fork

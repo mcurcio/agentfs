@@ -52,7 +52,9 @@ use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{StateArea as _, StoreError};
 use agentfs_contracts::remote::{AlarmLabel, LocalFailure, RemoteFailure};
 use agentfs_contracts::replication::line::{LineKind, LineSeen, LineValue, PendingLine};
-use agentfs_contracts::replication::{BuiltPoint, Carried, RemoteRef, RemoteSpec, RetrySchedule};
+use agentfs_contracts::replication::{
+    BuiltPoint, Carried, CommitId, RemoteRef, RemoteSpec, RetrySchedule,
+};
 use agentfs_contracts::volume::{Cache as _, VolumeError, VolumeIdentity};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::cache::{self, CacheDir, CacheError, CacheLock};
@@ -145,6 +147,10 @@ pub enum HomeEvent {
     /// A call on [`HomeHost::domains`] may have ended a fork (a `fork_end`,
     /// a settle after a take): a stop held by a live fork is judged again.
     ForkEnded,
+    /// The home's ref watch read the volume's `line` at this commit. One the
+    /// serving or leaving host did not land is read again once it is idle: the home lost
+    /// writes, or another pod took the volume.
+    HomeLine(CommitId),
     /// The host's own: a worker's result, a new built point, a retry due.
     /// Made only by the host, handed to the caller through the
     /// [`HomeNotify`] given at [`HomeHost::open`].
@@ -449,6 +455,9 @@ pub struct HomeHost {
     /// A new built point was seen while a write was unresolved or a confirm
     /// owed (in a leaving cache, the one wait for every record built).
     dirty: bool,
+    /// The line the home's watch last read, not yet compared with the last
+    /// landed one.
+    line_at: Option<CommitId>,
     /// The watch on new built points while serving or fenced.
     watch: Option<Watch>,
     /// The one wait for every record built, once a leaving's views closed.
@@ -545,6 +554,7 @@ impl HomeHost {
             failures: 0,
             sends: 0,
             dirty: false,
+            line_at: None,
             watch: None,
             leaving: None,
             asked: None,
@@ -680,6 +690,7 @@ impl HomeHost {
             HomeEvent::ForkEnded => {
                 self.apply(PhaseEvent::ForkEnded, &mut turn)?;
             }
+            HomeEvent::HomeLine(at) => self.line_at = Some(at),
             HomeEvent::Woke(HomeWoke(wake)) => self.woke(wake, &mut turn)?,
         }
         self.drive(&mut turn)?;
@@ -810,6 +821,21 @@ impl HomeHost {
             if turn.ended {
                 self.note(turn);
                 return Ok(());
+            }
+            if (self.idle() || self.leaving_idle())
+                && let Some(at) = self.line_at.take()
+                && matches!(
+                    self.phase(),
+                    Some(
+                        Phase::Serving { line, pending: None, .. }
+                            | Phase::Leaving { line, pending: None, .. }
+                    ) if line.commit() != at
+                )
+            {
+                // Before the next stage or release, which would be built from a value
+                // the home may have lost.
+                self.queue.push_back(Effect::Confirm);
+                continue;
             }
             if self.dirty && (self.idle() || self.leaving_idle()) {
                 self.dirty = false;
@@ -1010,7 +1036,10 @@ impl HomeHost {
                 // patches appended; a serving cache's, the point built.
                 let laying_out = matches!(self.phase(), Some(Phase::LayingOut { .. }));
                 let tips = self.cache_tips(laying_out)?;
-                if !laying_out && tips.at <= landed.line().tips().at {
+                // A take's point is another cache's numbering: a serving cache
+                // stages after one only once the home lost its own stages.
+                let staged = matches!(landed.line().kind(), LineKind::Stage | LineKind::Release);
+                if !laying_out && staged && tips.at <= landed.line().tips().at {
                     // Nothing built since the last stage: no new line value.
                     if self.queue.front() == Some(&Effect::Send) {
                         self.queue.pop_front();
@@ -1207,7 +1236,13 @@ impl HomeHost {
         }
         self.closed = true;
         let Some(domains) = &mut self.domains else {
-            self.apply(PhaseEvent::Built, turn)?;
+            if self.confirm.is_some() {
+                // The release waits for a restart's confirm, as a built
+                // journal's does.
+                self.dirty = true;
+            } else {
+                self.apply(PhaseEvent::Built, turn)?;
+            }
             return Ok(());
         };
         domains.takes.stop(true);
@@ -1326,6 +1361,22 @@ impl HomeHost {
                 self.failures = 0;
                 self.sends = self.sends.saturating_add(1);
                 self.apply(PhaseEvent::Judged(Judgment::NotLanded), turn)?;
+            }
+            Answered::Judged(Ok(Judged::Behind(line))) => {
+                self.failures = 0;
+                self.sends = 0;
+                self.pending = None;
+                let value = *line.value();
+                eprintln!(
+                    "tree HomeBehind: {name}: the home {home} lost writes: its line is this \
+                     hold's {} at {value}; what the cache holds is sent again from it",
+                    line.line().kind().as_str()
+                );
+                self.stats.update(|stats| {
+                    stats.unsettled_since.get_or_insert_with(Instant::now);
+                });
+                self.landed = Some(line);
+                self.apply(PhaseEvent::Judged(Judgment::Behind(value)), turn)?;
             }
             Answered::Judged(Ok(Judged::Overtaken { by })) => {
                 self.failures = 0;

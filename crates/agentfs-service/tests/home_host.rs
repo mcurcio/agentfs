@@ -1519,3 +1519,77 @@ fn a_release_over_unfetched_tips_fetches_them() {
     assert_eq!(line.tips(), created.tips(), "released at the take's tips");
     assert_eq!(node.phase(), None, "no cache is kept");
 }
+
+/// The home's `line` and every tip it names put back to an older value.
+fn put_back(made: &Made, at: &str) {
+    let line = line_at(made.home.path(), at);
+    let root = prefix().carried(CarriedRef::Root);
+    let set = |name: &str, to: &str| {
+        git(made.home.path(), &["update-ref", name, to]).unwrap();
+    };
+    set(prefix().line().as_str(), at);
+    set(root.as_str(), &hex(line.tips().root));
+}
+
+/// The home of an idle serving host loses its stages, all of them: told of
+/// the line by its watch, the host stages what it holds again from its own
+/// take, though the take's built point is another cache's number and no
+/// record follows. A leaving host whose stage is lost settles only on a
+/// release that carries it. Mutations: skip a stage after a take whose point
+/// is not older, or judge the line another's → red.
+#[test]
+fn a_home_that_lost_writes_gets_them_again() {
+    let made = made("");
+    // An earlier cache with more built points than the next will have.
+    let mut first = Node::new(&made, "pod-a");
+    first.serve();
+    for text in ["1\n", "2\n", "3\n", "4\n"] {
+        first.write("a.txt", text.as_bytes());
+        let head = first.root_head();
+        first.until("staged", |n| {
+            n.serving() && made.line().1.tips().root == head
+        });
+    }
+    first.unpublish();
+    first.until("settled", |n| n.ended);
+    let mut node = Node::new(&made, "pod-b");
+    node.serve();
+    node.write("a.txt", b"kept\n");
+    let head = node.root_head();
+    node.until("the write staged", |n| {
+        n.serving() && made.line().1.tips().root == head
+    });
+    let take = git(
+        made.home.path(),
+        &["reflog", "show", "--format=%H", prefix().line().as_str()],
+    )
+    .unwrap()
+    .lines()
+    .find(|at| line_at(made.home.path(), at).kind() == LineKind::Take)
+    .expect("the take")
+    .to_owned();
+    put_back(&made, &take);
+    assert_ne!(made.line().1.tips().root, head, "the write is lost");
+    let turn = node
+        .host()
+        .on(HomeEvent::HomeLine(take.parse().unwrap()))
+        .unwrap();
+    node.handle(turn);
+    node.until("the write staged again", |n| {
+        n.serving() && made.line().1.tips().root == head
+    });
+    assert_eq!(made.line().1.hold(), Some(&label("pod-b")));
+    // Lost again as the host leaves: told nothing, its release finds out.
+    put_back(&made, &take);
+    node.unpublish();
+    node.until("settled", |n| n.ended);
+    let (_, line) = made.line();
+    assert_eq!((line.kind(), line.tips().root), (LineKind::Release, head));
+    let refs = made.refs();
+    assert!(
+        !refs
+            .keys()
+            .any(|name| name.contains("/fenced/") || name.contains("/diverged/")),
+        "{refs:?}"
+    );
+}

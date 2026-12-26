@@ -5,13 +5,17 @@
 //! time: a send takes only a [`Recorded`] pending, durable before it goes,
 //! and a write that does not report landed is judged by reading `line`
 //! again, never by git's text. A next value is built only from a [`Landed`]
-//! one, which only this module makes.
+//! one, which only this module makes. A line this hold itself wrote is never
+//! a takeover: one that is neither the pending value nor its previous one
+//! says the home lost writes, and is where this writer goes on.
 //!
 //! A send lists the prefix afresh and derives its refs from that listing:
 //! each tip this write changes is sent plain where the home still holds the
-//! line's value of it (or nothing); where another writer moved it, the home's
+//! line's value of it (or nothing), or an ancestor of this one (a home that
+//! lost writes); where another writer moved it, the home's
 //! value is kept and this one saved under `diverged/<ref>/<found>`, create
-//! or forward, so every later write forwards the same save. A take from a
+//! or forward, so every later write forwards the same save; a save there
+//! that this one does not follow is kept the same way. A take from a
 //! held line whose value is not a take also creates
 //! `fenced/<that hold>/line` at that value, which the take's own history
 //! would otherwise stop reaching at the next stage.
@@ -101,6 +105,10 @@ pub enum Judged {
     /// `line` is still the pending's previous value: send the same pending
     /// again.
     NotLanded,
+    /// `line` is another value this hold wrote: the home lost the writes after
+    /// it. The next write is built from it; the pending can no longer land,
+    /// leased at a value the home does not hold.
+    Behind(Landed),
     /// `line` is anything else: another hold, `by`, wrote it.
     Overtaken { by: Option<Label> },
 }
@@ -387,7 +395,17 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         for tip in tip_refs(&self.prefix, pending.line.tips()) {
             let was = before.as_ref().and_then(|b| value_of(b.tips(), &tip));
             let home = listed.get(tip.name.as_str()).copied();
-            if was == Some(tip.commit) || home == Some(tip.commit) {
+            if home == Some(tip.commit) {
+                continue;
+            }
+            // Behind this value: the line's own, or, on a home that lost
+            // writes, an older one.
+            let behind = match home {
+                Some(found) => was == Some(found) || self.precedes(found, tip.commit)?,
+                None => true,
+            };
+            if was == Some(tip.commit) && !behind {
+                // Not this write's, and another writer moved it.
                 continue;
             }
             match tip.kind {
@@ -398,8 +416,8 @@ impl<R: Remote + LineObjects> HomeLease<R> {
                     }
                 }
                 TipKind::Carried(of) => match home {
-                    Some(found) if Some(found) != was => {
-                        let saved = self.prefix.diverged(of, found);
+                    Some(found) if !behind => {
+                        let saved = self.save_beside(&listed, of, found, tip.commit)?;
                         if listed.get(saved.as_str()) != Some(&tip.commit) {
                             updates.push(RefUpdate::forward(saved.clone(), tip.commit));
                         }
@@ -437,9 +455,41 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         }
     }
 
+    /// Where `tip` is saved beside the ref `of`, which holds `found`:
+    /// `diverged/<of>/<found>`, or, where a save this one does not follow is
+    /// there already, beside that one.
+    fn save_beside(
+        &mut self,
+        listed: &BTreeMap<String, CommitId>,
+        of: CarriedRef,
+        mut found: CommitId,
+        tip: CommitId,
+    ) -> Result<RemoteRef, (AlarmLabel, String)> {
+        // Each save names the value beside it, so the walk ends within them.
+        for _ in 0..=listed.len() {
+            let saved = self.prefix.diverged(of, found);
+            match listed.get(saved.as_str()) {
+                Some(held) if *held != tip && !self.precedes(*held, tip)? => found = *held,
+                _ => return Ok(saved),
+            }
+        }
+        Err((
+            AlarmLabel::Local,
+            "the home's saves under diverged/ name each other in a ring".to_owned(),
+        ))
+    }
+
+    /// Whether `of` is an ancestor of `tip`, in what the cache holds: a value
+    /// this writer (or the one before it) sent.
+    fn precedes(&mut self, of: CommitId, tip: CommitId) -> Result<bool, (AlarmLabel, String)> {
+        self.remote
+            .reaches(tip, of)
+            .map_err(|e| (AlarmLabel::Local, e.message))
+    }
+
     /// `line` read after a send of `pending` that did not report landed:
-    /// the pending value, landed; its previous value, not landed; anything
-    /// else, overtaken.
+    /// the pending value, landed; its previous value, not landed; another
+    /// value of this hold, behind; anything else, overtaken.
     ///
     /// # Errors
     ///
@@ -453,12 +503,13 @@ impl<R: Remote + LineObjects> HomeLease<R> {
         if now == pending.line.previous().map(LineValue::commit) {
             return Ok(Judged::NotLanded);
         }
-        self.overtaken()
+        let seen = self.read()?;
+        Ok(self.other(seen))
     }
 
-    /// `line` read at a restart with nothing pending: `last`, the value the
-    /// record says this hold landed, still there is `Landed`; anything else
-    /// is `Overtaken`. Never `NotLanded`.
+    /// `line` read with nothing pending: `last`, the value the record says
+    /// this hold landed, still there is `Landed`; another value of this hold,
+    /// `Behind`; anything else is `Overtaken`. Never `NotLanded`.
     ///
     /// # Errors
     ///
@@ -466,18 +517,22 @@ impl<R: Remote + LineObjects> HomeLease<R> {
     pub fn confirm(&mut self, last: &LineValue) -> Result<Judged, LeaseError> {
         match self.read()? {
             Some(seen) if seen.value == *last => Ok(Judged::Landed(landed(seen.value, seen.line))),
-            Some(seen) => Ok(Judged::Overtaken {
-                by: seen.line.hold().cloned(),
-            }),
-            None => Ok(Judged::Overtaken { by: None }),
+            seen => Ok(self.other(seen)),
         }
     }
 
-    /// The home's line, read as another hold's: overtaken by its hold.
-    fn overtaken(&mut self) -> Result<Judged, LeaseError> {
-        Ok(Judged::Overtaken {
-            by: self.read()?.and_then(|seen| seen.line.hold().cloned()),
-        })
+    /// The home's line, not a value this writer expected: behind when this
+    /// hold wrote it (one host holds the cache's lock, and a pod runs on one
+    /// node, so nothing else writes as this hold), else overtaken.
+    fn other(&self, seen: Option<LineSeen>) -> Judged {
+        match seen {
+            Some(seen) if seen.line.hold() == Some(&self.hold) => {
+                Judged::Behind(landed(seen.value, seen.line))
+            }
+            seen => Judged::Overtaken {
+                by: seen.and_then(|seen| seen.line.hold().cloned()),
+            },
+        }
     }
 
     /// Whether the home's `line`, fetched, reaches every one of `tips`: an
