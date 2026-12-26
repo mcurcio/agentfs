@@ -55,16 +55,24 @@ impl AttachedLookup for Nobody {
 type Service = TreesService<TreeStore, Events>;
 
 /// A served volume: its recording, its sessions and Trees on its store.
-struct Volume {
-    rec: Arc<Recording>,
+pub(crate) struct Volume {
+    pub(crate) rec: Arc<Recording>,
     sessions: Sessions,
     trees: Service,
     ordinal: u64,
 }
 
 impl Volume {
-    fn create(dir: &Path) -> Self {
-        let rec = Recording::create(dir, &identity(), None, &PodContext::default()).unwrap();
+    pub(crate) fn create(dir: &Path) -> Self {
+        Self::serving(Recording::create(dir, &identity(), None, &PodContext::default()).unwrap())
+    }
+
+    /// The volume in `dir`, recovered and served again.
+    pub(crate) fn open(dir: &Path) -> Self {
+        Self::serving(Recording::open(dir, &PodContext::default()).unwrap())
+    }
+
+    fn serving(rec: Arc<Recording>) -> Self {
         let sessions = Sessions::new(Arc::clone(&rec));
         let trees = TreesService::restore(TreeStore::new(Arc::clone(&rec)), Events).unwrap();
         Self {
@@ -94,16 +102,16 @@ impl Volume {
         self.sessions.session(session).unwrap()
     }
 
-    fn agent(&mut self) -> TreeSession {
+    pub(crate) fn agent(&mut self) -> TreeSession {
         self.client(ROOT, "cli", "agent")
     }
 
-    fn head(&self) -> CommitId {
+    pub(crate) fn head(&self) -> CommitId {
         self.rec.head_commit(ROOT).unwrap()
     }
 
     /// Every take until no tree has one to land.
-    fn take_all(&self) {
+    pub(crate) fn take_all(&self) {
         loop {
             match self.rec.progress().unwrap() {
                 Progress::Landed => {}
@@ -138,7 +146,7 @@ impl Volume {
         }
     }
 
-    fn read(&self, tree: TreeId, path: &str) -> Option<Vec<u8>> {
+    pub(crate) fn read(&self, tree: TreeId, path: &str) -> Option<Vec<u8>> {
         let session = self.sessions.session(self.read_session(tree))?;
         session.lock().unwrap().read(path).ok()
     }
@@ -158,7 +166,7 @@ impl Volume {
 
 /// `path` written whole as `bytes` and closed, its missing parent
 /// directories made first.
-fn save(session: &TreeSession, path: &str, bytes: &[u8]) {
+pub(crate) fn save(session: &TreeSession, path: &str, bytes: &[u8]) {
     let mut guard = session.lock().unwrap();
     let mut dir = String::new();
     for part in path
@@ -188,7 +196,7 @@ fn tree_name(path: &str) -> TreeName {
 }
 
 /// `git` in the state area's store; its stdout, trimmed.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .env("GIT_DIR", dir.join("history.git"))
         .args(args)

@@ -15,7 +15,7 @@ use std::process::Stdio;
 use agentfs_contracts::TreeId;
 use agentfs_contracts::apply::{ApplyEntry, ObjectId, RestoreScope, Source};
 use agentfs_contracts::meta::{Kind, Meta};
-use agentfs_contracts::paths::TreeName;
+use agentfs_contracts::paths::{RepoPath, TreeName};
 use agentfs_contracts::pod::WriterAt;
 use agentfs_contracts::replication::CommitId;
 use agentfs_forms::ports::Folder;
@@ -106,6 +106,23 @@ pub enum PlanRefusal {
     /// that took nothing).
     #[error("the commit changes nothing to revert")]
     RevertsNothing,
+}
+
+impl PlanRefusal {
+    /// The path it names, if it names one.
+    pub fn path(&self) -> Option<&TreeName> {
+        match self {
+            Self::NothingAt(path)
+            | Self::Untracked(path)
+            | Self::GroupMember(path)
+            | Self::NestedObjects(path)
+            | Self::NotADirectory(path) => Some(path),
+            Self::UnknownCommit(_)
+            | Self::NotOnLine(_)
+            | Self::RootCommit
+            | Self::RevertsNothing => None,
+        }
+    }
 }
 
 /// A plan not made: refused, or the engine failed.
@@ -377,10 +394,32 @@ impl Recording {
         base: CommitId,
         changes: &[crate::inbox::PatchChange],
     ) -> Result<ApplyPlan, PlanError> {
-        use crate::inbox::PatchChange;
         if !self.on_line(base)? {
             return Err(PlanRefusal::NotOnLine(base).into());
         }
+        Ok(ApplyPlan {
+            entries: self.plan_changes(base, changes, &mut |refusal| Err(refusal.into()))?,
+            store: self.history().snapshot().repo().path().to_owned(),
+            inbox: Some(inbox.to_owned()),
+        })
+    }
+
+    /// The entries that make `base`'s version of the paths `changes` names
+    /// what they say, for a patch's plan ([`Recording::plan_inbox`]) and a
+    /// change made outside the volume ([`Recording::plan_outside`]). A
+    /// change no plan writes is given to `refuse`, which fails the plan or
+    /// has it go on without that change.
+    ///
+    /// # Errors
+    ///
+    /// `refuse`'s; the engine's.
+    pub(super) fn plan_changes(
+        &self,
+        base: CommitId,
+        changes: &[crate::inbox::PatchChange],
+        refuse: &mut dyn FnMut(PlanRefusal) -> Result<(), PlanError>,
+    ) -> Result<Vec<ApplyEntry>, PlanError> {
+        use crate::inbox::PatchChange;
         let snapshot = self.history().snapshot();
         let repo = snapshot.repo();
         // `base` read at the paths the patch names and the directories above
@@ -389,8 +428,14 @@ impl Recording {
         let root = before.root()?;
         let mut held = BTreeMap::new();
         let mut wanted = BTreeMap::new();
+        let mut planned = Vec::with_capacity(changes.len());
         for change in changes {
             let path = change.path().as_str();
+            if let Some(refusal) = self.unwritten(change, &before)? {
+                refuse(refusal)?;
+                continue;
+            }
+            planned.push(change);
             if let Some(entry) = before.get(path)? {
                 held.insert(path.to_owned(), entry);
             }
@@ -398,7 +443,7 @@ impl Recording {
                 wanted.insert(path.to_owned(), Held::Dir(*meta));
             }
         }
-        for change in changes {
+        for change in planned {
             let PatchChange::File {
                 path,
                 to: Some((blob, mode)),
@@ -409,7 +454,15 @@ impl Recording {
             // A git tree holds no directory records of its own, so a patch
             // pushed with plain git (or built by `patch submit`) names none
             // for a new directory: each one its file needs is made here.
-            parents(path, &before, &held, &mut wanted, root)?;
+            match parents(path, &before, &held, &mut wanted, root) {
+                Ok(()) => {}
+                Err(PlanError::Refused(refusal)) => {
+                    held.remove(path.as_str());
+                    refuse(refusal)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let kind = if *mode == 0o120000 {
                 Kind::Symlink
             } else {
@@ -433,12 +486,75 @@ impl Recording {
         }
         #[cfg(feature = "oracle")]
         before.matches_layout(oid(base))?;
-        let entries = self.plan(&held, &wanted)?;
-        Ok(ApplyPlan {
-            entries,
-            store: repo.path().to_owned(),
-            inbox: Some(inbox.to_owned()),
-        })
+        self.plan(&held, &wanted)
+    }
+
+    /// Why no plan writes `change` over `before`, if none does: a file
+    /// history keeps in pieces, or a new name the rules keep untracked or
+    /// make a database group's member, its new directories included.
+    fn unwritten(
+        &self,
+        change: &crate::inbox::PatchChange,
+        before: &CommitLayout<'_>,
+    ) -> Result<Option<PlanRefusal>, PlanError> {
+        use crate::inbox::PatchChange;
+        let path = change.path();
+        let there = before.get(path.as_str())?;
+        if matches!(there, Some(Held::Opaque { .. })) {
+            return Ok(Some(PlanRefusal::GroupMember(path.clone())));
+        }
+        let kind = match change {
+            PatchChange::File { to: None, .. } | PatchChange::Dir { to: None, .. } => {
+                return Ok(None);
+            }
+            PatchChange::Dir { .. } => Kind::Dir,
+            PatchChange::File {
+                to: Some((_, 0o120000)),
+                ..
+            } => Kind::Symlink,
+            PatchChange::File { .. } => Kind::File,
+        };
+        if there.is_some_and(|there| there.kind() == kind) {
+            return Ok(None);
+        }
+        let mut new = vec![(path.as_str(), kind)];
+        let mut dir = agentfs_contracts::paths::parent_of(path.as_str());
+        while !dir.is_empty() && !matches!(before.get(dir)?, Some(Held::Dir(_))) {
+            new.push((dir, Kind::Dir));
+            dir = agentfs_contracts::paths::parent_of(dir);
+        }
+        for (path, kind) in new.into_iter().rev() {
+            if let Some(refusal) = self.unplaced(path, kind)? {
+                return Ok(Some(refusal));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why no plan makes a new entry at `path`, if none does: the rules
+    /// keep it untracked, or make it a database group's member.
+    fn unplaced(&self, path: &str, kind: Kind) -> Result<Option<PlanRefusal>> {
+        let kind = match kind {
+            Kind::Dir => agentfs_rules::NewKind::Dir,
+            Kind::Symlink => agentfs_rules::NewKind::Symlink,
+            Kind::File => agentfs_rules::NewKind::File,
+        };
+        Ok(
+            match self
+                .rules()
+                .place(path, kind, agentfs_rules::PathFacts::default())
+            {
+                agentfs_rules::Placement::Untracked(_) => {
+                    Some(PlanRefusal::Untracked(tree_name(path)?))
+                }
+                // A new name the rules make a database group's member: no
+                // plan writes a member as a file.
+                agentfs_rules::Placement::Tracked(form) if form.group().is_some() => {
+                    Some(PlanRefusal::GroupMember(tree_name(path)?))
+                }
+                agentfs_rules::Placement::Tracked(_) => None,
+            },
+        )
     }
 
     /// The entries that make `held` into `wanted` (each a layout of the
@@ -468,26 +584,10 @@ impl Recording {
             if kept == Some(entry) {
                 continue;
             }
-            if kept.is_none() {
-                let kind = match entry.kind() {
-                    Kind::Dir => agentfs_rules::NewKind::Dir,
-                    Kind::Symlink => agentfs_rules::NewKind::Symlink,
-                    Kind::File => agentfs_rules::NewKind::File,
-                };
-                let placed = self
-                    .rules()
-                    .place(path, kind, agentfs_rules::PathFacts::default());
-                match placed {
-                    agentfs_rules::Placement::Untracked(_) => {
-                        return Err(PlanRefusal::Untracked(tree_name(path)?).into());
-                    }
-                    // A new name the rules make a database group's member:
-                    // no plan writes a member as a file.
-                    agentfs_rules::Placement::Tracked(form) if form.group().is_some() => {
-                        return Err(PlanRefusal::GroupMember(tree_name(path)?).into());
-                    }
-                    agentfs_rules::Placement::Tracked(_) => {}
-                }
+            if kept.is_none()
+                && let Some(refusal) = self.unplaced(path, entry.kind())?
+            {
+                return Err(refusal.into());
             }
             match entry {
                 Held::Dir(meta) => dirs.push(ApplyEntry::Dir {
@@ -945,6 +1045,15 @@ fn lost_paths(snapshot: &BuiltSnapshot, incoming: Oid) -> Result<Vec<TreeName>> 
         }
         at = read.parents.first().copied();
     }
+    lost_in(repo, incoming, &collisions)
+}
+
+/// The paths `collisions`, of a landing of `incoming`, name.
+pub(super) fn lost_in(
+    repo: &TreeGit,
+    incoming: Oid,
+    collisions: &[agentfs_referee::Collision],
+) -> Result<Vec<TreeName>> {
     let names = format::read_commit_snapshot(repo, incoming)?.names;
     let mut paths = BTreeSet::new();
     // The collisions that decided the loss: a `Whole` collision is the
@@ -992,15 +1101,15 @@ fn depth(path: &str) -> usize {
     path.split('/').count()
 }
 
-fn tree_name(path: &str) -> Result<TreeName> {
+pub(super) fn tree_name(path: &str) -> Result<TreeName> {
     TreeName::new(path).map_err(|_| Error::Format)
 }
 
-fn oid(commit: CommitId) -> Oid {
+pub(super) fn oid(commit: CommitId) -> Oid {
     Oid::from_bytes(commit.as_bytes()).unwrap_or(Oid::ZERO_SHA1)
 }
 
-fn commit_id(oid: Oid) -> CommitId {
+pub(super) fn commit_id(oid: Oid) -> CommitId {
     let mut bytes = [0; 20];
     bytes.copy_from_slice(oid.as_bytes());
     CommitId::from_bytes(bytes)
@@ -1501,7 +1610,7 @@ impl TreeActor {
     }
 
     /// Rules' form for a new name at `path` of `kind`.
-    fn placed(&self, path: &str, kind: Kind) -> Result<agentfs_contracts::forms::Form> {
+    pub(super) fn placed(&self, path: &str, kind: Kind) -> Result<agentfs_contracts::forms::Form> {
         let kind = match kind {
             Kind::File => agentfs_rules::NewKind::File,
             Kind::Dir => agentfs_rules::NewKind::Dir,
@@ -1546,8 +1655,119 @@ impl GroupWrite {
     }
 }
 
+impl Recording {
+    /// The files of `version`, any commit of a tree in history, as an
+    /// ordinary git tree would hold them, in path order: each one's blob and
+    /// git mode. Left out: a directory with no file in it, a file history
+    /// keeps by pieces (a database), and any path git refuses (a nested
+    /// repository's `.git`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no commit of history; a failed read.
+    pub fn plain_files(&self, version: CommitId) -> Result<Vec<PlainFile>, Error> {
+        let snapshot = self.history().snapshot();
+        let repo = snapshot.repo();
+        let version = oid(version);
+        repo.read_commit(version).map_err(|_| Error::NotFound)?;
+        Ok(layout(repo, version)?
+            .into_iter()
+            .filter_map(|(path, held)| match held {
+                Held::File { blob, meta } => Some(PlainFile {
+                    path: RepoPath::new(path).ok()?,
+                    blob: commit_id(blob),
+                    mode: crate::layout::file_mode(&meta),
+                }),
+                Held::Dir(_) | Held::Opaque { .. } => None,
+            })
+            .collect())
+    }
+}
+
+/// One file of a version as an ordinary git tree holds it
+/// ([`Recording::plain_files`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainFile {
+    pub path: RepoPath,
+    /// Its blob's id, in the volume's `history.git`.
+    pub blob: CommitId,
+    /// `100644`, `100755` or `120000`.
+    pub mode: u32,
+}
+
+/// Each written file's blob and length, in its records' order.
+pub(super) type WrittenBlobs = Vec<(Oid, u64)>;
+
+/// `entries`, planned on the commit `tree` is of, as the records of a change
+/// made outside, and each written file's blob and length, read from `store`:
+/// a file that replaces a directory removes the empty ones under it too.
+pub(super) fn outside_records(
+    recording: &Recording,
+    store: &TreeGit,
+    tree: &super::tree::Tree,
+    entries: Vec<ApplyEntry>,
+) -> Result<(Vec<ApplyRecord>, WrittenBlobs)> {
+    let written: BTreeSet<String> = entries
+        .iter()
+        .filter(|e| matches!(e, ApplyEntry::File { .. }))
+        .map(|e| e.path().as_str().to_owned())
+        .collect();
+    let mut removes: BTreeSet<String> = tree
+        .dirs
+        .iter()
+        .map(|(path, _)| path.to_string())
+        .filter(|path| {
+            let mut at = path.as_str();
+            while !at.is_empty() && !written.contains(at) {
+                at = agentfs_contracts::paths::parent_of(at);
+            }
+            !at.is_empty()
+        })
+        .collect();
+    let (mut records, mut blobs) = (Vec::new(), Vec::new());
+    for entry in entries {
+        match entry {
+            ApplyEntry::Remove { path } => {
+                removes.insert(path.as_str().to_owned());
+            }
+            ApplyEntry::Dir { path, meta } => records.push(ApplyRecord::Dir {
+                path: path.as_str().to_owned(),
+                meta,
+            }),
+            ApplyEntry::File { path, blob, meta } => {
+                let path = path.as_str();
+                let there = tree
+                    .names
+                    .get(path)
+                    .copied()
+                    .filter(|_| !removes.contains(path));
+                let form = match there {
+                    Some(object) => tree.form(object),
+                    None => recording.actor()?.placed(path, meta.kind)?,
+                };
+                records.push(ApplyRecord::File {
+                    path: path.to_owned(),
+                    meta,
+                    form,
+                });
+                let blob = Oid::from_bytes(blob.as_bytes())?;
+                blobs.push((blob, store.blob_size(blob)?));
+            }
+            // No plan of plain files writes one.
+            ApplyEntry::Group { .. } => return Err(Error::Invalid),
+        }
+    }
+    let mut removes: Vec<String> = removes.into_iter().collect();
+    removes.sort_by(|a, b| depth(b).cmp(&depth(a)).then(a.cmp(b)));
+    records.splice(
+        0..0,
+        removes.into_iter().map(|path| ApplyRecord::Remove { path }),
+    );
+    Ok((records, blobs))
+}
+
 /// Where one file of an Apply step takes its bytes from.
-enum ByteSource {
+pub(super) enum ByteSource {
     /// A blob of the plan's store, `len` bytes.
     Blob { oid: Oid, len: u64 },
     /// Bytes already read: a database group member's, assembled from its
@@ -1556,7 +1776,7 @@ enum ByteSource {
 }
 
 impl ByteSource {
-    fn len(&self) -> u64 {
+    pub(super) fn len(&self) -> u64 {
         match self {
             Self::Blob { len, .. } => *len,
             Self::Held(bytes) => bytes.len() as u64,
@@ -1564,13 +1784,13 @@ impl ByteSource {
     }
 }
 
-/// An Apply step's files laid end to end, in chunks of at most
+/// A step's files laid end to end, in chunks of at most
 /// [`TAKE_CHUNK`] bytes, as its chunk records hold them: each blob opened
 /// when the stream reaches it and let go when it is passed
 /// ([`plan::blob_image`]: in memory up to its streaming threshold, else
 /// streamed by `git cat-file` into an unlinked file). One chunk and one
 /// blob in memory at a time, however large the step.
-struct StreamedBytes<'a> {
+pub(super) struct StreamedBytes<'a> {
     store: &'a TreeGit,
     sources: &'a [ByteSource],
     /// The next source to open.
@@ -1580,7 +1800,7 @@ struct StreamedBytes<'a> {
 }
 
 impl<'a> StreamedBytes<'a> {
-    fn new(store: &'a TreeGit, sources: &'a [ByteSource]) -> Self {
+    pub(super) fn new(store: &'a TreeGit, sources: &'a [ByteSource]) -> Self {
         Self {
             store,
             sources,

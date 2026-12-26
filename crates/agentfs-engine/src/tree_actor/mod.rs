@@ -23,6 +23,7 @@ mod live;
 mod meta;
 #[cfg(feature = "oracle")]
 pub mod oracle;
+mod outside;
 mod pointers;
 mod points;
 mod recording;
@@ -57,7 +58,7 @@ use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
-pub use apply::{Applied, ApplyPlan, ForkOutcome, PlanError, PlanRefusal};
+pub use apply::{Applied, ApplyPlan, ForkOutcome, PlainFile, PlanError, PlanRefusal};
 pub(crate) use call_path::ActorGuard;
 pub use call_path::{Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, Then};
 pub(crate) use groups::GroupHeld;
@@ -83,6 +84,7 @@ pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
 pub use live::{LiveOutcome, LivePatch, LiveRows, LiveWrites};
+pub use outside::{OutsideChange, OutsideTaken};
 
 /// The variable a `failpoints` build of the `agentfs` binary reads a
 /// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
@@ -1205,8 +1207,8 @@ impl TreeActor {
             } = &record.entry
             {
                 rows.apply(written)?;
-                let tree = change.build_cost()?.map(|(tree, _)| tree);
-                apply_sources(&mut sources, queue_sources(tree, pointers)?);
+                let source = change.source(record.seq.get())?;
+                apply_sources(&mut sources, queue_sources(source, pointers)?);
             }
         }
         Ok((rows, sources))
@@ -2029,7 +2031,7 @@ impl TreeActor {
         // A take's step, and a save's, comes after its chunk records.
         let ahead = match change {
             Change::Take { take, .. } => take.chunks,
-            Change::Apply { chunks, .. } => *chunks,
+            Change::Apply { chunks, .. } | Change::Outside { chunks, .. } => *chunks,
             Change::Fork { start, .. } => journal::ForkStart::chunks(start.as_deref()),
             Change::Save {
                 outcome: SaveOutcome::Saved { chunks, .. },
@@ -2061,7 +2063,7 @@ impl TreeActor {
                 pointers.push(self.change(chain, Some(step.clone())));
             }
             self.pointers.check_targets(&pointers)?;
-            let sources = queue_sources(cost.map(|(tree, _)| tree), &pointers)?;
+            let sources = queue_sources(change.source(self.next + ahead)?, &pointers)?;
             // A take's bytes, then the take: no compaction comes between.
             let mut tails = Vec::new();
             for chunk in chunks {

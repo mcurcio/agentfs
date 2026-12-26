@@ -92,6 +92,18 @@ impl BuiltRefs {
         self.carried()
     }
 
+    /// Blocks until a built event moves the built point past `after`, at
+    /// most `at_most`: whether one did.
+    ///
+    /// # Errors
+    ///
+    /// As [`BuiltRefs::next`].
+    pub fn moved_within(&self, after: BuiltPoint, at_most: Duration) -> Result<bool, StoreError> {
+        self.history()?
+            .wait_built_past_within(after.0, at_most, &self.cancelled)
+            .map_err(stopped)
+    }
+
     /// Waits `at_most` or until `cancel` or the stop: `Stopped` then,
     /// `Ok(())` at the deadline.
     pub fn rest(&self, at_most: Duration) -> Result<(), StoreError> {
@@ -136,6 +148,7 @@ fn row(chain: Chain) -> RowRef {
         Chain::Trees(fork) => RowRef::Trees(fork),
         Chain::Clients(tree) => RowRef::Clients(tree),
         Chain::Patches => RowRef::Patches,
+        Chain::Branch => RowRef::Branch,
     }
 }
 

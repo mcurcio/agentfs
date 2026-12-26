@@ -291,12 +291,59 @@ pub fn land(
     })
 }
 
+/// The answer for a change that may not land, whatever the upstream holds: `path` in it cannot be
+/// kept. The upstream unchanged, every version of the change lost whole to that entry (R3e), its
+/// own losses as [`land`] gives them.
+pub fn refuse(
+    upstream: &Snapshot,
+    base: &Snapshot,
+    incoming: &Snapshot,
+    prior: &PriorDecisions,
+    path: &str,
+) -> Result<Decision> {
+    let (base, incoming) = crossing::landing(base, incoming)?;
+    let upstream = upstream.by_line()?;
+    let mut judged = judge(&upstream, &base.by_line()?, &incoming.by_line()?, prior)?;
+    let entry = Version::Entry {
+        path: path.to_owned(),
+    };
+    for candidate in &mut judged.candidates {
+        candidate
+            .loss
+            .get_or_insert_with(|| (entry.clone(), CollisionKind::Whole));
+    }
+    let decision = whole::whole(&upstream, upstream.clone(), judged.candidates);
+    Ok(Decision {
+        snapshot: decision.snapshot.stored()?,
+        collisions: decision.collisions,
+    })
+}
+
+/// A change judged: every version of it with its own loss, and the upstream with it applied.
+struct Judged {
+    candidates: Vec<verdicts::Candidate>,
+    applied: ByLine,
+}
+
 fn land_by_line(
     upstream: &ByLine,
     base: &ByLine,
     incoming: &ByLine,
     prior: &PriorDecisions,
 ) -> Result<Decision<Expanded>> {
+    let Judged {
+        candidates,
+        applied,
+    } = judge(upstream, base, incoming, prior)?;
+    Ok(whole::whole(upstream, applied, candidates))
+}
+
+fn judge(
+    upstream: &ByLine,
+    base: &ByLine,
+    incoming: &ByLine,
+    prior: &PriorDecisions,
+) -> Result<Judged> {
     let verdicts::Verdicts {
         mut candidates,
         applied_names,
@@ -377,7 +424,10 @@ fn land_by_line(
     }
     // Rule 13: each value the change wrote, over the upstream's.
     entries::apply(base, incoming, &mut applied)?;
-    Ok(whole::whole(upstream, applied, candidates))
+    Ok(Judged {
+        candidates,
+        applied,
+    })
 }
 
 /// The keys of the upstream a landing of the change from `base` to `incoming` reads beside its

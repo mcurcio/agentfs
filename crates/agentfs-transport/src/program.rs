@@ -144,6 +144,8 @@ impl BindError {
 /// Where a read of `line` at depth 1 is kept in the kept repository: each
 /// fetched ref under it, by its name past `refs/`.
 const FETCHED_ONE: &str = "refs/keep/fetched/";
+/// Where [`GitProgram::fetch_branch`] keeps a published branch.
+const FETCHED_BRANCH: &str = "refs/fetched/";
 /// The last line commit written.
 const PENDING_REF: &str = "refs/keep/pending";
 /// The credential-store file beside the kept repository's objects.
@@ -943,6 +945,45 @@ impl GitProgram {
                 .filter(|(number, tip)| before.get(number) != Some(tip))
                 .collect(),
         })
+    }
+
+    /// The published branch `name` fetched with its whole history into the
+    /// kept repository, where it stays reachable: its newest commit there,
+    /// or none where the remote has no such branch. Neither the state
+    /// area's repository nor any other ref is written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Remote::fetch`]'s; the kept repository then holds what it held.
+    pub fn fetch_branch(&mut self, name: &RemoteRef) -> Result<Option<CommitId>, RemoteFailure> {
+        if !self.list(&[name.as_str()])?.contains_key(name.as_str()) {
+            return Ok(None);
+        }
+        let url = self.url().to_owned();
+        let into = format!("{FETCHED_BRANCH}{}", past_refs(name.as_str()));
+        let spec = format!("+{}:{into}", name.as_str());
+        self.unbounded(
+            &self.kept,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                &url,
+                &spec,
+            ],
+        )?;
+        let local = |why: String| RemoteFailure::NotSent {
+            label: AlarmLabel::Local,
+            message: format!("reading {into}: {why}"),
+        };
+        self.checked(&self.kept, &["rev-parse", "--verify", &into])
+            .map_err(|e| local(e.to_string()))?
+            .trim()
+            .parse::<CommitId>()
+            .map(Some)
+            .map_err(|e| local(e.to_string()))
     }
 
     /// The inbox's listing, `args` run in the kept repository, answered by

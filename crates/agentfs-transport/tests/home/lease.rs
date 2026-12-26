@@ -118,6 +118,7 @@ impl Node {
             name: RemoteName::parse("home").unwrap(),
             push_url: url.to_owned(),
             published: None,
+            branch: None,
             files: CredentialFiles::default(),
             proxy: None,
         };

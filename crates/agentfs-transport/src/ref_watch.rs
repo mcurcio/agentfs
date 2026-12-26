@@ -354,6 +354,7 @@ mod tests {
             name: agentfs_contracts::name::RemoteName::parse("home").unwrap(),
             push_url: url.to_owned(),
             published: None,
+            branch: None,
             files: agentfs_contracts::replication::CredentialFiles::default(),
             proxy: None,
         }

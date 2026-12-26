@@ -18,6 +18,7 @@ use super::history::{self, refs};
 use super::journal::durable::RecordNo;
 use super::journal::{Change, DecidedFile, TakeHead, TakeRecord, Target};
 use super::live::{LiveOutcome, LivePatch};
+use super::outside::OutsideTaken;
 use super::stages::{Hold, Timer, Which, section};
 use super::{Error, Result, Took, TreeActor};
 use agentfs_contracts::TreeId;
@@ -68,6 +69,8 @@ pub(in crate::tree_actor) struct Decision {
     /// A live patch's take (R19): the patch and its outcome, whose verdict
     /// the take's own step records (R19.4).
     pub live: Option<(LivePatch, LiveOutcome)>,
+    /// A change made outside the volume: what the take's own step settles.
+    pub outside: Option<OutsideTaken>,
     started: Instant,
 }
 
@@ -285,7 +288,10 @@ fn decide_landing(
             )));
         }
     }
+    // A change that may not land is judged, never walked: it loses whole.
+    let unsupported = history::message::unsupported(&commit.message)?;
     if base == current
+        && unsupported.is_empty()
         && let Some(streamed) = history::fast_forward::fast_forward(repo, base, incoming)?
     {
         #[cfg(feature = "oracle")]
@@ -336,6 +342,7 @@ fn decide_landing(
                     },
                 )
             }),
+            outside: OutsideTaken::of(repo, incoming, &[])?,
             started,
         }));
     }
@@ -347,11 +354,12 @@ fn decide_landing(
     let mine = history::tree_snapshot(repo, snapshot.tree_at(tree)?)?;
     let decided = plan::decide_landing(snapshot, tree, &mine, incoming)?;
     #[cfg(feature = "oracle")]
-    if base == current {
+    if base == current && unsupported.is_empty() {
         super::oracle::refused(&decided.head)?;
     }
     reads.extend(decided.reads.iter().cloned());
-    judged(
+    let outside = OutsideTaken::of(repo, incoming, &decided.collisions)?;
+    let decision = judged(
         snapshot,
         inputs,
         (entry, plan_of),
@@ -359,8 +367,11 @@ fn decide_landing(
         decided,
         reads,
         started,
-    )
-    .map(Some)
+    )?;
+    Ok(Some(Decision {
+        outside,
+        ..decision
+    }))
 }
 
 /// The parent a live patch's tip was written on (R19.2), read from its
@@ -425,6 +436,7 @@ fn held(
             kept: Vec::new(),
         },
         live: Some((patch, outcome)),
+        outside: None,
         started,
     }
 }
@@ -493,6 +505,7 @@ fn judged(
         },
         bytes,
         live: None,
+        outside: None,
         started,
     })
 }
@@ -1044,6 +1057,7 @@ impl TreeActor {
             bytes,
             started,
             live,
+            outside,
             ..
         } = decision;
         // Its chunk records come first: the step's number is after them.
@@ -1125,13 +1139,17 @@ impl TreeActor {
         }
         // A live patch's verdict and its fork's end, in the take's own step
         // (R19.4).
-        let (rows, counted) = match live {
+        let (mut rows, counted) = match live {
             Some((patch, outcome)) => {
                 let writes = self.live.clone().verdict(self, source, patch, &outcome)?;
                 (writes.rows, writes.recorded.then_some((patch, outcome)))
             }
             None => (Vec::new(), None),
         };
+        // So is what became of a change made outside.
+        if let Some(taken) = &outside {
+            rows.extend(self.live.clone().settled(self, taken)?);
+        }
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map
         // reads them there, never from memory.

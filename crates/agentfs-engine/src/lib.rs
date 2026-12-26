@@ -16,6 +16,7 @@ pub mod inbox;
 pub mod layout;
 pub mod operator_settings;
 pub mod patch_store;
+pub mod plain;
 pub mod session;
 pub mod state_area;
 pub mod store;

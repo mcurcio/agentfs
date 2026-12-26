@@ -376,6 +376,7 @@ impl Fixture {
             name: RemoteName::parse("origin").unwrap(),
             push_url: url.into(),
             published: None,
+            branch: None,
             files: CredentialFiles {
                 ssh_key: Some(key_path),
                 known_hosts: Some(kh),

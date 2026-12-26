@@ -1,0 +1,563 @@
+//! A staged volume's files branch (docs/branches.md): one thread,
+//! `tree-branch-<remote>`, that keeps one folder of an ordinary branch equal
+//! to the live files and hands every commit someone else puts there to the
+//! root as a change of its own. It reads facts and carries out one step at a
+//! time; which one is `agentfs_replication::branch`'s. It wakes on built
+//! history, and every `agentfsFilesCheck` to read the branch. It has a
+//! repository of its own, `<state>/branches/<remote>.git`, a cache: losing
+//! it loses nothing. Beside the mirrors, never through them: a refused push
+//! of the branch stops no history, and the reverse. The stop waits for no
+//! publish: the next start sends what is due.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use agentfs_contracts::branch::{
+    BranchEvent, BranchRow, BranchSource, FilesBranch, Place, Publish, Tip, Unsettled,
+};
+use agentfs_contracts::name::{PublishedName, RemoteName};
+use agentfs_contracts::ports::{BranchStore, StoreError};
+use agentfs_contracts::remote::{AlarmLabel, Pushed, RefUpdate, Remote as _, RemoteFailure};
+use agentfs_contracts::replication::{CommitId, RemoteRef, RemoteSpec, RetrySchedule};
+use agentfs_engine::built_refs::BuiltRefs;
+use agentfs_engine::plain::{PlainError, PlainRepo, PlainTree};
+use agentfs_engine::store::TreeStore;
+use agentfs_engine::tree_actor::{self, Recording};
+use agentfs_replication::branch::{self, Did, Step};
+use agentfs_transport::program::{BindError, GitProgram};
+use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
+
+use crate::error::ServiceError;
+
+/// The state area's folder of the branches' own repositories.
+const BRANCHES: &str = "branches";
+
+/// What a files branch is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FilesBranchState {
+    /// Not read yet since the start.
+    #[default]
+    Starting,
+    /// It shows the live files and every verdict.
+    UpToDate,
+    /// A commit of it waits for the root's take.
+    Landing,
+    /// Nothing is done until someone acts: why.
+    Stopped(&'static str),
+    /// The last attempt failed and is retried: why.
+    Failed(String),
+}
+
+/// One files branch and its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesBranchStatus {
+    pub remote: RemoteName,
+    pub branch: PublishedName,
+    pub state: FilesBranchState,
+}
+
+struct Running {
+    status: Arc<Mutex<FilesBranchStatus>>,
+    source: Arc<BuiltRefs>,
+    stop: Arc<PushStop>,
+    /// Disconnected once the thread has ended.
+    ended: mpsc::Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// The files branches of one staged volume: none or one, as the settings
+/// name.
+#[derive(Default)]
+pub(crate) struct FilesBranches {
+    running: Vec<Running>,
+}
+
+impl FilesBranches {
+    /// The files branch of each of `remotes` that names one, each on its
+    /// own thread.
+    pub(crate) fn start(
+        state: &Path,
+        recording: &Arc<Recording>,
+        remotes: &[RemoteSpec],
+        retry: RetrySchedule,
+    ) -> Result<Self, ServiceError> {
+        let mut branches = Self::default();
+        for spec in remotes {
+            let Some(files) = spec.branch.clone() else {
+                continue;
+            };
+            let source = Arc::new(BuiltRefs::new(recording));
+            let stop = Arc::new(PushStop::default());
+            let status = Arc::new(Mutex::new(FilesBranchStatus {
+                remote: spec.name.clone(),
+                branch: files.branch.clone(),
+                state: FilesBranchState::Starting,
+            }));
+            let (alive, ended) = mpsc::channel();
+            let worker = Worker {
+                place: files.place(&spec.name),
+                into: RemoteRef::published(&files.branch),
+                kept: state.join(BRANCHES).join(format!("{}.git", spec.name)),
+                spec: spec.clone(),
+                files,
+                recording: Arc::downgrade(recording),
+                source: Arc::clone(&source),
+                stop: Arc::clone(&stop),
+                status: Arc::clone(&status),
+                retry,
+                plain: None,
+            };
+            let thread = std::thread::Builder::new()
+                .name(format!("tree-branch-{}", spec.name))
+                .spawn(move || {
+                    let _alive = alive;
+                    worker.run();
+                })
+                .map_err(ServiceError::BranchThread)?;
+            branches.running.push(Running {
+                status,
+                source,
+                stop,
+                ended,
+                thread: Some(thread),
+            });
+        }
+        Ok(branches)
+    }
+
+    /// A line for each files branch a remote-backed volume's settings name:
+    /// its host does not serve one.
+    pub(crate) fn not_served(remotes: &[RemoteSpec]) {
+        for spec in remotes {
+            if let Some(files) = &spec.branch {
+                eprintln!(
+                    "tree BranchStopped: {} {}: a remote-backed volume's files branch is not \
+                     built",
+                    spec.name, files.branch
+                );
+            }
+        }
+    }
+
+    pub(crate) fn statuses(&self) -> Vec<FilesBranchStatus> {
+        self.running
+            .iter()
+            .map(|running| lock(&running.status).clone())
+            .collect()
+    }
+
+    /// Cancels each branch's attempt and waits for its thread, which a push
+    /// to a path remote may keep for at most [`LOCAL_UPDATE_CAP`].
+    /// Idempotent.
+    pub(crate) fn stop(&mut self) {
+        for running in &self.running {
+            running.source.cancel();
+            running.stop.cancel();
+        }
+        let cap = Instant::now() + LOCAL_UPDATE_CAP;
+        for running in &mut self.running {
+            let left = cap.saturating_duration_since(Instant::now());
+            let ended = matches!(
+                running.ended.recv_timeout(left),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            if ended && let Some(thread) = running.thread.take() {
+                // A panic on the thread was reported there.
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl Drop for FilesBranches {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn lock(status: &Mutex<FilesBranchStatus>) -> std::sync::MutexGuard<'_, FilesBranchStatus> {
+    status.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a turn ended before the branch was up to date.
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    /// The volume stops: the thread ends.
+    #[error("the volume stopped")]
+    Stopped,
+    #[error("local: {0}")]
+    Bind(#[from] BindError),
+    #[error("local: {0}")]
+    Plain(#[from] PlainError),
+    #[error("local: {0}")]
+    Store(StoreError),
+    #[error("local: {0}")]
+    Engine(#[from] tree_actor::Error),
+    #[error("{label}: {message}")]
+    Remote { label: AlarmLabel, message: String },
+}
+
+impl From<StoreError> for Failure {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Stopped => Self::Stopped,
+            e => Self::Store(e),
+        }
+    }
+}
+
+impl From<RemoteFailure> for Failure {
+    fn from(e: RemoteFailure) -> Self {
+        match e {
+            RemoteFailure::Cancelled => Self::Stopped,
+            RemoteFailure::NotSent { label, message }
+            | RemoteFailure::Unknown { label, message } => Self::Remote { label, message },
+        }
+    }
+}
+
+/// The remote and the branch's own repository, once bound.
+struct Bound {
+    remote: GitProgram,
+    repo: PlainRepo,
+}
+
+struct Worker {
+    spec: RemoteSpec,
+    files: FilesBranch,
+    place: Place,
+    /// The branch's ref on the remote.
+    into: RemoteRef,
+    kept: PathBuf,
+    recording: Weak<Recording>,
+    source: Arc<BuiltRefs>,
+    stop: Arc<PushStop>,
+    status: Arc<Mutex<FilesBranchStatus>>,
+    retry: RetrySchedule,
+    /// The last version made into a plain tree, and that tree.
+    plain: Option<(CommitId, PlainTree)>,
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut bound = None;
+        let mut failures = 0u32;
+        // The branch's newest commit as last read; none before a read.
+        let mut read: Option<Option<CommitId>> = None;
+        let mut due = Instant::now();
+        loop {
+            // What is built before the facts are read: anything recorded
+            // after it wakes the wait below.
+            let seen = self.source.carried().map(|carried| carried.at);
+            if Instant::now() >= due {
+                read = None;
+            }
+            let fresh = read.is_none();
+            self.stop.begin_attempt();
+            let turned = self.turn(&mut bound, &mut read);
+            self.stop.end_attempt();
+            if fresh {
+                due = Instant::now() + self.files.check;
+            }
+            let waited = match (turned, seen) {
+                (Err(Failure::Stopped), _) | (_, Err(StoreError::Stopped)) => return,
+                (Ok(state), Ok(seen)) => {
+                    failures = 0;
+                    self.tell(state);
+                    self.source
+                        .moved_within(seen, due.saturating_duration_since(Instant::now()))
+                        .map(|_| ())
+                }
+                (Ok(_), Err(e)) => self.failed(&Failure::Store(e), &mut failures, &mut read),
+                (Err(e), _) => self.failed(&e, &mut failures, &mut read),
+            };
+            if waited.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// `why` told, and the wait before the branch is read and tried again.
+    fn failed(
+        &self,
+        why: &Failure,
+        failures: &mut u32,
+        read: &mut Option<Option<CommitId>>,
+    ) -> Result<(), StoreError> {
+        *failures = failures.saturating_add(1);
+        *read = None;
+        self.tell(FilesBranchState::Failed(why.to_string()));
+        self.source.rest(self.retry.delay(*failures))
+    }
+
+    /// The state shared, and a line where it became one to act on.
+    fn tell(&self, state: FilesBranchState) {
+        let mut status = lock(&self.status);
+        if status.state == state {
+            return;
+        }
+        let at = format!("{} {}", self.spec.name, self.files.branch);
+        match &state {
+            FilesBranchState::Stopped(why) => eprintln!("tree BranchStopped: {at}: {why}"),
+            FilesBranchState::Failed(why) => eprintln!("tree BranchFailed: {at}: {why}; retried"),
+            FilesBranchState::UpToDate
+                if matches!(
+                    status.state,
+                    FilesBranchState::Stopped(_) | FilesBranchState::Failed(_)
+                ) =>
+            {
+                eprintln!("tree BranchRecovered: {at}");
+            }
+            _ => {}
+        }
+        status.state = state;
+    }
+
+    fn recording(&self) -> Result<Arc<Recording>, Failure> {
+        self.recording.upgrade().ok_or(Failure::Stopped)
+    }
+
+    /// Steps taken until the branch is up to date, waits or stops. The
+    /// branch is read when `read` holds nothing, and before a publish is
+    /// recorded on it.
+    fn turn(
+        &mut self,
+        bound: &mut Option<Bound>,
+        read: &mut Option<Option<CommitId>>,
+    ) -> Result<FilesBranchState, Failure> {
+        let mut fresh = false;
+        let mut sent = None;
+        loop {
+            // The queue before the row: with nothing queued, only this
+            // thread moves the row. The version after both, so it holds
+            // what every settled commit did.
+            let queued = !self.recording()?.outside_queued()?.is_empty();
+            let row = BranchStore::load(&TreeStore::new(self.recording()?))?.unwrap_or_default();
+            let version = self.source.built_all()?.root;
+            let (tip, shown) = match (&*read, &*bound) {
+                (Some(Some(at)), Some(bound)) => {
+                    let tip = self.tip(&bound.repo, &row, *at)?;
+                    let tree = self.plain(&bound.repo, version)?;
+                    let shown = match row.settled {
+                        Some(settled) if settled.commit == *at => {
+                            bound.repo.shows(*at, &self.files.folder, tree)?
+                        }
+                        _ => false,
+                    };
+                    (Some(Some(tip)), shown)
+                }
+                (Some(None), _) => (Some(None), false),
+                _ => (None, false),
+            };
+            let tip = tip.as_ref().map(Option::as_ref);
+            match branch::next(&row, &self.place, queued, tip, shown) {
+                Step::Wait => return Ok(FilesBranchState::Landing),
+                Step::Idle => return Ok(FilesBranchState::UpToDate),
+                Step::Stopped(why) => return Ok(FilesBranchState::Stopped(why.describe())),
+                Step::Place => self.record(&BranchEvent::Placed(self.place.clone()))?,
+                Step::Confirm => self.record(&BranchEvent::Confirmed)?,
+                Step::Drop => self.record(&BranchEvent::Dropped)?,
+                Step::StartOver => self.record(&BranchEvent::StartedOver)?,
+                Step::Read => {
+                    *read = Some(self.bound(bound)?.remote.fetch_branch(&self.into)?);
+                    fresh = true;
+                }
+                Step::Judge(judged) => {
+                    let bound = self.bound(bound)?;
+                    self.judge(&bound.repo, &row, &judged)?;
+                }
+                // Decided on an earlier read: read again first.
+                Step::Publish { .. } if !fresh => *read = None,
+                Step::Publish { on } => {
+                    let bound = self.bound(bound)?;
+                    let retries = self.retries(bound, &row)?;
+                    let tree = self.plain(&bound.repo, version)?;
+                    let at = now();
+                    let message = branch::message(version, &row.untold, &retries);
+                    let commit = bound
+                        .repo
+                        .publish(on, &self.files.folder, tree, &message, at)?;
+                    self.record(&BranchEvent::Sending(Publish {
+                        commit,
+                        version,
+                        on,
+                        at,
+                    }))?;
+                }
+                Step::Send(publish) => {
+                    let bound = self.bound(bound)?;
+                    if sent == Some(publish.commit) {
+                        return Err(Failure::Remote {
+                            label: AlarmLabel::Unreachable,
+                            message: format!(
+                                "{} was pushed and the branch lacks it",
+                                publish.commit
+                            ),
+                        });
+                    }
+                    if bound.repo.holds(publish.commit) {
+                        self.send(bound, publish.commit)?;
+                        sent = Some(publish.commit);
+                        // The branch says whether it arrived.
+                        *read = None;
+                    } else {
+                        // Lost with the cache: another is made.
+                        self.record(&BranchEvent::Dropped)?;
+                    }
+                }
+            }
+        }
+    }
+
+    fn bound<'a>(&self, bound: &'a mut Option<Bound>) -> Result<&'a mut Bound, Failure> {
+        if bound.is_none() {
+            if let Some(parent) = self.kept.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| Failure::Remote {
+                    label: AlarmLabel::Local,
+                    message: format!("{}: {e}", parent.display()),
+                })?;
+            }
+            let remote = GitProgram::bind(
+                &self.spec,
+                &self.kept,
+                &self.source.store(),
+                Arc::clone(&self.stop),
+            )?;
+            let repo = PlainRepo::open(&self.kept)?;
+            *bound = Some(Bound { remote, repo });
+        }
+        bound.as_mut().ok_or(Failure::Stopped)
+    }
+
+    fn record(&self, event: &BranchEvent) -> Result<(), Failure> {
+        Ok(TreeStore::new(self.recording()?).record(event)?)
+    }
+
+    /// The branch's newest commit `at`, as `row` stands on it.
+    fn tip(&self, repo: &PlainRepo, row: &BranchRow, at: CommitId) -> Result<Tip, Failure> {
+        Ok(Tip {
+            commit: at,
+            folder: repo.has(at, &self.files.folder)?,
+            sent: match row.sending {
+                Some(sending) => repo.reaches(at, sending.commit)?,
+                None => false,
+            },
+            since: match row.settled {
+                Some(settled) => repo.since(settled.commit, at, &self.files.folder)?,
+                None => agentfs_contracts::branch::Since::Nothing,
+            },
+        })
+    }
+
+    /// `version`'s files as one plain tree, made once for each version.
+    fn plain(&mut self, repo: &PlainRepo, version: CommitId) -> Result<PlainTree, Failure> {
+        if let Some((made, tree)) = self.plain
+            && made == version
+        {
+            return Ok(tree);
+        }
+        let tree = repo.tree(&self.recording()?.plain_files(version)?)?;
+        self.plain = Some((version, tree));
+        Ok(tree)
+    }
+
+    /// `judged` recorded as a change made to the version the last settled
+    /// commit stands for, and queued for the root, whose take settles it; or
+    /// settled at once where it leaves nothing to record.
+    fn judge(&self, repo: &PlainRepo, row: &BranchRow, judged: &Unsettled) -> Result<(), Failure> {
+        let settled = row.settled.ok_or(StoreError::Damaged(
+            "a files branch's commit judged with none settled".to_owned(),
+        ))?;
+        let theirs = repo.changes(settled.commit, judged.commit, &self.files.folder)?;
+        let did = if theirs.is_empty() {
+            Did::Elsewhere
+        } else {
+            let recording = self.recording()?;
+            let change = recording.plan_outside(
+                repo.path(),
+                settled.beneath,
+                &theirs.changes,
+                theirs.unsupported,
+            )?;
+            if !change.is_empty() {
+                let source = BranchSource {
+                    remote: self.spec.name.clone(),
+                    commit: judged.commit,
+                    also: judged.also.clone(),
+                };
+                recording.record_outside(&change, &source)?;
+                return Ok(());
+            }
+            Did::Unrecordable {
+                lost: change.unsupported().to_vec(),
+            }
+        };
+        if let Some(event) = branch::settled_without_change(row, judged, did) {
+            self.record(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the retry branch of each refused commit `row` has not told yet,
+    /// unless the remote has it: those it holds now. One the host refuses is
+    /// told without its branch.
+    fn retries(&self, bound: &mut Bound, row: &BranchRow) -> Result<Vec<CommitId>, Failure> {
+        let held: Vec<_> = row.untold.iter().filter(|t| t.verdict.held()).collect();
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let there = bound
+            .remote
+            .list(&[&format!("refs/heads/{}*", agentfs_contracts::branch::RETRY)])?;
+        let mut made = Vec::new();
+        for told in held {
+            let Ok(name) = PublishedName::parse(&branch::retry_branch(told.commit)) else {
+                continue;
+            };
+            let name = RemoteRef::published(&name);
+            if !there.contains_key(name.as_str()) {
+                let again = bound.repo.again(told.commit, told.on)?;
+                match bound
+                    .remote
+                    .push(&[RefUpdate::create(name, again)], false)?
+                {
+                    Pushed::Landed => {}
+                    Pushed::NotLanded { label, message } => {
+                        eprintln!(
+                            "tree BranchFailed: {} {}: no retry branch for {}: {label}: {message}",
+                            self.spec.name, self.files.branch, told.commit
+                        );
+                        continue;
+                    }
+                }
+            }
+            made.push(told.commit);
+        }
+        Ok(made)
+    }
+
+    /// `publish` pushed as a fast-forward. Another's push that came first is
+    /// no failure: the next read shows it.
+    fn send(&self, bound: &mut Bound, publish: CommitId) -> Result<(), Failure> {
+        let update = RefUpdate::forward(self.into.clone(), publish);
+        match bound.remote.push(&[update], false)? {
+            Pushed::Landed
+            | Pushed::NotLanded {
+                label: AlarmLabel::NonFastForward,
+                ..
+            } => Ok(()),
+            Pushed::NotLanded { label, message } => Err(Failure::Remote { label, message }),
+        }
+    }
+}
+
+/// Unix seconds: the date a person reads on the publish.
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}

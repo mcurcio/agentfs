@@ -212,6 +212,20 @@ nothing lands in the root between the quiet queue and the Apply: no client
 is bound while it runs. A caller that integrates beside bound writers would
 first have to make the fork's create and its Apply one journal step.
 
+## The files branch
+
+Where a remote names one (`agentfsFilesBranch`), `stage` starts one thread,
+`tree-branch-<remote>`, that keeps the [files branch](../branches.md). It
+wakes on built history and at each `agentfsFilesCheck`, reads the facts (the
+row on `refs/agentfs/branch`, the root's queue, the branch) and carries out
+the one step `agentfs_replication::branch::next` answers, until there is none
+left. It works in `<state>/branches/<remote>.git`, a cache with a
+`GitProgram` of its own, never in a mirror's kept repository: the two wait
+for nothing of each other. `Domains::files_branches()` answers each branch's
+state (`FilesBranchState`). A stop cancels it and waits for no publish. A
+[remote-backed volume](../remotes.md#homes) starts
+none and prints a line.
+
 ## Mirrors
 
 `stage` starts one mirror per remote the operator settings mirror

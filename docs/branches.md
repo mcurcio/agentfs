@@ -1,0 +1,138 @@
+# Files branches
+
+A files branch is an ordinary branch of one of a tree volume's
+[remotes](remotes.md) that shows the volume's live files as plain files, in
+one folder. Clone it, edit a file, open a pull request: the commit that
+merges it is a change to the live files, and lands while the workload runs.
+
+```ini
+[remote "origin"]
+	url = https://git.example.com/team/config.git
+	agentfsCredentials = /run/secrets/origin
+	agentfsFilesBranch = main
+	agentfsFilesFolder = config
+```
+
+The branch must exist, with at least one commit, and the folder must be free
+on it: agentfs never writes over files it did not publish. It keeps that
+folder and touches nothing else on the branch.
+
+```text
+ workload saves ─▶ live files ─── publish ──▶ main: config/…
+                       ▲                         │
+                       └── lands, or not at all ─┴◀── a commit by anyone else
+```
+
+The volume's history is unchanged by it: every save is recorded and mirrored
+as before ([the layout on a remote](remotes.md#the-layout-on-a-remote)). The
+branch is made from history, by one writer, and names the version it shows.
+
+## What reaches the branch
+
+- **A save** is published as soon as history holds it. Saves made while a
+  publish is under way are published together by the next one, so the branch
+  shows the newest files and not every version; history has every version.
+- **Files and links**, with git's executable bit. Left out: a directory with
+  no file in it, a database agentfs keeps by [members and
+  points](trees.md#members-and-points), an untracked file, and any path git
+  refuses in a tree (a nested repository's `.git`).
+- **Never forced.** A publish is a fast-forward of the branch's newest
+  commit. When someone's commit arrives first, it is judged first and the
+  publish is made again on it.
+
+A publish's message says what it shows and what became of each commit someone
+else made since the last one:
+
+```text
+Publish the live files
+
+Agentfs-Shows: <the version of the volume's history>
+Agentfs-Verdict: <commit> landed
+```
+
+## A commit by someone else
+
+It is a fork's change, made to the files its author saw. agentfs judges the
+branch's commits oldest first, along the branch's own line (first parents), so
+a merged pull request is one change, whatever commits it holds. Each lands
+by the rules that land a fork ([takes](trees.md#takes)), without stopping
+the workload:
+
+| The commit | What happens |
+|---|---|
+| changed lines and files nobody changed live since | All of it lands, beside the live edits: `landed` |
+| changed a line or an entry that was changed live too | Nothing of it lands, not even its other files: `held conflict`, with the paths |
+| holds a path agentfs cannot record: a submodule, a name that is not UTF-8, an untracked path, a database's file | Nothing of it lands: `held unsupported`, with the paths |
+| changed nothing outside of what is live already | `landed` |
+| touched nothing in the folder | It is not agentfs's: no verdict, and its files stay |
+
+After a refused commit the next publish puts the live files back in the
+folder and says why. The refused change is kept twice: in the volume's
+history, under its collision ref ([collisions](trees.md#collisions)), and on
+the remote, on the branch `agentfs-retry/<commit>`: the same change, by the
+same author, on the commit it was made on.
+
+**To try again**, check out that retry branch, merge the files branch into
+it, settle the clash git then shows, and open a pull request from it. Delete
+the retry branch when you are done with it: agentfs makes it once and never
+removes one. A host that refuses the retry branch (a rule on branch names)
+gets the verdict without it.
+
+**A commit made on top of a refused one** is judged against the refused
+change, as a fork made of a refused fork is: it lands if its own lines are
+free, and the refused change stays refused.
+
+**A branch that merged the files branch and was pushed in its place** (the
+branch's own line then no longer passes through the last commit agentfs
+settled) is judged as one change, and its verdict names every commit it
+brought that touched the folder.
+
+## When it is read
+
+agentfs reads the branch every `agentfsFilesCheck` (30 seconds unless set)
+and before each publish. Each read is one connection.
+
+Every step is recorded in the volume before it is taken, so a crash or a
+restart at any point goes on from there: a publish is recorded before its
+push and sent again until the branch shows whether it arrived, and a commit
+is settled in the same journal step that lands or refuses it, so it is never
+applied twice. The branch's repository in the state area,
+`<state>/branches/<remote>.git`, is a cache; losing it costs a fetch.
+
+At a stop nothing waits for the branch: what is due is published at the next
+start.
+
+## When it stops
+
+agentfs does nothing to the branch, and says so on stderr, until someone acts.
+It reads the branch at every check and goes on by itself once it can:
+
+| `tree BranchStopped: <remote> <branch>: …` | What to do |
+|---|---|
+| the branch does not exist | Create it with one commit |
+| the folder already holds files this volume did not publish | Move them, or name another folder |
+| the branch was rewritten and no longer holds the last commit this volume settled | Restore the branch; or remove the folder from it, and agentfs starts over with a first publish |
+| a remote-backed volume's files branch is not built | See [Limits](#limits) |
+
+A failed attempt prints `tree BranchFailed: <remote> <branch>: <why>; retried`
+once for each reason, and `tree BranchRecovered` when the branch shows the
+live files again. A host that refuses the push (a protected branch, a missing
+right) fails this way: let agentfs's login push to the branch directly.
+Nothing else waits for it: history is recorded and mirrored all the same.
+
+## Limits
+
+- One files branch per volume. A second remote that names one is left out.
+- Not on a [remote-backed volume](remotes.md#homes), so not on a CSI volume
+  yet.
+- A mode other than the executable bit, an owner and an empty directory
+  cannot be said in git, so they cannot be changed from the branch; a new
+  file is owned as the folder above it.
+- Making a plain tree reads the whole version's list of files at each
+  publish: its cost grows with the number of files in the volume.
+- agentfs checks no file's meaning. A change that lands is live, valid for
+  the workload or not: check it before the merge.
+- A volume that has followed a files branch holds journal records an older
+  release cannot read.
+- The branch's repository in the state area is never cleaned up; with nothing
+  serving the volume, it may be deleted.

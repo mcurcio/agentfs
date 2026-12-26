@@ -125,7 +125,8 @@ must hold behind smart HTTP or SSH.
 `refs/heads/main` on that remote, created or fast-forwarded like the
 prefix's root. Its commits are the volume's own: each holds agentfs's
 layout (`files/`, `lines/`, `names/`, `dirs/`, [trees](trees.md#what-a-commit-holds)),
-so a checkout of the branch shows that layout, not the files; read a file
+so a checkout of the branch shows that layout, not the files (a branch of
+plain files is a [files branch](branches.md)); read a file
 out as [recovery](runbooks/recovery-and-undo.md#9-restoring-a-file-on-a-tree-volume)
 does. It is a short branch name by git's rules; `HEAD`, a leading
 `-`, `refs/...`, `agentfs` and `agentfs/...` (which would meet a recording

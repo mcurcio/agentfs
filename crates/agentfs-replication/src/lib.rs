@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod admit;
+pub mod branch;
 mod lease;
 mod mirror;
 

@@ -547,6 +547,14 @@ fn check_config(object: &RemoteObject, path: &Path) -> Result<(), LayOutError> {
                 )
                 .into());
             }
+            if spec.branch.is_some() {
+                return Err(bad(
+                    "its config sets agentfsFilesBranch: a files branch shows one volume, and a \
+                     remote is shared by every volume of every class that names it; remove it"
+                        .into(),
+                )
+                .into());
+            }
             Ok(())
         }
         _ => Err(bad(format!(
@@ -1049,6 +1057,13 @@ mod tests {
                 "[remote \"h\"]\n\turl = https://h/h.git\n\tagentfsRootBranch = main\n",
                 "bad-definition",
                 "agentfsRootBranch",
+            ),
+            (
+                "i",
+                "[remote \"i\"]\n\turl = https://h/i.git\n\tagentfsFilesBranch = main\n\t\
+                 agentfsFilesFolder = c\n",
+                "bad-definition",
+                "agentfsFilesBranch",
             ),
         ];
         for (remote, config, kind, why) in cases {

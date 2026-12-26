@@ -17,6 +17,7 @@ fn spec(url: &str, credentials: Option<&Path>) -> RemoteSpec {
         name: RemoteName::parse("home").unwrap(),
         push_url: url.to_owned(),
         published: None,
+        branch: None,
         files: CredentialFiles {
             credentials: credentials.map(Path::to_path_buf),
             ..CredentialFiles::default()

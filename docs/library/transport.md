@@ -33,7 +33,8 @@ the `PATH` at bind.
 ## Binding a remote
 
 A remote is a `RemoteSpec` (shared kernel): its name, the push URL (`pushurl`,
-else `url`), the published name (`agentfsRootBranch`), the paths of its
+else `url`), the published name (`agentfsRootBranch`), the files branch
+(`agentfsFilesBranch` and its folder and check), the paths of its
 credential files (`CredentialFiles`) and its proxy. It holds paths, never a
 secret's bytes.
 

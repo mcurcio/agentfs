@@ -30,6 +30,7 @@ use agentfs_volume::VolumeService;
 
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
+use crate::files_branch::{FilesBranchStatus, FilesBranches};
 use crate::launch::Launcher;
 use crate::mirrors::Mirrors;
 use crate::shared::Shared;
@@ -96,6 +97,8 @@ pub struct Domains {
     released: bool,
     /// One mirror per remote the settings mirror; none for `end_fork`.
     pub(crate) mirrors: Mirrors,
+    /// The files branch the settings name, if any; none for `end_fork`.
+    branches: FilesBranches,
     /// The take worker of a staged volume; none for `end_fork`.
     pub(crate) takes: Takes,
     /// The state area [`Domains::open`] opened, its lock held until the
@@ -109,6 +112,7 @@ pub struct Domains {
 /// mirror still sending over the network.
 impl Drop for Domains {
     fn drop(&mut self) {
+        self.branches.stop();
         self.takes.stop(true);
         self.mirrors.stop(Duration::ZERO, true);
     }
@@ -183,18 +187,19 @@ impl Domains {
         };
         let recording = served(volume.area());
         recording.set_overlay_limit(overlay_limit);
-        let mirrors = Mirrors::start(
-            state,
-            &recording,
-            &identity,
-            settings.remotes().mirrored,
-            retry,
-            home,
-        )?;
+        let remotes = settings.remotes().mirrored;
+        let mut branches = FilesBranches::default();
+        if home.is_none() {
+            branches = FilesBranches::start(state, &recording, &remotes, retry)?;
+        } else {
+            FilesBranches::not_served(&remotes);
+        }
+        let mirrors = Mirrors::start(state, &recording, &identity, remotes, retry, home)?;
         let takes = Takes::start(&recording)?;
         let mut domains =
             Self::restored(recording, (minter, cap, at), events, clients, Some(volume))?;
         domains.mirrors = mirrors;
+        domains.branches = branches;
         domains.takes = takes;
         // A restart's cache whose release was recorded: nothing to drain.
         domains.released = matches!(resumed, Some(VolumeState::Released(_)));
@@ -265,6 +270,7 @@ impl Domains {
             draining: false,
             released: false,
             mirrors: Mirrors::default(),
+            branches: FilesBranches::default(),
             takes: Takes::default(),
             area: None,
         })
@@ -373,11 +379,18 @@ impl Domains {
     /// As `Recording::end_git_children`: the lease is then free only once
     /// those processes have exited. The domains are forgotten all the same.
     pub fn abandon(mut self) -> std::io::Result<()> {
+        self.branches.stop();
         self.takes.stop(false);
         self.mirrors.abandon();
         let ended = self.sessions.recording().end_git_children();
         std::mem::forget(self);
         ended
+    }
+
+    /// The files branch's state (docs/branches.md); empty where the settings
+    /// name none.
+    pub fn files_branches(&self) -> Vec<FilesBranchStatus> {
+        self.branches.statuses()
     }
 
     /// Whether Volume has released the volume (`VolumeReleased` consumed).
