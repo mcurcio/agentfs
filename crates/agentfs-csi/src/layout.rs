@@ -109,6 +109,15 @@ impl Layout {
         self.volume_dir(handle).join("volume.config")
     }
 
+    /// `<base>/<handle>/files-branch/<remote>.config`: the files branch the
+    /// remote's object gives this volume's claim
+    /// (`crate::remotes::FilesBranch`), included after the remotes' copies.
+    pub fn files_branch(&self, handle: &str, remote: &str) -> PathBuf {
+        self.volume_dir(handle)
+            .join("files-branch")
+            .join(format!("{remote}.config"))
+    }
+
     /// `<base>/<handle>/logins` (mode 0700): where the host of a volume on a
     /// disk of its own keeps its copies of its remotes' logins
     /// (`agentfs.loginDir`), so none is ever on that disk. Removed with the

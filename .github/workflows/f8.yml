@@ -262,7 +262,8 @@ jobs:
   # Then the GitHub App token on a running External Secrets Operator
   # (ESO 3.0.0, pinned chart and image): a plain release upgraded to it,
   # a rotated token reaching the next push, and an uninstall leaving no
-  # copy in use. The remotes are repositories on the runner's git server
+  # copy in use. Last, one claim's files branch, a merge on it going live in
+  # its pod (docs/branches.md). The remotes are repositories on the runner's git server
   # (ci/git-http-server.sh), which also serves the fake GitHub API ESO
   # mints from.
   e2e-csi-remotes:

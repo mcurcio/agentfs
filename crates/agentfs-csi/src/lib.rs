@@ -37,6 +37,7 @@ pub mod remotes;
 
 pub use error::Error;
 pub mod attach;
+pub mod bound_claim;
 pub mod controller;
 pub mod disk;
 pub mod disk_api;

@@ -151,7 +151,12 @@ section of its own (an include, a key outside it, a section the volume
 leaves out, for example one without `url`), a `claimNamespaces` that is
 empty or names something other than `*` or namespaces, or a `config` that
 sets `agentfsRootBranch` or `agentfsFilesBranch`: a branch belongs to one volume, and a
-remote is shared by every volume of every class that names it. The event
+remote is shared by every volume of every class that names it. A files
+branch goes under `filesBranch`, with its claim under `filesBranchClaim`
+([csi](../csi.md#4-install), "A claim's files branch"). An object with one of
+those keys and not the other, a claim not written `<namespace>/<claim>`, or a
+`filesBranch` that sets another key or lacks its branch or folder is refused
+too. The event
 says which. Fix the Secret's data; the next CreateVolume and host start
 read it afresh.
 
@@ -166,8 +171,10 @@ and its config names it.
 
 ## unknown-data-key
 
-The object holds a data key that is none of `config`, `claimNamespaces`
-or the six file keys. `agentfsSshAgent` is one: an SSH agent's socket
+The object holds a data key that is none of `config`, `claimNamespaces`,
+`filesBranch`, `filesBranchClaim`
+or the six file keys. A driver older than the files branch keys refuses them
+this way: upgrade the driver first, then give the remote its `filesBranch`. `agentfsSshAgent` is one: an SSH agent's socket
 cannot come from a Secret, so give the key itself as `agentfsSshKey`.
 Remove the key.
 

@@ -70,6 +70,64 @@
         }
       ]
     },
+    "filesBranch": {
+      "description": "one claim's files branch on this remote; empty claim: none",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "claim": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "check": {
+          "type": "string",
+          "pattern": "^([0-9]+(ms|s|m|h))?$"
+        }
+      },
+      "if": {
+        "properties": {
+          "claim": {
+            "minLength": 1
+          }
+        },
+        "required": [
+          "claim"
+        ]
+      },
+      "then": {
+        "required": [
+          "branch",
+          "folder"
+        ],
+        "properties": {
+          "branch": {
+            "minLength": 1
+          },
+          "folder": {
+            "minLength": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "branch": {
+            "maxLength": 0
+          },
+          "folder": {
+            "maxLength": 0
+          },
+          "check": {
+            "maxLength": 0
+          }
+        }
+      }
+    },
     "files": {
       "type": "object",
       "additionalProperties": false,

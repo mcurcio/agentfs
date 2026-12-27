@@ -78,6 +78,20 @@ for key in agentfsRootBranch AGENTFSROOTBRANCH; do
 done
 refused "an unknown file key" "$(remote "{$URL}" '["*"]' origin '"files":{"agentfsSshAgent":"x"}')" "agentfsSshAgent"
 
+step "a claim's files branch"
+branch() { # filesBranch-json-members
+  remote "{$URL}" '["*"]' origin "\"filesBranch\":{$1}"
+}
+accepted "a files branch" "$(branch '"claim":"team-a/data","branch":"main","folder":"config"')"
+refused "a files branch without its claim" "$(branch '"branch":"main","folder":"config"')" "filesBranch"
+refused "a claim without its namespace" "$(branch '"claim":"data","branch":"main","folder":"config"')" "claim"
+refused "no folder" "$(branch '"claim":"team-a/data","branch":"main"')" "folder"
+refused "a check that is no duration" \
+  "$(branch '"claim":"team-a/data","branch":"main","folder":"config","check":"soon"')" "check"
+for key in agentfsFilesBranch AGENTFSFILESFOLDER agentfsfilescheck; do
+  refused "config.$key" "$(remote "{$URL,\"$key\":\"main\"}" '["*"]')" "give it as filesBranch"
+done
+
 step "names"
 refused "the reserved name agentfs-server" "$(remote "{$URL}" '["*"]' agentfs-server)" "agentfs-server"
 refused "the reserved name none" "$(remote "{$URL}" '[]' none)" "no patch remote"

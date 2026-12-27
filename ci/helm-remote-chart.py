@@ -8,6 +8,8 @@ schemas with kubeconform.
   plain        the remote object (Secret) and its grant, nothing else;
   namespace    a remote named after a namespace with no claimNamespaces:
                its object admits that namespace alone;
+  branch       one claim's files branch, in keys of its own: the remote's
+               section, which every volume reads, does not hold it;
   shared-*     charts/agentfs-csi's shared class (remoteClass) on the git
                server, mirroring the remote of the claim's namespace, its
                patch remote the home, that remote or none;
@@ -146,6 +148,15 @@ def main():
     objs = render(out, "namespace", merged(name="team-a", claimNamespaces=[], files=plain_files))
     check("namespace: a remote named after a namespace admits that namespace alone",
           objs.get(("Secret", "agentfs-remote-team-a"), {}).get("stringData", {}).get("claimNamespaces"), "team-a")
+
+    branch = {"claim": "team-a/data", "branch": "main", "folder": 'a "b"', "check": "5m"}
+    objs = render(out, "branch", merged(files=plain_files, filesBranch=branch))
+    data = objs.get(("Secret", OBJECT), {}).get("stringData", {})
+    check("branch: the files branch and its claim, in keys of their own", data, {
+        **plain["stringData"], "filesBranchClaim": "team-a/data",
+        "filesBranch": (f'[remote "{NAME}"]\n\tagentfsFilesBranch = "main"\n'
+                        '\tagentfsFilesFolder = "a \\"b\\""\n\tagentfsFilesCheck = "5m"\n'),
+    })
 
     csi = {"server": {"enabled": True}}
     for patch, want in [("home", None), ("mirror", "{pvcNamespace}"), ("none", "none")]:

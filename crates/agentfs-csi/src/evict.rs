@@ -14,13 +14,10 @@ use agentfs_contracts::volume::VolumeId;
 use serde_json::Value;
 use tokio_stream::StreamExt as _;
 
-use crate::DRIVER_NAME;
+use crate::bound_claim::{PVS, handle_of};
 use crate::error::Error;
 use crate::kube::{Kube, WatchEvent};
 use crate::layout::Layout;
-
-/// The PersistentVolumes, cluster-wide.
-const PVS: &str = "/api/v1/persistentvolumes";
 
 /// `agentfs evict`'s exit status while a host holds the cache.
 const HELD: i32 = 75;
@@ -34,11 +31,7 @@ pub fn gone(cached: &BTreeSet<VolumeId>, live: &BTreeSet<VolumeId>) -> BTreeSet<
 /// The volume id a PersistentVolume of this driver names (its handle); none
 /// for another driver's, or a handle that is no volume id.
 fn volume_of(pv: &Value) -> Option<VolumeId> {
-    let csi = pv.get("spec")?.get("csi")?;
-    if csi.get("driver")?.as_str()? != DRIVER_NAME {
-        return None;
-    }
-    csi.get("volumeHandle")?.as_str()?.parse().ok()
+    handle_of(pv)?.parse().ok()
 }
 
 /// Whether the watch goes on after an event, or lists again.
@@ -191,6 +184,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::DRIVER_NAME;
 
     fn id(n: u8) -> VolumeId {
         VolumeId(uuid::Uuid::from_bytes([n; 16]))
