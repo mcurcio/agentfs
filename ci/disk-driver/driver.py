@@ -8,8 +8,8 @@ asked for and blocks nothing, as many iSCSI drivers do. What it adds is a
 witness:
 
   events       one line a call: <seconds> <node> <call> <disk>
-  violations   one line each time a disk was about to be staged while a loop
-               device still had it, on any node: two filesystems on one disk
+  violations   one line each time a disk was about to be staged while a kernel
+               still used it, on any node: two filesystems on one disk
   pause-<call> while this file is there, that call waits (after its line in
                events, before it does anything)
 """
@@ -168,9 +168,10 @@ class Node(rpc.NodeServicer):
                 run(f"mkfs.{fs}", "-q", device)
             os.makedirs(path, exist_ok=True)
             run("mount", "-t", fs, device, path)
-        except RuntimeError:
+        finally:
+            # Mounted, it goes only once the kernel no longer uses it, whoever
+            # unmounts it: a loop device there is a disk in use.
             run("losetup", "-d", device)
-            raise
         return csi.NodeStageVolumeResponse()
 
     def NodeUnstageVolume(self, request, context):
@@ -180,10 +181,7 @@ class Node(rpc.NodeServicer):
             # A driver that died with the call: nothing is unmounted.
             raise RuntimeError(f"{disk}: the kubelet that asked is gone")
         if mounted(path):
-            device = run("findmnt", "-n", "-o", "SOURCE", "--mountpoint", path)
             run("umount", path)
-            # A device still in use is detached once it no longer is.
-            run("losetup", "-d", device)
         return csi.NodeUnstageVolumeResponse()
 
     def NodePublishVolume(self, request, context):
