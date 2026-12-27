@@ -93,13 +93,14 @@ area's commit-graph, which the tree engine's repack keeps
 reads no commit-graph from a shallow repository, and a depth-1 read makes the
 kept repository shallow. That matters for more than speed: a home that lost
 its newest line refuses that line from a repository still shallow at it
-(`shallow update not allowed`), however often it is sent. So a push whose
-whole history this side holds first drops every shallow mark. One walk
-decides it, from the pushed commits to what the state area's refs reach
-(`git rev-list <pushed> --not --all`, over the state area's objects and the
-kept repository's). A push whose history is not all here keeps the marks and
-walks the history: a take, for example, is pushed before the history it takes
-is fetched. The next push after that fetch drops them.
+(`shallow update not allowed`), however often it is sent. So git runs without
+the shallow marks (`GIT_SHALLOW_FILE` empty) for a push whose whole history
+this side holds: that of every commit it sends and of every value it
+replaces. One walk decides it, to what the state area's refs reach (`git
+rev-list <commits> --not --all`, over the state area's objects and the kept
+repository's). Any other push reads the marks and walks the history: a take,
+for example, is pushed before the history it takes is fetched. The marks are
+never edited, since a later push may need one this push does not.
 
 ## What a push does
 

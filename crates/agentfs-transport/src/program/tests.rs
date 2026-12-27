@@ -304,5 +304,6 @@ fn patterns_match_exactly_or_under() {
 }
 
 mod inbox;
+mod shallow;
 mod ssh;
 mod stop;

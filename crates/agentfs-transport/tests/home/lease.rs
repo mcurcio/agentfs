@@ -430,10 +430,8 @@ fn divergence_converges() {
 /// B, with an empty cache, reads A's staged line at depth 1, takes it from
 /// its shallow kept repository, and fetches the full history only after;
 /// A's stage, which B's next stage would stop reaching, is saved under
-/// `fenced/pod-a/line` by the take (F11). Its next push, the history held,
-/// runs in a repository that is no longer shallow, where git reads the state
-/// area's commit-graph. Mutations: give a take its tips as parents → red;
-/// push without settling the shallow marks → red.
+/// `fenced/pod-a/line` by the take (F11). Mutation: give a take its tips as
+/// parents → red.
 #[test]
 fn take_from_depth_one() {
     let home = TestHome::new().unwrap();
@@ -443,10 +441,6 @@ fn take_from_depth_one() {
     let staged = landed(a.lease.send(&stage));
     let mut b = Node::new(&home.url(), "pod-b");
     let b_took = b.take();
-    assert!(
-        b.kept().join("shallow").exists(),
-        "the take's push keeps the mark of a line whose history it lacks"
-    );
     assert!(!b.holds(r1), "a take reads the line alone");
     let fenced_line = format!("{}fenced/pod-a/line", prefix().refs());
     assert_eq!(
@@ -459,47 +453,6 @@ fn take_from_depth_one() {
     let next = b.stage(&b_took, r2);
     landed(b.lease.send(&next));
     assert_eq!(on_home(&home, &root_ref()), Some(r2.to_string()));
-    assert!(!b.kept().join("shallow").exists());
-}
-
-/// B reads A's take at depth 1, A stages, and the home refuses B's take. B
-/// takes A's stage instead, whose history does not reach A's take: the mark
-/// on that take goes too, though nothing will ever fetch what precedes it,
-/// so B's pushes read the commit-graph again. A later read at depth 1 marks
-/// again, and the next push clears it. Mutation: drop only the marks whose
-/// own history is held → red.
-#[test]
-fn a_refused_takes_mark_goes_with_the_next_stage() {
-    let home = TestHome::new().unwrap();
-    let (mut a, took, r0) = taken(&home);
-    let mut b = Node::new(&home.url(), "pod-b");
-    let seen = b.lease.read().unwrap().unwrap();
-    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), b.lease.hold().clone());
-    let late = recorded(b.lease.prepare_take(&seen, &grant).unwrap());
-    let r1 = a.commit(&[r0], "r1");
-    let stage = a.stage(&took, r1);
-    landed(a.lease.send(&stage));
-    let refused = b.lease.send(&late);
-    assert!(
-        matches!(refused, WriteResult::JudgeNext { .. }),
-        "{refused:?}"
-    );
-
-    let b_took = b.take();
-    b.lease.fetch_history(&b_took).unwrap();
-    let marks = std::fs::read_to_string(b.kept().join("shallow")).unwrap();
-    assert!(marks.contains(&took.value().to_string()), "{marks}");
-    let r2 = b.commit(&[r1], "r2");
-    let next = b.stage(&b_took, r2);
-    let staged = landed(b.lease.send(&next));
-    assert!(!b.kept().join("shallow").exists());
-
-    b.lease.read().unwrap().unwrap();
-    let r3 = b.commit(&[r2], "r3");
-    let next = b.stage(&staged, r3);
-    landed(b.lease.send(&next));
-    assert!(!b.kept().join("shallow").exists());
-    assert_eq!(on_home(&home, &root_ref()), Some(r3.to_string()));
 }
 
 /// A writes the line, reads it back at depth 1, and the home then goes back
@@ -507,9 +460,9 @@ fn a_refused_takes_mark_goes_with_the_next_stage() {
 /// line again and it lands. A repository still shallow at that line has the
 /// home refuse it (`shallow update not allowed`), at every retry. Both of a
 /// line's shapes: a take, whose parent is a line only the kept repository
-/// holds, and a stage, whose parents are tips. Mutations: push without
-/// settling the shallow marks → red; settle by the state area's objects
-/// alone → the take is red.
+/// holds, and a stage, whose parents are tips. Mutations: read the shallow
+/// marks at every push → red; judge by the state area's objects alone → the
+/// take is red.
 #[test]
 fn a_line_read_back_is_sent_again_to_a_home_that_went_back() {
     fn go_back(home: &TestHome, line: &str) {
@@ -530,7 +483,6 @@ fn a_line_read_back_is_sent_again_to_a_home_that_went_back() {
     assert!(a.kept().join("shallow").exists(), "the read marks the take");
     go_back(&home, &made.value().to_string());
     assert_eq!(landed(a.lease.send(&take)).value(), took.value());
-    assert!(!a.kept().join("shallow").exists());
 
     let r1 = a.commit(&[r0], "r1");
     let stage = a.stage(&took, r1);

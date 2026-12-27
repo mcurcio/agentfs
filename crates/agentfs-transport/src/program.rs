@@ -29,8 +29,8 @@
 //! The state area's commit-graph (the tree engine's repack writes it) keeps
 //! that walk short, but git reads no commit-graph from a shallow
 //! repository, and a home that lost a line refuses it from a repository
-//! still shallow at it. So each push whose whole history is held here first
-//! drops the shallow marks ([`GitProgram::settle_shallow`]).
+//! still shallow at it. So a push whose whole history is held here passes
+//! over the shallow marks ([`GitProgram::history_held`]).
 //!
 //! The login: `agentfsCredentials` is read (re-read when its file changes)
 //! and written as one line of git's `credential-store` format, 0400, beside
@@ -151,6 +151,9 @@ impl BindError {
 /// Where a read of `line` at depth 1 is kept in the kept repository: each
 /// fetched ref under it, by its name past `refs/`.
 const FETCHED_ONE: &str = "refs/keep/fetched/";
+/// git reads no shallow marks: its own switch for a child that must see a
+/// repository whole (`git --shallow-file ""`, as fetch-pack starts one).
+const NO_SHALLOW: (&str, &str) = ("GIT_SHALLOW_FILE", "");
 /// Where [`GitProgram::fetch_branch`] keeps a published branch.
 const FETCHED_BRANCH: &str = "refs/fetched/";
 /// The last line commit written.
@@ -536,8 +539,18 @@ impl GitProgram {
     /// A network call: git run in `dir`, killed with its group by the stop
     /// unless the remote is a path.
     fn network(&self, dir: &Path, args: &[&str]) -> Result<Output, RemoteFailure> {
+        self.network_with(dir, args, &[])
+    }
+
+    /// [`GitProgram::network`] with `env` too.
+    fn network_with(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Output, RemoteFailure> {
         let local = remote_url::transport(self.url()) == Transport::Local;
-        match self.run_with(dir, args, &[], local) {
+        match self.run_with(dir, args, env, local) {
             Ok(out) => Ok(out),
             Err(ChildError::Cancelled) => Err(RemoteFailure::Cancelled),
             Err(ChildError::Io(e)) => Err(self.not_sent(e.to_string().as_bytes())),
@@ -845,7 +858,6 @@ impl Remote for GitProgram {
         if updates.is_empty() {
             return Ok(Pushed::Landed);
         }
-        self.settle_shallow(updates);
         let url = self.url().to_owned();
         let mut args: Vec<String> = vec!["push".into(), "--porcelain".into(), "--no-verify".into()];
         if atomic {
@@ -873,7 +885,12 @@ impl Remote for GitProgram {
                 .map(|u| format!("{}:{}", u.to(), u.name().as_str())),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.network(&self.kept, &args)?;
+        let env: &[(&str, &str)] = if self.history_held(updates) {
+            &[NO_SHALLOW]
+        } else {
+            &[]
+        };
+        let out = self.network_with(&self.kept, &args, env)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let refs = porcelain(&stdout);
@@ -1282,37 +1299,44 @@ impl LineObjects for GitProgram {
 }
 
 impl GitProgram {
-    /// Drops the kept repository's shallow marks before a push of `updates`
-    /// whose whole history this side holds. A depth-1 read marks the commit
-    /// it fetched as having no parents; a full fetch into the state area, or
-    /// a cache that already held them, makes that untrue, and a mark no
-    /// pushed commit reaches says nothing of this push. While one mark is
-    /// left git reads no commit-graph, and a home that lost a marked line
-    /// refuses it (`shallow update not allowed`). A push whose history is not
-    /// all here keeps every mark, since git could not walk past them: a take,
-    /// sent before the history it takes is fetched. A failure keeps them too.
+    /// Whether the kept repository's shallow marks can be passed over for a
+    /// push of `updates`: this side holds the whole history of every commit
+    /// it sends and of every value it replaces, both of which git walks. A
+    /// depth-1 read marks the commit it fetched as having no parents, for
+    /// good; a full fetch into the state area, or a cache that already held
+    /// them, makes that untrue. The marks stay for the push that needs them:
+    /// a take, sent before the history it takes is fetched. A failure uses
+    /// them.
     ///
-    /// One walk from the pushed commits to what the state area's refs reach,
-    /// as git checks what a fetch brought. It runs in the state area, which
-    /// is never shallow, with the kept repository's objects lent to it, since
-    /// a take's parent is a line only that one holds.
-    fn settle_shallow(&self, updates: &[RefUpdate]) {
-        let marks = self.kept.join("shallow");
-        if !marks.exists() {
-            return;
+    /// One walk to what the state area's refs reach, as git checks what a
+    /// fetch brought. It runs in the state area, which is never shallow,
+    /// with the kept repository's objects lent to it, since a take's parent
+    /// is a line only that one holds. A replaced value held nowhere here is
+    /// left out (`--ignore-missing`): git cannot walk it either.
+    fn history_held(&self, updates: &[RefUpdate]) -> bool {
+        if !self.kept.join("shallow").exists() {
+            return true;
         }
-        let pushed: Vec<String> = updates.iter().map(|u| u.to().to_string()).collect();
-        let mut args = vec!["rev-list", "--quiet"];
-        args.extend(pushed.iter().map(String::as_str));
+        let mut walked: Vec<String> = Vec::new();
+        for update in updates {
+            walked.push(update.to().to_string());
+            match update.expect() {
+                Expect::Lease(was) => walked.push(was.to_string()),
+                Expect::Absent => {}
+                // No value is named: the last one read of that ref.
+                Expect::Forward => {
+                    let read = format!("{FETCHED_ONE}{}", past_refs(update.name().as_str()));
+                    walked.extend(self.checked(&self.kept, &["rev-parse", "--verify", &read]));
+                }
+            }
+        }
+        let mut args = vec!["rev-list", "--quiet", "--ignore-missing"];
+        args.extend(walked.iter().map(String::as_str));
         args.extend(["--not", "--all"]);
         let kept_objects = self.kept.join("objects").display().to_string();
         let lent = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", kept_objects.as_str())];
-        let held = self
-            .run_with(&self.state, &args, &lent, true)
-            .is_ok_and(|out| out.status.success());
-        if held {
-            let _ = std::fs::remove_file(&marks);
-        }
+        self.run_with(&self.state, &args, &lent, true)
+            .is_ok_and(|out| out.status.success())
     }
 
     /// Whether the kept repository or the state area holds `commit`.
