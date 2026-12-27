@@ -10,8 +10,9 @@
 //! the thread that forked a child ends, so a child never outlives its
 //! launcher, and a tokio worker thread ending never takes a child with it.
 //! Each child leads a session of its own, and an exit is reported only once
-//! no process of that session is left: a host that was killed leaves its
-//! `git` children running, which still write the volume's state.
+//! no process of that session is left, or [`LEFT_BEHIND`] after they were
+//! killed: a host that was killed leaves its `git` children running, which
+//! still write the volume's state.
 //!
 //! A child per volume follows the FUSE CSI drivers' practice (one FUSE
 //! daemon per volume in its own process), so a crashed host never takes the

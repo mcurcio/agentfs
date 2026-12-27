@@ -152,7 +152,9 @@ beside its own csi-provisioner in `--node-deployment` mode:
   first, so no host outlives its hosts pod. Each host leads a session of its
   own, and its exit is reported only once every process of that session has
   ended: the `git` programs of a host that was killed are killed too, so none
-  still writes the volume's state when its next host starts.
+  still writes the volume's state when its next host starts. The keeper waits
+  for them at most 10 seconds, then logs what is left and reports the exit: a
+  killed process stays longer only in a call its disk does not answer.
 - **The node lock.** The plugin takes `<nodeState>/run/supervisor.lock` before
   it reads a record or connects to the keeper, and holds it for its life. A
   second plugin pod on the node (a delete and its replacement overlapping)
@@ -1969,8 +1971,9 @@ from its cache and waits only to move.
 
 **Remotes** are copies. The class's `mirrors` get the volume's history as any
 volume's do (§6), and one of them may be its `patchRemote`. None of them holds
-the volume: a start waits at most 30 seconds for the patch remote and then runs
-the patches it has ([patches](patches.md)), a stop gives the last push 5
+the volume: a start waits at most 30 seconds for the patch remote, then runs
+the patches it has and fetches again while it serves
+([patches](patches.md)), a stop gives the last push 5
 seconds and ends what a remote has not answered, and a move asks no remote.
 What a remote missed goes to it from the next node. The remotes' logins stay on
 the node that has the disk, in `<base>/<id>/logins`

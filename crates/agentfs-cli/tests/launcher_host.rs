@@ -1821,13 +1821,13 @@ fn a_host_holds_its_disks_open_mark_until_it_ends() {
     assert!(!mark.exists());
 }
 
-/// A volume on a disk of its own whose patch remote accepts every connection
+/// A volume of its own whose patch remote accepts every connection
 /// and never answers: its host serves all the same, asks again while it
 /// serves, and a stop ends it at once, whether it serves or still starts.
 ///
 /// Mutation: let no signal cancel the start's fetch, or never ask again.
 #[test]
-fn a_silent_patch_remote_holds_no_disk_volume() {
+fn a_silent_patch_remote_holds_no_volume() {
     use std::time::{Duration, Instant};
     const SOON: Duration = Duration::from_secs(15);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1853,9 +1853,7 @@ fn a_silent_patch_remote_holds_no_disk_volume() {
     };
     settings("10m");
     let v = Volume::with_init(&["--include", include.to_str().unwrap()]);
-    let mark = v.p("agentfs.open");
-    let _kept = agentfs_os::open_mark::make(&mark).unwrap();
-    let flags = ["--open-mark", mark.to_str().unwrap(), "--push-grace", "1s"];
+    let flags = ["--push-grace", "1s"];
 
     let mut starting = v.host(&flags);
     asked.recv_timeout(SOON).expect("its start asks the remote");

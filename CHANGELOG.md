@@ -157,6 +157,16 @@ design was reviewed on 2026-10-12.
   to list its inbox; the patches listed are then fetched whole, with only
   the stall limits of every remote call. A patch of several GB was cut off
   at 30 seconds and, its fetch being atomic, started over at every boot.
+  The start of a volume with no home remote waits at most 30 seconds in all:
+  a bigger patch is fetched whole while the volume serves, and lands at its
+  next start.
+
+- **A patch remote that is down is asked again while the volume serves, and
+  raises the alarm** (tree volumes). A start's failed fetch was the last until
+  the next start, and nothing but its log line said so. The volume now fetches
+  again until the remote answers, with `agentfs.patch.blocked` at 1 until then,
+  and a fetch that was killed no longer leaves a ref lock that every later one
+  is refused by.
 
 - **A CSI claim sets what its volume records; named profiles are gone**
   (the owner, 2026-12-11). Three claim annotations,

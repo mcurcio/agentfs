@@ -209,7 +209,7 @@ while True:
   SILENT=$GW:$(sed -n 1p "$W/silent")
   for remote in silent-a silent-b; do
     helm install "agentfs-remote-$remote" charts/agentfs-remote --namespace "$DNS" \
-      --set name="$remote" --set "config.url=http://$SILENT/$remote.git" \
+      --set name="$remote" --set "config.url=https://$SILENT/$remote.git" \
       --set "claimNamespaces={$APPS}" \
       --set-string "files.agentfsCredentials=$SILENT_LOGIN"
   done
@@ -411,6 +411,7 @@ if [ -n "$SILENT_REMOTES" ]; then
   asking() { docker exec "$NODE_A" pgrep -f "remote-http.*$SILENT"; }
   left() { docker exec "$NODE_A" sh -c "for p in $1; do [ ! -d /proc/\$p ] || exit 1; done"; }
   kill_host() { docker exec "$NODE_A" pkill -KILL -f 'agentfs .*host'; }
+  history_seen() { [ -n "$(history_on "$NODE_A")" ]; }
   fresh() { called_since "$NODE_A stage" "$STAGED"; }
   # A start asks its patch remote first and serves only then: the host of a
   # fresh mount is killed at its first call.
@@ -423,8 +424,11 @@ if [ -n "$SILENT_REMOTES" ]; then
   STAGED=$(calls "$NODE_A stage")
   kill_host || fail "no host runs on $NODE_A"
   assert_eq "$printed" "$(wc -l <"$W/printed.$POD")" "it was killed before it served"
-  until_ok 20 "none of its calls outlives it" left "$CALLS"
+  [ -n "$CALLS" ] || fail "its call to the silent remote was not seen"
+  # Well inside the 30 s after which git gives such a connection up itself.
+  until_ok 5 "none of its calls outlives it" left "$CALLS"
   until_ok 120 "the disk is mounted afresh once more" fresh
+  until_ok 90 "the disk is in the pod again" history_seen
   disk=$(dirname "$(dirname "$(history_on "$NODE_A")")")
   if on "$NODE_A" grep -rlF "$SILENT_LOGIN" "$disk"; then fail "a login is on the disk"; fi
   on "$NODE_A" sh -c "grep -rlF '$SILENT_LOGIN' $VOLUMES/$ID/logins" >/dev/null ||

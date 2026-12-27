@@ -135,14 +135,16 @@ A run goes in this order:
    the patches it lists are then fetched with no time limit, only
    the stall limits of every remote call (nothing moving for 5 minutes),
    so a large patch, a seed from a directory above all, is fetched whole
-   however long it takes, and the run waits for it. A CSI volume on a
-   [disk of its own](csi.md) waits at most 30 s in all, the transfer
-   included, since no remote may keep it from starting; it then serves and
-   fetches again beside its programs, and what comes lands at the next
-   start, or at once if it is a live patch. A stop cancels a running fetch.
-   A failure logs
-   `tree PatchFetchFailed` and the run goes on with what the inbox already
-   holds;
+   however long it takes. `agentfs patch apply` and the start of a
+   remote-backed volume wait for it. Any other volume's start waits at most
+   30 s in all, the transfer included, since no remote may keep it from
+   serving; it then serves and fetches beside its programs, and what comes
+   lands at the next start, or at once if it is a live patch. A stop
+   cancels a running fetch. A failure logs `tree PatchFetchFailed` and the
+   run goes on with what the inbox already holds. A volume that serves then
+   fetches again, 5 s after a failure and up to 10 minutes apart, until the
+   remote answers; until then the queue counts as blocked
+   (`agentfs.patch.blocked`), as patches may wait there unseen;
 3. land what is queued in the volume, so the root is the tree's state;
 4. finish each patch fork a crash left open (below);
 5. judge the inbox in number order from 1, recording each verdict on
@@ -404,7 +406,9 @@ ones, and finds patch `N` for `--replace N` and `--skip N`.
 
 On a tree volume the gauges `agentfs.patch.queue_depth`,
 `agentfs.patch.held` and `agentfs.patch.blocked` (0 or 1) read the last
-run's counts, the boot's or a live run's; `agentfs.patch.live_waiting`
+run's counts, the boot's or a live run's, and `agentfs.patch.blocked` is
+also 1 while the served volume's last fetch from its patch remote failed;
+`agentfs.patch.live_waiting`
 (0 or 1) is 1 while a live patch waits behind an at-start patch, and the
 counter `agentfs.patch.live_verdicts` counts live verdicts by `verdict`
 (`landed`, `moved`, `not_fast_forward`). Each held patch logs `tree PatchHeld: patch=<n>

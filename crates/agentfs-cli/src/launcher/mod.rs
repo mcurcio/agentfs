@@ -898,7 +898,7 @@ impl Mount {
         }
         let by = IntegratorCap::mint(&minter);
         let launcher = root_launcher(minter, self.at.clone())?;
-        let hold = serving::fetch_hold(false);
+        let hold = serving::start_hold();
         let staged = serving::stage::<MountTrigger>(
             state,
             launcher,

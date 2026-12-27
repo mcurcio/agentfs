@@ -141,6 +141,7 @@ unjudged.
 |---|---|---|
 | `gap` | No `inbox/<n>`, while a higher number is queued | Fill it: `agentfs patch submit --volume $VOL --skip <n>` (or `--replace <n>` with the patch meant for it) |
 | `failed: <why>` | The run could not land what the volume held, or a patch's take failed (the reason follows) | Fix the cause the line names (a full disk, a broken store), then `patch apply`: a run that reaches its end clears the stop, and `agentfs.patch.blocked` reads 0; a kill part way is finished by the next run |
+| No `PatchBlocked` line, only `tree PatchFetchFailed` | The served volume cannot fetch from its patch remote | [Section 6](#6-configuration): it clears by itself once the remote answers |
 | `the queue did not run: <why>` | The operator settings could not be read, or the row could not be recorded | Fix `$STATE/config` or the state area, then restart the volume |
 
 A take that failed after its fork's writer was attached leaves that writer
@@ -162,7 +163,7 @@ In the volume's operator settings, `$STATE/config`
 | Key | Default | Meaning |
 |---|---|---|
 | `agentfs.patchRemote` | the only remote, if exactly one | The remote whose `inbox/*` is fetched; `none` turns the fetch off (patches already fetched still land) |
-| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the remote to list its inbox (the patches are then fetched with no time limit, only the stall limits; a CSI volume on a disk of its own starts after 30 s without them and fetches again while it serves); `0` or `off` skips the fetch |
+| `agentfs.patchFetchTimeout` | `30s` | How long a start waits for the remote to list its inbox (the patches are then fetched with no time limit, only the stall limits; a volume with no home remote starts after 30 s without them and fetches again while it serves); `0` or `off` skips the fetch |
 | `agentfs.patchAccept` | `cleanMerge` | `cleanMerge` lands each patch the fork rules land. `approval` and `command` are not built: every patch is held `not_judged` |
 
 Any other `agentfs.patch*` key is logged at boot as not built (`patches`)
@@ -172,8 +173,12 @@ by `serve-git` alone (section 8), and quiet at boot. A
 too: a patch lands by the fork rules, and no merge driver runs.
 
 A fetch that fails or times out logs `tree PatchFetchFailed:
-remote=<r>: <why>`; the run goes on with what the inbox holds. Check the
-remote's URL and credentials as for a push ([remotes](../remotes.md)).
+remote=<r>: <why>`; the run goes on with what the inbox holds. While the
+volume serves it fetches again, at most 10 minutes apart, and
+`agentfs.patch.blocked` reads 1 until a fetch succeeds. Check the
+remote's URL and credentials as for a push ([remotes](../remotes.md)); a
+changed setting is read at the next start. What a later fetch brings lands
+at the next start, or at once if it is a live patch.
 
 ## 7. Crashes
 

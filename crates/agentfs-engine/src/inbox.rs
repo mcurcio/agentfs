@@ -172,6 +172,30 @@ impl InboxRepo {
         }
     }
 
+    /// Removes what a fetch into it that was killed left: its ref locks,
+    /// which every later fetch would be refused by, and its partial packs
+    /// and objects. For the inbox's one writer, before its fetch: the holder
+    /// of the volume's lease, whose fetches run one at a time. `serve-git`,
+    /// which writes the inbox with no lease, refuses to start beside a patch
+    /// remote.
+    ///
+    /// # Errors
+    ///
+    /// [`InboxError::Io`].
+    pub fn clear_cut_fetch(&self) -> Result<(), InboxError> {
+        tree_actor::remove_stale_locks(&self.path)?;
+        tree_actor::clean_packs(&self.path)?;
+        let objects = self.path.join("objects");
+        remove_partial_objects(&objects)?;
+        for entry in std::fs::read_dir(&objects)? {
+            let entry = entry?;
+            if entry.file_name().len() == 2 && entry.file_type()?.is_dir() {
+                remove_partial_objects(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The repository's path, which a fetch and `serve-git` write.
     pub fn path(&self) -> &Path {
         &self.path
@@ -330,6 +354,18 @@ fn make(state: &Path, path: &Path) -> Result<(), InboxError> {
     sync_tree(&temporary)?;
     std::fs::rename(&temporary, path)?;
     sync_dir(state)?;
+    Ok(())
+}
+
+/// The `tmp_obj_*` files directly in `dir`, removed: loose objects whose
+/// writing was cut.
+fn remove_partial_objects(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("tmp_obj_") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
     Ok(())
 }
 

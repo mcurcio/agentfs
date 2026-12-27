@@ -878,6 +878,58 @@ fn the_inbox_is_fetched_from_the_patch_remote_and_a_failed_fetch_goes_on() {
     assert_eq!(root_file(&v, "b").unwrap(), b"b\n");
 }
 
+/// A fetch that was killed leaves its ref locks and partial objects in the
+/// inbox: the next fetch removes them, and brings the patch.
+///
+/// Mutation: fetch without clearing them → `cannot lock ref`, red.
+#[test]
+fn what_a_killed_fetch_left_does_not_stop_the_next() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let remote = tempfile::tempdir().unwrap();
+    let published = remote.path().join("origin.git");
+    let cloned = Command::new("git")
+        .args(["clone", "--quiet", "--bare"])
+        .arg(v.dir().join("history.git"))
+        .arg(&published)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{cloned:?}");
+    let tip = patch(&published, heads[0], &[("b", b"b\n")], "fetched");
+    queue(&published, 1, tip);
+    std::fs::write(
+        v.dir().join("config"),
+        format!(
+            "[remote \"origin\"]\n\turl = file://{}\n\tagentfsRootBranch = main\n",
+            published.display()
+        ),
+    )
+    .unwrap();
+    let settings = OperatorSettings::read(v.dir()).unwrap().patches().unwrap();
+
+    let inbox = inbox(&v);
+    let name = prefix().inbox(number(1));
+    let left = [
+        format!("{}.lock", name.as_str()),
+        "packed-refs.lock".to_owned(),
+        "objects/pack/tmp_pack_cut".to_owned(),
+        "objects/tmp_obj_cut".to_owned(),
+        "objects/ab/tmp_obj_cut".to_owned(),
+    ]
+    .map(|path| inbox.join(path));
+    for path in &left {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"cut").unwrap();
+    }
+
+    let run = run(&v, &settings);
+    assert!(matches!(run.fetch, Fetch::Fetched(_)), "{run:?}");
+    assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
+    for path in &left {
+        assert!(!path.exists(), "{} is left", path.display());
+    }
+}
+
 /// A patch remote over HTTPS is fetched with the remote's
 /// `agentfsCAInfo`, and without it the fetch fails: the CA reaches the
 /// fetch, not only a mirror's push (mutation: pass `http.sslCAInfo` on

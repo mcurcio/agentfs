@@ -633,48 +633,47 @@ pub struct Prepared {
     pub dropped: Vec<DroppedRemote>,
 }
 
-/// The home a claim names, for [`Supervisor::prepare`]: `remote` `None`
-/// on the node or on a `disk` of the volume's own; on the chart's git server
-/// its `install` and volume `id`.
+/// The home a claim names, for [`Supervisor::prepare`].
 #[derive(Debug, Clone, Copy)]
-pub struct HomeOf<'a> {
-    pub remote: Option<&'a RemoteName>,
-    pub install: Option<&'a str>,
-    pub id: Option<VolumeId>,
-    pub disk: bool,
+pub enum HomeOf<'a> {
+    /// The node: no home remote.
+    Node,
+    /// A disk of the volume's own: no home remote, and no login on it.
+    Disk,
+    /// A remote; the chart's git server names the volume's repository by its
+    /// `install` and `id`.
+    Remote {
+        remote: &'a RemoteName,
+        id: VolumeId,
+        install: Option<&'a str>,
+    },
 }
 
 impl<'a> HomeOf<'a> {
-    /// The node: no home remote.
-    pub const NODE: HomeOf<'static> = HomeOf {
-        remote: None,
-        install: None,
-        id: None,
-        disk: false,
-    };
-
-    /// A disk of the volume's own: no home remote, and no login on it.
-    pub const DISK: HomeOf<'static> = HomeOf {
-        disk: true,
-        ..Self::NODE
-    };
-
     /// A claim's home from its identity.
     pub fn of(home: &'a VolumeHome, remote: Option<&'a RemoteName>, id: VolumeId) -> Self {
         let install = match home {
             VolumeHome::Server(repo) => Some(repo.install().as_str()),
             VolumeHome::Node | VolumeHome::Disk | VolumeHome::Remote(_) => None,
         };
-        Self {
-            remote,
-            install,
-            id: Some(id),
-            disk: matches!(home, VolumeHome::Disk),
+        match remote {
+            Some(remote) => Self::Remote {
+                remote,
+                id,
+                install,
+            },
+            None if matches!(home, VolumeHome::Disk) => Self::Disk,
+            None => Self::Node,
         }
     }
 
-    fn is_server(&self) -> bool {
-        self.remote.is_some_and(|r| r.as_str() == SERVER_REMOTE)
+    /// The home's own remote object; none for the chart's git server, whose
+    /// settings are the plugin's.
+    fn object(&self) -> Option<&'a RemoteName> {
+        match self {
+            Self::Remote { remote, .. } if remote.as_str() != SERVER_REMOTE => Some(remote),
+            Self::Node | Self::Disk | Self::Remote { .. } => None,
+        }
     }
 }
 
@@ -1856,20 +1855,20 @@ impl Supervisor {
             includes: definitions,
             dropped,
         } = match &remotes {
-            RemoteIncludes::Copies(refreshed) => self.copies(
-                volume,
-                home.remote.filter(|_| !home.is_server()),
-                &settings.mirrors,
-                refreshed,
-            )?,
+            RemoteIncludes::Copies(refreshed) => {
+                self.copies(volume, home.object(), &settings.mirrors, refreshed)?
+            }
             RemoteIncludes::Without => StartCopies::default(),
         };
         let mut includes = Vec::new();
-        if home.is_server() {
-            let id = home.id.ok_or_else(|| {
-                Error::Internal(format!("volume {volume}: a server home without its id"))
-            })?;
-            includes.push(self.server_includes(volume, id, home.install)?);
+        if let HomeOf::Remote {
+            remote,
+            id,
+            install,
+        } = home
+            && remote.as_str() == SERVER_REMOTE
+        {
+            includes.push(self.server_includes(volume, id, install)?);
         } else if let Some(repo) = &settings.server_mirror {
             // A server mirror is fed once NodePublish has brought its
             // login: before (CreateVolume's init, or the release of a claim
@@ -1891,7 +1890,7 @@ impl Supervisor {
             }
         }
         includes.extend(definitions);
-        let logins = home.disk.then(|| layout.disk_logins(volume));
+        let logins = matches!(home, HomeOf::Disk).then(|| layout.disk_logins(volume));
         if let Some(dir) = &logins {
             DirBuilder::new()
                 .recursive(true)
@@ -2453,11 +2452,10 @@ impl Supervisor {
         {
             let prepared = self.prepare(
                 volume,
-                HomeOf {
-                    remote: Some(&home),
+                HomeOf::Remote {
+                    remote: &home,
+                    id,
                     install: install.as_deref(),
-                    id: Some(id),
-                    disk: false,
                 },
                 &settings,
                 RemoteIncludes::Copies(refreshed),
@@ -2493,7 +2491,7 @@ impl Supervisor {
         {
             let prepared = self.prepare(
                 volume,
-                HomeOf::DISK,
+                HomeOf::Disk,
                 &settings,
                 RemoteIncludes::Copies(refreshed),
             )?;
@@ -2526,7 +2524,7 @@ impl Supervisor {
         };
         let prepared = self.prepare(
             volume,
-            HomeOf::NODE,
+            HomeOf::Node,
             &settings,
             RemoteIncludes::Copies(refreshed),
         )?;

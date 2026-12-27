@@ -542,10 +542,6 @@ fn gauge_last(collector: &Collector, name: &str) -> Option<i64> {
 /// opens no view.
 #[test]
 fn a_held_patch_exports_gauges_on_a_tree_volume() {
-    use std::io::Write as _;
-    use std::os::unix::net::UnixStream;
-    use std::process::Stdio;
-
     use crate::cli_patch::{AGENT, Setup};
     use crate::cli_restore::A0;
     let collector = Collector::start();
@@ -554,6 +550,49 @@ fn a_held_patch_exports_gauges_on_a_tree_volume() {
     assert!(out.status.success(), "{}", stderr(&out));
     let out = s.submit(&[], &[("b", "b\n")]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let err = hosted(&s, &collector, || {
+        wait_until("the patch gauges", || {
+            gauge_last(&collector, "agentfs.patch.held") == Some(1)
+        });
+        assert_eq!(gauge_last(&collector, "agentfs.patch.queue_depth"), Some(0));
+        assert_eq!(gauge_last(&collector, "agentfs.patch.blocked"), Some(0));
+    });
+    assert!(err.contains("tree PatchHeld: patch=0000000001"), "{err}");
+    assert!(err.contains("patch 0000000002 landed at"), "{err}");
+}
+
+/// While a serving volume cannot fetch from its patch remote it exports
+/// `agentfs.patch.blocked` 1, though nothing it holds is queued: patches may
+/// wait there unseen. It fetches again until the remote is back.
+///
+/// Mutation: count only what the inbox holds; or never fetch again.
+#[test]
+fn a_patch_remote_that_cannot_be_fetched_from_blocks_the_queue() {
+    use crate::cli_patch::Setup;
+    use crate::cli_restore::A0;
+    let collector = Collector::start();
+    let (s, _) = Setup::new(&[("a", A0)]);
+    let (remote, away) = (s.remote(), s.remote().with_extension("away"));
+    std::fs::rename(&remote, &away).unwrap();
+    let err = hosted(&s, &collector, || {
+        wait_until("the queue's gauge", || {
+            gauge_last(&collector, "agentfs.patch.blocked") == Some(1)
+        });
+        std::fs::rename(&away, &remote).unwrap();
+        wait_until("the remote is back", || {
+            gauge_last(&collector, "agentfs.patch.blocked") == Some(0)
+        });
+    });
+    assert!(err.matches("tree PatchFetchFailed").count() >= 2, "{err}");
+}
+
+/// Runs `serving` beside a host of `s`'s volume that exports to `collector`
+/// and opens no view, then stops it: what it logged.
+fn hosted(s: &crate::cli_patch::Setup, collector: &Collector, serving: impl FnOnce()) -> String {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
     let socket = s.v.dir.path().join("host.sock");
     let listener = agentfs_os::listening_socket::Listener::bind(&socket)
         .unwrap()
@@ -575,11 +614,7 @@ fn a_held_patch_exports_gauges_on_a_tree_volume() {
     let mut hello = String::new();
     reader.read_line(&mut hello).unwrap();
     assert!(hello.contains("\"volume\":\"notes\""), "{hello}");
-    wait_until("the patch gauges", || {
-        gauge_last(&collector, "agentfs.patch.held") == Some(1)
-    });
-    assert_eq!(gauge_last(&collector, "agentfs.patch.queue_depth"), Some(0));
-    assert_eq!(gauge_last(&collector, "agentfs.patch.blocked"), Some(0));
+    serving();
     writeln!(ours, r#"{{"id":1,"body":{{"op":"stop"}}}}"#).unwrap();
     let mut stopping = String::new();
     reader.read_line(&mut stopping).unwrap();
@@ -588,8 +623,7 @@ fn a_held_patch_exports_gauges_on_a_tree_volume() {
     let out = child.wait_with_output().unwrap();
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "{err}");
-    assert!(err.contains("tree PatchHeld: patch=0000000001"), "{err}");
-    assert!(err.contains("patch 0000000002 landed at"), "{err}");
+    err
 }
 
 /// Every value of gauge `name`, in the order the collector got them.

@@ -832,7 +832,7 @@ fn report(event: &PatchesEvent) {
 }
 
 /// The fetch of the inbox from the patch remote within its timeout and
-/// `hold`:
+/// `hold`, what an earlier fetch left when it was killed removed first:
 /// skipped with no patch remote or with the fetch off; a failure logged
 /// (`tree PatchFetchFailed`), and the run goes on with what the inbox holds.
 fn fetch(
@@ -851,18 +851,23 @@ fn fetch(
         .join("replication")
         .join("patches")
         .join(format!("{}.git", spec.name));
-    let fetched = GitProgram::bind(
-        spec,
-        &kept,
-        &BuiltRefs::new(recording).store(),
-        Arc::clone(&hold.stop),
-    )
-    .map_err(|e| e.to_string())
-    .and_then(|mut remote| {
-        remote
-            .fetch_inbox(inbox.path(), inbox.prefix(), timeout, hold.within)
+    let fetched = inbox
+        .clear_cut_fetch()
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            GitProgram::bind(
+                spec,
+                &kept,
+                &BuiltRefs::new(recording).store(),
+                Arc::clone(&hold.stop),
+            )
             .map_err(|e| e.to_string())
-    });
+        })
+        .and_then(|mut remote| {
+            remote
+                .fetch_inbox(inbox.path(), inbox.prefix(), timeout, hold.within)
+                .map_err(|e| e.to_string())
+        });
     match fetched {
         Ok(fetched) => Fetch::Fetched(fetched),
         Err(message) => {

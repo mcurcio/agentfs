@@ -61,7 +61,8 @@ SSH is OpenSSH through `GIT_SSH_COMMAND`: `-F /dev/null` (no user or system
 configuration), `agentfsKnownHosts` as the only known hosts with
 `StrictHostKeyChecking=yes` (the host is checked before any key is offered;
 host certificates by the file's own `@cert-authority` lines), the key as the
-only identity (`IdentitiesOnly`, a 0600 copy beside the kept repository, as
+only identity (`IdentitiesOnly`, a 0600 copy beside the kept repository, or
+under `agentfs.loginDir` where that is set, as
 OpenSSH refuses a key others can read) or `agentfsSshAgent` as the only
 agent, no password or keyboard prompt, `ConnectTimeout` and
 `ServerAliveInterval`, and `User=git` when the URL names no user. A key's
@@ -108,7 +109,7 @@ kept repository's objects lent to it.
 
 ## The inbox fetch
 
-`GitProgram::fetch_inbox(inbox, &prefix, timeout)` fetches a tree volume's
+`GitProgram::fetch_inbox(inbox, &prefix, timeout, within)` fetches a tree volume's
 patch queue from its patch remote into the volume's inbox repository
 (`agentfs_engine::inbox::InboxRepo`), with the remote's login, CA, proxy and
 SSH files as a push has them. It lists the remote's refs first and fetches
@@ -124,7 +125,10 @@ refusal is the failure at once, as asking again would get the same.
 Past `timeout` each listing still running is killed with its group and
 the call fails (`unreachable`); a listing still running when another
 answered runs on, unread, until it ends or `timeout` kills it. The
-patches listed are then fetched with no time limit but the stall limits.
+patches listed are then fetched with no time limit but the stall limits, or,
+with `within`, killed the same way once the whole call has taken that long.
+A killed fetch may leave ref locks and partial packs in the inbox: its owner
+removes them before the next (`InboxRepo::clear_cut_fetch`).
 A failed fetch leaves every local ref as it was. The
 remote's stop cancels it (`RemoteFailure::Cancelled`). The answer,
 `FetchedInbox`, names each patch whose ref was created or moved, with its new

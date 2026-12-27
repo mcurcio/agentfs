@@ -275,7 +275,7 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
-    let hold = serving::fetch_hold(args.open_mark.is_some());
+    let hold = serving::start_hold();
     let staged =
         match serving::stage::<Line>(state, launcher, &by, &boot.settings, &hold, |domains| {
             super::observe_history(otel.meter(), domains);

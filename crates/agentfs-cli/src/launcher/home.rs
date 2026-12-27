@@ -26,7 +26,7 @@ use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::write_includes;
 use agentfs_engine::telemetry;
-use agentfs_service::{HomeHost, HomeNotify, HomeVolume};
+use agentfs_service::{FetchHold, HomeHost, HomeNotify, HomeVolume};
 use anyhow::{Context as _, Result, bail};
 
 use super::host::{EXIT_LEFT_OPEN, HostArgs, HostDriver, Line, serve_connections};
@@ -111,7 +111,9 @@ pub(super) fn host(
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
     let (sender, triggers) = std::sync::mpsc::channel::<Trigger<Line>>();
-    let hold = serving::fetch_hold(false);
+    // Its cache is laid out from the home remote: its start may wait for the
+    // patches too, however long they take.
+    let hold = FetchHold::default();
     serving::stop_on_signals(sender.clone(), Arc::clone(&hold.stop))?;
     let notify: HomeNotify = {
         let sender = sender.clone();
