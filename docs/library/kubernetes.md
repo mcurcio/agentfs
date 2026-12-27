@@ -89,6 +89,7 @@ Every multi-node access mode is refused.
 | `volume` | Capability checks |
 | `claim` | `ClaimSettings`: a claim's three annotations checked and turned into its rule files; `check_size`, the context's 4096-byte limit |
 | `remotes` | `RemoteObject` and `RemoteRefusal`: a remote object parsed and checked, `claimNamespaces` judged; `lay_out`, the node's copy written files first, `config` last; `RemoteSource`, the objects read by name (`LiveRemotes` through the API, `NoRemotes` outside a cluster, `FixedRemotes` in tests) |
+| `bound_claim` | `BoundClaims`: the claim a volume serves, read from its Bound PersistentVolume (`LiveBoundClaims` through the API, `NoBoundClaims` outside a cluster, `FixedBoundClaim` in tests); a host's start asks it when a remote's object gives a claim a files branch |
 | `server` | The CSI endpoint on a Unix socket, with graceful shutdown: `serve` (the node plugin) and `serve_attach` (the controller Deployment, no Node service) |
 | `error` | `Error`, mapped onto gRPC status codes |
 | `evict` | `EvictWatch`: lists this driver's PersistentVolumes, watches them from the list's resource version, and runs `agentfs evict` for each settled cache whose volume no PV names (`gone`) |

@@ -745,6 +745,31 @@ fn it_is_followed_from_the_starts_end_to_the_last_push() {
     assert!(!following());
 }
 
+/// A remote that takes connections and never answers holds no stop, whether
+/// the branch or the mirror asks it.
+#[test]
+fn a_silent_remote_never_holds_the_stop() {
+    let site = Site::new();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/remote.git", silent.local_addr().unwrap());
+    std::fs::write(
+        &site.include,
+        format!("[remote \"origin\"]\n\turl = {url}\n\t{FILES}\n"),
+    )
+    .unwrap();
+    let settings = OperatorSettings::read(&site.state()).unwrap();
+    let mut domains = Domains::stage(&site.state(), launcher(), &settings).unwrap();
+    domains.follow_branches().unwrap();
+    // One call each, held open: the mirror's and the branch's.
+    let _asking = [silent.accept().unwrap(), silent.accept().unwrap()];
+    let began = Instant::now();
+    domains.stop_mirrors(Duration::from_millis(200));
+    drop(domains);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(!following());
+}
+
 /// A file someone puts in the folder's place while there is nothing to show
 /// is taken away once, not again and again.
 #[test]

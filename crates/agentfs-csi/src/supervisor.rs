@@ -139,6 +139,7 @@ use agentfs_engine::state_area::TreeStateArea;
 use agentfs_os::open_mark::{self, HoldError};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 
+use crate::bound_claim::{BoundClaims, NoBoundClaims};
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
 use crate::hosts::{Generation, HostSpec, Hosts, HostsError, KeptHost};
@@ -151,7 +152,9 @@ use crate::params::{NO_PATCH_REMOTE, VolumeParams};
 use crate::records::{
     self, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord, VolumeSettings,
 };
-use crate::remotes::{self, Change, RemoteObject, RemoteSource, SourceError, object_name};
+use crate::remotes::{
+    self, Change, FilesBranch, RemoteObject, RemoteSource, SourceError, object_name,
+};
 use crate::server_admin::write_atomic;
 use crate::server_home::{Login, ServerConfig, home_settings, repo_url};
 use crate::volume_locks::VolumeLocks;
@@ -203,6 +206,9 @@ pub struct NodeConfig {
     /// Where the remote objects are read (`crate::remotes`): by default
     /// none, so only classes that name no remote serve.
     pub remotes: Arc<dyn RemoteSource>,
+    /// Which claim a volume serves (`crate::bound_claim`), asked when a
+    /// remote's object gives a claim a files branch.
+    pub claims: Arc<dyn BoundClaims>,
     /// Volumes' own disks (`baseStorageClass`): by default none, so a class
     /// asking for one is refused.
     pub disks: Arc<dyn NodeDisks>,
@@ -220,6 +226,7 @@ impl NodeConfig {
             backoff: Backoff::default(),
             server: None,
             remotes: Arc::new(remotes::NoRemotes),
+            claims: Arc::new(NoBoundClaims),
             disks: Arc::new(NoDisks),
             starts: VolumeLocks::default(),
         }
@@ -1390,11 +1397,89 @@ impl Supervisor {
     async fn refresh_remotes(&self, volume: &str, namespaces: &BTreeSet<Label>) -> Refreshed {
         let mut unread = BTreeMap::new();
         for remote in self.remotes_of(volume).all() {
-            if let Err(e) = self.refresh_remote(remote, namespaces).await {
+            let read = self.refresh_remote(remote, namespaces).await;
+            self.settle_files_branch(volume, remote, read.as_ref().ok())
+                .await;
+            if let Err(e) = read {
                 unread.insert(remote.clone(), e);
             }
         }
         Refreshed { unread }
+    }
+
+    /// The files branch `remote` gives `volume`'s claim at this start,
+    /// written for it to include ([`Layout::files_branch`]) or removed:
+    /// `object`'s, or, where it was not read, the one it last gave. It is
+    /// given to the claim it names and to no other: the one the volume is
+    /// bound to now, or, where that is not read, the one it was given to at
+    /// this node's last start. Whatever is wrong costs the branch alone.
+    async fn settle_files_branch(
+        &self,
+        volume: &str,
+        remote: &RemoteName,
+        object: Option<&RemoteObject>,
+    ) {
+        let at = self.layout().files_branch(volume, remote.as_str());
+        let had = fs::read_to_string(&at)
+            .ok()
+            .and_then(|text| FilesBranch::read(&text));
+        let say = |what: String| {
+            eprintln!(
+                "volume {volume}: the files branch on remote {}: {what} \
+                 (docs/runbooks/remote-objects.md)",
+                remote.as_str()
+            );
+        };
+        let offered = match object {
+            None => had.clone(),
+            Some(object) => object
+                .files_branch(
+                    &self.layout().remote_copy(remote.as_str()),
+                    &self.layout().files_branch_scratch(volume),
+                )
+                .unwrap_or_else(|why| {
+                    say(format!("no claim is given it: {why}"));
+                    None
+                }),
+        };
+        let given = match offered {
+            None => None,
+            Some(offered) => {
+                let claim = &offered.claim;
+                let theirs = match self.cfg.claims.claim_of(volume).await {
+                    Ok(Some(bound)) if bound == *claim => true,
+                    Ok(bound) => {
+                        let bound = bound.map_or("none".to_owned(), |b| b.to_string());
+                        say(format!(
+                            "it is claim {claim}'s, and this volume's is {bound}"
+                        ));
+                        false
+                    }
+                    Err(e) => {
+                        let kept = had.as_ref().is_some_and(|had| had.claim == *claim);
+                        say(format!(
+                            "it is claim {claim}'s; this volume's claim was not read, so it {}: \
+                             {e}",
+                            if kept { "keeps it" } else { "goes without" }
+                        ));
+                        kept
+                    }
+                };
+                theirs.then_some(offered)
+            }
+        };
+        let done = match given {
+            Some(branch) => write_whole(&at, &branch.text()),
+            None => match fs::remove_file(&at) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    Err(Error::io(format!("removing {}", at.display()), e))
+                }
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = done {
+            say(e.to_string());
+        }
     }
 
     /// `remote`'s node-state copy brought up to its object, read now: the
@@ -1412,7 +1497,7 @@ impl Supervisor {
         &self,
         remote: &RemoteName,
         namespaces: &BTreeSet<Label>,
-    ) -> Result<(), Unread> {
+    ) -> Result<RemoteObject, Unread> {
         let object = object_name(remote).map_err(Unread::refused)?;
         let name = remote.as_str();
         match self.cfg.remotes.read(&object).await {
@@ -1434,7 +1519,7 @@ impl Supervisor {
                         .admits(Some(namespace))
                         .map_err(Unread::not_admitted)?;
                 }
-                Ok(())
+                Ok(parsed)
             }
             Ok(None) => {
                 let missing = remotes::RemoteRefusal::Missing {
@@ -1794,7 +1879,29 @@ impl Supervisor {
             let at = layout.remote_config(name.as_str());
             at.is_file().then_some(at)
         };
-        let copies = start_copies(home, mirrors, refreshed, copy, &self.cfg.node_id)?;
+        let mut copies = start_copies(home, mirrors, refreshed, copy, &self.cfg.node_id)?;
+        // The engine leaves out a second remote that names a files branch,
+        // its mirror with it: the history's mirror is worth more than the
+        // branch. The first is chosen before any is dropped: a start
+        // without it would else move the volume to another's branch.
+        let mut branches = home
+            .into_iter()
+            .chain(mirrors)
+            .map(|remote| (remote, layout.files_branch(volume, remote.as_str())))
+            .filter(|(_, at)| at.is_file());
+        if let Some((first, at)) = branches.next() {
+            if !copies.dropped.iter().any(|d| d.remote == *first) {
+                copies.includes.push(at);
+            }
+            for (remote, _) in branches {
+                eprintln!(
+                    "volume {volume}: remote {} gives its claim a second files branch: a \
+                     volume has one, {}'s, so this one is not kept",
+                    remote.as_str(),
+                    first.as_str()
+                );
+            }
+        }
         for dropped in &copies.dropped {
             let name = dropped.remote.as_str();
             let unread = refreshed.unread.get(&dropped.remote);
@@ -1842,7 +1949,8 @@ impl Supervisor {
     /// settings ([`Self::server_includes`]; a server mirror's only once
     /// NodePublish has brought its login), with [`RemoteIncludes::Copies`]
     /// the home's node-state copy and each mirror's this node holds
-    /// (`copies`, which names the mirrors left out), then `volume.config`.
+    /// (`copies`, which names the mirrors left out), its claim's files
+    /// branch on one of them, then `volume.config`.
     pub fn prepare(
         &self,
         volume: &str,

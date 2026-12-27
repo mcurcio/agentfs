@@ -95,7 +95,8 @@ beside its own csi-provisioner in `--node-deployment` mode:
 - **csi-provisioner** provisions the claims whose pods the scheduler put on its
   node (`WaitForFirstConsumer`), and deletes the PVs of its node's volumes. It
   and `agentfs-csi` hold the node plugin's API token; `agentfs-csi` uses it to
-  list and watch PVs (its eviction watch of settled caches).
+  list and watch PVs (its eviction watch of settled caches, and the claim of a
+  volume whose remote gives a claim a [files branch](branches.md)).
 - **CreateVolume** runs `agentfs init` for the claim's volume under this
   node's base path, and answers this node's topology
   (`topology.agentfs.mcurcio.github.io/node`): the PV's node affinity keeps
@@ -287,6 +288,7 @@ test keeps `latest` out of `deploy/csi` and the chart.
 |---|---|
 | `config` | the remote's one `[remote "<remote>"]` section: `url` and the other remote keys of [configuration](configuration.md), with no file key |
 | `claimNamespaces` | required: the namespaces whose claims may use the remote, comma-separated, or `*` for any |
+| `filesBranchClaim`, `filesBranch` | optional, both or neither: one claim's files branch (below) |
 | `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials` | optional: each file's contents; the driver names the file in the remote's section itself |
 
 ```yaml
@@ -302,6 +304,9 @@ stringData:
     username=agentfs
     password=<token>
 ```
+
+To take a key out of an object made this way, delete it from the Secret's
+`data`: applying the manifest without it leaves what `stringData` wrote.
 
 A remote object on its own makes no volume push anywhere: a class names
 the remote, as its home (`homeRemote`) or one of its mirrors (`mirrors`,
@@ -363,7 +368,8 @@ its name is `agentfs-server` (reserved for the chart's git server) or
 it, its object is missing, its grant is missing, its
 config is not one section of its own, sets a file key as a path or
 `agentfsRootBranch` or `agentfsFilesBranch` (a remote is shared by every
-volume that names it, so it publishes no branch), it holds an unknown data key, or the claim's
+volume that names it: a files branch has keys of its own, below), it holds
+an unknown data key, or the claim's
 namespace is not in its `claimNamespaces` (`PERMISSION_DENIED`; the
 namespace comes from the provisioner's `--extra-create-metadata`, without
 which such a claim is refused). Each refusal names its kind and the
@@ -398,6 +404,37 @@ at each change: a rotated credential reaches the next push with no
 restart. A deleted object (the API's 404) removes the copy; a refused read
 (403), a refused object or an unreachable API keeps the copy as it is, and
 the watch reads the object again on a backoff.
+
+**A claim's files branch.** A [files branch](branches.md) shows one volume,
+and a remote serves many, so the remote's object names the one claim it is
+for. Two data keys, both or neither: `filesBranchClaim`, `<namespace>/<claim>`,
+and `filesBranch`, a `[remote "<remote>"]` section of `agentfsFilesBranch`,
+`agentfsFilesFolder` and `agentfsFilesCheck` alone (the chart's `filesBranch`
+values). At each start of a volume's host the node plugin finds the volume's
+claim from its Bound PersistentVolume, and only the named claim's volume
+includes the section, from `<base>/<volume>/files-branch/<remote>.config`; the
+node's copy of the remote, which every volume reads, does not hold it.
+
+- It is given, changed or taken away at the volume's next host start: restart
+  the workload's pod. An existing claim can be given one.
+- **To give the branch to another claim, stop the first claim's pod before the
+  second's starts.** A running host follows the branch until it stops. The
+  second volume finds the folder taken and waits
+  ([when it stops](branches.md#when-it-stops)); emptying the folder while the
+  first still follows it deletes the first's live files.
+- The remote must be one of the volume's mirrors. A volume with a `homeRemote`
+  does not serve one yet ([limits](branches.md#limits)), nor does a fork claim:
+  its views are served by its source's host.
+- A volume has one: when a second of its remotes gives its claim one, the
+  first is kept, in the class's order, and the plugin's log says so. The second
+  remote is mirrored all the same. A start without the first remote has no
+  files branch.
+- A mistake in it costs the branch alone: the remote still serves every volume,
+  this one included, and the plugin's log says what is wrong, or that the
+  branch is another claim's ([runbook](runbooks/remote-objects.md#a-files-branch-that-does-not-start)).
+- When the object is refused or not read, what it last gave on this node holds;
+  when the volume's claim is not read (the API is not reached), the claim that
+  had the branch at this node's last start keeps it, and no other gets it.
 
 A host start is refused only when the volume could not record: its home
 has no usable copy. A mirror, or the patch remote, never stops a volume
@@ -1346,7 +1383,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   a token rotated at a fake GitHub API reaching the next push with no
   restart, and an uninstall that keeps the grant, so a new host start reads
   the remote gone, removes the node's copy and leaves the mirror out as
-  `missing`);
+  `missing`; and one claim's files branch: of two claims on one remote, the
+  named one's files on the branch, a merge there live in its running pod, and
+  no more published by its next pod once the object gives no branch);
   `ci/e2e-csi-home.sh` (a
   remote-backed volume whose home is the runner's git server: its PV with no
   node affinity, files and a SQLite database written on one worker, a plain
@@ -1697,7 +1736,8 @@ has two movers:
 shares its home and its mirrors, so a remote object that set
 `agentfsRootBranch` would have every volume push that one branch. A
 remote object naming it is refused (`bad-definition`, and the chart
-refuses to render one).
+refuses to render one). A [files branch](branches.md) belongs to one volume
+too, so the object names its claim (§4, "A claim's files branch").
 
 **The cache and its phase.** A node's cache of the volume is under the
 node state: `<nodeState>/caches/<id>/` holds its phase record,

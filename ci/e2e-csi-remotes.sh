@@ -44,7 +44,13 @@
 #      `helm uninstall` (ESO's Secret garbage-collected, the grant kept), a
 #      new pod's host start reads the deletion (404), removes the copy and
 #      leaves the mirror out as `missing`, never `not-granted` on the stale
-#      copy; the kept grant is then deleted by hand.
+#      copy; the kept grant is then deleted by hand;
+#  10. one claim's files branch (docs/branches.md): of two claims mirrored
+#      to one remote, the one its object names has its live files on the
+#      branch as plain files, and a merge commit there goes live in its
+#      running pod; the other claim's files never reach the branch. The
+#      branch taken from the object, the claim's next pod records and
+#      mirrors as before and publishes nothing more.
 #
 # Needs kind, kubectl, helm, jq, the image agentfs:ci loaded into the
 # cluster $KIND_CLUSTER (default agentfs-remotes), the git server from
@@ -97,7 +103,7 @@ diagnose() {
   echo "---- remote copies on the node"
   docker exec "$NODE" sh -c "ls -laR $COPIES"
   echo "---- git server"
-  for repo in late.git ungranted.git app.git; do
+  for repo in late.git ungranted.git app.git shown.git; do
     git --git-dir "${GIT_SERVER_REPOS:-/nonexistent}/$repo" for-each-ref 2>/dev/null
   done
   tail -n 40 "${GIT_SERVER_DIR:-/nonexistent}"/logs/*.log 2>/dev/null
@@ -314,6 +320,26 @@ host_drops() { # remote=kind
     exit 1' "$1"
 }
 host_drops_late() { host_drops late=missing; }
+# The file <path> of the files branch, on the runner's git server.
+branch_file() { git --git-dir "$GIT_SERVER_REPOS/shown.git" show "main:config/$1" 2>/dev/null; }
+branch_shows() { [ "$(branch_file "$1")" = "$2" ]; } # path content
+# Whether some volume's root on shown.git holds <path>.
+any_root_holds() { # path
+  local git=(git --git-dir "$GIT_SERVER_REPOS/shown.git") ref
+  for ref in $("${git[@]}" for-each-ref --format='%(refname)' refs/agentfs/ | grep '/v0/root$'); do
+    "${git[@]}" cat-file -e "$ref:files/$(tree_git_fanned "$1")" 2>/dev/null && return 0
+  done
+  return 1
+}
+# Whether the node plugin said that the branch is the claim shown's, and a
+# volume's own claim is <claim>.
+not_given() { # claim
+  agentfs_node_log "$NODE" |
+    grep -F "it is claim $APPS/shown's, and this volume's is $APPS/$1" >/dev/null
+}
+# How many volumes on the node include a files branch.
+branches_given() { in_plugin sh -c 'ls /var/lib/agentfs-csi/volumes/*/files-branch/*.config 2>/dev/null | wc -l'; }
+pod_reads() { [ "$(in_pod "$1" "cat /data/$2")" = "$3" ]; } # pod path content
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
 for namespace in "$APPS" "$OTHER"; do
@@ -328,7 +354,7 @@ EOF
 done
 
 step "git server and driver"
-for repo in history.git late.git ungranted.git app.git; do
+for repo in history.git late.git ungranted.git app.git shown.git; do
   rm -rf "${GIT_SERVER_REPOS:?}/$repo"
   git init -q --bare "$GIT_SERVER_REPOS/$repo"
 done
@@ -524,5 +550,60 @@ in_pod app 'printf after >/data/after.txt'
 assert_eq after "$(in_pod app 'cat /data/after.txt')" "the volume records without the mirror"
 kd delete role,rolebinding agentfs-remote-app
 pass "the kept grant is deleted by hand, as the runbook says"
+
+step "(10) one claim's files branch"
+SHOWN=$GIT_SERVER_REPOS/shown.git
+CLONE=$W/shown
+person() { git -C "$CLONE" -c user.name=person -c user.email=person@example.com "$@"; }
+git init -q -b main "$CLONE"
+echo 'The app and its settings' >"$CLONE/README.md"
+person add README.md
+person commit -qm 'Start the repository'
+person push -q "$SHOWN" main
+shown_remote() { # [helm args...]
+  # Synced after every save: the waits below are for the remote's branch.
+  helm_remote shown "$URL/shown.git" --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
+    --set-string config.agentfsPushInterval=0 "$@"
+}
+shown_remote --set "filesBranch.claim=$APPS/shown" --set filesBranch.branch=main \
+  --set filesBranch.folder=config --set filesBranch.check=5s
+mirror_class agentfs-shown shown
+for name in shown beside; do
+  claim "$APPS" "$name" agentfs-shown
+  pod_on "$APPS" "$name" "$name"
+done
+ka wait --for=condition=Ready pod/shown pod/beside --timeout=300s >/dev/null ||
+  fail "the pods shown and beside never became Ready"
+until_ok 30 "the plugin gives the claim beside no branch" not_given beside
+assert_eq 1 "$(branches_given)" "one volume on the node has the branch"
+in_pod beside 'printf beside >/data/beside.txt'
+in_pod shown 'printf "size = 1\n\n\n\ncolor = red\n" >/data/app.conf'
+until_ok 180 "the branch shows the claim's file" branch_shows app.conf $'size = 1\n\n\n\ncolor = red'
+until_ok 180 "the remote holds the other claim's history" any_root_holds beside.txt
+person fetch -q "$SHOWN" main
+person checkout -q -b change FETCH_HEAD
+sed -i 's/^size = 1$/size = 2/' "$CLONE/config/app.conf"
+person commit -qam 'Use the larger size'
+person checkout -q -B main FETCH_HEAD
+person merge -q --no-ff -m 'Merge the larger size' change
+person push -q "$SHOWN" main
+until_ok 60 "the merged change is live in the running pod" pod_reads shown app.conf $'size = 2\n\n\n\ncolor = red'
+in_pod shown 'printf saved >/data/after-merge.txt'
+until_ok 60 "a save after the merge reaches the branch" branch_shows after-merge.txt saved
+assert_eq 'The app and its settings' "$(git --git-dir "$SHOWN" show main:README.md)" \
+  "the branch's other files are as they were"
+if branch_file beside.txt >/dev/null; then fail "the other claim's file is on the branch"; fi
+pass "the other claim's files are not on the branch"
+ka delete pod shown --wait=true --timeout=180s
+shown_remote --set filesBranch.claim=
+pod_on "$APPS" shown shown
+ka wait --for=condition=Ready pod/shown --timeout=300s >/dev/null || fail "the pod shown never became Ready again"
+assert_eq 0 "$(branches_given)" "no volume on the node has the branch"
+pod_reads shown app.conf $'size = 2\n\n\n\ncolor = red' || fail "the merged change is lost"
+in_pod shown 'printf unshown >/data/unshown.txt'
+until_ok 180 "the remote holds the claim's next save" any_root_holds unshown.txt
+sleep 6 # More than one check of a branch still followed.
+if branch_file unshown.txt >/dev/null; then fail "a save reached a branch the object no longer gives"; fi
+pass "without the branch in its object, the claim's next pod publishes nothing there"
 
 step "e2e-csi-remotes passed"

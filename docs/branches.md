@@ -23,6 +23,23 @@ folder and touches nothing else on the branch.
                        └── lands, or not at all ─┴◀── a commit by anyone else
 ```
 
+On Kubernetes, the CSI driver gives a claim its branch from the remote's
+object ([a claim's files branch](csi.md#4-install)). With the
+[remote chart](helm.md#remotes):
+
+```yaml
+name: team-config
+config:
+  url: https://git.example.com/team/config.git
+claimNamespaces: [team]
+filesBranch:
+  claim: team/data # <namespace>/<claim>
+  branch: main
+  folder: config
+```
+
+It starts with the claim's next pod.
+
 The volume's history is unchanged by it: every save is recorded and mirrored
 as before ([the layout on a remote](remotes.md#the-layout-on-a-remote)). The
 branch is made from history, by one writer, and names the version it shows.
@@ -131,9 +148,9 @@ It reads the branch at every check and goes on by itself once it can:
 | `tree BranchStopped: <remote> <branch>: …` | What to do |
 |---|---|
 | the branch does not exist | Create it with one commit |
-| the folder already holds files this volume did not publish | Move them, or name another folder |
+| the folder already holds files this volume did not publish | If another volume follows this branch, stop it first: a file taken off the branch is taken from its live files. Then move them, or name another folder |
 | the branch was rewritten and no longer holds the last commit this volume settled | Restore the branch; or remove the folder from it, and agentfs starts over with a first publish |
-| a remote-backed volume's files branch is not built | See [Limits](#limits) |
+| a remote-backed volume's files branch is not built | See [Limits](#limits); the volume records and mirrors as before |
 
 A failed attempt prints `tree BranchFailed: <remote> <branch>: <why>; retried`
 once for each reason, and `tree BranchRecovered` when the branch shows the
@@ -144,8 +161,8 @@ Nothing else waits for it: history is recorded and mirrored all the same.
 ## Limits
 
 - One files branch per volume. A second remote that names one is left out.
-- Not on a [remote-backed volume](remotes.md#homes), so not on a CSI volume
-  yet.
+- Not on a [remote-backed volume](remotes.md#homes) yet: a CSI volume needs a
+  class without `homeRemote`, so not the shared class.
 - A mode other than the executable bit, an owner and an empty directory
   cannot be said in git, so they cannot be changed from the branch; a new
   file is owned as the folder above it.
