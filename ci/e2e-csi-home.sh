@@ -558,7 +558,7 @@ until_ok 180 "the PV is deleted (DeleteVolume answered OK)" pv_gone
 # refs and the nodes' directories, checked below, are the proof it is kept.
 kept() {
   for node in "$NODE_A" "$NODE_B"; do plugin_log "$node"; done |
-    grep -F "volume $HANDLE: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix)"
+    grep -F "volume $HANDLE: no claim record on this node; nothing removed (a remote-backed volume stays on its home, under its prefix,"
 }
 until_ok 30 "a node plugin answered the delete, removing nothing" kept
 for node in "$NODE_A" "$NODE_B"; do

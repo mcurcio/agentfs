@@ -9,8 +9,8 @@
 #   (c) the RBAC inventory holds (`kubectl auth can-i`: the node plugin's
 #       account is csi-provisioner's and the node plugin's eviction
 #       watch's, which holds its token and lists and watches PVs;
-#       csi-attacher's is the controller's, and its token never reaches
-#       the controller's agentfs-csi; the node plugin's account reads its
+#       csi-attacher's is the controller's, and its token reaches the
+#       controller's agentfs-csi only where disks are installed; the node plugin's account reads its
 #       namespace's pods, DaemonSets and ControllerRevisions and deletes
 #       pods there, for the switch at an idle node, and reads or writes no
 #       pod elsewhere), the class admission policy refuses a class with reclaim
@@ -276,6 +276,9 @@ NODE_NAME=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
 
 step "(a) deploy/csi passes server-side validation"
 kubectl apply -f deploy/csi/namespace.yaml
+# A server-side dry run makes no namespace, and refuses what is put in a
+# missing one.
+kubectl create namespace agentfs-disks
 kubectl apply --dry-run=server -k deploy/csi >/dev/null
 pass "kubectl apply --dry-run=server -k deploy/csi"
 
@@ -398,7 +401,7 @@ assert_eq yes "$(can_i agentfs-csi-node list persistentvolumes)" "the eviction w
 assert_eq yes "$(can_i agentfs-csi-node watch persistentvolumes)" "and watches them"
 assert_eq yes "$(can_i agentfs-csi-node list volumeattachments.storage.k8s.io)" \
   "and reads VolumeAttachments, to delete no attached volume"
-for check in "get secrets" "create pods" "get pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
+for check in "get secrets" "create pods" "list pods" "delete pods" "delete persistentvolumes" "create persistentvolumes" "update persistentvolumeclaims"; do
   # shellcheck disable=SC2086
   assert_eq no "$(can_i agentfs-csi-attacher $check)" "csi-attacher's account cannot $check"
 done
@@ -406,10 +409,25 @@ assert_eq yes "$(can_i agentfs-csi-attacher patch volumeattachments.storage.k8s.
   "csi-attacher's account marks VolumeAttachments"
 assert_eq yes "$(can_i agentfs-csi-attacher update leases.coordination.k8s.io)" \
   "csi-attacher's account holds its leader lease"
-kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
-  test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
-  fail "the controller's agentfs-csi container holds an API token"
-pass "the controller's agentfs-csi container holds no API token"
+# The controller asks the API server only for volumes on disks of their own,
+# which deploy/csi installs and the chart leaves out by default.
+if [ "${CSI_INSTALL:-kustomize}" = chart ]; then
+  kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
+    test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token ||
+    fail "the controller's agentfs-csi container holds an API token"
+  pass "without disks, the controller's agentfs-csi container holds no API token"
+else
+  kd exec deployment/agentfs-csi-controller -c agentfs-csi -- \
+    test -s /var/run/secrets/kubernetes.io/serviceaccount/token ||
+    fail "the controller's agentfs-csi holds no API token: it can make no helper"
+  pass "the controller's agentfs-csi container holds its token, for the helpers"
+  for check in "create statefulsets.apps" "delete statefulsets.apps" "update pods"; do
+    # shellcheck disable=SC2086
+    assert_eq yes "$(can_i agentfs-csi-attacher $check agentfs-disks)" "the controller's account can $check in agentfs-disks"
+    # shellcheck disable=SC2086
+    assert_eq no "$(can_i agentfs-csi-attacher $check)" "and cannot in $DNS"
+  done
+fi
 in_plugin test -s /var/run/secrets/kubernetes.io/serviceaccount/token ||
   fail "the node plugin's agentfs-csi holds no API token: its eviction watch cannot list PVs"
 pass "the node plugin's agentfs-csi holds its token, for the eviction watch"

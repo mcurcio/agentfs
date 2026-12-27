@@ -780,7 +780,9 @@ fn a_recording_failure_is_told_to_the_observer() {
             gid: 1000,
         },
     };
-    root.lock().unwrap().write_open("f", Some(file)).unwrap();
+    // A sync of the actor's own may meet the failure first: the write is then
+    // refused, and the stop is told all the same.
+    let _ = root.lock().unwrap().write_open("f", Some(file));
     recording.durable_all().unwrap_err();
     // The bound only fails a test whose observer never hears.
     stopped

@@ -1,7 +1,8 @@
-# The driver's whole RBAC inventory (docs/csi.md
-# "Security"). No rule here grants secrets or snapshots, and pods only for
-# the switch at an idle node (below): each remote's own grant
-# (remote-origin.yaml) lets the node plugin read that remote's one Secret.
+# The driver's RBAC inventory (docs/csi.md "Security"), but for volumes on
+# disks of their own, whose rules are in disks.yaml. No rule here grants
+# secrets or snapshots, and pods only for the switch at an idle node (below):
+# each remote's own grant (remote-origin.yaml) lets the node plugin read that
+# remote's one Secret.
 #
 # The node plugin's account is used by csi-provisioner
 # (`--node-deployment`), which provisions and deletes the volumes of its

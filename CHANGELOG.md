@@ -359,7 +359,8 @@ design was reviewed on 2026-10-12.
   class (iSCSI, a cloud's block storage), which follows the pod between nodes
   and asks no remote anything. A disk moves only once the old node's kernel has
   let it go; after a node's death the volume waits until someone says that the
-  node is off. Such a volume mirrors nowhere yet
+  node is off. Such a volume mirrors nowhere yet. The chart installs what it
+  needs with `disks.enabled: true`
   ([csi](docs/csi.md#16-volumes-on-a-disk-of-their-own),
   [runbook](docs/runbooks/disk-volumes.md)).
 
