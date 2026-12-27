@@ -49,6 +49,9 @@ pub enum ServiceError {
     /// [`crate::Domains::stage`] could not start the take worker's thread.
     #[error("starting the take worker's thread: {0}")]
     TakeThread(#[source] std::io::Error),
+    /// The volume stopped before anything was served.
+    #[error("serving the volume: {0}")]
+    Serve(#[source] agentfs_engine::tree_actor::Error),
     /// A remote-backed volume's home is no remote the operator settings
     /// mirror (absent, or left out).
     #[error("the home {0} is no remote the volume's settings mirror")]

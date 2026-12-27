@@ -188,6 +188,16 @@ impl Domains {
         let recording = served(volume.area());
         recording.set_overlay_limit(overlay_limit);
         let remotes = settings.remotes().mirrored;
+        // Before anything is served: the home would refuse a larger file for
+        // good, and no later save, stop or move could reach it.
+        recording
+            .set_largest_file(
+                remotes
+                    .iter()
+                    .find(|remote| home == Some(&remote.name))
+                    .and_then(|remote| remote.max_blob),
+            )
+            .map_err(ServiceError::Serve)?;
         let mut branches = FilesBranches::default();
         if home.is_none() {
             branches = FilesBranches::ready(state, &recording, &remotes, retry);

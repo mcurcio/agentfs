@@ -121,6 +121,14 @@ pub enum PlanRefusal {
     /// [`MAX_PATH`] or [`MAX_DEPTH`].
     #[error("{0} is too long, or in too many folders")]
     TooLong(TreeName),
+    /// A patch writing a file larger than the volume records
+    /// ([`Recording::set_largest_file`]).
+    #[error("{path} is {bytes} bytes, over the {largest} bytes the volume records at most")]
+    TooLarge {
+        path: TreeName,
+        bytes: u64,
+        largest: u64,
+    },
     /// A revert of a commit that changed no entry (an event commit, a merge
     /// that took nothing).
     #[error("the commit changes nothing to revert")]
@@ -136,7 +144,8 @@ impl PlanRefusal {
             | Self::GroupMember(path)
             | Self::NestedObjects(path)
             | Self::NotADirectory(path)
-            | Self::TooLong(path) => Some(path),
+            | Self::TooLong(path)
+            | Self::TooLarge { path, .. } => Some(path),
             Self::UnknownCommit(_)
             | Self::NotOnLine(_)
             | Self::RootCommit
@@ -407,7 +416,7 @@ impl Recording {
     ///
     /// [`PlanRefusal`]: `NotOnLine` (`base` is not on the root's line),
     /// `Untracked` (a new name the rules keep untracked), `GroupMember` (a
-    /// patch writes no database group); the engine's.
+    /// patch writes no database group), `TooLarge`; the engine's.
     pub(crate) fn plan_inbox(
         &self,
         inbox: &std::path::Path,
@@ -417,8 +426,16 @@ impl Recording {
         if !self.on_line(base)? {
             return Err(PlanRefusal::NotOnLine(base).into());
         }
+        let lease = std::sync::Arc::clone(&self.actor()?.lease);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the inbox, not history: a patch's blobs are read from it, and it never writes history.git"
+        )]
+        let store = TreeGit::open_with_lease(inbox, lease).map_err(Error::from)?;
+        let entries =
+            self.plan_changes(&store, base, changes, &mut |refusal| Err(refusal.into()))?;
         Ok(ApplyPlan {
-            entries: self.plan_changes(base, changes, &mut |refusal| Err(refusal.into()))?,
+            entries,
             store: self.history().snapshot().repo().path().to_owned(),
             inbox: Some(inbox.to_owned()),
         })
@@ -426,8 +443,8 @@ impl Recording {
 
     /// The entries that make `base`'s version of the paths `changes` names
     /// what they say, for a patch's plan ([`Recording::plan_inbox`]) and a
-    /// change made outside the volume ([`Recording::plan_outside`]). A
-    /// change no plan writes is given to `refuse`, which fails the plan or
+    /// change made outside the volume ([`Recording::plan_outside`]), whose
+    /// blobs `from` holds. A change no plan writes is given to `refuse`, which fails the plan or
     /// has it go on without that change.
     ///
     /// # Errors
@@ -435,6 +452,7 @@ impl Recording {
     /// `refuse`'s; the engine's.
     pub(super) fn plan_changes(
         &self,
+        from: &TreeGit,
         base: CommitId,
         changes: &[crate::inbox::PatchChange],
         refuse: &mut dyn FnMut(PlanRefusal) -> Result<(), PlanError>,
@@ -446,6 +464,7 @@ impl Recording {
         // them, never whole.
         let before = CommitLayout::new(repo, oid(base))?;
         let root = before.root()?;
+        let largest = self.actor()?.largest_file;
         let mut held = BTreeMap::new();
         let mut wanted = BTreeMap::new();
         let mut planned = Vec::with_capacity(changes.len());
@@ -454,6 +473,22 @@ impl Recording {
             if let Some(refusal) = self.unwritten(change, &before)? {
                 refuse(refusal)?;
                 continue;
+            }
+            if let Some(largest) = largest
+                && let PatchChange::File {
+                    path,
+                    to: Some((blob, _)),
+                } = change
+            {
+                let bytes = from.blob_size(*blob).map_err(Error::from)?;
+                if bytes > largest {
+                    refuse(PlanRefusal::TooLarge {
+                        path: path.clone(),
+                        bytes,
+                        largest,
+                    })?;
+                    continue;
+                }
             }
             planned.push(change);
             if let Some(entry) = before.get(path)? {

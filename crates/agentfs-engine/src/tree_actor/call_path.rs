@@ -1115,6 +1115,21 @@ impl Recording {
         self.history.set_overlay_limit(bytes);
     }
 
+    /// The largest file this volume records from now on, in bytes (none:
+    /// any size). A call that could leave a recorded file larger, whatever
+    /// order its opens close in, answers `EFBIG`, and so does a move of a
+    /// larger untracked file in; a patch that writes one is not planned
+    /// (`PlanRefusal::TooLarge`). A database group's members, kept in
+    /// pieces, are never judged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub fn set_largest_file(&self, bytes: Option<u64>) -> Result<(), Error> {
+        self.actor()?.largest_file = bytes;
+        Ok(())
+    }
+
     /// History, the one owner of the Git store.
     pub fn history(&self) -> &History {
         &self.history

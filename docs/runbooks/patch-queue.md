@@ -87,7 +87,9 @@ CSI the host stops only once the volume is idle: scale every claim of the
 volume to zero, its fork claims included ([CSI](../csi.md)); the next
 pod's NodePublish starts a host, which runs the queue. With the host
 stopped, `patch apply` and `patch status` run in the node plugin, as
-[recovery](recovery-and-undo.md) shows for `restore`.
+[recovery](recovery-and-undo.md) shows for `restore`. On a remote-backed
+volume let its next start run the queue: `patch apply` does not know the
+home's largest file ([remotes](../remotes.md#a-remotes-largest-file)).
 
 ## 3. Check the queue
 
@@ -118,7 +120,7 @@ tip. Fix it from the producer:
 | `conflict` | The workload changed the same lines since the patch's parent; the paths are listed. The patch's change is kept in history under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line, or `git for-each-ref refs/collisions/root/` in `history.git`). A fork a kill left before the patch's change was written, which then took the root's later lines, is held `conflict` with no paths | Rebuild it on the current head and `--replace N`, or `--skip N` |
 | `parent_not_in_history` | Its parent is not on the root's line (another volume's head, a rewritten history) | Rebuild it on `refs/agentfs/$VOL/v0/root` and `--replace N` |
 | `merge_commit` | More than one parent | Squash it and `--replace N` |
-| `too_large` | More than 131,072 changed paths | Split it: `--replace N` with part, then submit the rest |
+| `too_large` | More than 131,072 changed paths; or, with a path named, that file is larger than the volume's home takes (`agentfsMaxBlobSize`, [remotes](../remotes.md#a-remotes-largest-file)) | Split it: `--replace N` with part, then submit the rest. For a named file: `--replace N` without it |
 | `unsupported` | No parent; a path outside `files/` and `dirs/`, keyed, or misplaced; a mode no file has; a path the operator's rules keep untracked; a database group's member; a file under a path the tree (or the patch) holds as a file, the path named | Fix the paths and `--replace N`, or `--skip N` |
 | `not_judged` | `agentfs.patchAccept` is `approval` or `command`, not built on tree volumes | Set it to `cleanMerge` (or remove it); the next run judges the patch |
 

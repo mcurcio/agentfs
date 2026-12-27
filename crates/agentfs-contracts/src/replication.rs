@@ -508,6 +508,10 @@ pub struct RemoteSpec {
     /// to this remote; none where it is not set, zero for one after every
     /// change. What none means is the sync's (`agentfs_replication::Pace`).
     pub push_interval: Option<Duration>,
+    /// `agentfsMaxBlobSize`: the largest blob this remote takes, in bytes;
+    /// none where it is not set. A volume homed there records no larger file
+    /// (`EFBIG`); no other volume reads it.
+    pub max_blob: Option<u64>,
     pub files: CredentialFiles,
     /// `remote.<name>.proxy`, else `http.proxy`; none for an empty
     /// `remote.<name>.proxy`.

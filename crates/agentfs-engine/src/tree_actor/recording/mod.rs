@@ -143,11 +143,12 @@ fn dir_node(path: &str, state: &DirState) -> Node {
 /// (max-plus), so a call is checked against the saved head without
 /// replaying the open's earlier calls. `grown` is the `add` of the calls
 /// before the first truncate: the fold from `L` fails exactly when `L +
-/// grown` does not fit.
+/// grown` does not fit. `since` is what the calls after the last truncate
+/// append.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tree_actor) enum LenRule {
     Shift { add: u64, at_least: u64 },
-    Fixed { len: u64, grown: u64 },
+    Fixed { len: u64, grown: u64, since: u64 },
 }
 
 impl LenRule {
@@ -174,9 +175,10 @@ impl LenRule {
                         add,
                         at_least: at_least.max(end),
                     },
-                    Self::Fixed { len, grown } => Self::Fixed {
+                    Self::Fixed { len, grown, since } => Self::Fixed {
                         len: len.max(end),
                         grown,
+                        since,
                     },
                 }
             }
@@ -184,15 +186,21 @@ impl LenRule {
                 add: add.checked_add(len).ok_or(Error::TooLarge)?,
                 at_least: at_least.checked_add(len).ok_or(Error::TooLarge)?,
             },
-            (Self::Fixed { len, grown }, Call::Append { len: n }) => Self::Fixed {
+            (Self::Fixed { len, grown, since }, Call::Append { len: n }) => Self::Fixed {
                 len: len.checked_add(n).ok_or(Error::TooLarge)?,
                 grown,
+                since: since.saturating_add(n),
             },
             (Self::Shift { add, .. }, Call::Truncate(size)) => Self::Fixed {
                 len: size,
                 grown: add,
+                since: 0,
             },
-            (Self::Fixed { grown, .. }, Call::Truncate(size)) => Self::Fixed { len: size, grown },
+            (Self::Fixed { grown, .. }, Call::Truncate(size)) => Self::Fixed {
+                len: size,
+                grown,
+                since: 0,
+            },
         })
     }
 
@@ -208,10 +216,35 @@ impl LenRule {
                 .checked_add(add)
                 .ok_or(Error::TooLarge)?
                 .max(at_least)),
-            Self::Fixed { len, grown } => saved_len
+            Self::Fixed { len, grown, .. } => saved_len
                 .checked_add(grown)
                 .map(|_| len)
                 .ok_or(Error::TooLarge),
+        }
+    }
+
+    /// The bytes the calls add to whatever length they are saved over.
+    fn adds(self) -> u64 {
+        match self {
+            Self::Shift { add, .. } => add,
+            Self::Fixed { .. } => 0,
+        }
+    }
+
+    /// The bytes the calls add to a page write made among them: a truncate
+    /// before the page write does not undo it.
+    fn adds_to_pages(self) -> u64 {
+        match self {
+            Self::Shift { add, .. } => add,
+            Self::Fixed { since, .. } => since,
+        }
+    }
+
+    /// The length the calls leave on an empty file.
+    fn alone(self) -> u64 {
+        match self {
+            Self::Shift { at_least, .. } => at_least,
+            Self::Fixed { len, .. } => len,
         }
     }
 }
@@ -1417,6 +1450,7 @@ impl TreeActor {
             .get(&h.object)
             .map_or(0, FileMap::len);
         lengths.on(saved)?;
+        self.recordable(h.tree, Some((h.object, Some(handle))), lengths, 0)?;
         let what = match call {
             Call::Write { offset, len } => Written::Range(offset..offset.saturating_add(len)),
             Call::Append { len: n } => Written::Range(len..len.saturating_add(n)),
@@ -1439,6 +1473,67 @@ impl TreeActor {
         self.pages_note_call(tree, object, &call, &pos);
         if let Call::Truncate(to) = call {
             self.on_truncated(handle, to)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a change that could leave a file larger than the volume
+    /// records ([`super::Recording::set_largest_file`]). `lengths` is what
+    /// the change makes of a saved length; `of` the file it changes, none
+    /// for a new one, and the open whose unsaved calls `lengths` stands for,
+    /// if it is an open's; `pages` where a page write of it ends, else 0.
+    ///
+    /// A save refuses nothing, and each open's calls are saved at its own
+    /// close over what the closes before it left, so the length judged is the
+    /// longest any order of closes can leave: the longest file one of them
+    /// makes or finds, with what every other appends to it. That can refuse a
+    /// call one order would have let fit. It reads every write-open of the
+    /// volume, in a volume that has a largest file only.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`].
+    pub(in crate::tree_actor) fn recordable(
+        &self,
+        tree: TreeId,
+        of: Option<(u64, Option<u64>)>,
+        lengths: LenRule,
+        pages: u64,
+    ) -> Result<()> {
+        let Some(largest) = self.largest_file else {
+            return Ok(());
+        };
+        let mut rules = vec![lengths];
+        let mut pages = pages;
+        // What the change is made over; one that sets the length replaces it.
+        let mut found = 0;
+        if let Some((object, open)) = of {
+            if matches!(lengths, LenRule::Shift { .. }) {
+                found = self.tree(tree)?.bytes.get(&object).map_or(0, FileMap::len);
+            }
+            let others = self
+                .handles
+                .iter()
+                .filter(|(n, h)| Some(**n) != open && h.tree == tree && h.object == object)
+                .map(|(_, h)| h.lengths);
+            rules.extend(others);
+            pages = pages.max(self.unsaved_pages_end(tree, object));
+        }
+        let sum = |adds: fn(LenRule) -> u64| {
+            rules
+                .iter()
+                .fold(0_u64, |sum, rule| sum.saturating_add(adds(*rule)))
+        };
+        let adds = sum(LenRule::adds);
+        if pages > 0 {
+            pages = pages.saturating_add(sum(LenRule::adds_to_pages));
+        }
+        let longest = rules
+            .iter()
+            .map(|rule| rule.alone().saturating_add(adds - rule.adds()))
+            .fold(found.saturating_add(adds).max(pages), u64::max);
+        if longest > largest {
+            return Err(Error::TooLarge);
         }
         Ok(())
     }
@@ -1814,7 +1909,8 @@ impl TreeActor {
     /// [`Error::IsADirectory`] (a directory at `path`), [`Error::Invalid`] (a
     /// link at `path`), [`Error::NotFound`] (no parent directory),
     /// [`Error::Untracked`] (a missing path the rules place in the untracked
-    /// area), [`Error::Io`] from `src` (`UnexpectedEof` when it ends before
+    /// area), [`Error::TooLarge`] (over the largest file the volume
+    /// records), [`Error::Io`] from `src` (`UnexpectedEof` when it ends before
     /// `len`), and a failed record.
     pub fn replace_file(
         &mut self,
@@ -1832,6 +1928,16 @@ impl TreeActor {
             .get(path)
             .copied()
             .filter(|_| t.kind_at(path) == Some(Kind::File));
+        self.recordable(
+            tree,
+            existing.map(|object| (object, None)),
+            LenRule::Fixed {
+                len,
+                grown: 0,
+                since: 0,
+            },
+            0,
+        )?;
         let placed = if t.kind_at(path).is_none() {
             self.recorded_name(path, Kind::File)?
         } else {

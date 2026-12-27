@@ -37,6 +37,7 @@ mod tree_git;
 mod tree_groups;
 mod tree_keyed;
 mod tree_landing_oracle;
+mod tree_largest_file;
 mod tree_line_rules;
 mod tree_outside;
 mod tree_overlay_limit;

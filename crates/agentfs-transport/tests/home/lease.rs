@@ -120,6 +120,7 @@ impl Node {
             published: None,
             branch: None,
             push_interval: None,
+            max_blob: None,
             files: CredentialFiles::default(),
             proxy: None,
         };

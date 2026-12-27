@@ -100,6 +100,12 @@ design was reviewed on 2026-10-12.
   changes at once, and a home with no interval is still sent every change
   (docs/remotes.md, "How often a remote is synced").
 
+- **A tree volume records no file larger than its home takes.** With
+  `remote.<name>.agentfsMaxBlobSize` on the home, a write, a truncate or a
+  move that would leave a larger recorded file answers `EFBIG`, and a patch
+  that writes one is held `too_large`. The key was logged as not built before
+  (docs/remotes.md, "A remote's largest file").
+
 - **Breaking: a volume's producer login has a Secret of its own.** On the
   CSI chart's git server, CreateVolume writes the producer login into
   `agentfs-producer-<pv>` (`username`, `password`) and the writer login
