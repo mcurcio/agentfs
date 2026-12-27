@@ -23,6 +23,7 @@
 mod domains;
 mod error;
 mod events;
+mod files_branch;
 mod home;
 mod home_host;
 mod hooks;
@@ -36,6 +37,7 @@ mod takes;
 
 pub use self::domains::{Domains, Unstaged};
 pub use self::error::ServiceError;
+pub use self::files_branch::{FilesBranchState, FilesBranchStatus};
 pub use self::home::{home_spec, init_on_home};
 pub use self::home_host::{
     Evicted, HomeEvent, HomeHost, HomeNotify, HomeTurn, HomeVolume, HomeWatch, HomeWoke, HostNow,

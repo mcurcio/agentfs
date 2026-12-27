@@ -6,6 +6,7 @@
 //! No database: the journal decides, and the chains are on record in git.
 
 use crate::audit::{Audited, Principal};
+use crate::branch::{BranchEvent, BranchRow};
 use crate::caps::ClientCap;
 use crate::clients::{AttachmentEndReason, ClientEvent, ClientId, FileOwner, Grant, SessionId};
 use crate::name::{ClientLabel, ForkKey, LauncherId, VolumeName};
@@ -208,6 +209,24 @@ pub trait ForkStore {
     /// of it, a write-open is live in it, or a fork names it as upstream;
     /// `Stopped`, `NotDurable`.
     fn drop_fork(&mut self, fork: ForkId) -> Result<(), StoreError>;
+}
+
+/// The files branch's row: `refs/agentfs/branch` (docs/branches.md).
+pub trait BranchStore {
+    /// The row; none before its first event.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`]: a row that cannot be read.
+    fn load(&self) -> Result<Option<BranchRow>, StoreError>;
+
+    /// `event` applied to the row as it is now, as one row step. A take that
+    /// settles the branch's change writes the row in its own step instead.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`]: a failed record, which changes nothing.
+    fn record(&mut self, event: &BranchEvent) -> Result<(), StoreError>;
 }
 
 /// The Patches domain's row: `refs/agentfs/patches` (docs/patches.md).

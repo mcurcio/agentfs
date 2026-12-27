@@ -637,12 +637,16 @@ pub(in crate::tree_actor) fn decide_landing(
         read_commit_snapshot(repo, incoming)?,
     );
     let prior = prior_decisions(repo, current)?;
+    let unsupported = message::unsupported(&incoming_commit.message)?;
     let decision = {
         let _timer = Timer::start(Which::Judge);
-        agentfs_referee::land(mine, &base, &theirs, &prior)?
+        match unsupported.first() {
+            Some(path) => agentfs_referee::refuse(mine, &base, &theirs, &prior, path)?,
+            None => agentfs_referee::land(mine, &base, &theirs, &prior)?,
+        }
     };
     let reads = agentfs_referee::consulted(&base, &theirs)?;
-    let head = if base_commit == current {
+    let head = if base_commit == current && unsupported.is_empty() {
         // Made on the parent's current version: every line replaces the
         // parent's, so nothing collides, and the save itself is the head;
         // unless the crossing rules took part of it out (a lock, an object's

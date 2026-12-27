@@ -94,7 +94,7 @@ pub struct InboxRepo {
 /// the tip holds it: what the engine's planner (`Recording::plan_inbox`)
 /// reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PatchChange {
+pub enum PatchChange {
     /// A file or link: its blob and git mode at the tip; `None` removed.
     File {
         path: TreeName,
@@ -105,7 +105,7 @@ pub(crate) enum PatchChange {
 }
 
 impl PatchChange {
-    pub(crate) fn path(&self) -> &TreeName {
+    pub fn path(&self) -> &TreeName {
         match self {
             Self::File { path, .. } | Self::Dir { path, .. } => path,
         }

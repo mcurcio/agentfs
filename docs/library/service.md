@@ -90,6 +90,7 @@ thread. Its calls:
 | `stopped()` | Whether the tree actor has stopped after a recording failure |
 | `take_until_quiet()` | The root's and the forks' takes, on this thread, until none can land now ([below](#restores-and-reverts)) |
 | `integrate(by, writer, key, base, plan, source)` | An integrator's change on the keyed fork `key` made at `base` (below); answers `Integrated` |
+| `follow_branches()` | The files branch followed from here on, on its own thread ([below](#the-files-branch)); idempotent, nothing where no remote names one |
 | `finish_integrations(by)` | What a kill left of the integrator's work finished from the keys alone (below) |
 | `resolve(rev)`, `plan_restore(scope, from)`, `plan_revert(commit)` | A commit on the root's line; a restore's or a revert's plan, what a dry run prints |
 | `restore(by, writer, scope, from)`, `revert(by, writer, commit)` | A restore at the root's head; a revert on its keyed fork (below) |
@@ -211,6 +212,24 @@ revert's fork is made at its commit and its Apply written there because
 nothing lands in the root between the quiet queue and the Apply: no client
 is bound while it runs. A caller that integrates beside bound writers would
 first have to make the fork's create and its Apply one journal step.
+
+## The files branch
+
+Where a remote names one (`agentfsFilesBranch`), `follow_branches()` starts
+one thread, `tree-branch-<remote>`, that keeps the [files branch](../branches.md). It
+wakes on built history and at each `agentfsFilesCheck`, reads the facts (the
+row on `refs/agentfs/branch`, the root's queue, the branch) and carries out
+the one step `agentfs_replication::branch::next` answers, until there is none
+left. It works in `<state>/branches/<remote>.git`, a cache with a
+`GitProgram` of its own, never in a mirror's kept repository: the two wait
+for nothing of each other. `Domains::files_branches()` answers each branch's
+state (`FilesBranchState`). Call `follow_branches()` once
+`finish_integrations` and `run_patches` are over: a commit of the branch that
+landed while they run would move the fork they write (above). `stop_mirrors`
+ends the thread before the stop's build, so nothing is recorded for the branch
+after it; it waits for no publish. A
+[remote-backed volume](../remotes.md#homes) starts
+none and prints a line.
 
 ## Mirrors
 

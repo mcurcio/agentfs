@@ -466,6 +466,7 @@ fn row_of(path: &str) -> Option<RowRef> {
     match path {
         "volume" => Some(RowRef::Volume),
         "patches" => Some(RowRef::Patches),
+        "branch" => Some(RowRef::Branch),
         _ => {
             if let Some(tree) = path.strip_prefix("clients/") {
                 return tree.parse().ok().map(RowRef::Clients);

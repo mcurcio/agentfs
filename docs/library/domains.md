@@ -145,6 +145,14 @@ decision is the mirror's. What it does on a remote is in
 | `stop_may_end(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
 
+`agentfs_replication::branch` decides for a [files branch](../branches.md):
+`next(row, place, queued, tip, shown)` answers the one next `Step` from the
+branch's record (`agentfs_contracts::branch::BranchRow`), what the branch
+holds (`Tip`) and whether it shows the live files; `settled_without_change`
+settles a commit that leaves nothing to queue, and `message` writes a
+publish's message from the record. It asks no port: its driver, the service's,
+reads the facts and carries the step out.
+
 A remote-backed volume's home ([remotes](../remotes.md#homes)) is never a
 mirror. Every write to it moves the volume's `line`, leased: the home's
 compare-and-swap is the lock. `agentfs_replication::HomeLease` is that rule

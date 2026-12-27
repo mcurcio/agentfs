@@ -557,6 +557,26 @@ pub(super) enum Change {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         live: bool,
     },
+    /// A change made outside the volume to `base`, a commit of its history
+    /// (docs/branches.md): the change of a fork of `upstream` made at `base`
+    /// that no one ever opened, so there is no such tree, only its one
+    /// commit, on `Agentfs-Tree: fork<n>` for this step's number `n`, and
+    /// its entry in `upstream`'s queue. Its files' bytes are as an
+    /// [`Change::Apply`]'s; the builder alone applies `entries`, on the tree
+    /// `base` holds.
+    Outside {
+        upstream: String,
+        base: String,
+        entries: Vec<ApplyRecord>,
+        lens: Vec<u64>,
+        chunks: u64,
+        /// Its commit's `Agentfs-Source` trailer's value.
+        source: String,
+        /// The paths that keep it from landing (`Agentfs-Unsupported`): the
+        /// rest is recorded, and lost whole at its take.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unsupported: Vec<String>,
+    },
     /// Rows alone: no branch moves.
     Rows,
     /// A fork dropped: its branch and every entry of its queue deleted (the
@@ -732,6 +752,7 @@ impl Change {
             Self::Point { tree, .. } => (tree, self.point_members().map(PointMember::copied).sum()),
             Self::Replace { tree, len, .. } => (tree, *len),
             Self::Apply { tree, lens, .. } => (tree, lens.iter().sum()),
+            Self::Outside { upstream, lens, .. } => (upstream, lens.iter().sum()),
             Self::Save { tree, outcome, .. } => match outcome {
                 SaveOutcome::Saved { len, .. } => (tree, *len),
                 _ => (tree, 0),
@@ -743,6 +764,20 @@ impl Change {
         };
         let tree = tree.parse().map_err(|_| Error::Format)?;
         Ok(Some((tree, bytes.saturating_add(STEP_LISTINGS))))
+    }
+
+    /// The tree whose change step `seq` queues for its upstream: the one it
+    /// works in, or for a change made outside the volume the fork that no
+    /// one opened, numbered as the step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::build_cost`].
+    pub fn source(&self, seq: u64) -> Result<Option<TreeId>> {
+        match self {
+            Self::Outside { .. } => Ok(Some(TreeId::Fork(seq))),
+            _ => Ok(self.build_cost()?.map(|(tree, _)| tree)),
+        }
     }
 
     /// The group a point is of: its lag is the group's own. Of a point of

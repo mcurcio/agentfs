@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::audit::{Audited, Principal, Stamp, UnixNanos};
+use agentfs_contracts::branch::{BranchEvent, BranchRow, BranchSource, Settled, Told};
 use agentfs_contracts::clients::{AttachmentEndReason, ClientId, Ordinal};
 use agentfs_contracts::name::{ForkKey, LauncherId};
 use agentfs_contracts::patches::{HoldReason, PatchesEvent, PatchesRow, Verdict};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{
-    ClientRow, ClientStore, ForkStore, NewClient, PatchStore, QueueFacts, StoreError, TreeClients,
-    VolumeStore,
+    BranchStore, ClientRow, ClientStore, ForkStore, NewClient, PatchStore, QueueFacts, StoreError,
+    TreeClients, VolumeStore,
 };
 use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::{ForkId, TreeId};
@@ -32,8 +33,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::tree_actor::{
-    self, Chain, LiveOutcome, LivePatch, LiveRows, LiveWrites, Recording, RowDomain, RowEvent,
-    RowWrite, TreeActor,
+    self, Chain, LiveOutcome, LivePatch, LiveRows, LiveWrites, OutsideRows, OutsideTaken,
+    Recording, RowDomain, RowEvent, RowWrite, TreeActor,
 };
 
 /// The kinds of the events on a fork's Trees chain.
@@ -741,6 +742,119 @@ impl LiveRows for PatchVerdicts {
         Ok(LiveWrites {
             rows: writes,
             recorded: true,
+        })
+    }
+}
+
+/// The files branch's row, as a take of a change made outside settles it.
+struct BranchVerdicts;
+
+/// What every tree actor asks of a change made outside.
+pub(crate) fn outside_rows() -> Arc<dyn OutsideRows> {
+    Arc::new(BranchVerdicts)
+}
+
+impl OutsideRows for BranchVerdicts {
+    fn follows(&self, actor: &TreeActor, source: &BranchSource) -> Result<bool, tree_actor::Error> {
+        let row = branch_row(actor)?;
+        Ok(row.settled.is_some()
+            && row
+                .place
+                .is_some_and(|place| place.remote == source.remote.as_str()))
+    }
+
+    fn settled(
+        &self,
+        actor: &TreeActor,
+        taken: &OutsideTaken,
+    ) -> Result<Vec<RowWrite>, tree_actor::Error> {
+        // Recorded only while the branch is followed: the change was judged
+        // on the commit settled before it.
+        let on = branch_row(actor)?
+            .settled
+            .ok_or(tree_actor::Error::Format)?
+            .commit;
+        let commit = taken.source.commit;
+        let event = BranchEvent::Settled {
+            settled: Settled {
+                commit,
+                beneath: taken.change,
+            },
+            told: Some(Told {
+                commit,
+                also: taken.source.also.clone(),
+                on,
+                verdict: taken.verdict.clone(),
+            }),
+        };
+        Ok(branch_write(actor, &event)?.into_iter().collect())
+    }
+}
+
+/// The files branch's row as the actor holds it; an empty one before its
+/// first event.
+fn branch_row(actor: &TreeActor) -> Result<BranchRow, tree_actor::Error> {
+    Ok(match actor.row(Chain::Branch) {
+        Some(text) => serde_json::from_str::<Audited<BranchRow>>(&text)?.value,
+        None => BranchRow::default(),
+    })
+}
+
+/// `event` applied to the files branch's row, as the row step it takes, by
+/// agentfs with the history service's pod context; none where it changes
+/// nothing.
+fn branch_write(
+    actor: &TreeActor,
+    event: &BranchEvent,
+) -> Result<Option<RowWrite>, tree_actor::Error> {
+    let mut row = branch_row(actor)?;
+    if !row.apply(event) {
+        return Ok(None);
+    }
+    let detail = match event {
+        BranchEvent::Placed(place) => {
+            ("BranchPlaced", format!("{} {}", place.remote, place.branch))
+        }
+        BranchEvent::Sending(publish) => ("BranchSending", publish.commit.to_string()),
+        BranchEvent::Confirmed => ("BranchConfirmed", String::new()),
+        BranchEvent::Dropped => ("BranchDropped", String::new()),
+        BranchEvent::Settled { settled, told } => {
+            let verdict = match told {
+                Some(told) => format!(" {}", serde_json::to_string(&told.verdict)?),
+                None => String::new(),
+            };
+            ("BranchSettled", format!("{}{verdict}", settled.commit))
+        }
+        BranchEvent::StartedOver => ("BranchStartedOver", String::new()),
+    };
+    let previous = actor.row(Chain::Branch);
+    let audited = stamped(previous.as_deref(), row, &Principal::Agentfs, now())?;
+    row_write(
+        Chain::Branch,
+        &audited,
+        detail,
+        &Principal::Agentfs,
+        actor.service_at(),
+    )
+    .map(Some)
+}
+
+/// The files branch's row on `refs/agentfs/branch` (`Chain::Branch`).
+impl BranchStore for TreeStore {
+    fn load(&self) -> Result<Option<BranchRow>, StoreError> {
+        Ok(TreeStore::load(self, RowDomain::Branch)?
+            .into_iter()
+            .next()
+            .map(|row: Audited<BranchRow>| row.value))
+    }
+
+    fn record(&mut self, event: &BranchEvent) -> Result<(), StoreError> {
+        self.write(|actor, _| {
+            if let Some(write) = branch_write(actor, event)? {
+                #[expect(clippy::disallowed_methods, reason = "the store's own row step")]
+                actor.record_rows(|_| Ok(vec![write]))?;
+            }
+            Ok(())
         })
     }
 }

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::branch::FilesBranch;
 use crate::name::{Label, PublishedName, RemoteName, VolumeName};
 use crate::remote::AlarmLabel;
 use crate::tree::{ForkId, TreeId};
@@ -97,6 +98,8 @@ pub enum RowRef {
     Clients(TreeId),
     /// `refs/agentfs/patches`: the Patches domain's row (docs/patches.md).
     Patches,
+    /// `refs/agentfs/branch`: the files branch's row (docs/branches.md).
+    Branch,
 }
 
 /// Where one volume's record sits on every remote. The volume's name is fixed
@@ -120,7 +123,7 @@ impl Prefix {
 
     /// The prefix's fast-forward ref `of`: `refs/agentfs/<volume>/v<MAJOR>/`
     /// `root` (settlement is judged here), `rows/volume`,
-    /// `rows/trees/fork/<n>`, `rows/clients/<tree>` or `rows/patches`; or
+    /// `rows/trees/fork/<n>`, `rows/clients/<tree>`, `rows/patches` or `rows/branch`; or
     /// `refs/notes/agentfs/<volume>/v<MAJOR>/` `verify` or `verify-evidence`.
     pub fn carried(&self, of: CarriedRef) -> RemoteRef {
         match of {
@@ -292,6 +295,7 @@ impl RowRef {
             Self::Trees(fork) => format!("trees/{}", TreeId::from(fork)),
             Self::Clients(tree) => format!("clients/{tree}"),
             Self::Patches => "patches".to_owned(),
+            Self::Branch => "branch".to_owned(),
         }
     }
 }
@@ -498,6 +502,8 @@ pub struct RemoteSpec {
     pub push_url: String,
     /// `agentfsRootBranch`: none, the prefix only.
     pub published: Option<PublishedName>,
+    /// The branch that shows the volume's files as plain files, if any.
+    pub branch: Option<FilesBranch>,
     pub files: CredentialFiles,
     /// `remote.<name>.proxy`, else `http.proxy`; none for an empty
     /// `remote.<name>.proxy`.

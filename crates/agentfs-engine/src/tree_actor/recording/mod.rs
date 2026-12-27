@@ -125,7 +125,7 @@ pub enum RenameMode {
 }
 
 /// The longest link target, in bytes (Linux's `PATH_MAX` less its NUL).
-const MAX_TARGET: usize = 4095;
+pub(in crate::tree_actor) const MAX_TARGET: usize = 4095;
 
 /// A directory's node.
 fn dir_node(path: &str, state: &DirState) -> Node {
@@ -1002,15 +1002,7 @@ impl TreeActor {
         if self.tree(tree)?.kind_at(path).is_none() {
             self.recorded_name(path, Kind::Symlink)?;
         }
-        if target.is_empty() {
-            return Err(Error::NotFound);
-        }
-        if target.len() > MAX_TARGET {
-            return Err(Error::NameTooLong);
-        }
-        if target.contains('\0') {
-            return Err(Error::Invalid);
-        }
+        link_target(target.as_bytes())?;
         let attrs = Attrs {
             perm: Perm::from_mode(0o777),
             owner,
@@ -2235,6 +2227,25 @@ pub(in crate::tree_actor) fn changed(
         return Ok(None);
     }
     Ok(Some(map))
+}
+
+/// A link's target as Linux makes one.
+///
+/// # Errors
+///
+/// [`Error::NotFound`] for an empty target, [`Error::NameTooLong`],
+/// [`Error::Invalid`] for one holding NUL.
+pub(in crate::tree_actor) fn link_target(target: &[u8]) -> Result<()> {
+    if target.is_empty() {
+        return Err(Error::NotFound);
+    }
+    if target.len() > MAX_TARGET {
+        return Err(Error::NameTooLong);
+    }
+    if target.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 /// A path a tree may name: a tree name ([`TreeName`]'s rules: any `.git`

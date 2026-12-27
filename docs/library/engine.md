@@ -23,7 +23,7 @@ module; [trees](../trees.md) says what a tree view does and promises.
 | Need | Module | Main items |
 |---|---|---|
 | Git-backed tree views | `tree_actor`, `state_area` | `TreeActor`, `TreeStateArea` (the Volume domain's `StateArea` port; its `inspect` reads what a state area holds) |
-| The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
+| The domains' rows over a tree volume | `store`, `tree_actor` | `TreeStore` (the `VolumeStore`, `ForkStore`, `ClientStore`, `PatchStore`, `BranchStore` and `QueueFacts` ports), `Chain`, `RowDomain`, `RowWrite`, `RowEvent` |
 | Line identity across saves | `agentfs_lines`, a leaf the library crate does not re-export: depend on `agentfs-lines` by name | `LineMap` (runs of lines, never bytes), `LineMap::align` (git's histogram diff over two `Image`s, read a line at a time), `LineMap::align_bytes_with`, `histogram_with` and `histogram_files_with` (the diff's `git` child started by the spawner passed: the tree engine passes `TreeGit::start`, a holder of the lease counted by `agentfs_git::git_cli`), `LineMap::append`, `LineMap::expand` (line by line, for the landing rules), `pieces` (where a merged file's lines are in its sources): the line-map library, generic over the caller's numbered version (`Id`). The tree engine reaches it through its lines store (`agentfs_forms::keep::Lines`, [forms](forms.md#the-stores)) and the store's ports, never directly |
 | The landing rules the engine's takes carry out | `agentfs_referee`, which the library crate does not re-export: the engine is its one user ([page](referee.md)) | `land`, `sync`, `undecided` through the `Landed` port, `touches`, the queue's `eligible` and `cut`, and the values they read (`EventNumber`, `LineVersion`, `MergeFileIdentity`, `NameHistory`) |
 | OpenTelemetry instruments | `telemetry` | `observe_process`, `observe_unverified`, `observe_takes`, `observe_collisions`, `observe_patches`, `observe_live_patches`, `observe_history`, `observe_home`, `observe_host_phase`, on a `Meter` the caller makes ([telemetry](#telemetry)) |
@@ -281,7 +281,7 @@ the first match wins:
 | `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
 | `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
 | every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
-| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, and `http.proxy` | none: tree volumes build them |
+| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, and `http.proxy` | none: tree volumes build them |
 | `remote.<name>.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
 | anything else, a remote's `fetch`, `push` and `mirror` among them | `Other` |
@@ -731,6 +731,20 @@ store adapter writes through the `LiveRows` port (`ended`, `verdict`).
 started; a superseded tip's (its number landed at another tip), which
 `LiveWrites::recorded` says is not recorded, is not counted.
 
+A change someone else made to a commit's files needs no fork
+([trees](../trees.md#a-change-made-outside)):
+
+| Call | Does |
+|---|---|
+| `plain_files(version)` | Each file and link of a commit that git can hold as a plain file: its path, blob and mode |
+| `plan_outside(from, base, changes, unsupported)` | An `OutsideChange` making `base`'s version of the paths `changes` names what they say, each blob read from the repository `from`; `unsupported()` lists the paths nothing can record, those given and those found |
+| `record_outside(change, source)` | The change as one step, queued for the root; its take settles it on the files branch's row. `Error::Invalid`, nothing recorded, where the volume follows no files branch of `source`'s remote with a commit settled |
+| `outside_queued()` | The sources of the changes still queued |
+
+`plain::PlainRepo` turns those files into one folder of an ordinary branch and
+a branch's commits into the changes they make to it, in a repository of its
+own; it writes no ref.
+
 ### The domains' store
 
 The Volume, Clients and Trees domains keep their records as rows on the
@@ -756,7 +770,7 @@ audit stamps (`agentfs_contracts::audit::Audited`): the store sets `created`
 at a row's first write and keeps it, and sets `changed` at every write.
 
 The actor names the chains but not their meaning: a row names its chain
-(`tree_actor::Chain`: `Volume`, `Trees(fork)`, `Clients(tree)` or `Patches`), whose ref
+(`tree_actor::Chain`: `Volume`, `Trees(fork)`, `Clients(tree)`, `Patches` or `Branch`), whose ref
 form the actor checks, and its event (`RowEvent`: a kind such as
 `ForkCreated`, a detail, the principal as `Agentfs-By` text, and its pod
 context); what a row holds is the store's. `TreeActor::row(chain)` and
