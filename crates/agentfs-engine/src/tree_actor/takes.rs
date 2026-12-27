@@ -1148,7 +1148,7 @@ impl TreeActor {
         };
         // So is what became of a change made outside.
         if let Some(taken) = &outside {
-            rows.extend(self.live.clone().settled(self, taken)?);
+            rows.extend(self.outside.clone().settled(self, taken)?);
         }
         let by = self.agentfs();
         // The files the take leaves are in its chunk records: each saved map

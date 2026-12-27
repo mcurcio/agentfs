@@ -29,7 +29,8 @@ branch is made from history, by one writer, and names the version it shows.
 
 ## What reaches the branch
 
-- **A save** is published as soon as history holds it. Saves made while a
+- **A save** is published as soon as history holds it, unless someone's
+  commit is waiting to land ([below](#a-commit-by-someone-else)). Saves made while a
   publish is under way are published together by the next one, so the branch
   shows the newest files and not every version; history has every version.
 - **Files and links**, with git's executable bit. Left out: a directory with
@@ -62,9 +63,16 @@ the workload:
 |---|---|
 | changed lines and files nobody changed live since | All of it lands, beside the live edits: `landed` |
 | changed a line or an entry that was changed live too | Nothing of it lands, not even its other files: `held conflict`, with the paths |
-| holds a path agentfs cannot record: a submodule, a name that is not UTF-8, an untracked path, a database's file | Nothing of it lands: `held unsupported`, with the paths |
+| holds a path agentfs cannot record: a submodule, a name that is not UTF-8, a name over 255 bytes, a path over 3,072 bytes or 256 names deep, a link with a target Linux would not make, an untracked path, a database's file, or a file in the place of a folder that holds files the branch does not show | Nothing of it lands: `held unsupported`, with the paths |
 | changed nothing outside of what is live already | `landed` |
 | touched nothing in the folder | It is not agentfs's: no verdict, and its files stay |
+
+A verdict names at most twenty paths.
+
+**A commit waits for a file the workload holds open for writing**, if it
+changes that file, as any take does. Until the file is closed nothing else of
+the branch is judged and no save is published. One still waiting a whole check
+later prints `tree BranchWaiting: <remote> <branch>: <commit> …`.
 
 After a refused commit the next publish puts the live files back in the
 folder and says why. The refused change is kept twice: in the volume's
@@ -84,20 +92,27 @@ free, and the refused change stays refused.
 
 **A branch that merged the files branch and was pushed in its place** (the
 branch's own line then no longer passes through the last commit agentfs
-settled) is judged as one change, and its verdict names every commit it
-brought that touched the folder.
+settled) is judged as one change, and its verdict names the commits it
+brought that touched the folder, the newest twenty of them.
 
 ## When it is read
 
 agentfs reads the branch every `agentfsFilesCheck` (30 seconds unless set)
-and before each publish. Each read is one connection.
+and before each publish. A read is two connections: what the branch is, then
+what it lacks here.
 
-Every step is recorded in the volume before it is taken, so a crash or a
-restart at any point goes on from there: a publish is recorded before its
-push and sent again until the branch shows whether it arrived, and a commit
-is settled in the same journal step that lands or refuses it, so it is never
-applied twice. The branch's repository in the state area,
-`<state>/branches/<remote>.git`, is a cache; losing it costs a fetch.
+A crash or a restart at any point goes on from the volume's own record. A
+publish is recorded before its push, and sent again until the branch shows
+whether it arrived. A commit is settled in the same journal step that lands or
+refuses it, so it is never applied twice. A retry branch is made before the
+publish that names it, and found there if it is made again. The branch's
+repository in the state area, `<state>/branches/<remote>.git`, is a cache.
+Losing it costs a fetch, and a publish recorded and not yet on the branch is
+made anew; a refused commit that the branch no longer holds either is then
+told without its retry branch.
+
+The branch is followed once the start's own changes (the [patch
+queue](patches.md)) are done, before the workload's first call.
 
 At a stop nothing waits for the branch: what is due is published at the next
 start.
@@ -128,8 +143,8 @@ Nothing else waits for it: history is recorded and mirrored all the same.
 - A mode other than the executable bit, an owner and an empty directory
   cannot be said in git, so they cannot be changed from the branch; a new
   file is owned as the folder above it.
-- Making a plain tree reads the whole version's list of files at each
-  publish: its cost grows with the number of files in the volume.
+- Making a plain tree reads the whole version's list of files, at each
+  publish and at each check of whether one is due: its cost grows with the number of files in the volume.
 - agentfs checks no file's meaning. A change that lands is live, valid for
   the workload or not: check it before the merge.
 - A volume that has followed a files branch holds journal records an older

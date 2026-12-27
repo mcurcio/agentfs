@@ -150,7 +150,7 @@ The object's data is not a remote of its name: no `config` or no
 section of its own (an include, a key outside it, a section the volume
 leaves out, for example one without `url`), a `claimNamespaces` that is
 empty or names something other than `*` or namespaces, or a `config` that
-sets `agentfsRootBranch`: a published branch belongs to one volume, and a
+sets `agentfsRootBranch` or `agentfsFilesBranch`: a branch belongs to one volume, and a
 remote is shared by every volume of every class that names it. The event
 says which. Fix the Secret's data; the next CreateVolume and host start
 read it afresh.

@@ -208,6 +208,7 @@ impl Site {
             )
             .unwrap();
         let session = domains.sessions().session(binding.session).unwrap();
+        domains.follow_branches().unwrap();
         Live { domains, session }
     }
 }
@@ -598,7 +599,8 @@ fn merges_and_saves_at_once_all_arrive() {
 
 /// Two merges waiting at once, the first refused for a line the workload
 /// changed too: the second, over the first's own line, is judged on what it
-/// was made on, as a fork made on a refused fork is.
+/// was made on, as a fork made on a refused fork is: its own line lands and
+/// the refused one, which its files hold too, does not.
 #[test]
 fn a_merge_over_a_refused_one_is_judged_on_it() {
     let site = Site::new();
@@ -608,6 +610,7 @@ fn a_merge_over_a_refused_one_is_judged_on_it() {
     drop(live);
     let first = site.merge(|repo| edit(repo, "config/app.conf", "two", "theirs"));
     let second = site.merge(|repo| {
+        edit(repo, "config/app.conf", "six", "SIX");
         std::fs::write(repo.join("config/new.conf"), "new\n").unwrap();
     });
     let ours = with_line(LINES, "two", "ours");
@@ -618,7 +621,7 @@ fn a_merge_over_a_refused_one_is_judged_on_it() {
     site.settings(FILES);
     let live = site.stage();
     live.until_shown(&site, "new.conf", "new\n");
-    live.until_shown(&site, "app.conf", &ours);
+    live.until_shown(&site, "app.conf", &with_line(&ours, "six", "SIX"));
     let log = site.log();
     for line in [
         format!("Agentfs-Verdict: {first} held conflict"),
@@ -653,4 +656,152 @@ fn a_branch_that_took_mains_place_is_judged_as_one() {
     assert_eq!(site.shown("note").unwrap(), "x\n");
     let verdict = format!("Agentfs-Verdict: {tip} landed");
     live.until("its verdict", || site.log().contains(&verdict));
+}
+
+/// Whether this process runs a files branch's thread (a thread's name is cut
+/// to 15 bytes).
+fn following() -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+        .any(|name| name.trim() == "tree-branch-ori")
+}
+
+/// The branch is followed only once the start's own changes are done, and no
+/// longer once the stop's last push begins: nothing of it lands in between.
+#[test]
+fn it_is_followed_from_the_starts_end_to_the_last_push() {
+    let site = Site::new();
+    let settings = OperatorSettings::read(&site.state()).unwrap();
+    let mut domains = Domains::stage(&site.state(), launcher(), &settings).unwrap();
+    assert!(!following());
+    assert_eq!(
+        domains.files_branches()[0].state,
+        FilesBranchState::Starting
+    );
+    domains.follow_branches().unwrap();
+    // A thread names itself once it runs.
+    let deadline = Instant::now() + SETTLE;
+    while !following() {
+        assert!(Instant::now() < deadline, "never followed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    domains.stop_mirrors(Duration::ZERO);
+    assert!(!following());
+}
+
+/// A file someone puts in the folder's place while there is nothing to show
+/// is taken away once, not again and again.
+#[test]
+fn a_file_in_the_place_of_an_empty_folder_is_removed_once() {
+    let site = Site::new();
+    let live = site.stage();
+    live.until("the first publish", || {
+        live.state() == FilesBranchState::UpToDate
+    });
+    let theirs = site.merge(|repo| std::fs::write(repo.join("config"), "x\n").unwrap());
+    let verdict = format!("Agentfs-Verdict: {theirs} held unsupported");
+    live.until("its verdict", || site.log().contains(&verdict));
+    live.until("it is settled", || {
+        live.state() == FilesBranchState::UpToDate
+    });
+    let tip = git(&site.remote(), &["rev-parse", "main"]);
+    assert_eq!(site.shown("config"), None);
+    // Two checks later nothing was added.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(git(&site.remote(), &["rev-parse", "main"]), tip);
+}
+
+/// A hook on the remote that runs `script` before a branch moves to `$new`.
+fn hook(site: &Site, script: &str) {
+    let path = site.remote().join("hooks/pre-receive");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do\ncase $ref in refs/heads/*) ;; *) continue ;; esac\n\
+             {script}\ndone\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A publish is in the volume's record before the branch can hold it, so a
+/// crash at any point of the push finds it again.
+#[test]
+fn a_publish_is_recorded_before_it_is_pushed() {
+    use agentfs_contracts::ports::BranchStore as _;
+    let site = Site::new();
+    let top = site.root.path().display().to_string();
+    hook(
+        &site,
+        &format!(
+            "echo $new > {top}/pushed.tmp; mv {top}/pushed.tmp {top}/pushed
+             while [ ! -e {top}/go ]; do sleep 0.05; done"
+        ),
+    );
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    let pushed = site.root.path().join("pushed");
+    live.until("a push begins", || pushed.exists());
+    let commit = std::fs::read_to_string(&pushed).unwrap();
+    let store = agentfs_engine::store::TreeStore::new(live.domains.sessions().recording().clone());
+    let sending = store.load().unwrap().unwrap().sending.unwrap();
+    assert_eq!(sending.commit.to_string(), commit.trim());
+    std::fs::write(site.root.path().join("go"), "").unwrap();
+    live.until_shown(&site, "app.conf", LINES);
+}
+
+/// A refusal not told yet when the branch was started over and the cache
+/// lost: it is told without its retry branch, whose commit is nowhere.
+#[test]
+fn a_refused_commit_that_is_nowhere_any_more_is_told_without_its_branch() {
+    let site = Site::new();
+    let start = git(&site.remote(), &["rev-parse", "main"]);
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    drop(live);
+    let refused = site.merge(|repo| {
+        std::fs::remove_dir_all(repo.join("config")).unwrap();
+        std::fs::write(repo.join("config"), "x\n").unwrap();
+    });
+    hook(&site, "exit 1");
+    let live = site.stage();
+    live.until("the publish is refused", || {
+        matches!(live.state(), FilesBranchState::Failed(_))
+    });
+    drop(live);
+    std::fs::remove_file(site.remote().join("hooks/pre-receive")).unwrap();
+    git(&site.remote(), &["update-ref", "refs/heads/main", &start]);
+    std::fs::remove_dir_all(site.state().join("branches")).unwrap();
+    let live = site.stage();
+    live.until_shown(&site, "app.conf", LINES);
+    let log = site.log();
+    let verdict = format!("Agentfs-Verdict: {refused} held unsupported");
+    assert!(log.contains(&verdict), "{log}");
+    assert!(!log.contains("Try again"), "{log}");
+}
+
+/// A merge to a file the workload holds open for writing waits for its close,
+/// and the branch says it waits.
+#[test]
+fn a_merge_waits_for_a_file_held_open() {
+    let site = Site::new();
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    let handle = {
+        let mut guard = live.session.lock().unwrap();
+        let handle = guard.write_open("app.conf", Some(FILE)).unwrap();
+        let ours = with_line(LINES, "six", "SIX");
+        guard.write(handle, 0, ours.as_bytes(), false).unwrap();
+        handle
+    };
+    site.merge(|repo| edit(repo, "config/app.conf", "two", "TWO"));
+    live.until("it waits", || live.state() == FilesBranchState::Landing);
+    live.session.close(handle).unwrap();
+    let both = with_line(&with_line(LINES, "six", "SIX"), "two", "TWO");
+    live.until_shown(&site, "app.conf", &both);
 }

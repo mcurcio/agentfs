@@ -386,6 +386,7 @@ the tree it concerns.
 |---|---|
 | `refs/agentfs/trees/fork/<n>` | fork `n`'s row (`ForkCreated`, `ForkEnded`, `ForkDropped`); kept after the fork is dropped |
 | `refs/agentfs/clients/<tree>` | the clients attached to a tree and a fork's writer claim (`Attached`, `Rebound`, `AttachmentEnded`, `LastDetached`, `ClaimReleased`) |
+| `refs/agentfs/branch` | the [files branch](branches.md)'s last settled commit, the publish being sent and the verdicts to tell (`BranchPlaced`, `BranchSending`, `BranchConfirmed`, `BranchDropped`, `BranchSettled`, `BranchStartedOver`) |
 | `refs/agentfs/volume` | the volume's lifecycle (`VolumeStaged`, `VolumeDraining Stop`, `VolumeReleased Keep`) |
 
 Each event commit's tree is one file, `row.json`: the row's value after the event
@@ -554,6 +555,9 @@ judged with it as one. When part of the change cannot be recorded, the rest
 is, and `Agentfs-Unsupported: <json>` lists the paths (at most twenty): a take
 of a commit with that trailer refuses it whole, before any rule could land
 it.
+
+A file made a link, or a link a file, replaces the one that was there, as a
+rename over it does.
 
 The take's step also moves the files branch's row, `refs/agentfs/branch`: the
 branch's last settled commit, the version it stands for (the change's own

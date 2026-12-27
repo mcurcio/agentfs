@@ -250,7 +250,6 @@ mod tests {
             commit: c(2),
             version: c(102),
             on: c(1),
-            at: 7,
         }
     }
 

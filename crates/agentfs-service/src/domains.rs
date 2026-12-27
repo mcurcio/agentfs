@@ -190,7 +190,7 @@ impl Domains {
         let remotes = settings.remotes().mirrored;
         let mut branches = FilesBranches::default();
         if home.is_none() {
-            branches = FilesBranches::start(state, &recording, &remotes, retry)?;
+            branches = FilesBranches::ready(state, &recording, &remotes, retry);
         } else {
             FilesBranches::not_served(&remotes);
         }
@@ -385,6 +385,25 @@ impl Domains {
         let ended = self.sessions.recording().end_git_children();
         std::mem::forget(self);
         ended
+    }
+
+    /// Follows the files branch the settings name, on its own thread
+    /// (`tree-branch-<remote>`), until [`Domains::stop_mirrors`] or the drop;
+    /// nothing where they name none. Called once the start's integrations and
+    /// patch run are over ([`Domains::finish_integrations`],
+    /// [`Domains::run_patches`]): what it lands in the root would move the
+    /// fork they are writing (rules ledger, R18). Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::BranchThread`]: its thread not started.
+    pub fn follow_branches(&mut self) -> Result<(), ServiceError> {
+        self.branches.start()
+    }
+
+    /// Ends the files branch's thread: nothing is recorded for it after.
+    pub(crate) fn leave_branches(&mut self) {
+        self.branches.stop();
     }
 
     /// The files branch's state (docs/branches.md); empty where the settings

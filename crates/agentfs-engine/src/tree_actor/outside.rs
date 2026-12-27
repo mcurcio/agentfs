@@ -7,9 +7,11 @@
 //! change with a path that cannot be recorded is recorded without it and
 //! loses whole.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::branch::{BranchSource, BranchVerdict};
+use agentfs_contracts::meta::Kind;
 use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::TreeId;
 use agentfs_referee::EventNumber;
@@ -19,8 +21,9 @@ use super::apply::{ByteSource, PlanError, StreamedBytes, WrittenBlobs, commit_id
 use super::history::{message, refs};
 use super::journal::durable::RecordNo;
 use super::journal::{ApplyRecord, Change, TakeRecord};
-use super::tree::Tree;
-use super::{Error, PointerChange, Recording, Result, Target, TreeActor};
+use super::recording::{MAX_TARGET, link_target};
+use super::tree::{PathName, Tree};
+use super::{Error, PointerChange, Recording, Result, RowWrite, Target, TreeActor};
 use crate::inbox::PatchChange;
 use crate::tree_git::TreeGit;
 
@@ -98,6 +101,75 @@ impl OutsideTaken {
     }
 }
 
+/// The store adapter's half of a change made outside: the row of the files
+/// branch it came from. The actor knows no domain.
+pub trait OutsideRows: Send + Sync {
+    /// Whether the volume follows the files branch `source` names, with a
+    /// commit of it settled, so that a take can settle the next.
+    ///
+    /// # Errors
+    ///
+    /// A row that cannot be read.
+    fn follows(&self, actor: &TreeActor, source: &BranchSource) -> Result<bool>;
+
+    /// The rows the change's take writes in its own step: the files
+    /// branch's, its commit settled with its verdict.
+    ///
+    /// # Errors
+    ///
+    /// A row that cannot be read or written.
+    fn settled(&self, actor: &TreeActor, taken: &OutsideTaken) -> Result<Vec<RowWrite>>;
+}
+
+/// Whether one change of a change made outside can be planned.
+enum Fits {
+    Yes,
+    /// It removes what its base never held: a path an earlier change was
+    /// refused for.
+    Nothing,
+    No,
+}
+
+/// Whether `tree`, the base, can take `change`, one of `all`: a file or link
+/// goes in a directory's place only when all that the directory holds goes
+/// with it, what the branch does not show included (a nested repository's
+/// `.git`, a database), and a link's target is one Linux makes.
+fn fits(tree: &Tree, store: &TreeGit, change: &PatchChange, all: &[PatchChange]) -> Result<Fits> {
+    let PatchChange::File { path, to } = change else {
+        return Ok(Fits::Yes);
+    };
+    let Some((blob, mode)) = to else {
+        return Ok(if tree.names.contains_key(path.as_str()) {
+            Fits::Yes
+        } else {
+            Fits::Nothing
+        });
+    };
+    if *mode == 0o120000
+        && (store.blob_size(*blob)? > MAX_TARGET as u64
+            || link_target(&store.read_blob(*blob)?).is_err())
+    {
+        return Ok(Fits::No);
+    }
+    if tree.kind_at(path.as_str()) == Some(Kind::Dir) {
+        let under = format!("{}/", path.as_str());
+        let removed: BTreeSet<&str> = all
+            .iter()
+            .filter(|c| matches!(c, PatchChange::File { to: None, .. }))
+            .map(|c| c.path().as_str())
+            .collect();
+        let stays = tree
+            .names
+            .range(PathName::from(under.as_str())..)
+            .take_while(|(name, _)| name.starts_with(&under))
+            .any(|(name, _)| !removed.contains(&**name));
+        if stays {
+            return Ok(Fits::No);
+        }
+    }
+    Ok(Fits::Yes)
+}
+
 impl Recording {
     /// `changes`, made outside the volume to the files `base` holds, planned
     /// as the entries that make `base`'s version of those paths what they
@@ -121,16 +193,6 @@ impl Recording {
         let snapshot = self.history().snapshot();
         let repo = snapshot.repo();
         repo.read_commit(oid(base)).map_err(|_| Error::NotFound)?;
-        let mut unsupported = unsupported;
-        let entries = self
-            .plan_changes(base, changes, &mut |refusal| {
-                unsupported.extend(refusal.path().map(|path| path.as_str().to_owned()));
-                Ok(())
-            })
-            .map_err(|e| match e {
-                PlanError::Engine(e) => e,
-                PlanError::Refused(_) => Error::Invalid,
-            })?;
         let mut tree = Tree::of_commit(repo, oid(base))?;
         let (lease, last) = {
             let actor = self.actor()?;
@@ -141,18 +203,29 @@ impl Recording {
             reason = "the branch's repository, not history: a change's blobs are read from it, and it never writes history.git"
         )]
         let store = TreeGit::open_with_lease(from, lease)?;
-        let (mut records, blobs) = super::apply::outside_records(self, &store, &tree, entries)?;
+        let mut unsupported = unsupported;
+        let mut writable = Vec::with_capacity(changes.len());
+        for change in changes {
+            match fits(&tree, &store, change, changes)? {
+                Fits::Yes => writable.push(change.clone()),
+                Fits::Nothing => {}
+                Fits::No => unsupported.push(change.path().as_str().to_owned()),
+            }
+        }
+        let entries = self
+            .plan_changes(base, &writable, &mut |refusal| {
+                unsupported.extend(refusal.path().map(|path| path.as_str().to_owned()));
+                Ok(())
+            })
+            .map_err(|e| match e {
+                PlanError::Engine(e) => e,
+                PlanError::Refused(_) => Error::Invalid,
+            })?;
+        let (records, blobs) = super::apply::outside_records(self, &store, &tree, entries)?;
         // Tried on its base before anything is recorded: the builder makes
         // it there, where a failure would stop history.
         let step = EventNumber::new(last);
-        let blobs = match tree.apply_entries(&records, step, 0) {
-            Ok(_) => blobs,
-            Err(_) => {
-                unsupported.extend(changes.first().map(|c| c.path().as_str().to_owned()));
-                records.clear();
-                Vec::new()
-            }
-        };
+        tree.apply_entries(&records, step, 0)?;
         unsupported.sort();
         unsupported.dedup();
         unsupported.truncate(NAMED);
@@ -168,11 +241,13 @@ impl Recording {
 
     /// `change` recorded as one step by agentfs and queued for the root, which
     /// lands or refuses it as a fork's change and settles `source` in the
-    /// take's own step.
+    /// take's own step. `source`'s files branch is the volume's, with a
+    /// commit settled: what settles the change is that branch's row.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for an empty change or another volume's; a failed
+    /// [`Error::Invalid`] for an empty change or another volume's, or a
+    /// source the volume follows no files branch of; a failed
     /// read of a blob or a failed record, which change nothing.
     pub fn record_outside(
         &self,
@@ -207,6 +282,10 @@ impl TreeActor {
         source: &BranchSource,
     ) -> Result<RecordNo> {
         if planned.is_empty() || planned.store != self.history.snapshot().repo().path() {
+            return Err(Error::Invalid);
+        }
+        // Its take could not settle it, and every later one would wait.
+        if !self.outside.clone().follows(self, source)? {
             return Err(Error::Invalid);
         }
         #[expect(

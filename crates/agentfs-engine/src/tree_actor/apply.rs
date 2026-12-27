@@ -64,6 +64,20 @@ impl ApplyPlan {
     }
 }
 
+/// The longest path a planned change writes, in bytes: the state area keeps
+/// each file under its own path, so the kernel's 4,096 must hold both.
+const MAX_PATH: usize = 3072;
+
+/// The most names in a path a planned change writes: a take walks folders
+/// by recursion.
+const MAX_DEPTH: usize = 256;
+
+/// Whether the volume writes `path` itself: what any program could make,
+/// within [`MAX_PATH`] and [`MAX_DEPTH`].
+fn writable(path: &str) -> bool {
+    path.len() <= MAX_PATH && depth(path) <= MAX_DEPTH && super::recording::name(path).is_ok()
+}
+
 /// Why a plan is refused, nothing recorded: what the operator or the
 /// producer reads.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -102,6 +116,11 @@ pub enum PlanRefusal {
     /// file, or removes a directory: no directory can be made there.
     #[error("{0} is not a directory the patch can write a file under")]
     NotADirectory(TreeName),
+    /// A patch or a change made outside writing a path longer or deeper than
+    /// the volume writes itself: a name over 255 bytes, a path over
+    /// [`MAX_PATH`] or [`MAX_DEPTH`].
+    #[error("{0} is too long, or in too many folders")]
+    TooLong(TreeName),
     /// A revert of a commit that changed no entry (an event commit, a merge
     /// that took nothing).
     #[error("the commit changes nothing to revert")]
@@ -116,7 +135,8 @@ impl PlanRefusal {
             | Self::Untracked(path)
             | Self::GroupMember(path)
             | Self::NestedObjects(path)
-            | Self::NotADirectory(path) => Some(path),
+            | Self::NotADirectory(path)
+            | Self::TooLong(path) => Some(path),
             Self::UnknownCommit(_)
             | Self::NotOnLine(_)
             | Self::RootCommit
@@ -490,8 +510,9 @@ impl Recording {
     }
 
     /// Why no plan writes `change` over `before`, if none does: a file
-    /// history keeps in pieces, or a new name the rules keep untracked or
-    /// make a database group's member, its new directories included.
+    /// history keeps in pieces, or a new name the volume could not write or
+    /// the rules keep untracked or make a database group's member, its new
+    /// directories included.
     fn unwritten(
         &self,
         change: &crate::inbox::PatchChange,
@@ -516,6 +537,9 @@ impl Recording {
         };
         if there.is_some_and(|there| there.kind() == kind) {
             return Ok(None);
+        }
+        if !writable(path.as_str()) {
+            return Ok(Some(PlanRefusal::TooLong(path.clone())));
         }
         let mut new = vec![(path.as_str(), kind)];
         let mut dir = agentfs_contracts::paths::parent_of(path.as_str());

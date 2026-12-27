@@ -84,7 +84,7 @@ pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
 pub use journal::compaction::{COMPACT_GATE_VAR, ChannelGate, Gap};
 pub use live::{LiveOutcome, LivePatch, LiveRows, LiveWrites};
-pub use outside::{OutsideChange, OutsideTaken};
+pub use outside::{OutsideChange, OutsideRows, OutsideTaken};
 
 /// The variable a `failpoints` build of the `agentfs` binary reads a
 /// volume's group byte trigger from ([`Upkeep::point_after`]), in bytes: the
@@ -552,6 +552,8 @@ pub struct TreeActor {
     take_failures: takes::TakeFailures,
     /// The store adapter's half of a live patch's take (ledger R19).
     live: Arc<dyn LiveRows>,
+    /// The store adapter's half of a change made outside (ledger R20).
+    outside: Arc<dyn OutsideRows>,
     /// Landings that dropped a fork's save, by tree, shared with the gauge.
     collisions: takes::Collisions,
     /// The live patches' verdicts recorded since the volume opened.
@@ -1289,6 +1291,7 @@ impl TreeActor {
             waiting_since: BTreeMap::new(),
             take_failures: takes::TakeFailures::default(),
             live: crate::store::live_rows(),
+            outside: crate::store::outside_rows(),
             collisions: takes::Collisions::default(),
             live_verdicts: takes::LiveVerdicts::default(),
             live_parent_waits: BTreeSet::new(),

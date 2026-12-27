@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::audit::{Audited, Principal, Stamp, UnixNanos};
-use agentfs_contracts::branch::{BranchEvent, BranchRow, Settled, Told};
+use agentfs_contracts::branch::{BranchEvent, BranchRow, BranchSource, Settled, Told};
 use agentfs_contracts::clients::{AttachmentEndReason, ClientId, Ordinal};
 use agentfs_contracts::name::{ForkKey, LauncherId};
 use agentfs_contracts::patches::{HoldReason, PatchesEvent, PatchesRow, Verdict};
@@ -33,8 +33,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::tree_actor::{
-    self, Chain, LiveOutcome, LivePatch, LiveRows, LiveWrites, OutsideTaken, Recording, RowDomain,
-    RowEvent, RowWrite, TreeActor,
+    self, Chain, LiveOutcome, LivePatch, LiveRows, LiveWrites, OutsideRows, OutsideTaken,
+    Recording, RowDomain, RowEvent, RowWrite, TreeActor,
 };
 
 /// The kinds of the events on a fork's Trees chain.
@@ -743,6 +743,24 @@ impl LiveRows for PatchVerdicts {
             rows: writes,
             recorded: true,
         })
+    }
+}
+
+/// The files branch's row, as a take of a change made outside settles it.
+struct BranchVerdicts;
+
+/// What every tree actor asks of a change made outside.
+pub(crate) fn outside_rows() -> Arc<dyn OutsideRows> {
+    Arc::new(BranchVerdicts)
+}
+
+impl OutsideRows for BranchVerdicts {
+    fn follows(&self, actor: &TreeActor, source: &BranchSource) -> Result<bool, tree_actor::Error> {
+        let row = branch_row(actor)?;
+        Ok(row.settled.is_some()
+            && row
+                .place
+                .is_some_and(|place| place.remote == source.remote.as_str()))
     }
 
     fn settled(

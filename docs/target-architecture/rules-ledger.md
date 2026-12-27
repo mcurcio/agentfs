@@ -651,9 +651,12 @@ fast-forward" for a change that reaches a running volume from a branch; R19 stay
   of the recommended option on the module design's page: "yes and yes".
   Tests: `r20_a_clash_lands_nothing_and_the_next_is_judged_on_it`
 - **R20.2** · approved · A commit holding a path agentfs cannot record is refused whole, on a root that never moved
-  too: what can be recorded is kept in history, and nothing of it lands. Owner, 2026-12-26, of the module design:
-  "yes and yes".
-  Tests: `r20_a_path_it_cannot_record_refuses_the_whole_change`
+  too: what can be recorded is kept in history, and nothing of it lands. The rule applies R20's "whole or not at all"
+  to such a path; it stood in the module design's table, on the page the owner answered on 2026-12-26 ("yes and yes",
+  to its two questions, neither about this row).
+  Tests: `r20_a_path_it_cannot_record_refuses_the_whole_change`,
+  `r20_a_name_the_volume_could_not_write_refuses_the_whole_change`,
+  `r20_a_directory_with_hidden_files_is_never_replaced`
 
 ## 14. Homes
 

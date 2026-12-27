@@ -60,7 +60,7 @@ use agentfs_contracts::forms::Form;
 use agentfs_forms::Ranges;
 use agentfs_forms::keep::{Changed, FileValue, Prior, Stores};
 use agentfs_referee::queue::Key;
-use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory};
+use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, NameVersion};
 
 /// The most steps one batch builds: a batch's built event wakes the lag gate,
 /// so a long backlog is built in slices that each end in one.
@@ -1406,9 +1406,9 @@ impl BuildState {
                 }
                 let t = self.tree_mut(id)?;
                 let before = members_before(t, groups, &members, event)?;
-                let existing = end_removed(t, entries, event)?;
+                let found = end_removed(t, entries, event)?;
                 let keys = t.apply(change, event, at_ns)?;
-                let written = derive_written(t, entries, maps, &existing, (event, ctx), None)?;
+                let written = derive_written(t, entries, maps, &found, (event, ctx), None)?;
                 batch
                     .files
                     .extend(written.into_iter().map(|object| (id, object)));
@@ -1523,9 +1523,9 @@ impl BuildState {
                 // The fork no one opened: its tree is read here from its
                 // base, whole, and goes with this step's commit.
                 let mut t = Tree::of_commit(ctx.repo, base)?;
-                let existing = end_removed(&mut t, entries, event)?;
+                let found = end_removed(&mut t, entries, event)?;
                 let keys = t.apply_entries(entries, event, at_ns)?;
-                derive_written(&mut t, entries, maps, &existing, (event, ctx), Some(base))?;
+                derive_written(&mut t, entries, maps, &found, (event, ctx), Some(base))?;
                 let fork = TreeId::Fork(seq);
                 let message = Message::Apply {
                     action: "Change",
@@ -2323,15 +2323,22 @@ fn member_ranges(member: &PointMember) -> Ranges {
     ranges
 }
 
+/// What an Apply step's entries found at their paths ([`end_removed`]).
+struct Before<'e> {
+    /// The object of each file one saves over, whose value is its prior.
+    existing: BTreeMap<&'e str, u64>,
+    /// What each remove took away, a file by its identity.
+    removed: BTreeMap<&'e str, Option<MergeFileIdentity>>,
+}
+
 /// Before an Apply step's entries are applied to `t`: each file one removes
-/// ends its name, before the shape forgets it. Returns the object of each
-/// file one saves over, by path, whose value is its prior.
+/// ends its name, before the shape forgets it.
 fn end_removed<'e>(
     t: &mut Tree,
     entries: &'e [ApplyRecord],
     event: EventNumber,
-) -> Result<BTreeMap<&'e str, u64>> {
-    let mut removed = BTreeSet::new();
+) -> Result<Before<'e>> {
+    let mut removed = BTreeMap::new();
     let mut existing = BTreeMap::new();
     for entry in entries {
         match entry {
@@ -2342,10 +2349,12 @@ fn end_removed<'e>(
                         .get_mut(&identity)
                         .ok_or(Error::Format)?
                         .advance(event, None, None);
+                    removed.insert(path.as_str(), Some(identity));
+                } else {
+                    removed.insert(path.as_str(), None);
                 }
-                removed.insert(path.as_str());
             }
-            ApplyRecord::File { path, meta, .. } if !removed.contains(path.as_str()) => {
+            ApplyRecord::File { path, meta, .. } if !removed.contains_key(path.as_str()) => {
                 if let Some(object) = t.names.get(path.as_str()).copied()
                     && t.meta_of(object).is_some_and(|m| m.kind == meta.kind)
                 {
@@ -2355,19 +2364,21 @@ fn end_removed<'e>(
             ApplyRecord::File { .. } | ApplyRecord::Dir { .. } => {}
         }
     }
-    Ok(existing)
+    Ok(Before { existing, removed })
 }
 
 /// Once an Apply step's entries are applied to `t`: each file one writes,
 /// with its bytes from `maps` in order and its value derived from its prior's
-/// (`existing`), or fresh, its name begun. A prior's bytes are the tree's,
+/// (`before`), or fresh, its name begun; one made where the step removed a
+/// file (a link in a file's place) replaced it, as a rename over it does, so
+/// the path is free for it wherever it lands (R11.2). A prior's bytes are the tree's,
 /// or, for a tree read from a commit with none of its bytes, its blob's in
 /// that commit (`from`). Returns the objects written.
 fn derive_written(
     t: &mut Tree,
     entries: &[ApplyRecord],
     maps: Vec<FileMap>,
-    existing: &BTreeMap<&str, u64>,
+    before: &Before<'_>,
     (event, ctx): (EventNumber, &Context<'_>),
     from: Option<Oid>,
 ) -> Result<Vec<u64>> {
@@ -2383,7 +2394,7 @@ fn derive_written(
     for (path, map) in files.zip(maps) {
         let object = *t.names.get(path.as_str()).ok_or_else(|| disagrees(seq))?;
         let form = t.form(object);
-        let value = match existing.get(path.as_str()) {
+        let value = match before.existing.get(path.as_str()) {
             Some(before) => {
                 let before = t.files.get(before).ok_or_else(|| disagrees(seq))?;
                 match &read {
@@ -2410,6 +2421,17 @@ fn derive_written(
                 let identity = t.identity_of(object).ok_or(Error::Format)?;
                 t.namespace
                     .insert(identity, NameHistory::created(event, path.clone()));
+                if let Some(Some(gone)) = before.removed.get(path.as_str())
+                    && let Some(name) = t.namespace.get_mut(gone)
+                {
+                    let over = name.head_version()?.over;
+                    let replaced = NameVersion {
+                        path: None,
+                        over,
+                        replaced_by: Some(identity),
+                    };
+                    name.versions.insert(event, replaced);
+                }
                 derive(ctx, form, event, Prior::Fresh, &map, Changed::Unknown)?
             }
         };

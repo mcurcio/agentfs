@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use agentfs_contracts::branch::{Since, Unsettled};
 use agentfs_contracts::paths::{RepoPath, TreeName};
 use agentfs_contracts::replication::CommitId;
-use git2::{Delta, ErrorCode, ObjectType, Oid, Repository, Signature, Time, Tree};
+use git2::{Delta, ObjectType, Oid, Repository, Signature, Time, Tree};
 
 use crate::inbox::PatchChange;
 use crate::tree_actor::PlainFile;
@@ -195,11 +195,8 @@ impl PlainRepo {
         if tip == of {
             return Ok(true);
         }
-        match self.repo.graph_descendant_of(oid(tip), oid(of)) {
-            Ok(reached) => Ok(reached),
-            Err(e) if e.code() == ErrorCode::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        // A read brings all that is beneath the tip: one not here is not.
+        Ok(self.holds(of) && self.repo.graph_descendant_of(oid(tip), oid(of))?)
     }
 
     /// What `tip` holds after `settled`: the next commit of the branch's own
@@ -292,6 +289,8 @@ impl PlainRepo {
                 .and_then(|path| TreeName::new(path).ok())
                 .filter(|_| matches!(mode, 0o100644 | 0o100755 | 0o120000));
             match name {
+                // Gone again: nothing of it was ever recorded.
+                None if removed => {}
                 None => unsupported.push(String::from_utf8_lossy(bytes).into_owned()),
                 Some(name) if removed => {
                     files.entry(name).or_insert(None);
@@ -346,13 +345,15 @@ impl PlainRepo {
             Some((Some(ObjectType::Tree), id)) => Some(self.repo.find_tree(id)?),
             _ => None,
         };
+        let stands = at.is_some_and(|at| at.get_name(name).is_some());
         let made = self.replaced(below.as_ref(), rest, tree)?;
         let mut builder = self.repo.treebuilder(at)?;
         match made {
             Some(made) => {
                 builder.insert(name, made, 0o040000)?;
             }
-            None if below.is_some() => builder.remove(name)?,
+            // A file someone put in the folder's place goes too.
+            None if stands => builder.remove(name)?,
             None => {}
         }
         Ok(if builder.is_empty() {

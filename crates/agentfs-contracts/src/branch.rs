@@ -82,13 +82,12 @@ pub struct Settled {
 }
 
 /// One publish: a commit showing `version`'s files, on the branch's commit
-/// `on`, dated `at` (Unix seconds).
+/// `on`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publish {
     pub commit: CommitId,
     pub version: CommitId,
     pub on: CommitId,
-    pub at: i64,
 }
 
 /// A verdict on the branch's commit `commit`, and on `also`, those judged
@@ -307,7 +306,6 @@ mod tests {
             commit: commit(3),
             version: commit(8),
             on: commit(2),
-            at: 0,
         })));
         assert_eq!(row.untold.len(), 1);
         assert!(row.apply(&BranchEvent::Confirmed));

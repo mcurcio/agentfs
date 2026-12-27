@@ -8,7 +8,6 @@ use agentfs_contracts::patches::PatchNumber;
 use agentfs_contracts::replication::CommitId;
 use agentfs_contracts::tree::TreeId;
 
-use super::outside::OutsideTaken;
 use super::{Result, RowWrite, TreeActor};
 
 /// The live patch a root entry lands: its number and tip, from its Apply's
@@ -43,8 +42,7 @@ pub struct LiveWrites {
     pub recorded: bool,
 }
 
-/// The store adapter's half of a take that settles what came from outside:
-/// a live patch, or a files branch's commit.
+/// The store adapter's half of a live patch's take.
 pub trait LiveRows: Send + Sync {
     /// The rows the take's step writes (R19.4): the Patches row with
     /// `patch`'s verdict for `outcome`, and the end of its fork `fork`
@@ -62,12 +60,4 @@ pub trait LiveRows: Send + Sync {
         patch: LivePatch,
         outcome: &LiveOutcome,
     ) -> Result<LiveWrites>;
-
-    /// The rows the take of a change made outside writes: the files
-    /// branch's, its commit settled with its verdict.
-    ///
-    /// # Errors
-    ///
-    /// A row that cannot be read or written.
-    fn settled(&self, actor: &TreeActor, taken: &OutsideTaken) -> Result<Vec<RowWrite>>;
 }

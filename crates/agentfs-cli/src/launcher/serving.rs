@@ -128,7 +128,8 @@ struct LiveQueue {
 /// ([`Domains::finish_integrations`]: a failure is the line `tree
 /// IntegrationFailed: <error>` and never fails the boot), runs the patch
 /// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
-/// either). A stop while it boots waits in the channel for the loop, so
+/// either), and follows the files branch ([`Domains::follow_branches`]). A
+/// stop while it boots waits in the channel for the loop, so
 /// the boot ends and the volume drains, never killed by the signal's
 /// default. `Err` holds the exit status of a refusal: busy (75) or another
 /// format (1).
@@ -172,6 +173,9 @@ fn stage_with<T: Send + 'static>(
     }
     let patches = PatchReadings::default();
     patches.started(crate::patch_cmd::at_boot(&mut domains, by, state, settings));
+    // Last: a commit of the branch landing meanwhile would move the forks
+    // those two write.
+    domains.follow_branches()?;
     Ok(Ok(Staged {
         domains,
         patches,
