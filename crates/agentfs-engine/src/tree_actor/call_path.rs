@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use agentfs_contracts::clients::FileOwner;
@@ -85,7 +86,11 @@ impl<'a> ActorGuard<'a> {
                     .map(|(tree, saved)| (*tree, saved.overlay_bytes())),
             );
             drop(self.held.take());
+            let stopped = std::thread::panicking() || guard.is_stopped();
             drop(guard);
+            if stopped {
+                self.recording.tell_stopped();
+            }
         }
         drop(self.held.take());
     }
@@ -408,6 +413,9 @@ pub struct Recording {
     lease: Arc<agentfs_os::inherited_lock::InheritedLock>,
     /// The actor's failed takes, reached without its lock.
     take_failures: takes::TakeFailures,
+    /// Whether the end of a hold that found the actor stopped has woken
+    /// the workers ([`Recording::tell_stopped`]).
+    stop_told: AtomicBool,
     /// Held across each take ([`Recording::take_next`]): takes run one at
     /// a time per volume, whoever calls them (the service's take worker, a
     /// test's gate, or a library caller beside them).
@@ -527,6 +535,12 @@ impl Recording {
         let rules = Arc::clone(actor.rules());
         let lease = Arc::clone(actor.lease());
         let take_failures = actor.take_failures();
+        let failed = history.downgrade();
+        durability.on_failure(move || {
+            if let Some(history) = failed.upgrade() {
+                history.wake_waiters();
+            }
+        });
         let gate = history.clone();
         let owner = agentfs_failpoints::owner();
         let gate = std::thread::Builder::new()
@@ -542,6 +556,7 @@ impl Recording {
             rules,
             lease,
             take_failures,
+            stop_told: AtomicBool::new(false),
             taking: Mutex::new(()),
             gate: Some(gate),
             #[cfg(test)]
@@ -1104,6 +1119,16 @@ impl Recording {
         })
     }
 
+    /// Wakes every [`Recording::wait_for_work`] caller, once, at the first
+    /// hold of the actor that ends with it stopped: a worker's next call
+    /// then answers [`Error::Stopped`]. A failed journal fsync, which holds
+    /// no actor, wakes them itself.
+    fn tell_stopped(&self) {
+        if !self.stop_told.swap(true, Ordering::AcqRel) {
+            self.wake_workers();
+        }
+    }
+
     /// Whether the actor has stopped (or its lock is poisoned).
     fn is_stopped(&self) -> bool {
         self.actor.lock().map_or(true, |actor| actor.is_stopped())
@@ -1183,7 +1208,7 @@ impl Recording {
     }
 
     /// Blocks until something a take may wait for has happened since `seen`
-    /// (a built or failed event): returns the new epoch. Event-driven; no
+    /// (a built or failed event), or the actor has stopped: returns the new epoch. Event-driven; no
     /// timer.
     pub fn wait_for_work(&self, seen: u64) -> u64 {
         self.history.wait_epoch(seen)

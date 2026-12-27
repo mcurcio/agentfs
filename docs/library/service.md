@@ -113,6 +113,7 @@ The consumer installs it with `Domains::observe_takes(observer)`, an
 | `TakeEvent::Changed(changed)` | The files the take changed, each as its tree and object number: whoever caches their contents drops them. The `agentfs` binary passes the view host's `ViewHost::page_dropper()`, which drops the kernel's pages ([the filesystem](filesystem.md)). It comes before the take's `Landed` |
 | `TakeEvent::Landed` | A take landed. Have the `Domains`' own thread call `Domains::settle()`: it ends and drops the forks the landing let go, and re-judges the release |
 | `TakeEvent::Failed` | A take failed and none landed: its entry stays queued. Call `Domains::settle()` as for `Landed`: a drain does not wait for a failing tree |
+| `TakeEvent::Stopped` | Recording has stopped after a failure (`Domains::stopped`): nothing more is recorded, and the observer hears nothing more. `agentfs host --open-mark` ends at it |
 
 A `Domains` is not `Send`, so the worker cannot settle it: the observer
 hands the event to the domains' thread, as the binary's loop does over its

@@ -258,6 +258,7 @@ fn a_forks_change_lands_with_only_the_library_running() {
             TakeEvent::Changed(changed) => format!("changed {}", changed.len()),
             TakeEvent::Landed => "landed".to_owned(),
             TakeEvent::Failed => "failed".to_owned(),
+            TakeEvent::Stopped => "stopped".to_owned(),
         };
         let _ = heard.lock().unwrap().send(said);
     }));
@@ -736,4 +737,54 @@ fn a_failed_take_gate_leaves_the_worker_taking() {
     events
         .recv_timeout(Duration::from_secs(60))
         .expect("the worker took nothing after its gate failed");
+}
+
+/// A failed journal fsync is told to the takes' observer, with nothing else
+/// asked of the volume: a host that must end once recording has stopped has
+/// no other event to end at.
+///
+/// Mutation: wake no worker at a failed journal fsync.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_recording_failure_is_told_to_the_observer() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
+
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let (told, stopped) = mpsc::channel();
+    let told = Mutex::new(told);
+    domains.observe_takes(std::sync::Arc::new(move |event: TakeEvent<'_>| {
+        if event == TakeEvent::Stopped {
+            let _ = told.lock().unwrap().send(());
+        }
+    }));
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("root"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let root = domains.sessions().session(binding.session).unwrap();
+    let recording = domains.sessions().recording().clone();
+    recording.settle().unwrap();
+    let _fails = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    let file = agentfs_contracts::meta::Attrs {
+        perm: agentfs_contracts::meta::Perm::from_mode(0o644),
+        owner: agentfs_contracts::clients::FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    root.lock().unwrap().write_open("f", Some(file)).unwrap();
+    recording.durable_all().unwrap_err();
+    // The bound only fails a test whose observer never hears.
+    stopped
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the observer never heard of the stop");
+    assert!(domains.stopped());
 }

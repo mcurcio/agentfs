@@ -35,6 +35,10 @@ pub enum TakeEvent<'a> {
     /// A take failed and none landed: its entry stays queued, and a drain
     /// judges its release again at [`Domains::settle`].
     Failed,
+    /// The actor has stopped after a recording failure
+    /// ([`Domains::stopped`]): nothing more is recorded or taken, and the
+    /// observer hears nothing more.
+    Stopped,
 }
 
 /// The observer of a volume's takes ([`Domains::observe_takes`]).
@@ -150,6 +154,7 @@ fn work(recording: &Recording, stop: &AtomicBool, tell: &dyn Fn(TakeEvent<'_>)) 
             match recording.progress() {
                 Ok(Progress::Landed) => {
                     let Ok(changed) = recording.drain_changed() else {
+                        tell(TakeEvent::Stopped);
                         return;
                     };
                     if !changed.is_empty() {
@@ -163,7 +168,10 @@ fn work(recording: &Recording, stop: &AtomicBool, tell: &dyn Fn(TakeEvent<'_>)) 
                 }
                 Ok(Progress::Waiting | Progress::Empty) => break,
                 // Only a stopped actor: it records nothing more.
-                Err(_) => return,
+                Err(_) => {
+                    tell(TakeEvent::Stopped);
+                    return;
+                }
             }
         }
         epoch = recording.wait_for_work(epoch);

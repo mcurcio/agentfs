@@ -867,6 +867,12 @@ order. End of input or a signal leaves the record and the line for the next
 host: exit 3 while the node holds a cache, 0 when it holds none. Only
 `unpublish` releases the line.
 
+**On a disk of its own.** With `--open-mark FILE` the host holds that file's
+lock from before it reads the state area until it ends
+([library/core](core.md)), and exits 75 where the file is not there. It also
+ends by itself once recording has stopped (exit 1), its views left stale:
+its starter mounts the disk afresh and starts the next host.
+
 **Exit status.** 0 once the volume is released; 1 for a refusal at boot or a
 stopped actor; 2 without a control channel; 3 when
 stopped with views open (left stale, the volume not released, its processes
