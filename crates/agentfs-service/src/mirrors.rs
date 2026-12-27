@@ -286,12 +286,13 @@ impl Mirrors {
                         shared.update(|state| state.done = true);
                         return;
                     };
-                    let pace = Pace::of_mirror(spec.push_interval, retry);
+                    let pace = Pace::of_mirror(spec.push_interval);
                     let mirror = Mirror::new(
                         spec.name.clone(),
                         spec.published.clone(),
                         identity,
                         pace,
+                        retry,
                         remote,
                     );
                     Driver {
@@ -653,7 +654,8 @@ impl<M: Replica> Driver<M> {
                 // schedule: it never ends the mirror.
                 Err(e) => {
                     read_failures = read_failures.saturating_add(1);
-                    let delay = self.retry.delay(read_failures);
+                    let since = self.started.map(|at| at.elapsed());
+                    let delay = self.retry.delay(read_failures).max(self.mirror.rest(since));
                     let why = format!("the built values not read: {e}");
                     eprintln!(
                         "tree PushFailed: {}: {}: {why}; retry in {delay:?}",

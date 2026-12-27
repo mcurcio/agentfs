@@ -412,6 +412,30 @@ fn a_publish_waits_out_the_interval_unless_it_answers_a_merge() {
     );
 }
 
+/// A check that finds the remote away is made again on the retry schedule,
+/// so a merge made after it waits for no interval.
+#[test]
+fn a_failed_check_holds_no_merge_for_the_interval() {
+    let site = Site::new();
+    site.settings(&FILES.replace("agentfsPushInterval = 0", "agentfsPushInterval = 1h"));
+    let live = site.stage();
+    live.until("the first publish", || {
+        live.state() == FilesBranchState::UpToDate
+    });
+    let away = site.root.path().join("away.git");
+    std::fs::rename(site.remote(), &away).unwrap();
+    live.until("a check fails", || {
+        matches!(live.state(), FilesBranchState::Failed(_))
+    });
+    std::fs::rename(&away, site.remote()).unwrap();
+    let merged = site.merge(|repo| {
+        std::fs::create_dir_all(repo.join("config")).unwrap();
+        std::fs::write(repo.join("config/other.conf"), "theirs\n").unwrap();
+    });
+    let verdict = format!("Agentfs-Verdict: {merged} landed");
+    live.until("its verdict", || site.log().contains(&verdict));
+}
+
 /// The cache of the branch is one: a start without it goes on from the row.
 #[test]
 fn a_lost_cache_of_the_branch_loses_nothing() {

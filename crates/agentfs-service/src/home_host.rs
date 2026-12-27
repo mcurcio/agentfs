@@ -532,7 +532,7 @@ impl HomeHost {
             .map_err(|e| CacheError::from(agentfs_contracts::phase::StoreError::from(e)))?;
         drop(program);
         let retry = launcher.retry();
-        let pace = Pace::of_home(spec.push_interval, retry);
+        let pace = Pace::of_home(spec.push_interval);
         let worker = Worker::start(
             Bound {
                 spec,
@@ -1005,7 +1005,7 @@ impl HomeHost {
                 if self.sends > 0 && !std::mem::take(&mut self.retry_due) {
                     // A home that refused the last send is sent to again on
                     // the schedule.
-                    self.park(effect, self.retry_in(self.sends));
+                    self.park(effect, self.retry.delay(self.sends));
                     return Ok(Flow::Wait);
                 }
                 self.synced = Some(Instant::now());
@@ -1154,17 +1154,6 @@ impl HomeHost {
             phase: self.phase().cloned().map(Box::new),
             event: Box::new(PhaseEvent::Failed(Blocked::Refused)),
         })))
-    }
-
-    /// The wait after `failures` failed calls in a row: a serving cache's
-    /// never under the home's interval. A start, a stop or a move waits the
-    /// schedule alone.
-    fn retry_in(&self, failures: u32) -> Duration {
-        if matches!(self.phase(), Some(Phase::Serving { .. })) {
-            self.pace.retry(failures)
-        } else {
-            self.retry.delay(failures)
-        }
     }
 
     /// Whether a serving cache's next stage still waits out the home's
@@ -1528,7 +1517,7 @@ impl HomeHost {
     /// `effect` run again after the schedule's delay.
     fn failed_again(&mut self, effect: Effect) {
         self.failures = self.failures.saturating_add(1);
-        let delay = self.retry_in(self.failures);
+        let delay = self.retry.delay(self.failures);
         eprintln!(
             "tree HomeRetry: {}: {effect:?} again in {delay:?}",
             self.volume.home

@@ -737,6 +737,44 @@ fn a_home_is_synced_once_an_interval_and_at_once_at_a_leaving() {
     assert_eq!(made.line_values().len(), values + 1, "one stage for both");
 }
 
+/// A home with an interval, away for a moment: what a serving
+/// host asks it is asked again on the retry schedule, so the pod leaves once
+/// the home is back, a stage unresolved or a restart's confirm owed.
+#[test]
+fn a_leaving_waits_for_no_interval_after_a_failed_call() {
+    // A stage whose answer is unknown, judged by a home that is away.
+    let made = made("\tagentfsPushInterval = 4s\n");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"one\n");
+    let away = Node::home_away(&made);
+    node.until("the stage unresolved", |n| {
+        matches!(
+            n.phase(),
+            Some(Phase::Serving {
+                pending: Some(_),
+                ..
+            })
+        )
+    });
+    node.handle_for(Duration::from_millis(500));
+    Node::home_back(&made, &away);
+    let back = Instant::now();
+    node.until("the stage landed", Node::serving);
+    assert!(back.elapsed() < Duration::from_secs(3));
+
+    let made = made_on("\tagentfsPushInterval = 1h\n", false);
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.host = None;
+    let away = Node::home_away(&made);
+    node.open(&made);
+    node.handle_for(Duration::from_millis(500));
+    Node::home_back(&made, &away);
+    let _ = node.unpublish();
+    node.until("settled", |node| node.ended);
+}
+
 /// A second remote gets nothing before the lay-out's stage lands on the
 /// home, the landed point after, and nothing once the cache is fenced.
 #[test]

@@ -29,9 +29,10 @@ branch is made from history, by one writer, and names the version it shows.
 
 ## What reaches the branch
 
-- **A save** is published as soon as history holds it, unless someone's
-  commit is waiting to land ([below](#a-commit-by-someone-else)). Saves made while a
-  publish is under way are published together by the next one, so the branch
+- **A save** is published once history holds it and the remote's interval has
+  passed since the last publish ([below](#when-it-is-read)), unless someone's
+  commit is waiting to land ([below](#a-commit-by-someone-else)). Saves made
+  meanwhile are published together by the next one, so the branch
   shows the newest files and not every version; history has every version.
 - **Files and links**, with git's executable bit. Left out: a directory with
   no file in it, a database agentfs keeps by [members and
@@ -119,8 +120,8 @@ told without its retry branch.
 The branch is followed once the start's own changes (the [patch
 queue](patches.md)) are done, before the workload's first call.
 
-At a stop nothing waits for the branch: what is due is published at the next
-start.
+At a stop nothing waits for the branch: what is due, or waits for the
+interval, is published at the next start.
 
 ## When it stops
 

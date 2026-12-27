@@ -18,7 +18,7 @@ use agentfs_contracts::remote::{
 };
 use agentfs_contracts::replication::{
     BuiltPoint, Carried, CarriedRef, CommitId, Divergence, Outcome, Prefix, PushSettled, RemoteRef,
-    RowRef, TipOwner,
+    RetrySchedule, RowRef, TipOwner,
 };
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
@@ -111,13 +111,15 @@ pub struct Mirror<R> {
 
 impl<R: Remote + LineObjects> Mirror<R> {
     /// A mirror of `volume` on `remote_name`, reached through `remote`, its
-    /// root also published as `published` there, its attempts spaced and
-    /// retried at `pace`.
+    /// root also published as `published` there, its attempts spaced at
+    /// `pace` and failing ones retried on `retry`, never sooner than `pace`
+    /// lets them.
     pub fn new(
         remote_name: RemoteName,
         published: Option<PublishedName>,
         volume: VolumeIdentity,
         pace: Pace,
+        retry: RetrySchedule,
         remote: R,
     ) -> Self {
         let prefix = Prefix::of(&volume.name);
@@ -126,7 +128,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
             volume,
             prefix,
             remote,
-            book: Book::new(remote_name.clone(), pace),
+            book: Book::new(remote_name.clone(), pace, retry),
             owners: BTreeMap::new(),
         }
     }
@@ -170,7 +172,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
     /// value landed; one another writer moved meanwhile ends the attempt as
     /// `Failed` (`NonFastForward`), retried on the schedule; any other is
     /// refused, with what the push said. A call that reaches no result is
-    /// `Failed`, its `retry_in` from the pace and the consecutive failures;
+    /// `Failed`, its `retry_in` from `retry` and the pace, and the consecutive failures;
     /// any result resets them. A cancel by the stop is `Cancelled`.
     pub fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
         self.book.due(carried, woke).then(|| self.attempt(carried))
@@ -431,6 +433,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
 pub(crate) struct Book {
     pub(crate) remote: RemoteName,
     pace: Pace,
+    retry: RetrySchedule,
     /// Consecutive attempts that reached no result.
     failures: u32,
     /// The last built point offered, attempted or not.
@@ -441,10 +444,11 @@ pub(crate) struct Book {
 }
 
 impl Book {
-    pub(crate) fn new(remote: RemoteName, pace: Pace) -> Self {
+    pub(crate) fn new(remote: RemoteName, pace: Pace, retry: RetrySchedule) -> Self {
         Self {
             remote,
             pace,
+            retry,
             failures: 0,
             seen: None,
             attempted: None,
@@ -452,14 +456,19 @@ impl Book {
         }
     }
 
+    /// The wait after `failures` failed attempts in a row.
+    fn again(&self, failures: u32) -> Duration {
+        self.pace.again(self.retry.delay(failures))
+    }
+
     /// What the driver waits for next: [`Wait::Retry`] with
-    /// `pace.retry(failures)` after a failed attempt or a moved line, else
+    /// `again(failures)` after a failed attempt or a moved line, else
     /// a built event past the last point offered (`BuiltPoint(0)` before
     /// the first).
     pub(crate) fn wait(&self) -> Wait {
         match self.last.as_ref().map(|last| &last.outcome) {
             Some(Outcome::Failed { .. }) => Wait::Retry {
-                at_most: self.pace.retry(self.failures.max(1)),
+                at_most: self.again(self.failures.max(1)),
             },
             _ => Wait::Built {
                 after: self.seen.unwrap_or(BuiltPoint(0)),
@@ -529,7 +538,7 @@ impl Book {
                 Outcome::Failed {
                     label,
                     message,
-                    retry_in: self.pace.retry(self.failures),
+                    retry_in: self.again(self.failures),
                 }
             }
         };

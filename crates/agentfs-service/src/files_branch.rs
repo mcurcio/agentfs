@@ -114,7 +114,8 @@ impl FilesBranches {
                 source: Arc::clone(&source),
                 stop: Arc::clone(&stop),
                 status: Arc::clone(&status),
-                pace: Pace::of_mirror(spec.push_interval, retry),
+                pace: Pace::of_mirror(spec.push_interval),
+                retry,
                 published: None,
                 plain: None,
             };
@@ -258,7 +259,8 @@ struct Worker {
     stop: Arc<PushStop>,
     status: Arc<Mutex<FilesBranchStatus>>,
     pace: Pace,
-    /// When the last publish was made; none before the first.
+    retry: RetrySchedule,
+    /// When the last publish was made or sent; none before the first.
     published: Option<Instant>,
     /// The last version made into a plain tree, and that tree.
     plain: Option<(CommitId, PlainTree)>,
@@ -299,12 +301,16 @@ impl Worker {
                 (Err(Failure::Stopped), _) | (_, Err(StoreError::Stopped)) => return,
                 (Ok(state), Ok(seen)) => {
                     failures = 0;
-                    let mut at_most = due.saturating_duration_since(Instant::now());
-                    if state == FilesBranchState::Resting {
-                        at_most = at_most.min(self.rest(Why::Changes));
-                    }
+                    let check = due.saturating_duration_since(Instant::now());
+                    let resting = state == FilesBranchState::Resting;
                     self.tell(state);
-                    self.source.moved_within(seen, at_most).map(|_| ())
+                    if resting {
+                        // A save adds nothing to do before then, and only a
+                        // check brings a commit to land.
+                        self.source.rest(check.min(self.rest(Why::Changes)))
+                    } else {
+                        self.source.moved_within(seen, check).map(|_| ())
+                    }
                 }
                 (Ok(_), Err(e)) => self.failed(&Failure::Store(e), &mut failures, &mut read),
                 (Err(e), _) => self.failed(&e, &mut failures, &mut read),
@@ -350,7 +356,7 @@ impl Worker {
         *failures = failures.saturating_add(1);
         *read = None;
         self.tell(FilesBranchState::Failed(why.to_string()));
-        self.source.rest(self.pace.retry(*failures))
+        self.source.rest(self.retry.delay(*failures))
     }
 
     /// The state shared, and a line where it became one to act on.
@@ -484,6 +490,7 @@ impl Worker {
                         });
                     }
                     if bound.repo.holds(publish.commit) {
+                        self.published = Some(Instant::now());
                         self.send(bound, publish.commit)?;
                         sent = Some(publish.commit);
                         // The branch says whether it arrived.

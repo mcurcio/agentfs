@@ -202,7 +202,8 @@ fn mirror(published: Option<&str>) -> (Mirror<Fake>, Fake) {
         RemoteName::parse("origin").unwrap(),
         published.map(|p| PublishedName::parse(p).unwrap()),
         identity(),
-        Pace::of_mirror(Some(Duration::ZERO), SCHEDULE),
+        Pace::of_mirror(Some(Duration::ZERO)),
+        SCHEDULE,
         fake.clone(),
     );
     (mirror, fake)

@@ -177,7 +177,8 @@ remote never delays a save, a landing or another remote.
   off: the next due attempt tries again.
 - **Attempts start an interval apart**, one connection at a time
   ([below](#how-often-a-remote-is-synced)); a retry is never sooner than
-  the interval either.
+  the interval either, so with one over the schedule's wait it is the
+  interval that counts.
 - Network timeouts are the recording engine's: 30 s to connect, 5 min for a
   stalled transfer.
 
@@ -216,10 +217,17 @@ come sooner wait for the interval's end and go together.
 ```
 
 - **A changed interval applies at the volume's next start**, as every key of
-  a remote does.
+  a remote does. Each start syncs at once: the last sync's time is not kept.
 - **A [files branch](branches.md) follows its remote's interval**, counted
   apart from the history's: a publish of saves waits for it, and one that
-  answers a merge goes at once.
+  answers a merge goes at once. A stop publishes nothing there: saves that
+  wait for the interval are in the history, and reach the branch at the next
+  start.
+- **A home that fails** is asked again on the retry schedule alone, whatever
+  its interval, and one that lost writes is sent them again at once: a pod
+  that leaves waits for its home's answers.
+- **A mirror of a remote-backed volume** is sent only what the home holds, so
+  it trails by the home's interval too.
 - **On a forge that limits pushes**, set one that every volume of the
   repository fits in together. GitHub asks for at most 6 pushes a minute per
   repository ([its limits](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits)):
