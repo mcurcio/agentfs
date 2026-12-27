@@ -1502,6 +1502,11 @@ reports their exits. It takes no flag of its own and reads the flags above:
 Run it with the same values as the node plugin of its node. It passes its
 `OTEL_*` variables on to every host.
 
+**`agentfs-csi helper DISK`**, the process of a pod that keeps a volume's base
+disk mounted at `DISK` on its node: it makes the file `agentfs.open` at the
+disk's root, which the volume's hosts hold, and at SIGTERM ends once the last of
+them has. It takes no flag and calls no API. The driver starts no such pod yet.
+
 **`agentfs-csi server-setup`**, the chart's git server's init container
 ([helm.md](helm.md#the-git-server)): makes the install's random login
 once (the server keeps only its hash, and a login in the Secret that

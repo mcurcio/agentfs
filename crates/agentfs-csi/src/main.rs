@@ -109,6 +109,13 @@ enum Command {
     /// exits to the node plugin. It reads `--base-path`, `--node-state`,
     /// `--agentfs-bin`, `--node-id`, `--pod` and `--namespace`.
     Hosts,
+    /// The helper pod's one process: it keeps the base disk mounted at
+    /// `disk` open for its volume's hosts, and at SIGTERM ends once the
+    /// last of them has.
+    Helper {
+        /// Where the pod mounts the disk.
+        disk: PathBuf,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -257,6 +264,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         Some(Command::ServerSetup(args)) => return server_setup(args).await,
         Some(Command::ServerAdmin(args)) => return server_admin(args).await,
         Some(Command::Hosts) => return keeper(&cli).await,
+        Some(Command::Helper { disk }) => {
+            return agentfs_csi::helper::run(&disk, shutdown_signal())
+                .await
+                .map_err(|e| format!("{}: {e}", disk.display()));
+        }
         None => {}
     }
     let socket = server::parse_endpoint(&cli.endpoint).map_err(|e| e.to_string())?;
