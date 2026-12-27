@@ -28,8 +28,9 @@
 //! A push checks each ref's new value against its old one, walking history.
 //! The state area's commit-graph (the tree engine's repack writes it) keeps
 //! that walk short, but git reads no commit-graph from a shallow
-//! repository. So each push first drops the shallow marks the state area
-//! has made untrue ([`GitProgram::settle_shallow`]).
+//! repository, and a home that lost a line refuses it from a repository
+//! still shallow at it. So each push first drops the shallow marks that the
+//! history held here has made untrue ([`GitProgram::settle_shallow`]).
 //!
 //! The login: `agentfsCredentials` is read (re-read when its file changes)
 //! and written as one line of git's `credential-store` format, 0400, beside
@@ -1220,11 +1221,12 @@ impl LineObjects for GitProgram {
 
 impl GitProgram {
     /// Drops each shallow mark of the kept repository whose commit's whole
-    /// history the state area holds: a depth-1 read marks the commit it
-    /// fetched as having no parents, and a full fetch into the state area,
-    /// or a cache that already held them, makes that untrue. The mark of a
-    /// commit with a missing ancestor stays, since a push could not walk it.
-    /// A failure keeps the marks: the push is right with them, only slower.
+    /// history this side holds: a depth-1 read marks the commit it fetched
+    /// as having no parents, and a full fetch into the state area, or a cache
+    /// that already held them, makes that untrue. A home that lost a marked
+    /// line refuses it when it is sent again (`shallow update not allowed`).
+    /// The mark of a commit with a missing ancestor stays, since a push could
+    /// not walk it. A failure keeps the marks.
     fn settle_shallow(&self) {
         let path = self.kept.join("shallow");
         let Ok(marks) = std::fs::read_to_string(&path) else {
@@ -1246,9 +1248,11 @@ impl GitProgram {
         let _ = std::fs::write(&new, left).and_then(|()| std::fs::rename(&new, &path));
     }
 
-    /// Whether the state area holds every ancestor of `commit`, which the
-    /// kept repository holds: git's own connectivity check of a fetch, which
-    /// walks from its parents only to what the state area's refs reach.
+    /// Whether every ancestor of `commit`, which the kept repository holds,
+    /// is held: git's own connectivity check of a fetch, which walks from its
+    /// parents only to what the state area's refs reach. It runs in the state
+    /// area, which is never shallow, with the kept repository's objects lent
+    /// to it, since a take's parent is a line only that one holds.
     fn history_held(&self, commit: &str) -> bool {
         let Ok(out) = self.run(&self.kept, &["cat-file", "commit", commit]) else {
             return false;
@@ -1264,7 +1268,9 @@ impl GitProgram {
                 .filter_map(|line| line.strip_prefix("parent ")),
         );
         args.extend(["--not", "--all"]);
-        self.run(&self.state, &args)
+        let kept_objects = self.kept.join("objects").display().to_string();
+        let lent = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", kept_objects.as_str())];
+        self.run_with(&self.state, &args, &lent, true)
             .is_ok_and(|out| out.status.success())
     }
 

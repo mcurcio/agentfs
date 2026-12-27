@@ -462,6 +462,48 @@ fn take_from_depth_one() {
     assert!(!b.kept().join("shallow").exists());
 }
 
+/// A writes the line, reads it back at depth 1, and the home then goes back
+/// to the value before it (a restored home, a lost disk): A sends the same
+/// line again and it lands. A repository still shallow at that line has the
+/// home refuse it (`shallow update not allowed`), at every retry. Both of a
+/// line's shapes: a take, whose parent is a line only the kept repository
+/// holds, and a stage, whose parents are tips. Mutations: push without
+/// settling the shallow marks → red; settle by the state area's objects
+/// alone → the take is red.
+#[test]
+fn a_line_read_back_is_sent_again_to_a_home_that_went_back() {
+    fn go_back(home: &TestHome, line: &str) {
+        home.operator_write(&line_ref(), line).unwrap();
+        git(home.path(), &["reflog", "expire", "--expire=now", "--all"]).unwrap();
+        git(home.path(), &["gc", "--quiet", "--prune=now"]).unwrap();
+    }
+    let home = TestHome::new().unwrap();
+    let mut a = Node::new(&home.url(), "pod-a");
+    let r0 = a.commit(&[], "r0");
+    let made = a.lease.create(&tips(r0)).unwrap();
+
+    let seen = a.lease.read().unwrap().unwrap();
+    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), a.lease.hold().clone());
+    let take = recorded(a.lease.prepare_take(&seen, &grant).unwrap());
+    let took = landed(a.lease.send(&take));
+    a.lease.read().unwrap().unwrap();
+    assert!(a.kept().join("shallow").exists(), "the read marks the take");
+    go_back(&home, &made.value().to_string());
+    assert_eq!(landed(a.lease.send(&take)).value(), took.value());
+    assert!(!a.kept().join("shallow").exists());
+
+    let r1 = a.commit(&[r0], "r1");
+    let stage = a.stage(&took, r1);
+    let staged = landed(a.lease.send(&stage));
+    a.lease.read().unwrap().unwrap();
+    go_back(&home, &took.value().to_string());
+    assert_eq!(landed(a.lease.send(&stage)).value(), staged.value());
+    assert_eq!(
+        on_home(&home, &line_ref()),
+        Some(staged.value().to_string())
+    );
+}
+
 /// A home that does not advertise `atomic` cannot be made a home, and
 /// nothing is written to it; one that does gets every tip and the line,
 /// and a retried create adopts it. Mutation: push the create without
