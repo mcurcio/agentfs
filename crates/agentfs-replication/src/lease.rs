@@ -38,7 +38,7 @@ use agentfs_contracts::replication::line::{
     LineCommit, LineKind, LineSeen, LineState, LineValue, PendingLine, parents,
 };
 use agentfs_contracts::replication::{
-    Carried, CarriedRef, CommitId, Divergence, Prefix, RemoteRef,
+    Carried, CarriedRef, CommitId, Divergence, HomeName, Prefix, RemoteRef,
 };
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
@@ -204,7 +204,11 @@ impl<R: Remote + LineObjects> HomeLease<R> {
             if let Some(landed) = self.adopt()? {
                 return Ok(landed);
             }
-        } else if !listed.is_empty() {
+        } else if listed
+            .keys()
+            .any(|name| self.prefix.classify(name) != Some(HomeName::Step))
+        {
+            // A create cut short after a step left only its steps.
             return Err(CreateRefused::Unmarked);
         }
         let line = LineCommit::create(self.volume.id, tips.clone());

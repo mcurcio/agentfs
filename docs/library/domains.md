@@ -171,7 +171,7 @@ over Replication's `Remote` and `LineObjects` ports (the transport's `GitProgram
 
 | Call | What it does |
 |---|---|
-| `create(&tips)` | Makes the volume there: its tips and a released `line` naming them, every ref expected absent, in one atomic push. A prefix whose line names this volume's id is adopted (`CreateRefused` otherwise) |
+| `create(&tips)` | Makes the volume there: its tips and a released `line` naming them, every ref expected absent, in one atomic push. A prefix that holds only a large push's steps is free. A prefix whose line names this volume's id is adopted (`CreateRefused` otherwise) |
 | `read()` | The `line` as the home holds it (`LineSeen`), or none |
 | `prepare_take`, `prepare_stage`, `prepare_release` | The next line value built from a landed one: a take under a `TakeGrant`, a stage of new tips, the release of the last ones. The caller records it (`PhaseStore::record`) before it is sent. No line commit is written over a parent the cache lacks (the tips a take landed, before its lay-out fetched them): the line's full history is fetched first, and a fetch with no result is a `Remote` failure, retried. With no line on the home to fetch from, or a parent still missing after the fetch, it is a `Local` failure (a `create`'s too) |
 | `send(&pending)` | One atomic push of the changed refs and the new `line`, every ref leased: `WriteResult::Landed`, or a result to judge |
@@ -194,8 +194,8 @@ staged for a pod that died.
 
 The shared kernel's values say where every ref goes. `Prefix::of(&name)`
 gives `refs/agentfs/<volume>/v<MAJOR>/` and the notes prefix: `carried`,
-`collision`, `diverged`, `line`, `fenced`, `fenced_line` and `fenced_collision`
-build each `RemoteRef`, which has a private field (`classify(name)` names
+`collision`, `diverged`, `line`, `fenced`, `fenced_line`, `fenced_collision`
+and `steps` (a `StepWriter`'s two) build each `RemoteRef`, which has a private field (`classify(name)` names
 what a ref under the prefix is),
 and `RemoteRef::published` the plain branch. `MAJOR` is the package's major
 version. An attempt's `Outcome` is `Pushed { root_held, diverged, refused }`,

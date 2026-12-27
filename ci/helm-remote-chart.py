@@ -9,7 +9,7 @@ schemas with kubeconform.
   namespace    a remote named after a namespace with no claimNamespaces:
                its object admits that namespace alone;
   github-*     a repository on github.com, in each form of its URL, says the
-               largest file GitHub takes, unless the values say one;
+               largest file and push GitHub takes, unless the values say one;
   branch       one claim's files branch, in keys of its own: the remote's
                section, which every volume reads, does not hold it;
   shared-*     charts/agentfs-csi's shared class (remoteClass) on the git
@@ -155,22 +155,28 @@ def main():
     check("namespace: a remote named after a namespace admits that namespace alone",
           objs.get(("Secret", "agentfs-remote-team-a"), {}).get("data", {}).get("claimNamespaces"), "team-a")
 
+    limits = {"agentfsmaxblobsize": "100000000", "agentfsmaxpushsize": "1500000000"}
     for mode, config, want in [
-        ("github-https", {"url": "https://github.com/example/history.git"}, "100000000"),
-        ("github-login", {"url": "https://x-access-token@GitHub.com/example/history"}, "100000000"),
-        ("github-ssh", {"url": "ssh://git@ssh.github.com:443/example/history.git"}, "100000000"),
-        ("github-scp", {"url": "git@github.com:example/history.git"}, "100000000"),
-        ("github-push", {"url": "https://git.example.com/h.git", "pushurl": "https://github.com/example/h"}, "100000000"),
-        ("github-fetch", {"url": "https://github.com/example/h", "pushurl": "https://git.example.com/h.git"}, None),
-        ("github-number", {"url": "https://github.com/example/h", "agentfsMaxBlobSize": 50000000}, "50000000"),
-        ("github-given", {"url": "https://github.com/example/history.git", "agentfsmaxblobsize": "50m"}, "50m"),
-        ("github-lookalike", {"url": "https://git.example.com/github.com/history.git"}, None),
-        ("github-other", {"url": "https://notgithub.com/example/history.git"}, None),
+        ("github-https", {"url": "https://github.com/example/history.git"}, limits),
+        ("github-login", {"url": "https://x-access-token@GitHub.com/example/history"}, limits),
+        ("github-ssh", {"url": "ssh://git@ssh.github.com:443/example/history.git"}, limits),
+        ("github-scp", {"url": "git@github.com:example/history.git"}, limits),
+        ("github-push", {"url": "https://git.example.com/h.git", "pushurl": "https://github.com/example/h"}, limits),
+        ("github-fetch", {"url": "https://github.com/example/h", "pushurl": "https://git.example.com/h.git"}, {}),
+        ("github-number", {"url": "https://github.com/example/h", "agentfsMaxBlobSize": 50000000},
+         {**limits, "agentfsmaxblobsize": "50000000"}),
+        ("github-given", {"url": "https://github.com/example/history.git", "agentfsmaxblobsize": "50m"},
+         {**limits, "agentfsmaxblobsize": "50m"}),
+        ("github-given-push", {"url": "https://github.com/example/history.git", "agentfsmaxpushsize": "1g"},
+         {**limits, "agentfsmaxpushsize": "1g"}),
+        ("github-lookalike", {"url": "https://git.example.com/github.com/history.git"}, {}),
+        ("github-other", {"url": "https://notgithub.com/example/history.git"}, {}),
     ]:
         objs = render(out, mode, {**BASE, "config": config, "files": {}})
         text = objs[("Secret", OBJECT)]["data"]["config"]
-        got = [line.split(" = ")[1].strip('"') for line in text.splitlines() if "maxblobsize" in line.lower()]
-        check(f"{mode}: the largest file of {config['url']}", got, [want] if want else [])
+        got = [tuple(line.strip().split(" = ")) for line in text.splitlines() if "agentfsmax" in line.lower()]
+        check(f"{mode}: what {config['url']} takes",
+              sorted((key.lower(), value.strip('"')) for key, value in got), sorted(want.items()))
 
     branch = {"claim": "team-a/data", "branch": "main", "folder": 'a "b"', "check": "5m"}
     objs = render(out, "branch", merged(files=plain_files, filesBranch=branch))

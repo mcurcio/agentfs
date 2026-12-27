@@ -28,6 +28,7 @@ use agentfs_contracts::ports::StoreError;
 use agentfs_contracts::remote::AlarmLabel;
 use agentfs_contracts::replication::{
     BuiltPoint, Carried, CarriedRef, Outcome, Prefix, PushSettled, RemoteSpec, RetrySchedule,
+    StepWriter,
 };
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
@@ -286,6 +287,7 @@ impl Mirrors {
                         shared.update(|state| state.done = true);
                         return;
                     };
+                    let remote = remote.with_steps(prefix.steps(StepWriter::Mirror));
                     let pace = Pace::of_mirror(spec.push_interval);
                     let mirror = Mirror::new(
                         spec.name.clone(),
@@ -556,7 +558,7 @@ fn describe(state: &State, end: End, grace: Duration) -> String {
             Outcome::Pushed { .. } => "pushed, with refs diverged or refused".to_owned(),
             Outcome::HeldBy { holder } => format!("held by volume {}", holder.0),
             Outcome::Failed { label, message, .. } => format!("failed: {label}: {message}"),
-            Outcome::Cancelled => "cancelled at the push grace's end; nothing was sent".to_owned(),
+            Outcome::Cancelled => "cancelled at the push grace's end; no ref was moved".to_owned(),
         },
     }
 }

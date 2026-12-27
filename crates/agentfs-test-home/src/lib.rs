@@ -72,6 +72,21 @@ pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// `size` bytes git cannot compress, told apart by `seed`.
+#[must_use]
+pub fn random(seed: u64, size: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .flatten()
+    .take(size)
+    .collect()
+}
+
 /// A bare repository in a temporary directory, removed on drop.
 pub struct TestHome {
     dir: tempfile::TempDir,

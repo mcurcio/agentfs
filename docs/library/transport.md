@@ -44,6 +44,7 @@ secret's bytes.
 | `program::check_keyed(&spec, url_key)` | The same, naming `url_key` (`remote.<name>.pushurl` or `.url`) in its messages; `BindError::key` and `reason` split it as `ConnectionError`'s do |
 | `connection::check_rules(&spec, url_key)` | The transport's rules for one remote, their one home, for both engines: an SSH remote needs `agentfsKnownHosts` and exactly one of `agentfsSshKey` and `agentfsSshAgent`, a passphrase only with a key, and no `agentfsCredentials`; any other remote takes no SSH key. `ConnectionError` names the key to change (`key()`) and why (`reason()`), and displays as `<key>: <reason>`. The recording engine's `config` adds its build's features |
 | `GitProgram::bind(&spec, kept, state, stop)` | `check`, then the kept repository at `kept` made if absent (bare, its objects borrowing `state`'s), the login, CA and SSH files read, `git` (and for SSH `ssh`) found. The copies `git` and `ssh` read of the login and the key are written in `kept`, or under `CredentialFiles::copies` when it is set. `stop` is the `PushStop` a shutdown cancels its calls through. A file that cannot be read is `BindError::Credentials` or `SshFiles`; the service retries a failed bind on the mirror's schedule |
+| `GitProgram::with_steps(refs)` | Where the spec has a `max_push` (`agentfsMaxPushSize`), each push is measured first, and one over it sends its parts ahead through `refs` (`Prefix::steps(StepWriter)`) in pushes within it ([remotes](../remotes.md#a-remotes-largest-push)). A commit over it with all that could go ahead sent is `RemoteFailure::NotSent` with `AlarmLabel::TooLarge`. Without this call, or without a `max_push`, nothing is measured |
 
 ## How git runs
 
@@ -104,8 +105,8 @@ never edited, since a later push may need one this push does not.
 
 ## What a push does
 
-`Remote::push(&updates, atomic)` is one `git push --porcelain --no-verify`
-of explicit `<commit>:<ref>` refspecs, one per `RefUpdate`: `create` is
+`Remote::push(&updates, atomic)` moves the volume's refs in one
+`git push --porcelain --no-verify` of explicit `<commit>:<ref>` refspecs, one per `RefUpdate`: `create` is
 leased at none (`--force-with-lease=<ref>:`), so it lands only where the ref
 is absent; `forward` is a plain refspec, which git refuses on the client
 when it is not a fast-forward of the advertised value and the server
@@ -113,7 +114,9 @@ compares and swaps from that value; `line` is leased at the value its writer
 last landed (`--force-with-lease=<ref>:<value>`), the one ref a lease moves
 that may not be a fast-forward. A home's write is `--atomic`; a mirror's is not.
 There is no force and no deletion: `RefUpdate` has only `create`, `forward`
-and `line`. Whether a ref landed is never read from git's text: the caller
+and `line`. `with_steps` may send parts of a large push ahead of it, each by a
+`git push` of its own that moves one of the writer's step refs, leased.
+Whether a ref landed is never read from git's text: the caller
 lists the remote again (`Remote::list`) and judges by what it holds. git's
 text sets only the `AlarmLabel` of a failure (`label_of`).
 

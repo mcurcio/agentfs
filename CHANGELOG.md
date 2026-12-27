@@ -106,6 +106,12 @@ design was reviewed on 2026-10-12.
   that writes one is held `too_large`. The key was logged as not built before
   (docs/remotes.md, "A remote's largest file").
 
+- **A tree volume's push larger than its remote takes goes in steps.** With
+  `remote.<name>.agentfsMaxPushSize` set, a push is measured first, and one
+  over the limit has its oldest commits, or a large commit's files, sent ahead
+  in pushes within it. The key was logged as not built before
+  (docs/remotes.md, "A remote's largest push").
+
 - **Breaking: a volume's producer login has a Secret of its own.** On the
   CSI chart's git server, CreateVolume writes the producer login into
   `agentfs-producer-<pv>` (`username`, `password`) and the writer login

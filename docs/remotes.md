@@ -89,6 +89,7 @@ deleted). With `P` = `refs/agentfs/<volume>/v0/` and `N` =
 | `refs/heads/<agentfsRootBranch>` | the root again, where the key is set ([The published branch](#the-published-branch)) | create or fast-forward |
 | `P line` | a home's line: the one ref every write to the home moves, naming its hold and tips ([Homes](#homes)) | leased |
 | `P fenced/<hold>/<ref>`, `P fenced/<hold>/collisions/<tree>/<loser>` | on a home, the values a writer that no longer held the line had and the line lacked ([Homes](#homes)) | create or fast-forward |
+| `P steps/<writer>/history`, `P steps/<writer>/files` | parts of a push sent ahead of it, where the remote has a largest push ([A remote's largest push](#a-remotes-largest-push)); `<writer>` is a home's hold, or `mirror`. No history: nothing reads them | moved anywhere, leased |
 
 A fork's own line is not pushed; its losing commits reach the remote as
 collision refs. The commits are pushed as recorded: a reader of the remote
@@ -272,6 +273,54 @@ What it does depends on what the remote is to the volume:
 Unset, no size is refused. The chart `agentfs-remote` sets it to 100 MB for a
 repository on github.com, unless its values give one ([helm](helm.md#remotes)).
 
+### A remote's largest push
+
+`remote.<name>.agentfsMaxPushSize` is the most a remote takes in one push,
+such as `1500m` for GitHub, whose limit is 2 GB
+([its limits](https://docs.github.com/en/get-started/using-git/troubleshooting-the-2-gb-push-limit))
+and which refuses a larger push only once it has arrived, with an HTTP 500
+that reads like an outage. It works the same on a home and on a mirror.
+
+With it set, each push is measured before it is sent, as the git pack it
+would be. One over the limit goes in steps, each a push of its own within the
+limit:
+
+- **The oldest commits first**, as many as fit, under `P steps/<writer>/history`.
+- **A commit too large by itself, by its files**: the first of them, as many
+  as fit, under `P steps/<writer>/files`, then the next. A file too large to go
+  alone is passed over; it goes with its commit, as its difference from a
+  version the remote holds where there is one.
+- **Then the push itself**, now small, since the remote holds the rest. Only
+  it moves the volume's own refs, all together, so a reader of the remote
+  never sees half a push, and a home's `line` moves once.
+
+A push cut short goes on from the steps that landed. What the steps' refs hold
+is the volume's history, so they cost the remote no space once the push has
+landed. The commits and trees that gather those parts are not saves: they
+carry no trailers, and nothing reads them. A mirror's two refs are used again
+by its next large push; on a home each pod has its own two, which stay until
+an operator removes them
+([runbook](runbooks/home-server.md#resolving-saves)). A prefix that holds only
+steps counts as free, so a create cut short goes on.
+
+- **What cannot be cut**: a commit still over the limit once every file that
+  fits is on the remote: a new file larger than the limit, or directories
+  alone. The push fails as `too_large`, naming the largest file left, and is
+  tried again on the retry schedule. A home that sets the
+  [largest file](#a-remotes-largest-file) below this one never meets it by a
+  file.
+- **Not in steps**: a patch a producer submits, a take of the line by a host
+  that has not fetched the home's history yet, which sends that one commit,
+  and what goes to a [files branch](branches.md). The contents of a files
+  branch are mostly on the remote already, with the root; a publish still over
+  the host's own limit is refused by the host.
+- **What it costs**: a few short `git` calls before each push. A push whose
+  files add up to over half the limit is packed once more, to measure it, and
+  each step up to a few times.
+
+Unset, nothing is measured. The chart `agentfs-remote` sets it to 1.5 GB for a
+repository on github.com, unless its values give one ([helm](helm.md#remotes)).
+
 ### Held by another volume
 
 A prefix belongs to the volume whose UUID its commits carry
@@ -354,7 +403,7 @@ final push: backup: failed: unreachable: ...
 The outcomes are `pushed`, `pushed, with refs diverged or refused`, `held by
 volume <uuid>`, `failed: <kind>: <message>`, `nothing to push: the remote
 holds what is built`, `not attempted within the push grace`, `cancelled at
-the push grace's end; nothing was sent`, `still running at the push grace's
+the push grace's end; no ref was moved`, `still running at the push grace's
 end; abandoned`, `still updating the local remote 10s after the push
 grace's end; left to run to its end` and
 `skipped (stopped without a last push)`. The last is every remote's line
@@ -401,6 +450,9 @@ listing shows, so a push in flight cannot tear what a node reads.
   result is unknown (a lost reply, a refusal) is judged by reading `line`
   back (`tree HomeWriteUnresolved`), never sent again blindly, so one write
   is one line value. Whether it landed is never read from git's text.
+  Where the home has a [largest push](#a-remotes-largest-push), parts of a
+  larger write go ahead of it under `steps/<hold>/`. They are not a write to
+  the home: no line names them, and what only they hold is not on it.
 - **A take needs a grant.** Only the CSI node plugin's NodePublish of a pod
   makes one: the plugin sends the host `publish`, and the host takes the
   line for that pod's uid, leased at the value it read. A take of a line
@@ -495,7 +547,7 @@ must break one; the rules are H1 to H4 of the
 
 | | Invariant | Held by |
 |---|---|---|
-| I1 | One writer on the line: each `line` value names the one before it, and only a take changes the hold | the home's compare-and-swap of `line` in one atomic push; no write omits `line`; one pending at a time, each built from a landed value; on the chart's git server, its `pre-receive` hook too |
+| I1 | One writer on the line: each `line` value names the one before it, and only a take changes the hold | the home's compare-and-swap of `line` in one atomic push; no write omits `line` (parts sent ahead under `steps/` are none); one pending at a time, each built from a landed value; on the chart's git server, its `pre-receive` hook too |
 | I2 | Nothing reaches a follower (a mirror, the published branch) that the home did not take | followers are sent only landed values, and never hold a stop |
 | I3 | A planned stop never frees the node before the home holds everything (the owner, 2026-12-07, an absolute requirement) | `settled` only from a landed release whose tips are the cache's, or an overtaken, built cache the line reaches; the NodeUnpublish table ([csi](csi.md#15-remote-backed-volumes)) |
 | I4 | Recording is never lost silently: every recorded commit is reached from `line`, `fenced/` or `diverged/`, or is in a cache not being removed | a cache is removed only once settled, or fenced with its view closed and saved; saves alarm until an operator resolves them. A dead node's unpushed tail is the one loss |
@@ -579,9 +631,7 @@ attempt:
 ### What tree volumes' pushes do not do
 
 - **Not built**, each logged at boot as `not built: <key> (push)` or
-  `(lfs)` where a key asks for it: `agentfsMaxPushSize` (a remote is pushed
-  to without it),
-  `agentfsPush = changeLine` and fork remotes (`agentfsForkRemote`), both
+  `(lfs)` where a key asks for it: `agentfsPush = changeLine` and fork remotes (`agentfsForkRemote`), both
   left out, `agentfs.pushInterval` (a tree volume's interval is each remote's
   own, [above](#how-often-a-remote-is-synced)), `agentfs.forkRefs`, LFS. `agentfs push` and
   `agentfs status` refuse a tree volume, and there is no operator lease push
@@ -592,10 +642,11 @@ attempt:
   connection; while a remote is held, each boot reads the holder once.
 - **A shared remote's refs grow.** Each connection lists every ref the
   remote holds, and collision refs are never deleted, so a remote shared by
-  many volumes costs more per attempt over time. A forge's rate limit is
+  many volumes costs more per attempt over time, and so do the two step refs
+  each pod leaves on a home with a
+  [largest push](#a-remotes-largest-push). A forge's rate limit is
   met as `PushFailed` and the retry schedule.
-- **One pack per push**, built in the serving process: a first push of a
-  large history holds its pack in memory while it is built. agentfs never
+- **One pack per push**, or per step of one. agentfs never
   repacks a remote. A forge maintains its own repositories; a path or
   `file://` remote, or a self-hosted git server, collects one pack per push
   (hundreds after a few busy mounts) until its owner runs

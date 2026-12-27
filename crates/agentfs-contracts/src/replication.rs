@@ -198,6 +198,21 @@ impl Prefix {
         ))
     }
 
+    /// `refs/agentfs/<volume>/v<MAJOR>/steps/<writer>/`: `writer`'s two refs
+    /// for a push sent in steps (docs/remotes.md, "A remote's largest
+    /// push"). Each writer moves its own only.
+    pub fn steps(&self, writer: StepWriter<'_>) -> StepRefs {
+        let writer = match writer {
+            StepWriter::Hold(hold) => hold.as_str(),
+            StepWriter::Mirror => "mirror",
+        };
+        let of = |kind| RemoteRef(format!("{}steps/{writer}/{kind}", self.refs()));
+        StepRefs {
+            history: of("history"),
+            files: of("files"),
+        }
+    }
+
     /// What one listed name under this prefix is on a home; none for a
     /// name outside it. The one reader of the names the methods above
     /// build.
@@ -215,6 +230,7 @@ impl Prefix {
             "line" => HomeName::Line,
             _ if rest.starts_with("rows/") || rest.starts_with("collisions/") => HomeName::Carried,
             _ if rest.starts_with("fenced/") => HomeName::Fenced,
+            _ if is_step(rest) => HomeName::Step,
             _ => HomeName::Other,
         })
     }
@@ -282,8 +298,37 @@ pub enum HomeName {
     Line,
     /// `fenced/<hold>/...`: a fenced writer's saves.
     Fenced,
+    /// `steps/<writer>/...`: parts of pushes sent ahead of them
+    /// ([`Prefix::steps`]). No history: moved anywhere, and read by no one.
+    Step,
     /// Anything else under the prefix (`inbox/*`, a mirror's `diverged/*`).
     Other,
+}
+
+/// Whether `rest` of a prefix is a name [`Prefix::steps`] builds.
+fn is_step(rest: &str) -> bool {
+    rest.strip_prefix("steps/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(writer, kind)| !writer.is_empty() && matches!(kind, "history" | "files"))
+}
+
+/// Whose push is sent in steps ([`Prefix::steps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepWriter<'a> {
+    /// A home's writer, by the hold it writes under.
+    Hold(&'a Label),
+    /// The volume as a mirror of it, which alone sends its remote this
+    /// volume's history.
+    Mirror,
+}
+
+/// The refs one writer's push sent in steps moves ([`Prefix::steps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRefs {
+    /// `history`: a commit over the commits sent ahead.
+    pub history: RemoteRef,
+    /// `files`: a tree of the contents of one commit, sent ahead of it.
+    pub files: RemoteRef,
 }
 
 impl RowRef {
@@ -380,9 +425,9 @@ pub enum PushFailureKind {
     Refused,
     /// A problem on this side: the history repository or the push state.
     Local,
-    /// A single commit's git pack is larger than the remote's
-    /// `agentfsMaxPushSize`, so it can never be pushed in
-    /// steps; nothing was sent.
+    /// A part of a push that cannot be cut (for the recording engine, a
+    /// single commit) is larger than the remote's `agentfsMaxPushSize`, so
+    /// it can never be pushed in steps; nothing of it was sent.
     TooLarge,
     /// The remote answered with an HTTP redirect, which is never followed
     /// so a credential never reaches another host: the remote's URL must be
@@ -512,6 +557,9 @@ pub struct RemoteSpec {
     /// none where it is not set. A volume homed there records no larger file
     /// (`EFBIG`); no other volume reads it.
     pub max_blob: Option<u64>,
+    /// `agentfsMaxPushSize`: the largest pack this remote takes in one push,
+    /// in bytes; none where it is not set. A larger push is sent in steps.
+    pub max_push: Option<u64>,
     pub files: CredentialFiles,
     /// `remote.<name>.proxy`, else `http.proxy`; none for an empty
     /// `remote.<name>.proxy`.
@@ -802,6 +850,19 @@ mod tests {
             (
                 p.fenced_collision(&hold, TreeId::Root, commit(1)),
                 Some(HomeName::Fenced),
+            ),
+            (
+                p.steps(StepWriter::Hold(&hold)).history,
+                Some(HomeName::Step),
+            ),
+            (p.steps(StepWriter::Mirror).files, Some(HomeName::Step)),
+            (
+                RemoteRef(format!("{}steps/pod-a/other", p.refs())),
+                Some(HomeName::Other),
+            ),
+            (
+                RemoteRef(format!("{}steps/history", p.refs())),
+                Some(HomeName::Other),
             ),
             (
                 p.diverged(CarriedRef::Root, commit(2)),

@@ -273,8 +273,15 @@ admin resolve --repository "$REPO" --ref "refs/agentfs/$NAME/v0/fenced/<hold>/ro
 ```
 
 It prints the ref's value and records who resolved it and when in the
-repository's config. Only a `fenced/` or `diverged/` ref under the volume's
-prefix is resolved; any other is refused.
+repository's config. Only a `fenced/`, `diverged/` or `steps/` ref under the
+volume's prefix is resolved; any other is refused.
+
+`steps/<hold>/history` and `steps/<hold>/files` are left by a pod whose push
+was larger than the remote's `agentfsMaxPushSize`
+([remotes](../remotes.md#a-remotes-largest-push)). They hold nothing the
+volume's own refs lack once that push has landed, so there is nothing to keep
+first. Resolving a running pod's is safe too: at most it sends those parts
+again.
 
 ## The server's disk
 

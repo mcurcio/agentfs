@@ -43,6 +43,7 @@ its "Under CSI" steps apply to no volume today.
 | `non_fast_forward` | Someone else moved the branch | [divergence.md](divergence.md) |
 | `local` | A problem on this side: the per-remote lock, reading the branch, or saving `meta/push/<remote>.json` | Disk space and permissions of the state area |
 | `too_large` | One commit's git pack is larger than the remote's `agentfsMaxPushSize`, so it cannot be pushed even in steps (or the last pushed commit is not an ancestor of the head, so the backlog cannot be stepped). Nothing was sent | The message names the commit, the size reached and the limit. If the server takes more, raise `remote.<name>.agentfsMaxPushSize`. If it does not: route large files to LFS from now on (`agentfs.lfsThreshold`, [Git LFS](../configuration.md#git-lfs)); a commit already made can only go out by [rewriting history](history-rewrite.md) |
+| `too_large`, for a tree volume | `one commit is over the remote's agentfsMaxPushSize`: every file of it that fits in a push is on the remote, and what is left cannot be cut; the message names its largest file, which `git cat-file blob <id>` in the volume's `history.git` shows ([remotes](../remotes.md#a-remotes-largest-push)). Or the remote refused a pack that no `agentfsMaxPushSize` told agentfs to cut | Raise `agentfsMaxPushSize` where the remote takes more; set it where it is unset. Where the remote takes no more, give the volume another remote |
 
 **`RemoteMisconfigured`**: the `[remote "<name>"]` section is invalid, so
 it is left out: a name that is not a valid agentfs name, a relative
@@ -136,7 +137,8 @@ origin: still running at the push grace's end; abandoned`). A failed
 final push prints its reason (`final push: origin: failed (...)`), and
 `--push-grace 0s` skips it (`final push: origin: skipped, ...`). A push
 that had not started sending at the deadline is cancelled (`final push:
-origin: cancelled at the push grace's end; nothing was sent`), which is
+origin: cancelled at the push grace's end; nothing was sent`, for a tree
+volume `no ref was moved`), which is
 not a failure. Nothing is lost; the commits are pushed by the next start.
 
 A push to a path or `file://` remote writes that remote's pack and refs

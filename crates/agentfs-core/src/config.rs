@@ -416,6 +416,7 @@ impl RemoteSettings {
             branch: None,
             push_interval: None,
             max_blob: None,
+            max_push: None,
             published: None,
             files: CredentialFiles {
                 credentials: self.credentials.clone(),

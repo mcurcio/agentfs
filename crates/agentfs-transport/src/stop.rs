@@ -106,9 +106,9 @@ pub enum ChildError {
 }
 
 /// Why [`PushStop::enter`] refused a push: the stop was cancelled before
-/// its update, so nothing was sent.
+/// its update, so none of its refs moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the push was cancelled at shutdown; nothing was sent")]
+#[error("the push was cancelled at shutdown; no ref was moved")]
 pub struct Cancelled;
 
 impl PushStop {
@@ -169,10 +169,58 @@ impl PushStop {
     /// As [`PushStop::run`].
     pub fn run_within(
         &self,
-        mut command: Command,
+        command: Command,
         local: bool,
         limit: Option<Duration>,
     ) -> Result<Output, ChildError> {
+        let (stdout, out) = self.run_read(command, local, limit, |stdout, _| {
+            let mut bytes = Vec::new();
+            let _ = stdout.read_to_end(&mut bytes);
+            bytes
+        })?;
+        Ok(Output { stdout, ..out })
+    }
+
+    /// [`PushStop::run`] of a child that is not `local`, its standard output
+    /// counted and dropped: how many bytes it wrote. The child is killed with
+    /// its group once that passes `most`, so a count past it says only that.
+    ///
+    /// # Errors
+    ///
+    /// As [`PushStop::run`].
+    pub fn run_counted(&self, command: Command, most: u64) -> Result<(u64, Output), ChildError> {
+        self.run_read(command, false, None, |stdout, group| {
+            let mut counted = 0_u64;
+            let mut buffer = vec![0; 1 << 16];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => return counted,
+                    Ok(read) => counted += read as u64,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return counted,
+                }
+                if counted > most {
+                    let _ = rustix::process::kill_process_group(group, Signal::KILL);
+                    return counted;
+                }
+            }
+        })
+    }
+
+    /// The one way a child runs ([`PushStop::run_within`]): `read` is handed
+    /// its standard output and its group, and what it returns comes back
+    /// beside the child's end, whose `stdout` is empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`PushStop::run`].
+    pub(crate) fn run_read<T>(
+        &self,
+        mut command: Command,
+        local: bool,
+        limit: Option<Duration>,
+        read: impl FnOnce(&mut dyn std::io::Read, Pid) -> T,
+    ) -> Result<(T, Output), ChildError> {
         use std::os::unix::process::CommandExt as _;
         command
             .process_group(0)
@@ -213,10 +261,10 @@ impl PushStop {
                 }
             })
         });
-        let mut out = Vec::new();
-        if let Some(mut stdout) = stdout {
-            let _ = stdout.read_to_end(&mut out);
-        }
+        let answer = match stdout {
+            Some(mut stdout) => read(&mut stdout, group),
+            None => read(&mut std::io::empty(), group),
+        };
         // Exited but not reaped: its group id cannot be reused until the
         // cancel's list no longer names it.
         while let Err(rustix::io::Errno::INTR) = rustix::process::waitid(
@@ -236,11 +284,12 @@ impl PushStop {
         }
         let status = child.wait()?;
         let err = errors.join().unwrap_or_default();
-        Ok(Output {
+        let out = Output {
             status,
-            stdout: out,
+            stdout: Vec::new(),
             stderr: err,
-        })
+        };
+        Ok((answer, out))
     }
 
     /// At the end of a push's negotiation: an error if the push was

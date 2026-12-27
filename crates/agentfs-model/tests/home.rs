@@ -160,6 +160,34 @@ fn a_forced_detach_and_a_return() {
     finish(&mut w);
 }
 
+/// A push cut short after its parts went ahead has saved nothing: the home's
+/// refs are as they were, a pod elsewhere starts without it, and the node
+/// that comes back saves it under its own name.
+#[test]
+fn parts_sent_ahead_are_no_write_to_the_home() {
+    let mut w = world();
+    serve(&mut w, N0);
+    write(&mut w, N0);
+    steps(&mut w, &[Action::Record(N0), Action::Build(N0)]);
+    let line = w.line();
+    w.send_ahead(N0);
+    assert_eq!(w.line(), line);
+    assert!(has_ref(&w, "refs/v/steps/pod-1/history"));
+    steps(&mut w, &[Action::Die(N0), Action::ForcedDetach(N0)]);
+    serve(&mut w, N1);
+    steps(&mut w, &[Action::Return(N0), Action::Attempt(N0)]);
+    steps(&mut w, &[Action::Attempt(N0)]);
+    assert_eq!(w.phase_name(N0), "fenced");
+    assert!(
+        has_ref(&w, "refs/v/fenced/pod-1/root"),
+        "{:?}",
+        w.home_refs()
+    );
+    steps(&mut w, &[Action::Unpublish(N0), Action::Unpublish(N0)]);
+    write(&mut w, N1);
+    finish(&mut w);
+}
+
 /// A fenced cache saves only what the home lacks: nothing while the line
 /// reaches its tip, its tip once it records past the line.
 #[test]

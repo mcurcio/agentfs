@@ -817,6 +817,28 @@ impl HomeWorld {
         self.node(node).host.waiting.is_some()
     }
 
+    /// `node`'s writer sends its tip ahead of its next push, as it does
+    /// where the home takes no push that large (docs/remotes.md, "A remote's
+    /// largest push"), and is cut short there. Not an [`Action`]: it moves
+    /// no ref a rule names, so the random runs have nothing to learn from it.
+    ///
+    /// # Panics
+    ///
+    /// `node` holds no pod or has nothing built.
+    pub fn send_ahead(&mut self, node: NodeId) {
+        let dir = self.node(node).dir.clone();
+        let pod = self.pod().expect("a pod holds the volume").to_owned();
+        let tip = self.node(node).tip.clone().expect("a built tip");
+        let tree = ok(&dir, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+        let part = ok(
+            &dir,
+            &["commit-tree", tree.trim(), "-p", &tip, "-m", "a part"],
+        );
+        let to = format!("+{}:refs/v/steps/{pod}/history", part.trim());
+        let home = self.home.display().to_string();
+        ok(&dir, &["push", "--quiet", &home, &to]);
+    }
+
     /// The names of the home's refs, for a scenario's assertions.
     pub fn home_refs(&self) -> Vec<String> {
         ok(&self.home, &["for-each-ref", "--format=%(refname)"])

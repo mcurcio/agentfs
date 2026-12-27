@@ -239,6 +239,9 @@ pub struct GitProgram {
     login: Option<Login>,
     ssh: Option<Ssh>,
     stall: Stall,
+    /// Set by [`GitProgram::with_steps`]: how a push over the remote's
+    /// largest is sent.
+    steps: Option<steps::Steps>,
 }
 
 impl GitProgram {
@@ -306,6 +309,7 @@ impl GitProgram {
             login,
             ssh,
             stall: Stall::server(),
+            steps: None,
         };
         let kept_error = |source: io::Error| BindError::Kept {
             path: kept.to_path_buf(),
@@ -858,6 +862,11 @@ impl Remote for GitProgram {
         if updates.is_empty() {
             return Ok(Pushed::Landed);
         }
+        let whole = self.history_held(updates);
+        // git measures nothing whole past a shallow mark: a take goes as it is.
+        if whole && let Some(refused) = self.send_ahead(updates)? {
+            return Ok(refused);
+        }
         let url = self.url().to_owned();
         let mut args: Vec<String> = vec!["push".into(), "--porcelain".into(), "--no-verify".into()];
         if atomic {
@@ -885,12 +894,18 @@ impl Remote for GitProgram {
                 .map(|u| format!("{}:{}", u.to(), u.name().as_str())),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let env: &[(&str, &str)] = if self.history_held(updates) {
-            &[NO_SHALLOW]
-        } else {
-            &[]
-        };
-        let out = self.network_with(&self.kept, &args, env)?;
+        let env: &[(&str, &str)] = if whole { &[NO_SHALLOW] } else { &[] };
+        let pushed = self
+            .network_with(&self.kept, &args, env)
+            .and_then(|out| self.pushed(&out));
+        self.sent(updates, matches!(pushed, Ok(Pushed::Landed)));
+        pushed
+    }
+}
+
+impl GitProgram {
+    /// What a push's child said.
+    fn pushed(&self, out: &Output) -> Result<Pushed, RemoteFailure> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let refs = porcelain(&stdout);
@@ -1420,5 +1435,6 @@ pub fn label_of(git_says: &str) -> AlarmLabel {
     }
 }
 
+mod steps;
 #[cfg(test)]
 mod tests;

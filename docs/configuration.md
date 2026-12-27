@@ -129,7 +129,7 @@ libgit2, which follows the includes, and:
   `capability` one of `alarms` (a mirrored remote's `remote.<name>.url`:
   its pushes run, and a failed, diverged or refused push is logged on
   stderr, never alarmed), `push` (a left-out remote's `url`, and
-  `agentfsMaxPushSize`, `agentfsPush`,
+  `agentfsPush`,
   `agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs`: a
   mirrored remote is pushed to without them),
   `patches` (`agentfs.patchAccept` set to `approval` or `command`, every
@@ -180,6 +180,7 @@ delaying a save, and gets one last push within `--push-grace` at a stop
 | `remote.<name>.agentfsFilesCheck` | duration, at least `1s` | `30s` | How often the files branch is read for others' commits. Another value, or set without `agentfsFilesBranch`: the remote is left out |
 | `remote.<name>.agentfsPushInterval` | duration, or `0` | `1m`; for a home, `0` | The least time between the starts of two syncs of the volume's history to this remote, and, counted apart, of two publishes to its files branch; changes that come meanwhile go together in the next. `0`: a sync after every change. It never delays a save, and a stop or a move does not wait for it to send the history ([how often a remote is synced](remotes.md#how-often-a-remote-is-synced)). Another value leaves the remote out |
 | `remote.<name>.agentfsMaxBlobSize` | positive size | no limit | The largest file this remote takes. On a volume's home a call that would make a recorded file larger answers `EFBIG`, and a patch that writes one is held `too_large`; database groups are exempt. It does nothing on a mirror ([a remote's largest file](remotes.md#a-remotes-largest-file)). Another value leaves the remote out |
+| `remote.<name>.agentfsMaxPushSize` | positive size | no limit | The largest git pack one push to this remote may send. A larger push is sent in steps under the volume's own refs ([a remote's largest push](remotes.md#a-remotes-largest-push)). Another value leaves the remote out |
 | `remote.<name>.agentfsCredentials` | absolute path | none | HTTP and HTTPS only: a token or `username=`/`password=` lines, as for the recording engine ([HTTPS](#https-and-http-remotes)) |
 | `remote.<name>.agentfsCAInfo` | absolute path | none: the system's CAs | HTTPS only: a PEM file of the CAs the remote's certificate is checked against (a home, a mirror or the patch remote alike), given to its `git` as `http.<url>.sslCAInfo` through the environment and read at each call ([remotes](remotes.md#http-and-https)) |
 | `remote.<name>.agentfsSshKey` | absolute path | none | SSH only: the private key ([SSH](#ssh-remotes)); exactly one of this and `agentfsSshAgent` |

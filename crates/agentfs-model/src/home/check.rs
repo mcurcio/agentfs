@@ -77,9 +77,12 @@ pub fn check(world: &HomeWorld) -> Result<(), Violation> {
     granted(world)
 }
 
-/// Every commit some ref of the home reaches.
+/// Every commit some ref of the home reaches, but for the parts of a push
+/// sent ahead of it (`steps/*`): nobody reads those, so what only they hold
+/// is not on the home.
 pub(super) fn holds(world: &HomeWorld) -> BTreeSet<String> {
-    let o = try_git(&world.home, &["rev-list", "--all"], None);
+    let args = ["rev-list", "--exclude=refs/v/steps/*", "--all"];
+    let o = try_git(&world.home, &args, None);
     assert!(o.code == 0, "rev-list on the home: {}", o.stderr);
     o.stdout.lines().map(str::to_string).collect()
 }
