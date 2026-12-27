@@ -59,7 +59,9 @@ use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
 pub use apply::{Applied, ApplyPlan, ForkOutcome, PlanError, PlanRefusal};
 pub(crate) use call_path::ActorGuard;
-pub use call_path::{Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, Then};
+pub use call_path::{
+    Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, StopFailed, StopReport, Then,
+};
 pub(crate) use groups::GroupHeld;
 use history::builder::{BuildState, Builder, JournalReader, copy_all};
 pub use history::built::{
@@ -2235,16 +2237,29 @@ impl TreeActor {
     /// Builds every record appended, then stops the builder: a clean shutdown
     /// leaves history built through the last record. Once only; what a drop
     /// runs.
-    pub(in crate::tree_actor) fn shut_down(&mut self) {
-        // The triggers' last word, before the stop's last step: a failure
-        // is said, and the stop goes on (what is appended is recovered).
+    ///
+    /// # Errors
+    ///
+    /// Recording had stopped already, or something of the stop failed: each
+    /// is said where it does, and the stop goes on.
+    pub(in crate::tree_actor) fn shut_down(&mut self) -> std::result::Result<(), StopFailed> {
+        let failed = |why: String| Err(StopFailed(why));
+        let mut outcome = Ok(());
+        if self.is_stopped() {
+            outcome = failed("recording had stopped".into());
+        }
+        // The triggers' last word, before the stop's last step (what is
+        // appended is recovered).
         if !self.is_stopped()
             && let Err(e) = self.on_stopping()
         {
             eprintln!("tree StopFailed: {e}");
+            outcome = failed(e.to_string());
         }
-        if !self.is_stopped() {
-            self.stop_groups();
+        if !self.is_stopped()
+            && let Err(e) = self.stop_groups()
+        {
+            outcome = Err(e);
         }
         // Stopped first: from here the actor answers `Stopped`, so nothing
         // is applied to it after its builder has gone.
@@ -2264,6 +2279,12 @@ impl TreeActor {
         }
         // A deferred base file's drop removes its link: done before the lease goes.
         self.history.finish_drops();
+        // Whoever fsynced the journal: a call, a point, the builder or a
+        // compaction.
+        if self.journal.durability().has_failed() {
+            outcome = failed("an fsync of the journal failed".into());
+        }
+        outcome
     }
 }
 
@@ -2368,8 +2389,8 @@ impl TreeActor {
     /// At the stop, before its last step: each group's point, copied here
     /// (no call runs), then the clean stop's mark when every one was
     /// recorded and durable. A failure is said; the next open recovers.
-    fn stop_groups(&mut self) {
-        let mut clean = true;
+    fn stop_groups(&mut self) -> std::result::Result<(), StopFailed> {
+        let mut clean = Ok(());
         match self.on_groups_stopping() {
             Ok(answers) => {
                 for answered in answers {
@@ -2377,17 +2398,17 @@ impl TreeActor {
                         && let Err(e) = self.point_here(start)
                     {
                         eprintln!("tree StopFailed: a group's point: {e}");
-                        clean = false;
+                        clean = Err(StopFailed(format!("a group's point: {e}")));
                     }
                 }
             }
             Err(e) => {
                 eprintln!("tree StopFailed: {e}");
-                clean = false;
+                clean = Err(StopFailed(e.to_string()));
             }
         }
-        if !clean || self.held_groups().is_empty() {
-            return;
+        if clean.is_err() || self.held_groups().is_empty() {
+            return clean;
         }
         let marked = self
             .durability()
@@ -2399,13 +2420,16 @@ impl TreeActor {
             });
         if let Err(e) = marked {
             eprintln!("tree StopFailed: the clean stop's mark: {e}");
+            return Err(StopFailed(format!("the clean stop's mark: {e}")));
         }
+        Ok(())
     }
 }
 
 impl Drop for TreeActor {
     fn drop(&mut self) {
-        self.shut_down();
+        // Said where it failed.
+        let _ = self.shut_down();
     }
 }
 

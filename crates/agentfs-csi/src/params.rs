@@ -398,6 +398,17 @@ fn parse_patch_remote(
     )))
 }
 
+/// A volume on a disk of its own takes no remote: refuses the first key of
+/// `asked` that is set.
+fn no_remote_beside_a_disk<const N: usize>(
+    asked: [(&'static str, bool); N],
+) -> Result<(), ParamError> {
+    match asked.into_iter().find(|(_, set)| *set) {
+        Some((key, _)) => Err(ParamError::DiskWithRemote(key)),
+        None => Ok(()),
+    }
+}
+
 impl VolumeParams {
     /// From CreateVolume: `request_name` is the PV name the CO chose,
     /// `parameters` the StorageClass's (plus the provisioner's metadata),
@@ -455,7 +466,7 @@ impl VolumeParams {
             }
         }
         if base_class.is_some() {
-            let beside = [
+            no_remote_beside_a_disk([
                 (HOME_REMOTE, remote.is_some()),
                 (MIRRORS_PARAM, mirrors.is_some_and(|m| !m.is_empty())),
                 (
@@ -463,10 +474,7 @@ impl VolumeParams {
                     patch_remote.is_some_and(|p| p != NO_PATCH_REMOTE),
                 ),
                 (SERVER_MIRROR, mirror),
-            ];
-            if let Some((key, _)) = beside.iter().find(|(_, set)| *set) {
-                return Err(ParamError::DiskWithRemote(key));
-            }
+            ])?;
         }
         let name = unique_volume_name(request_name, template, parameters)?;
         let id = claim_id(request_name);
@@ -592,14 +600,11 @@ impl VolumeParams {
             live_patches,
         };
         if params.is_disk() {
-            let beside = [
+            no_remote_beside_a_disk([
                 (MIRRORS_PARAM, !params.mirrors.is_empty()),
                 (PATCH_REMOTE_PARAM, params.patch_remote.is_some()),
                 (SERVER_MIRROR, params.identity.server_mirror.is_some()),
-            ];
-            if let Some((key, _)) = beside.iter().find(|(_, set)| *set) {
-                return Err(ParamError::DiskWithRemote(key));
-            }
+            ])?;
         }
         claim::check_size(&params.to_context())?;
         Ok(params)

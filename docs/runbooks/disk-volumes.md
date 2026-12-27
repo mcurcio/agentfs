@@ -7,8 +7,8 @@ keeps for the disks is in one namespace, `agentfs-disks` by default:
 
 - the disk's claim, `agentfs-disk-<volume id>`;
 - while a node has the disk, a *helper* pod on that node,
-  `disk-<volume id>-<node>-0`, made by a StatefulSet. It keeps the disk
-  mounted, and holds a finalizer, `agentfs.mcurcio.github.io/disk-in-use`,
+  `disk-<volume id>-<hash of the node's name>-0`, made by a StatefulSet. `-o
+  wide` below shows the node. It keeps the disk mounted, and holds a finalizer, `agentfs.mcurcio.github.io/disk-in-use`,
   that comes off only once that node has let the disk go.
 
 Find a volume's: its id is the `volumeHandle` of the workload's
@@ -75,6 +75,9 @@ does. A reboot of the node also ends it.
 afresh` in the node plugin's log. A host that is killed, or that could not make
 a write durable, may leave the kernel with data it dropped without telling
 anyone. The driver never starts another host on such a mount.
+
+The claim has an event `VolumeEndedBadly` for each such end. What a program had
+fsynced is on the disk; what it wrote after its last fsync may not be.
 
 Once is normal after a crash. When it repeats, read the lines before it: the
 host's own, prefixed `[host <volume id>]`, say why it ends. With a storage

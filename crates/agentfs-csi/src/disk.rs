@@ -132,6 +132,12 @@ pub enum Step {
     /// Take the hold off this ending helper: its node is confirmed off, or it
     /// never reached one.
     LiftHold(Uid),
+    /// Two calls made a helper each, at once: this one ends its own, and
+    /// neither stands until one is asked again.
+    Yield {
+        own: Option<Uid>,
+        to: NodeName,
+    },
     Wait {
         on: NodeName,
         why: Waiting,
@@ -144,9 +150,16 @@ pub enum Step {
 /// node as detached, so such a helper is a leftover.
 ///
 /// `at_start` are the helpers this call saw first. It ends no other, so a
-/// call that outlived its caller never ends a helper made after it.
-pub fn attach_step(seen: &[HelperSeen], to: &NodeName, at_start: &[Uid]) -> Step {
+/// call that outlived its caller never ends a helper made after it. `made`:
+/// this call made the helper for `to`.
+pub fn attach_step(seen: &[HelperSeen], to: &NodeName, at_start: &[Uid], made: bool) -> Step {
     if let Some(other) = seen.iter().find(|h| h.node != *to) {
+        if made {
+            return Step::Yield {
+                own: seen.iter().find(|h| h.node == *to).map(|h| h.uid.clone()),
+                to: other.node.clone(),
+            };
+        }
         return let_go(other, at_start);
     }
     match seen.iter().find(|h| h.node == *to) {
@@ -241,14 +254,17 @@ mod tests {
 
     #[test]
     fn a_free_disk_gets_a_helper_and_is_attached_once_it_is_open() {
-        assert_eq!(attach_step(&[], &node("b"), &[]), Step::Make(node("b")));
+        assert_eq!(
+            attach_step(&[], &node("b"), &[], false),
+            Step::Make(node("b"))
+        );
         let opening = [helper("b", HelperPhase::Opening, NodeSeen::Ready)];
         assert_eq!(
-            attach_step(&opening, &node("b"), &[]),
+            attach_step(&opening, &node("b"), &[], false),
             waits("b", Waiting::Mounting)
         );
         let open = [helper("b", HelperPhase::Open, NodeSeen::Ready)];
-        assert_eq!(attach_step(&open, &node("b"), &[]), Step::Done);
+        assert_eq!(attach_step(&open, &node("b"), &[], false), Step::Done);
     }
 
     /// The invariant the design rests on: while any helper of another node
@@ -265,14 +281,34 @@ mod tests {
                         vec![other.clone(), helper("b", mine, NodeSeen::Ready)],
                         vec![helper("b", mine, NodeSeen::Ready), other.clone()],
                     ] {
-                        let step = attach_step(&both, &node("b"), &all(&both));
-                        assert!(
-                            !matches!(step, Step::Make(_) | Step::Done),
-                            "{both:?}: {step:?}"
-                        );
+                        for made in [false, true] {
+                            let step = attach_step(&both, &node("b"), &all(&both), made);
+                            assert!(
+                                !matches!(step, Step::Make(_) | Step::Done),
+                                "{both:?}: {step:?}"
+                            );
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Of two calls that made a helper each, each ends its own and no other.
+    #[test]
+    fn two_helpers_made_at_once_both_go() {
+        let seen = [
+            helper("a", HelperPhase::Opening, NodeSeen::Ready),
+            helper("b", HelperPhase::Open, NodeSeen::Ready),
+        ];
+        for (mine, other) in [("a", "b"), ("b", "a")] {
+            assert_eq!(
+                attach_step(&seen, &node(mine), &[], true),
+                Step::Yield {
+                    own: Some(Uid(format!("uid-{mine}"))),
+                    to: node(other),
+                }
+            );
         }
     }
 
@@ -373,12 +409,12 @@ mod tests {
         assert_eq!(detach_step(&seen, &node("a"), &[]), Step::Done);
         // An attach to a that began before b's helper was made.
         assert_eq!(
-            attach_step(&seen, &node("a"), &[]),
+            attach_step(&seen, &node("a"), &[], false),
             waits("b", Waiting::HostStillWriting)
         );
         // One that saw it from its start ends it: it is a leftover.
         assert_eq!(
-            attach_step(&seen, &node("a"), &all(&seen)),
+            attach_step(&seen, &node("a"), &all(&seen), false),
             Step::End(Uid("uid-b".into()))
         );
     }
@@ -391,7 +427,7 @@ mod tests {
             NodeSeen::Ready,
         )];
         assert_eq!(
-            attach_step(&seen, &node("b"), &all(&seen)),
+            attach_step(&seen, &node("b"), &all(&seen), false),
             waits("b", Waiting::Unmounting)
         );
     }

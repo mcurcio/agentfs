@@ -3151,7 +3151,7 @@ impl NodeDisks for FakeDisk {
         state.mounts += 1;
         Ok(())
     }
-    async fn tell_in_use(&self, _: &str, message: &str) {
+    async fn tell(&self, _: &str, _: &str, message: &str) {
         self.state.lock().unwrap().told.push(message.into());
     }
 }
@@ -3305,6 +3305,50 @@ async fn a_busy_volume_does_not_spend_its_mount() {
     assert_eq!(opened(&n), None);
     sup.publish(view).await.unwrap();
     assert_eq!(disk.mounts(), 1);
+}
+
+/// A disk that answers an error to whoever opens it is mounted afresh, though
+/// no host ran when it broke.
+///
+/// Mutation: answer the error and record nothing.
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_broke_while_idle_is_mounted_afresh() {
+    let (n, disk, sup) = disk_node();
+    let mark = disk.dir.join("agentfs.open");
+    fs::remove_file(&mark).unwrap();
+    // Opening it for writing is an error, though it is there.
+    fs::create_dir(&mark).unwrap();
+    let view = n.view(DISK_ID, DISK_ID, &n.target("a"));
+    let err = sup.publish(view.clone()).await.unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    assert_eq!(opened(&n).as_deref(), Some("helper-1"));
+    let err = sup.publish(view.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("mounted afresh"), "{err:?}");
+    assert_eq!(disk.mounts(), 2);
+    fs::remove_dir(&mark).unwrap();
+    let _mark = open_mark::make(&mark).unwrap();
+    sup.publish(view).await.unwrap();
+}
+
+/// A host asked to stop because its pod left, whose last writes failed: the
+/// disk may leave all the same, and the claim is told.
+///
+/// Mutation: drop the exit of a planned stop.
+#[tokio::test(start_paused = true)]
+async fn a_claim_is_told_of_a_stop_that_failed() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    n.fake.world.lock().unwrap().eof_exit = Some(1);
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    sup.unpublish(DISK_ID, &a).await.unwrap();
+    assert_eq!(
+        opened(&n).as_deref(),
+        Some("helper-1"),
+        "its mount is spent"
+    );
+    tokio::task::yield_now().await;
+    let told = disk.state.lock().unwrap().told.join("; ");
+    assert!(told.contains("ended badly"), "{told}");
 }
 
 /// A volume was made on the disk and the disk is blank: it is lost, and no

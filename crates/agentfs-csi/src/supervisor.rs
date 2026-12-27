@@ -136,8 +136,8 @@ use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
-use agentfs_os::open_mark;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch};
+use agentfs_os::open_mark::{self, HoldError};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
@@ -145,7 +145,7 @@ use crate::hosts::{Generation, HostSpec, Hosts, HostsError, KeptHost};
 use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog, Spawned};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
-use crate::node_disk::{DiskHere, MountUse, NoDisks, NodeDisks};
+use crate::node_disk::{DiskHere, IN_USE_REASON, MountUse, NoDisks, NodeDisks};
 use crate::node_switch::{Holder, NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
 use crate::params::{NO_PATCH_REMOTE, VolumeParams};
 use crate::records::{
@@ -154,6 +154,7 @@ use crate::records::{
 use crate::remotes::{self, Change, RemoteObject, RemoteSource, SourceError, object_name};
 use crate::server_admin::write_atomic;
 use crate::server_home::{Login, ServerConfig, home_settings, repo_url};
+use crate::volume_locks::VolumeLocks;
 use agentfs_contracts::identity::{InstallId, SERVER_REMOTE, ServerPath};
 use agentfs_contracts::volume::VolumeHome;
 
@@ -205,6 +206,8 @@ pub struct NodeConfig {
     /// Volumes' own disks (`baseStorageClass`): by default none, so a class
     /// asking for one is refused.
     pub disks: Arc<dyn NodeDisks>,
+    /// Each volume's start lock.
+    pub starts: VolumeLocks,
 }
 
 impl NodeConfig {
@@ -218,6 +221,7 @@ impl NodeConfig {
             server: None,
             remotes: Arc::new(remotes::NoRemotes),
             disks: Arc::new(NoDisks),
+            starts: VolumeLocks::default(),
         }
     }
 }
@@ -362,11 +366,12 @@ impl From<NotStarted> for Error {
     }
 }
 
+/// The reason of the event on a volume's claim whose process on a disk of
+/// its own did not end cleanly.
+pub const ENDED_BADLY_REASON: &str = "VolumeEndedBadly";
+
 /// Each volume's claims whose open is in flight.
 type Using = HashMap<String, BTreeSet<String>>;
-
-/// One async lock per name, made on first use.
-type Locks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 
 /// A volume's start lock, held ([`Supervisor::hold_start`]): what a
 /// create on its home runs under. A create on the chart's git server holds
@@ -412,9 +417,7 @@ pub struct Supervisor {
     /// to stop: its exit is no crash.
     hosts: Mutex<HashMap<String, Host>>,
     /// Each claim's lock, by handle.
-    claims: Locks,
-    /// Each volume's start lock.
-    starts: Locks,
+    claims: VolumeLocks,
     using: Mutex<Using>,
     shutting_down: AtomicBool,
     /// The node's judge of its release, and where its steps go.
@@ -883,16 +886,6 @@ fn write_whole(path: &Path, text: &str) -> Result<(), Error> {
     write_atomic(path, text.as_bytes(), 0o600).map_err(|e| Error::Internal(e.to_string()))
 }
 
-/// The lock of `name` in `locks`, made on first use.
-fn lock_of(locks: &Locks, name: &str) -> Arc<AsyncMutex<()>> {
-    locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(name.to_owned())
-        .or_default()
-        .clone()
-}
-
 /// Runs `work` to its end as a task of its own: a CO call that gives up
 /// (a provisioner timeout, a kubelet deadline) drops only its wait, never
 /// the work half done, and its retry finds the work finished. A panic in
@@ -974,15 +967,39 @@ async fn on_disk<T: Send + 'static>(
     volume: &str,
     disk: &Path,
     work: impl FnOnce(&Path) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
+) -> Result<T, OnDisk> {
     let (volume, disk) = (volume.to_owned(), disk.to_path_buf());
     tokio::task::spawn_blocking(move || {
-        let _open = open_mark::hold(&crate::helper::mark_of(&disk))
-            .map_err(|e| Error::Unavailable(format!("volume {volume}: {e}")))?;
-        work(&disk)
+        let _open = open_mark::hold(&crate::helper::mark_of(&disk)).map_err(|e| {
+            let failed = matches!(e, HoldError::Io { .. });
+            let error = Error::Unavailable(format!("volume {volume}: {e}"));
+            if failed {
+                OnDisk::Broken(error)
+            } else {
+                OnDisk::NotDone(error)
+            }
+        })?;
+        work(&disk).map_err(OnDisk::NotDone)
     })
     .await
-    .map_err(|e| Error::Internal(e.to_string()))?
+    .map_err(|e| OnDisk::NotDone(Error::Internal(e.to_string())))?
+}
+
+/// Why [`on_disk`] did nothing, or not all.
+enum OnDisk {
+    /// The mount answers an error to a mere open for writing, as one does
+    /// that the kernel turned read-only or shut down: it stays so until the
+    /// disk is mounted afresh.
+    Broken(Error),
+    NotDone(Error),
+}
+
+impl From<OnDisk> for Error {
+    fn from(why: OnDisk) -> Self {
+        match why {
+            OnDisk::Broken(e) | OnDisk::NotDone(e) => e,
+        }
+    }
 }
 
 impl Supervisor {
@@ -1001,8 +1018,7 @@ impl Supervisor {
             port: hosts,
             mounter,
             hosts: Mutex::new(HashMap::new()),
-            claims: Mutex::new(HashMap::new()),
-            starts: Mutex::new(HashMap::new()),
+            claims: VolumeLocks::default(),
             using: Mutex::new(HashMap::new()),
             publishing: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
@@ -1093,7 +1109,7 @@ impl Supervisor {
     /// The claim's lock, for its publish or unpublish: `ABORTED` while
     /// another call of the claim holds it.
     fn lock_claim(&self, handle: &str) -> Result<OwnedMutexGuard<()>, Error> {
-        lock_of(&self.claims, handle).try_lock_owned().map_err(|_| {
+        self.claims.try_hold(handle).ok_or_else(|| {
             Error::Aborted(format!(
                 "a publish or unpublish of claim {handle} is still running on this node; it is \
                  finished first"
@@ -1103,7 +1119,7 @@ impl Supervisor {
 
     /// The volume's start lock.
     async fn lock_start(&self, volume: &str) -> OwnedMutexGuard<()> {
-        lock_of(&self.starts, volume).lock_owned().await
+        self.cfg.starts.hold(volume).await
     }
 
     /// The volume's start lock, held for a create on its home
@@ -2240,7 +2256,15 @@ impl Supervisor {
                 .inspect()
                 .map_err(|e| Error::Internal(e.to_string()))
         })
-        .await?;
+        .await;
+        let found = match found {
+            Ok(found) => found,
+            Err(OnDisk::Broken(e)) => {
+                self.record_opened(volume, Some(mount))?;
+                return Err(e);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let refuse =
             |why: String| Err(Error::FailedPrecondition(format!("volume {volume}: {why}")));
         let blank = match found {
@@ -2319,17 +2343,28 @@ impl Supervisor {
     /// Writes down which mount of its own disk `volume` is opened on, or
     /// that it was left clean; no work for a volume without one.
     fn record_opened(&self, volume: &str, mount: Option<MountUse>) -> Result<(), Error> {
-        let Some(mut record) = records::load_claim(self.layout(), volume)? else {
-            return Ok(());
-        };
-        let ClaimKind::Disk { opened, .. } = &mut record.claim else {
-            return Ok(());
+        let mut record = records::load_claim(self.layout(), volume)?;
+        let Some(ClaimRecord {
+            claim: ClaimKind::Disk { opened, .. },
+            ..
+        }) = &mut record
+        else {
+            return match mount {
+                None => Ok(()),
+                // Its disk left this node meanwhile.
+                Some(_) => Err(Error::Unavailable(format!(
+                    "volume {volume}: this node holds no record of it to open its disk under"
+                ))),
+            };
         };
         if *opened == mount {
             return Ok(());
         }
         *opened = mount;
-        records::store_claim(self.layout(), volume, &record)
+        match &record {
+            Some(record) => records::store_claim(self.layout(), volume, record),
+            None => Ok(()),
+        }
     }
 
     /// [`Self::record_opened`] where a failure costs only a fresh mount.
@@ -2342,11 +2377,31 @@ impl Supervisor {
     /// A process of the volume ended with `exit`. A clean end leaves the
     /// mount of its own disk usable: 0, all of it written, or 75, the volume
     /// never opened. After any other the kernel may have dropped writes and
-    /// told nobody, so the mount is not used again.
+    /// told nobody, so the mount is not used again, and the volume's claim is
+    /// told: its pod may be leaving, and nothing else would say so.
     fn ended(&self, volume: &str, exit: Exit) {
         if matches!(exit, Exit::Code(0 | 75)) {
             self.note_opened(volume, None);
+            return;
         }
+        if !matches!(
+            records::load_claim(self.layout(), volume),
+            Ok(Some(ClaimRecord {
+                claim: ClaimKind::Disk { .. },
+                ..
+            }))
+        ) {
+            return;
+        }
+        let message = format!(
+            "volume {volume}: its process on node {} ended badly ({exit}). Every change an fsync \
+             confirmed is on its disk; what was written after the last one may be lost \
+             (docs/runbooks/disk-volumes.md)",
+            self.cfg.node_id
+        );
+        eprintln!("{message}");
+        let (disks, volume) = (Arc::clone(&self.cfg.disks), volume.to_owned());
+        tokio::spawn(async move { disks.tell(&volume, ENDED_BADLY_REASON, &message).await });
     }
 
     /// The host to start for `volume`, its start prepared from its claim
@@ -3234,7 +3289,7 @@ impl Supervisor {
             target.display()
         );
         eprintln!("{message}");
-        self.cfg.disks.tell_in_use(volume, &message).await;
+        self.cfg.disks.tell(volume, IN_USE_REASON, &message).await;
         closed.await
     }
 

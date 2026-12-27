@@ -12,7 +12,7 @@
 # the name is no namespace's. And that charts/agentfs-csi's shared class
 # (remoteClass) is refused without a git server, under a name a class of
 # storageClasses has, with a volumeName lacking {pvName} or an unknown
-# patchRemote.
+# patchRemote, and its disks in the driver's own namespace.
 #
 # Needs helm.
 #
@@ -140,5 +140,10 @@ csi "a volumeName without {pvName}" \
   "{$SERVER,\"remoteClass\":{\"enabled\":true,\"volumeName\":\"{pvcName}\"}}" "volumeName"
 csi "an unknown patchRemote" \
   "{$SERVER,\"remoteClass\":{\"enabled\":true,\"patchRemote\":\"origin\"}}" "patchRemote"
+
+step "the CSI chart's disks"
+csi "disks in a namespace of their own" '{"disks":{"enabled":true}}' -
+csi "disks in the driver's namespace" \
+  '{"disks":{"enabled":true,"namespace":"agentfs-csi"}}' "disks.namespace"
 
 step "helm-refusals passed"

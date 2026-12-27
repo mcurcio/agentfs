@@ -790,3 +790,46 @@ fn a_recording_failure_is_told_to_the_observer() {
         .expect("the observer never heard of the stop");
     assert!(domains.stopped());
 }
+
+/// A stop answers for its last writes: one whose journal fsync failed says
+/// so once the domains are gone, and a clean one says that too. Before the
+/// domains are gone it answers neither.
+///
+/// Mutation: drop the failure in `TreeActor::shut_down`.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_stop_that_could_not_write_says_so() {
+    let dir = volume();
+    let domains = stage(dir.path()).unwrap();
+    let report = domains.stop_report();
+    assert!(report.outcome().is_err(), "the volume is open");
+    drop(domains);
+    report.outcome().unwrap();
+
+    let mut domains = stage(dir.path()).unwrap();
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("root"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let root = domains.sessions().session(binding.session).unwrap();
+    let file = agentfs_contracts::meta::Attrs {
+        perm: agentfs_contracts::meta::Perm::from_mode(0o644),
+        owner: agentfs_contracts::clients::FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    root.lock().unwrap().write_open("f", Some(file)).unwrap();
+    let report = domains.stop_report();
+    let _fails = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    drop((root, domains));
+    let failed = report.outcome().unwrap_err().to_string();
+    assert!(
+        failed.contains("an fsync of the journal failed"),
+        "{failed}"
+    );
+}

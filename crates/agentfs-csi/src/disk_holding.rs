@@ -11,11 +11,12 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::disk::{NodeName, Step, Uid, Waiting, attach_step, detach_step};
+use crate::disk_api::{api, lift_hold, tell};
 use crate::disk_objects::{
     self as objects, HelperImage, HelperObjects, OUT_OF_SERVICE_TAINT, Paths,
 };
 use crate::error::Error;
-use crate::kube::{Api, KubeError, Made};
+use crate::kube::{Api, Made};
 
 /// How long one call works on a disk. The attacher's `--timeout` is longer,
 /// so it always reads why a call has not ended.
@@ -43,9 +44,9 @@ enum Goal<'a> {
 }
 
 impl Goal<'_> {
-    fn step(self, seen: &[crate::disk::HelperSeen], at_start: &[Uid]) -> Step {
+    fn step(self, seen: &[crate::disk::HelperSeen], at_start: &[Uid], made: bool) -> Step {
         match self {
-            Self::To(node) => attach_step(seen, node, at_start),
+            Self::To(node) => attach_step(seen, node, at_start, made),
             Self::OffOf(node) => detach_step(seen, node, at_start),
         }
     }
@@ -57,10 +58,6 @@ struct Look {
     seen: Vec<crate::disk::HelperSeen>,
     sets_at: String,
     pods_at: String,
-}
-
-fn api(e: KubeError) -> Error {
-    Error::Unavailable(format!("the Kubernetes API: {e}"))
 }
 
 impl DiskHolding {
@@ -102,20 +99,7 @@ impl DiskHolding {
             let look = self.look(volume).await?;
             let at_start =
                 at_start.get_or_insert_with(|| look.seen.iter().map(|h| h.uid.clone()).collect());
-            if let (Goal::To(node), true) = (goal, made)
-                && let Some(other) = look.helpers.iter().find(|h| h.node != *node)
-            {
-                // Two calls made one each: neither stands.
-                if let Some(own) = look.helpers.iter().find(|h| h.node == *node) {
-                    self.end(own).await?;
-                }
-                return Err(Error::Unavailable(format!(
-                    "volume {volume}: node {} was given its disk at the same time; asked again, \
-                     one of them gets it",
-                    other.node
-                )));
-            }
-            match goal.step(&look.seen, at_start) {
+            match goal.step(&look.seen, at_start, made) {
                 Step::Done => return Ok(()),
                 Step::Make(node) => {
                     self.keep_the_disk(volume).await?;
@@ -144,6 +128,15 @@ impl DiskHolding {
                     if let Some(pod) = pod {
                         lift_hold(&*self.api, &self.paths, pod).await?;
                     }
+                }
+                Step::Yield { own, to } => {
+                    if let Some(helper) = look.helpers.iter().find(|h| Some(h.uid()) == own) {
+                        self.end(helper).await?;
+                    }
+                    return Err(Error::Unavailable(format!(
+                        "volume {volume}: node {to} was given its disk at the same time; asked \
+                         again, one of them gets it"
+                    )));
                 }
                 Step::Wait { on, why } => {
                     if !why.ends_soon() || Instant::now() >= until {
@@ -246,64 +239,9 @@ impl DiskHolding {
     /// Tells the workload's claim. Best effort: the call's answer carries
     /// the same words.
     async fn tell(&self, volume: &str, on: &NodeName, why: Waiting, message: &str) {
-        let claim = match self.api.get(&self.paths.claim(volume)).await {
-            Ok(claim) => claim.as_ref().and_then(objects::claim_served),
-            Err(_) => None,
-        };
-        let Some(claim) = claim else { return };
         let about = format!("{on} {why:?}");
-        if let Err(e) = tell(&*self.api, &claim, WAITING_REASON, &about, message).await {
-            eprintln!("volume {volume}: no event on its claim: {e}");
-        }
-    }
-}
-
-/// Takes the hold off `pod`. One changed since it was read is left: the
-/// caller looks again.
-///
-/// # Errors
-///
-/// [`Error::Unavailable`]: the API refused or was not reached.
-pub async fn lift_hold(
-    kube: &dyn Api,
-    paths: &Paths,
-    pod: &serde_json::Value,
-) -> Result<(), Error> {
-    let path = format!("{}/{}", paths.pods(), objects::name_of(pod));
-    match kube.replace(&path, &objects::without_hold(pod)).await {
-        Ok(())
-        | Err(KubeError::Refused {
-            status: 404 | 409, ..
-        }) => Ok(()),
-        Err(e) => Err(api(e)),
-    }
-}
-
-/// Writes an event on `claim`, or counts it on the one already there.
-///
-/// # Errors
-///
-/// [`KubeError`].
-pub async fn tell(
-    kube: &dyn Api,
-    claim: &objects::ClaimRef,
-    reason: &str,
-    about: &str,
-    message: &str,
-) -> Result<(), KubeError> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let event = objects::event(claim, reason, about, message, &now);
-    let collection = format!("/api/v1/namespaces/{}/events", claim.namespace);
-    if kube.create(&collection, &event).await? == Made::Created {
-        return Ok(());
-    }
-    let path = format!("{collection}/{}", objects::name_of(&event));
-    match kube.get(&path).await? {
-        Some(found) => {
-            kube.replace(&path, &objects::event_again(&found, message, &now))
-                .await
-        }
-        None => Ok(()),
+        let (kube, paths) = (&*self.api, &self.paths);
+        tell(kube, paths, volume, WAITING_REASON, &about, message).await;
     }
 }
 
@@ -458,15 +396,24 @@ mod tests {
         assert_eq!(cluster.helper_nodes(), [""; 0]);
     }
 
+    /// Both calls see a free disk and make a helper each; each then finds the
+    /// other's and gives way. One asked again gets the disk.
+    ///
+    /// Mutation: answer the call that made its helper.
     #[tokio::test]
     async fn two_attaches_at_once_never_both_answer() {
-        let (_, holding) = cluster();
+        let (cluster, holding) = cluster();
         let to = |name: &'static str| {
             let holding = holding.clone();
             async move { holding.open(ID, &node(name)).await }
         };
         let (a, b) = tokio::join!(to("a"), to("b"));
-        assert!(a.is_err() || b.is_err(), "{a:?} {b:?}");
+        for refused in [a, b] {
+            let message = unavailable(refused);
+            assert!(message.contains("at the same time"), "{message}");
+        }
+        cluster.lift_holds();
+        to("a").await.unwrap();
     }
 
     #[tokio::test]

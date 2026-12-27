@@ -869,12 +869,18 @@ host: exit 3 while the node holds a cache, 0 when it holds none. Only
 
 **On a disk of its own.** With `--open-mark FILE` the host holds that file's
 lock from before it reads the state area until it ends
-([library/core](core.md)), and exits 75 where the file is not there. It also
+([library/core](core.md)), and exits 75 where the file is not there, 1 where
+the disk answers an error for it. It also
 ends by itself once recording has stopped (exit 1), its views left stale:
 its starter mounts the disk afresh and starts the next host.
 
-**Exit status.** 0 once the volume is released; 1 for a refusal at boot or a
-stopped actor; 2 without a control channel; 3 when
+**A stop that could not write.** A host whose last writes failed as it stopped
+exits 1, not 0 or 3, with or without `--open-mark`: what a caller fsynced is
+on the disk, and what the page cache shows beyond that is not to be trusted
+until the disk is mounted afresh.
+
+**Exit status.** 0 once the volume is released; 1 for a refusal at boot, a
+stopped actor or a stop whose last writes failed; 2 without a control channel; 3 when
 stopped with views open (left stale, the volume not released, its processes
 ended); 75 while another process holds the volume, a killed host's git
 children among them until each has exited. At each status the host makes

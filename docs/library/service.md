@@ -79,6 +79,7 @@ thread. Its calls:
 | `fork(upstream, key, settings)` | A fork of `upstream`: the open one under `key`, or a new one. Its branch and its row are one step, durable when it returns |
 | `end_keyed(key)` | Ends the keyed fork under `key`; it drops once nothing holds it |
 | `keyed(key)` | The fork under `key` and its phase, whatever the phase; never makes one |
+| `stop_report()` | A `StopReport`: once the `Domains` and everything it gave out are dropped, its `outcome()` says whether the volume's stop wrote everything. An error means that recording had failed or failed in the stop; `agentfs host` then exits 1 |
 | `unstage(views)` | The drain begins (below); answers `Unstaged` |
 | `abandon()` | The stop with no drain, which consumes the domains (below) |
 | `released()` | Whether Volume has released the volume |

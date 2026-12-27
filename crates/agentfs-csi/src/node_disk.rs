@@ -3,10 +3,9 @@
 //! and takes the hold off a helper once this node's kernel no longer uses
 //! the disk. It can ask nothing about another node.
 //!
-//! What a mount is on is written down before a host opens it (one file a
-//! helper under `<node-state>/disks/`), because once the mount is gone
-//! nothing else says which device to ask about. A helper without that file
-//! never had a host.
+//! What a mount is on is written down as soon as a helper has it, and before
+//! any host opens it (one file a helper under `<node-state>/disks/`), because
+//! once the mount is gone nothing else says which device to ask about.
 
 use std::collections::HashSet;
 use std::io;
@@ -14,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agentfs_contracts::volume::VolumeId;
 use agentfs_os::block_device::{BlockDevice, DeviceError};
 use agentfs_os::fsutil::write_json_atomic;
 use agentfs_os::mountinfo::{self, MountEntry};
@@ -24,16 +24,18 @@ use tokio::time::Instant;
 
 use crate::DRIVER_NAME;
 use crate::disk::NodeName;
-use crate::disk_holding::{lift_hold, tell};
+use crate::disk_api::{api, lift_hold, tell};
 use crate::disk_objects::{
     self as objects, ClaimRef, HELPER_LABEL, MADE_ANNOTATION, Paths, SELECTED_NODE_ANNOTATION,
     VOLUME_LABEL, annotation,
 };
 use crate::error::Error;
 use crate::helper;
-use crate::kube::{Api, KubeError};
+use crate::kube::Api;
 use crate::layout::Layout;
 use crate::mounter::{MountHolder, holders_of};
+use crate::records::{self, ClaimKind, ClaimState};
+use crate::volume_locks::VolumeLocks;
 
 /// How long CreateVolume waits for the disk; the provisioner asks again.
 const MAKE_LIMIT: Duration = Duration::from_secs(120);
@@ -91,9 +93,9 @@ pub trait NodeDisks: Send + Sync + std::fmt::Debug {
     /// Asks for a new mount in place of `spent`. No host of the volume may
     /// be running. The new one is found by a later [`NodeDisks::here`].
     async fn fresh_mount(&self, volume: &str, spent: &MountUse) -> Result<(), Error>;
-    /// Says on the claim `volume` serves what keeps this node from letting
-    /// its disk go. Nothing for a volume on no disk of its own.
-    async fn tell_in_use(&self, _volume: &str, _message: &str) {}
+    /// Says `message` on the claim `volume` serves, as an event of `reason`.
+    /// Nothing for a volume on no disk of its own.
+    async fn tell(&self, _volume: &str, _reason: &str, _message: &str) {}
 }
 
 /// No disks: outside a cluster, or a driver installed without them.
@@ -202,16 +204,23 @@ pub struct LiveNodeDisks {
     pub kernel: Arc<dyn Kernel>,
     /// How long [`NodeDisks::make`] waits.
     pub make_limit: Duration,
+    /// Each volume's start lock, shared with the supervisor: what the node
+    /// keeps of a volume goes only while no host of it can start.
+    pub starts: VolumeLocks,
     /// Helpers whose question to the kernel is not answered yet.
     asking: Arc<Mutex<HashSet<String>>>,
 }
 
-fn api(e: KubeError) -> Error {
-    Error::Unavailable(format!("the Kubernetes API: {e}"))
-}
-
 fn record_path(layout: &Layout, helper: &str) -> PathBuf {
     layout.disks_dir().join(format!("{helper}.json"))
+}
+
+/// The kubelet's own mount of a disk, behind every pod's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeMount {
+    path: PathBuf,
+    /// The kubelet does not know of it, and never undoes it.
+    forgotten: bool,
 }
 
 /// The answer of the kernel about an ended helper's disk.
@@ -249,6 +258,7 @@ impl LiveNodeDisks {
             boot: boot.trim().to_owned(),
             kernel,
             make_limit: MAKE_LIMIT,
+            starts: VolumeLocks::default(),
             asking: Arc::default(),
         })
     }
@@ -459,6 +469,11 @@ impl LiveNodeDisks {
         for pod in &pods {
             let helper = objects::uid_of(pod).0;
             if !objects::has_ended(pod) || !objects::has_hold(pod) {
+                if objects::is_ready(pod)
+                    && let Err(e) = self.note(pod, &helper).await
+                {
+                    eprintln!("helper {}: {e}", objects::name_of(pod));
+                }
                 continue;
             }
             match self.release(pod, &helper).await {
@@ -473,35 +488,87 @@ impl LiveNodeDisks {
                 }
                 Err(e) => {
                     eprintln!("helper {}: {e}", objects::name_of(pod));
-                    busy.insert(helper);
+                    // One no volume is behind is asked about no sooner.
+                    if !matches!(e, Error::FailedPrecondition(_)) {
+                        busy.insert(helper);
+                    }
                 }
             }
         }
         told.retain(|helper, _| busy.contains(helper));
+        self.sweep(&pods);
         Ok(Round { busy, version })
+    }
+
+    /// Writes down what a live helper's mount is on, whether or not a host
+    /// ever comes to it.
+    async fn note(&self, pod: &Value, helper: &str) -> Result<(), Error> {
+        if self.recorded(helper)?.is_some_and(|r| r.boot == self.boot) {
+            return Ok(());
+        }
+        let volume = volume_of(pod)?;
+        let claim = self.claim_of(&volume).await?;
+        let disk = claim["spec"]["volumeName"].as_str().unwrap_or_default();
+        self.find(&volume, helper, disk).map(drop)
+    }
+
+    fn recorded(&self, helper: &str) -> Result<Option<DiskRecord>, Error> {
+        let path = record_path(&self.layout, helper);
+        let reading = |e| Error::io(format!("reading {}", path.display()), e);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| reading(e.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(reading(e)),
+        }
+    }
+
+    /// Removes what is kept of helpers taken away while this node was off:
+    /// its reboot let their disks go.
+    fn sweep(&self, pods: &[Value]) {
+        let there: HashSet<String> = pods.iter().map(|pod| objects::uid_of(pod).0).collect();
+        let Ok(records) = std::fs::read_dir(self.layout.disks_dir()) else {
+            return;
+        };
+        for path in records.filter_map(Result::ok).map(|entry| entry.path()) {
+            let helper = match (path.file_stem(), path.extension()) {
+                (Some(stem), Some(json)) if json == "json" => stem.to_string_lossy().into_owned(),
+                _ => continue,
+            };
+            if there.contains(&helper) {
+                continue;
+            }
+            let swept = self.recorded(&helper).and_then(|record| match record {
+                Some(record) if record.boot != self.boot => self.forget(&record.volume, &helper),
+                _ => Ok(true),
+            });
+            if let Err(e) = swept {
+                eprintln!("helper {helper}: {e}");
+            }
+        }
     }
 
     /// Asks the kernel about one ended helper's disk, and lifts its hold
     /// when it is free.
     async fn release(&self, pod: &Value, helper: &str) -> Result<Answer, Error> {
-        let volume = pod["metadata"]["labels"][VOLUME_LABEL]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let node_mount = self.forgotten_mount(&volume).await?;
+        let volume = volume_of(pod)?;
+        let node_mount = self.node_mount(&volume).await?;
         let answer = self.ask(helper, node_mount).await?;
         if answer == Answer::Free {
-            self.forget(&volume, helper)?;
+            if !self.forget(&volume, helper)? {
+                return Ok(Answer::InUse(Vec::new()));
+            }
             lift_hold(&*self.api, &self.paths, pod).await?;
             eprintln!("volume {volume}: node {} let its disk go", self.node);
         }
         Ok(answer)
     }
 
-    /// The kubelet's own mount of the volume's disk, when the kubelet no
-    /// longer knows of it: one that restarts between a pod's unmount and the
-    /// node's forgets the second, and nobody else would undo it.
-    async fn forgotten_mount(&self, volume: &str) -> Result<Option<PathBuf>, Error> {
+    /// The kubelet's own mount of the volume's disk, and whether the kubelet
+    /// no longer knows of it: one that restarts between a pod's unmount and
+    /// the node's forgets the second, and nobody else would undo it.
+    async fn node_mount(&self, volume: &str) -> Result<Option<NodeMount>, Error> {
         let Some(claim) = self.claim(volume).await? else {
             return Ok(None);
         };
@@ -527,68 +594,74 @@ impl LiveNodeDisks {
                 .flatten()
                 .any(|v| v.as_str() == Some(&known))
         });
-        Ok((!knows).then(|| self.node_mount_path(driver, handle)))
+        Ok(Some(NodeMount {
+            path: self.node_mount_path(driver, handle),
+            forgotten: !knows,
+        }))
     }
 
     /// One question to the kernel, off the runtime's threads: a disk that
     /// does not answer may keep it for long. While it does, the disk is in
     /// use, and it is not asked twice.
-    async fn ask(&self, helper: &str, forgotten: Option<PathBuf>) -> Result<Answer, Error> {
+    async fn ask(&self, helper: &str, node_mount: Option<NodeMount>) -> Result<Answer, Error> {
         if !lock(&self.asking).insert(helper.to_owned()) {
             return Ok(Answer::InUse(Vec::new()));
         }
         let asked = tokio::task::spawn_blocking({
             let (this, helper) = (self.clone(), helper.to_owned());
             move || {
-                let answer = this.ask_kernel(&helper, forgotten.as_deref());
+                let answer = this.ask_kernel(&helper, node_mount.as_ref());
                 lock(&this.asking).remove(&helper);
                 answer
             }
         });
         match tokio::time::timeout(ASK_LIMIT, asked).await {
-            Ok(Ok(answer)) => answer.map_err(|e| Error::io("asking the kernel", e)),
+            Ok(Ok(answer)) => answer,
             Ok(Err(e)) => Err(Error::Internal(e.to_string())),
             Err(_) => Ok(Answer::InUse(Vec::new())),
         }
     }
 
-    fn ask_kernel(&self, helper: &str, forgotten: Option<&Path>) -> io::Result<Answer> {
-        let path = record_path(&self.layout, helper);
-        let record: Option<DiskRecord> = match std::fs::read(&path) {
-            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+    fn ask_kernel(&self, helper: &str, node_mount: Option<&NodeMount>) -> Result<Answer, Error> {
         // Every device of an earlier boot was let go by the reboot.
-        let device = record
+        let device = self
+            .recorded(helper)?
             .filter(|record| record.boot == self.boot)
             .map(|record| record.device());
+        self.answer_of(helper, device, node_mount)
+            .map_err(|e| Error::io("asking the kernel", e))
+    }
+
+    fn answer_of(
+        &self,
+        helper: &str,
+        device: Option<BlockDevice>,
+        node_mount: Option<&NodeMount>,
+    ) -> io::Result<Answer> {
         let in_use = |device: &Option<BlockDevice>| match device {
             Some(device) => self.kernel.in_use(device),
             None => Ok(false),
         };
-        if let Some(node_mount) = forgotten
-            && self
-                .kernel
-                .mounts()?
-                .iter()
-                .any(|m| m.mountpoint == node_mount)
+        if let Some(NodeMount {
+            path,
+            forgotten: true,
+        }) = node_mount
+            && self.kernel.mounts()?.iter().any(|m| m.mountpoint == *path)
         {
-            match self.kernel.unmount(node_mount) {
+            match self.kernel.unmount(path) {
                 Ok(()) => eprintln!(
                     "unmounted {}, which the kubelet had forgotten",
-                    node_mount.display()
+                    path.display()
                 ),
-                Err(e) => eprintln!("{} is still in use: {e}", node_mount.display()),
+                Err(e) => eprintln!("{} is still in use: {e}", path.display()),
             }
         }
-        // Without a record no host opened it, but it may still be mounted.
+        // Without a record its helper never had it open, or not for long:
+        // it may still be mounted.
         let pod_dir = self.kubelet.join("pods").join(helper).join("volumes");
-        let mounted = self
-            .kernel
-            .mounts()?
-            .iter()
-            .any(|m| m.mountpoint.starts_with(&pod_dir) || Some(&*m.mountpoint) == forgotten);
+        let mounted = self.kernel.mounts()?.iter().any(|m| {
+            m.mountpoint.starts_with(&pod_dir) || node_mount.is_some_and(|n| m.mountpoint == n.path)
+        });
         if mounted || in_use(&device)? {
             let holders = device.map_or_else(Vec::new, |d| self.kernel.holders(&d));
             return Ok(Answer::InUse(holders));
@@ -596,8 +669,13 @@ impl LiveNodeDisks {
         Ok(Answer::Free)
     }
 
-    /// Removes what this node kept of the volume, whose disk is leaving.
-    fn forget(&self, volume: &str, helper: &str) -> Result<(), Error> {
+    /// Removes what this node kept of the volume, whose disk is leaving, and
+    /// answers whether it did: not while a host of it may be starting. A
+    /// directory that is not such a volume's is nobody's to remove here.
+    fn forget(&self, volume: &str, helper: &str) -> Result<bool, Error> {
+        let Some(_start) = self.starts.try_hold(volume) else {
+            return Ok(false);
+        };
         let gone = |path: &Path, removed: io::Result<()>| match removed {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 Err(Error::io(format!("removing {}", path.display()), e))
@@ -605,12 +683,17 @@ impl LiveNodeDisks {
             _ => Ok(()),
         };
         // A published volume comes back on a fresh mount.
-        if !self.layout.published(volume).exists() {
+        let on_a_disk = matches!(
+            records::load_claim_state(&self.layout, volume)?,
+            ClaimState::Current(record) if matches!(record.claim, ClaimKind::Disk { .. })
+        );
+        if on_a_disk && !self.layout.published(volume).exists() {
             let dir = self.layout.volume_dir(volume);
             gone(&dir, std::fs::remove_dir_all(&dir))?;
         }
         let record = record_path(&self.layout, helper);
-        gone(&record, std::fs::remove_file(&record))
+        gone(&record, std::fs::remove_file(&record))?;
+        Ok(true)
     }
 
     async fn tell_holders(&self, pod: &Value, holders: &[MountHolder]) {
@@ -632,8 +715,22 @@ impl LiveNodeDisks {
             self.node
         );
         eprintln!("{message}");
-        self.tell_in_use(volume, &message).await;
+        self.tell(volume, IN_USE_REASON, &message).await;
     }
+}
+
+/// The volume whose disk the helper `pod` holds. Its label is what whoever
+/// made the pod says: anything but a volume's id is refused.
+fn volume_of(pod: &Value) -> Result<String, Error> {
+    let label = pod["metadata"]["labels"][VOLUME_LABEL]
+        .as_str()
+        .unwrap_or_default();
+    label.parse::<VolumeId>().map_err(|_| {
+        Error::FailedPrecondition(format!(
+            "its label {VOLUME_LABEL} {label:?} is no volume's id"
+        ))
+    })?;
+    Ok(label.to_owned())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -644,15 +741,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[tonic::async_trait]
 impl NodeDisks for LiveNodeDisks {
-    async fn tell_in_use(&self, volume: &str, message: &str) {
-        let claim = match self.claim(volume).await {
-            Ok(claim) => claim.as_ref().and_then(objects::claim_served),
-            Err(_) => None,
-        };
-        let Some(claim) = claim else { return };
-        if let Err(e) = tell(&*self.api, &claim, IN_USE_REASON, &self.node.0, message).await {
-            eprintln!("volume {volume}: no event on its claim: {e}");
-        }
+    async fn tell(&self, volume: &str, reason: &str, message: &str) {
+        let (kube, paths) = (&*self.api, &self.paths);
+        tell(kube, paths, volume, reason, &self.node.0, message).await;
     }
 
     async fn make(
@@ -718,7 +809,9 @@ impl NodeDisks for LiveNodeDisks {
         let helper = objects::uid_of(&pod).0;
         let disk = claim["spec"]["volumeName"].as_str().unwrap_or_default();
         let dir = self.find(volume, &helper, disk)?;
-        if !helper::mark_of(&dir).exists() {
+        // A disk that answers an error here is mounted: whoever opens it
+        // finds the error, and spends the mount.
+        if matches!(helper::mark_of(&dir).try_exists(), Ok(false)) {
             return Err(Error::Unavailable(format!(
                 "volume {volume}: its disk on node {} is not open yet",
                 self.node
@@ -943,6 +1036,28 @@ mod tests {
                 .len()
         }
 
+        /// The claim's record, as NodePublish writes it.
+        fn keep_claim(&self) {
+            let claim = ClaimKind::Disk {
+                name: agentfs_contracts::name::VolumeName::parse("v").unwrap(),
+                settings: records::VolumeSettings {
+                    mirrors: vec![],
+                    patch_remote: None,
+                    claim: crate::claim::ClaimSettings::default(),
+                    server_mirror: None,
+                    live_patches: false,
+                },
+                id: ID.parse().unwrap(),
+                opened: None,
+            };
+            let record = records::ClaimRecord {
+                v: records::CLAIM_RECORD_VERSION,
+                capacity_bytes: 0,
+                claim,
+            };
+            records::store_claim(&self.disks.layout, ID, &record).unwrap();
+        }
+
         fn held(&self) -> bool {
             HelperObjects::read(vec![], self.cluster.helper_pods())
                 .iter()
@@ -1059,6 +1174,7 @@ mod tests {
         bench.disks.here(ID).await.unwrap();
         assert_eq!(bench.round().await, 0, "a live helper is left alone");
         assert!(bench.held());
+        bench.keep_claim();
         bench.end_helper().await;
         assert_eq!(bench.round().await, 1, "still mounted");
         *lock(&bench.kernel.kept) = true;
@@ -1066,7 +1182,9 @@ mod tests {
         assert_eq!(bench.round().await, 1, "kept by another mount namespace");
         assert!(bench.held());
         *lock(&bench.kernel.kept) = false;
-        std::fs::create_dir_all(bench.disks.layout.volume_dir(ID)).unwrap();
+        let starting = bench.disks.starts.hold(ID).await;
+        assert_eq!(bench.round().await, 1, "a host of it may be starting");
+        drop(starting);
         assert_eq!(bench.round().await, 0);
         assert_eq!(bench.cluster.helper_nodes(), [""; 0]);
         assert!(!bench.disks.layout.volume_dir(ID).exists());
@@ -1076,6 +1194,61 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// A helper whose disk no host ever opened is asked about all the same.
+    ///
+    /// Mutation: write the device down in `here` alone.
+    #[tokio::test]
+    async fn a_disk_no_host_came_to_is_asked_about_too() {
+        let bench = bench();
+        let dir = bench.mounted("ext4").await;
+        assert_eq!(bench.round().await, 0);
+        bench.end_helper().await;
+        bench.kernel.unmount(&dir).unwrap();
+        *lock(&bench.kernel.kept) = true;
+        assert_eq!(bench.round().await, 1, "kept by another mount namespace");
+        *lock(&bench.kernel.kept) = false;
+        assert_eq!(bench.round().await, 0);
+    }
+
+    /// Whoever may make a pod in the disks' namespace writes its label: it
+    /// removes no directory but a volume's on a disk of its own.
+    ///
+    /// Mutation: remove whatever the label names.
+    #[tokio::test]
+    async fn a_helpers_label_removes_no_other_volume() {
+        let bench = bench();
+        let other = bench.disks.layout.volume_dir(ID);
+        std::fs::create_dir_all(other.join("state")).unwrap();
+        let mut pod = helper_set(ID, &NodeName("a".into()), &image())["spec"]["template"].clone();
+        pod["metadata"]["name"] = json!("made-by-hand");
+        pod["metadata"]["uid"] = json!("u");
+        pod["metadata"]["deletionTimestamp"] = json!("2030-01-01T00:00:00Z");
+        pod["spec"]["nodeName"] = json!("a");
+        pod["status"] = json!({"phase": "Succeeded"});
+        for label in ["", "..", ID] {
+            pod["metadata"]["labels"][VOLUME_LABEL] = json!(label);
+            bench.cluster.put(&bench.disks.paths.pods(), pod.clone());
+            bench.round().await;
+            assert!(other.join("state").exists(), "{label:?}");
+        }
+        assert!(!bench.held(), "a volume's id is let go");
+    }
+
+    /// What was kept of a helper taken away while this node was off goes once
+    /// the node is back.
+    #[tokio::test]
+    async fn what_a_dead_node_kept_goes_when_it_is_back() {
+        let mut bench = bench();
+        bench.mounted("ext4").await;
+        bench.disks.here(ID).await.unwrap();
+        bench.keep_claim();
+        bench.disks.sweep(&[]);
+        assert!(bench.disks.layout.volume_dir(ID).exists(), "the same boot");
+        bench.disks.boot = "the next".into();
+        bench.disks.sweep(&[]);
+        assert!(!bench.disks.layout.volume_dir(ID).exists());
     }
 
     #[tokio::test]

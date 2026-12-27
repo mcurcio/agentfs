@@ -176,6 +176,9 @@ class Node(rpc.NodeServicer):
     def NodeUnstageVolume(self, request, context):
         disk, path = request.volume_id, request.staging_target_path
         self.shared.call("unstage", disk)
+        if not context.is_active():
+            # A driver that died with the call: nothing is unmounted.
+            raise RuntimeError(f"{disk}: the kubelet that asked is gone")
         if mounted(path):
             device = run("findmnt", "-n", "-o", "SOURCE", "--mountpoint", path)
             run("umount", path)

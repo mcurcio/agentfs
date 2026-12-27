@@ -106,6 +106,7 @@ on() { # node command...
   shift
   kd exec "$(plugin_on "$node")" -c agentfs-csi -- "$@"
 }
+plugin_said() { kd logs "$(plugin_on "$1")" -c agentfs-csi | grep -F "$2" >/dev/null; } # node text
 running_pod_on() { # node: the app's Ready pod there
   local pod
   pod=$(ka get pods -l app=app --field-selector "spec.nodeName=$1" -o go-template --template \
@@ -270,6 +271,7 @@ kill -0 $DRAIN 2>/dev/null || fail "the drain ended with the disk still mounted:
 [ -n "$(helper_on "$NODE_A")" ] || fail "$NODE_A's helper left before the disk was unmounted"
 docker exec "$NODE_A" systemctl restart kubelet
 shared 'rm pause-unstage'
+until_ok 120 "the kubelet forgot the disk's second mount, and $NODE_A's plugin unmounts it" plugin_said "$NODE_A" "which the kubelet had forgotten"
 wait $DRAIN || fail "the drain failed: $(tail -n 5 "$W/drain")"
 pass "the drain exits 0"
 no_helper_on "$NODE_A" || fail "$NODE_A's helper is still there"

@@ -64,6 +64,7 @@ spec:
         e.values == ['true']))) ||
         has(pv.spec.csi.volumeAttributes) &&
         'identity' in pv.spec.csi.volumeAttributes &&
+        pv.spec.csi.volumeHandle.matches(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
         pv.spec.csi.volumeAttributes['identity'].matches(r'^\{"version":1,"volume":\{"name":"[^"]+","id":"' + pv.spec.csi.volumeHandle + r'"\},"home":\{"kind":"disk"\}') &&
         has(pv.spec.nodeAffinity) && has(pv.spec.nodeAffinity.required) &&
         pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
@@ -114,6 +115,8 @@ spec:
         request.namespace != 'agentfs-disks' ||
         (request.operation == 'CREATE' ?
         variables.node != '' && object.metadata.name.startsWith('agentfs-disk-') &&
+        !has(object.spec.volumeName) && !has(object.spec.dataSource) &&
+        !has(object.spec.dataSourceRef) &&
         has(object.metadata.annotations) &&
         'volume.kubernetes.io/selected-node' in object.metadata.annotations &&
         object.metadata.annotations['volume.kubernetes.io/selected-node'] == variables.node &&
@@ -127,9 +130,9 @@ spec:
         has(object.metadata.annotations) &&
         'agentfs.mcurcio.github.io/made' in object.metadata.annotations))
       message: >-
-        in the disks' namespace the node plugin's account may only make a disk's
-        claim for its own node, annotate one, and delete one that no volume was
-        made on (no annotation agentfs.mcurcio.github.io/made)
+        in the disks' namespace the node plugin's account may only make a new
+        disk's claim for its own node (no volumeName or data source), annotate
+        one, and delete one that no volume was made on (no annotation agentfs.mcurcio.github.io/made)
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

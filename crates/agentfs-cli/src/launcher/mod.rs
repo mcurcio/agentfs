@@ -261,9 +261,11 @@ pub(crate) fn busy() -> ExitCode {
 /// Holds `mark` (`--open-mark`) until this process ends, before anything
 /// of the state area is touched: whoever unmounts its disk waits for that
 /// end. Where the mark is not there the disk is not mounted here, or is
-/// being let go: said, and exit 75, for the caller to try again.
+/// being let go: said, and exit 75, for the caller to try again. A mark that
+/// answers an error is on a disk that has failed: exit 1.
 fn hold_open_mark(mark: Option<&Path>) -> std::result::Result<(), ExitCode> {
     let Some(mark) = mark else { return Ok(()) };
+    use agentfs_os::open_mark::HoldError;
     match agentfs_os::open_mark::hold(mark) {
         Ok(held) => {
             // Let go by the process's end alone, after everything that writes.
@@ -272,7 +274,10 @@ fn hold_open_mark(mark: Option<&Path>) -> std::result::Result<(), ExitCode> {
         }
         Err(e) => {
             eprintln!("error: --open-mark {e} (nothing was read or written)");
-            Err(ExitCode::from(EXIT_BUSY))
+            Err(match e {
+                HoldError::NotOpen { .. } => ExitCode::from(EXIT_BUSY),
+                HoldError::Io { .. } => ExitCode::FAILURE,
+            })
         }
     }
 }

@@ -343,9 +343,15 @@ assert_eq "$NODE_NAME" "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.d
   "the node id is the node's name"
 TOPOLOGY=topology.agentfs.mcurcio.github.io/node
 PLUGIN_TOPOLOGY=topology.agentfs.mcurcio.github.io/plugin
-assert_eq "$TOPOLOGY $PLUGIN_TOPOLOGY" \
+DISK_TOPOLOGY=topology.agentfs.mcurcio.github.io/disk
+# A node says it takes volumes on disks of their own where they are installed.
+EXPECTED="$TOPOLOGY $PLUGIN_TOPOLOGY"
+if kubectl get role -n agentfs-disks agentfs-csi-disks-node >/dev/null 2>&1; then
+  EXPECTED="$DISK_TOPOLOGY $EXPECTED"
+fi
+assert_eq "$EXPECTED" \
   "$(kubectl get csinode "$NODE_NAME" -o jsonpath="{.spec.drivers[?(@.name==\"$DRIVER\")].topologyKeys[*]}" | tr ' ' '\n' | sort | xargs)" \
-  "the driver's topology keys: the node's and the plugin's"
+  "the driver's topology keys: the node's, the plugin's and, with disks, the disks'"
 deadline=$((SECONDS + 60))
 until [ "$(kubectl get node "$NODE_NAME" -o go-template="{{index .metadata.labels \"$TOPOLOGY\"}}")" = "$NODE_NAME" ]; do
   [ $SECONDS -lt $deadline ] || fail "the node never got the label $TOPOLOGY=$NODE_NAME"

@@ -1047,7 +1047,8 @@ impl<T> Serving<T> {
     ///
     /// # Errors
     ///
-    /// A worker's failure, or the actor's stop.
+    /// A worker's failure, or a volume whose last writes may not be on its
+    /// disk ([`Domains::stop_report`]).
     pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
         self.fetcher.end();
         let Serving { held, host, .. } = self;
@@ -1057,6 +1058,9 @@ impl<T> Serving<T> {
         };
         if let Held::Volume(mut domains) = held {
             domains.stop_mirrors(push_grace);
+            let report = domains.stop_report();
+            drop(domains);
+            return waited.and(report.outcome().map_err(Into::into));
         }
         waited
     }

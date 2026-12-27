@@ -295,13 +295,16 @@ fn parts(path: &str) -> (&str, Vec<(String, String)>) {
     (path, selectors)
 }
 
+/// Every call lets the other tasks run first, as one over a network does.
 #[tonic::async_trait]
 impl Api for FakeCluster {
     async fn get(&self, path: &str) -> Result<Option<Value>, KubeError> {
+        tokio::task::yield_now().await;
         Ok(self.at(path))
     }
 
     async fn list(&self, path: &str) -> Result<(Vec<Value>, String), KubeError> {
+        tokio::task::yield_now().await;
         let (collection, selectors) = parts(path);
         let version = *self.changes.borrow();
         let items = self
@@ -318,6 +321,7 @@ impl Api for FakeCluster {
     }
 
     async fn create(&self, collection: &str, object: &Value) -> Result<Made, KubeError> {
+        tokio::task::yield_now().await;
         let path = format!(
             "{collection}/{}",
             object["metadata"]["name"].as_str().unwrap()

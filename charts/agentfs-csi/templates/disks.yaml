@@ -1,4 +1,7 @@
 {{- if .Values.disks.enabled }}
+{{- if eq .Values.disks.namespace .Release.Namespace }}
+{{- fail "disks.namespace: the disks need a namespace of their own, not the driver's: whoever may make pods there can use every disk (docs/csi.md)" }}
+{{- end }}
 # Volumes on disks of their own (docs/csi.md "Volumes on a disk of their
 # own"): the namespace of the disks' claims and of the helpers that keep them
 # mounted, and what the driver may do for them.

@@ -606,6 +606,8 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `volume.rs` | The supported access modes |
 | `disk.rs` | Which node may hold a volume's base disk, pure: from the helpers and nodes the cluster shows, the attach or detach step's next move |
 | `disk_objects.rs` | The objects volumes' own disks are made of: the disk's claim, the helper's StatefulSet and its finalizer, the events; and what is read back from them |
+| `disk_api.rs` | What both sides of a volume's own disk do through the cluster's API: take a hold off, say something on a claim |
+| `volume_locks.rs` | One lock per volume of the node, for whoever changes what a host of it would start on |
 | `disk_holding.rs` | The controller's side of a volume's own disk: makes and ends helpers until one node has the disk, or none, and says on the claim what it waits for ([csi](csi.md#16-volumes-on-a-disk-of-their-own)) |
 | `node_disk.rs` | The node plugin's side (`NodeDisks`): claims the disk, finds its mount and the device behind it, asks for a fresh mount, and takes a helper's finalizer off once this node's kernel no longer uses the device |
 | `fake_cluster.rs` | Tests only: an in-memory Kubernetes API with the kubelet's and the StatefulSet controller's part |

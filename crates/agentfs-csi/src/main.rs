@@ -347,6 +347,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let disks = node_disks(&cli, &node_id, &layout, &kube)?;
     if let Some(disks) = &disks {
         cfg.disks = Arc::new(disks.clone());
+        cfg.starts = disks.starts.clone();
     }
     match kube {
         Ok(kube) if !cli.namespace.is_empty() => {

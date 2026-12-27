@@ -24,7 +24,7 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::session::Sessions;
 use agentfs_engine::state_area::TreeStateArea;
 use agentfs_engine::store::TreeStore;
-use agentfs_engine::tree_actor::Recording;
+use agentfs_engine::tree_actor::{Recording, StopReport};
 use agentfs_trees::TreesService;
 use agentfs_volume::VolumeService;
 
@@ -383,6 +383,12 @@ impl Domains {
     /// Whether Volume has released the volume (`VolumeReleased` consumed).
     pub fn released(&self) -> bool {
         self.released
+    }
+
+    /// What says, once the domains and everything they gave out are dropped,
+    /// whether the volume's stop wrote everything.
+    pub fn stop_report(&self) -> StopReport {
+        self.sessions.recording().stop_report()
     }
 
     /// Whether the tree actor has stopped after a recording failure.
