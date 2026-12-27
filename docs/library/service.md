@@ -301,7 +301,8 @@ opened, each in turn. `unpublish()` steps the stop: the views closed, the
 release written once every record is built and no fork is live, then the
 cache kept, settled (removed only once fenced and saved, or by `evict`). Each answers at once with the cache's phase and its CSI
 answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
-`RunPatches`, `OpenViews`, `CloseViews`). The home's reads and writes run
+`RunPatches`, `OpenViews`, `CloseViews`). Each also makes at once a
+call on the home that waits for its retry. The home's reads and writes run
 on the host's worker thread; their results, and the host's own wakes (a new
 built point, a retry due), reach the caller through `notify` as
 `HomeEvent`s, which it hands to `on`. `watch()` gives the figures the

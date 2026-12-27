@@ -224,8 +224,9 @@ come sooner wait for the interval's end and go together.
   answers a merge goes at once. A stop publishes nothing there: saves that
   wait for the interval are in the history, and reach the branch at the next
   start.
-- **A home that fails** is asked again on the retry schedule alone, whatever
-  its interval, and one that lost writes is sent them again at once: a pod
+- **A home that fails** is asked again on the retry schedule whatever its
+  interval, and at once each time the kubelet asks for a pod's volume to
+  start or to leave; one that lost writes is sent them again at once. A pod
   that leaves waits for its home's answers.
 - **A mirror of a remote-backed volume** is sent only what the home holds, so
   it trails by the home's interval too.

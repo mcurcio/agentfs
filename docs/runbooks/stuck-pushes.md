@@ -342,7 +342,8 @@ order kept whatever happens runs kube-controller-manager with
 Nearly always the fix is the home's: make it reachable, give the credential
 back its write access, lift the hook or rule that refuses
 `refs/agentfs/<volume>/v0/*`, turn `atomic` back on. The host writes again
-on its schedule; the drain goes on by itself once the release lands.
+on its schedule, and for a pod that is leaving at the kubelet's next call,
+within about two minutes; the drain goes on by itself once the release lands.
 Compare what the home holds with the cache:
 
 ```sh

@@ -1802,6 +1802,11 @@ host exits 0, the target and the record go, and once the cache has settled the
 claim's `csi.json`, login and settings go too (`volume <handle> left this
 node: ...`). The next NodeUnpublish answers OK. Until then the old pod
 stays `Terminating`, and a drain ends only once the home holds everything.
+Each NodeUnpublish also asks a home that failed again at once, and so does
+each NodePublish of a pod that waits for its cache to be laid out. The
+kubelet repeats either at most about two minutes apart, so the home is asked
+that soon after it is back, not after the retry schedule's wait of up to 15
+minutes. The pod then leaves at a later call, two or three in all.
 
 The new pod waits for the same moment at the attach step (§2, §7).
 Kubernetes attaches a ReadWriteOncePod volume to one node at a time, and

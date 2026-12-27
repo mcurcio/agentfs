@@ -221,6 +221,8 @@ struct Node {
     closes: usize,
     /// How many times the host asked for its views served.
     opens: usize,
+    /// How long its host waits after a failed call.
+    retry: RetrySchedule,
 }
 
 impl Node {
@@ -238,6 +240,7 @@ impl Node {
             hold_close: false,
             closes: 0,
             opens: 0,
+            retry: QUICK,
         };
         node.open(made);
         node
@@ -252,6 +255,7 @@ impl Node {
         let cache = self.cache(made);
         let lock = cache.lock().unwrap();
         let (launcher, publish) = launcher_and_publish();
+        let launcher = launcher.with_retry(self.retry);
         let (sent, events) = mpsc::channel();
         self.events = events;
         let notify: agentfs_service::HomeNotify = Arc::new(move |event| {
@@ -801,6 +805,98 @@ fn a_leaving_waits_for_no_interval_after_a_failed_call() {
     Node::home_back(&made, &away);
     let _ = node.unpublish();
     node.until("settled", |node| node.ended);
+}
+
+/// A pod that leaves while its home is down is asked to again and again;
+/// once the home is back the first of those calls ends it, whatever is left
+/// of the retry schedule's wait, a restart's confirm among what waited.
+/// Mutation: let an Unpublish wait for the retry → red.
+#[test]
+fn a_repeated_unpublish_asks_a_sleeping_home_at_once() {
+    let slow = RetrySchedule {
+        base: Duration::from_secs(3600),
+        cap: Duration::from_secs(3600),
+    };
+    for restarted in [false, true] {
+        let made = made("");
+        let mut node = Node::new(&made, "pod-a");
+        node.host = None;
+        node.retry = slow;
+        node.open(&made);
+        node.serve();
+        let away = Node::home_away(&made);
+        if restarted {
+            node.host = None;
+            node.open(&made);
+            node.until_a_call_failed();
+        }
+        let _ = node.unpublish();
+        node.until_a_call_failed();
+        node.handle_for(Duration::from_millis(500));
+        // Still down: the call is made, fails and waits again.
+        let _ = node.unpublish();
+        node.handle_for(Duration::from_millis(500));
+        assert!(!node.ended);
+        Node::home_back(&made, &away);
+        node.handle_for(Duration::from_millis(500));
+        assert!(!node.ended, "the schedule alone would wait an hour");
+        let _ = node.unpublish();
+        node.until("settled", |node| node.ended);
+        assert_eq!(made.line().1.kind(), LineKind::Release, "{restarted}");
+    }
+}
+
+/// The same for a pod that starts: the Publish after the home is back lays
+/// its cache out. Mutation: let a Publish wait for the retry → red.
+#[test]
+fn a_repeated_publish_asks_a_sleeping_home_at_once() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.host = None;
+    node.retry = RetrySchedule {
+        base: Duration::from_secs(3600),
+        cap: Duration::from_secs(3600),
+    };
+    node.open(&made);
+    let away = Node::home_away(&made);
+    assert_eq!(node.publish(), Answer::Unavailable(None));
+    node.until_a_call_failed();
+    Node::home_back(&made, &away);
+    node.handle_for(Duration::from_millis(500));
+    assert!(!node.serving(), "the schedule alone would wait an hour");
+    let _ = node.publish();
+    node.until("serving", Node::serving);
+}
+
+/// The timer of a wait an Unpublish ended wakes nothing: the call that
+/// failed since waits its own time. Mutation: let any timer wake what
+/// waits → red.
+#[test]
+fn a_timer_of_an_ended_wait_wakes_nothing() {
+    let wait = Duration::from_secs(4);
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.host = None;
+    node.retry = RetrySchedule {
+        base: wait,
+        cap: wait,
+    };
+    node.open(&made);
+    node.serve();
+    let away = Node::home_away(&made);
+    let _ = node.unpublish();
+    node.until_a_call_failed();
+    // Half of the first wait gone, the call is made, fails and waits anew.
+    node.handle_for(wait / 2);
+    let asked = Instant::now();
+    let _ = node.unpublish();
+    node.handle_for(Duration::from_millis(500));
+    Node::home_back(&made, &away);
+    // Past the first wait's end, before the second's.
+    node.handle_for(wait * 3 / 4 - Duration::from_millis(500));
+    assert!(!node.ended || asked.elapsed() >= wait);
+    node.until("settled", |node| node.ended);
+    assert!(asked.elapsed() >= wait);
 }
 
 /// A second remote gets nothing before the lay-out's stage lands on the
