@@ -564,7 +564,7 @@ fn a_member_cut_and_grown_back_is_recorded_as_it_reads() {
 
 /// A stop that was not clean, with every group as its last point holds
 /// it: the recovery commits nothing (a save of nothing, R8.2), and the
-/// group's next point copies every member whole. A member's mode, length
+/// group's next point holds every member whole. A member's mode, length
 /// or one byte changed, or a member no point holds, makes the recovery
 /// point.
 #[test]
@@ -585,7 +585,8 @@ fn a_recovery_point_of_an_unchanged_group_commits_nothing() {
     drop(run);
     let run = open(tmp.path());
     assert_eq!(run.points(tmp.path()).len(), 2, "nothing changed: no point");
-    // The next point copies all: the state after the open knows nothing.
+    // The recovery compared every byte, so the next point copies what is
+    // written after it, and still holds the whole group.
     let db = run.open_member("s.db");
     run.write("s.db", db, 0, &page(4));
     run.sync("s.db", db);
@@ -711,6 +712,51 @@ fn a_hot_journal_at_the_first_open_is_one_point_at_its_rollback() {
     assert_eq!(made.len(), 3, "the journal's unlink is the commit");
     assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), page(1));
     assert_eq!(member_at(tmp.path(), &made[0], "s.db-journal"), None);
+}
+
+/// A point that cannot begin (no file handle for the area) is owed: the
+/// next sync, with no write between, makes it, and a program that only
+/// reads after it, or a clean stop, never finds the change unrecorded.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_point_that_never_began_is_made_by_the_next_call() {
+    for next in ["sync", "read", "stop"] {
+        let tmp = tempfile::tempdir().unwrap();
+        volume(tmp.path());
+        let run = open(tmp.path());
+        let db = run.open_member("s.db");
+        run.write("s.db", db, 0, &page(1));
+        run.sync("s.db", db);
+        run.settle();
+        run.write("s.db", db, 0, &page(2));
+        let failing = agentfs_failpoints::configure("tree.point_begin=error").unwrap();
+        assert!(
+            run.call("s.db").synced(db).is_err(),
+            "{next}: the sync fails"
+        );
+        drop(failing);
+        assert_eq!(run.points(tmp.path()).len(), 1, "{next}: no point");
+        match next {
+            "sync" => run.sync("s.db", db),
+            "read" => {
+                let wal = run.open_member("s.db-wal");
+                run.close("s.db-wal", wal);
+                run.unlink("s.db-wal");
+                run.close("s.db", db);
+            }
+            _ => {}
+        }
+        if next != "stop" {
+            run.settle();
+        }
+        drop(run);
+        let made = points(tmp.path());
+        assert_eq!(
+            member_at(tmp.path(), &made[0], "s.db").unwrap(),
+            page(2),
+            "{next}: the change is recorded"
+        );
+    }
 }
 
 /// A point's copy that fails leaves no point and its batches unread; the

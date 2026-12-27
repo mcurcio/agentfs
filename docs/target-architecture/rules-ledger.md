@@ -513,7 +513,8 @@ and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's
   point after the call. While it is in use no point of any kind is made, except before another writer's change and
   at a rename across two groups. *Design choice:* a trigger whose group is as its last point holds it, its members
   and their bytes, makes none, whatever calls were made since (that point holds the instant, as R8.2's save of
-  nothing).
+  nothing). The engine makes one still where a member is another file with those bytes, its mode or owner differs, or
+  the last point is not built into history yet: a point too many, never one too few.
   Tests: `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`,
   `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`,
   `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`,

@@ -122,13 +122,9 @@ impl PointStart {
         if last.members.is_empty() {
             return Ok(true);
         }
-        let Some(head) = last.at.head(self.tree) else {
-            return Ok(false);
-        };
-        let blobs = Blobs::default();
-        let commit = GitCommit::new(last.at.repo(), head, &blobs)?;
-        let stores = Stores::new();
-        let none = Ranges::new();
+        // What costs no read of history first: a log's new length is seen
+        // before a byte of the database is.
+        let mut files = Vec::with_capacity(last.members.len());
         for member in &last.members {
             if self.known.get(&member.path) != Some(&member.object) {
                 return Ok(false);
@@ -139,19 +135,28 @@ impl PointStart {
                 Err(e) => return Err(e.into()),
             };
             let (meta, len) = area_meta(&fd)?;
+            let before = self.before.get(&member.object).map(|(_, len)| *len);
+            if meta != member.meta || before != Some(len) {
+                return Ok(false);
+            }
+            files.push((member, AreaFile(std::fs::File::from(fd), len)));
+        }
+        let Some(head) = last.at.head(self.tree) else {
+            return Ok(false);
+        };
+        let blobs = Blobs::default();
+        let commit = GitCommit::new(last.at.repo(), head, &blobs)?;
+        let stores = Stores::new();
+        let none = Ranges::new();
+        for (member, file) in &files {
             let within = self
                 .written
                 .as_ref()
                 .map(|written| written.get(&member.object).unwrap_or(&none));
             let value = &member.file.value;
-            if meta != member.meta
-                || !stores.store(value.keep()).holds(
-                    value,
-                    &member.path,
-                    &commit,
-                    &AreaFile(std::fs::File::from(fd), len),
-                    within,
-                )?
+            if !stores
+                .store(value.keep())
+                .holds(value, &member.path, &commit, file, within)?
             {
                 return Ok(false);
             }
@@ -338,6 +343,8 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()
 impl TreeActor {
     /// Begins a point of `group` in `tree` under the lock: takes what the
     /// copy compares with. It appends nothing ([`TreeActor::point_open`]).
+    /// One that fails here is owed still ([`TreeActor::point_made`]).
+    /// Failpoint `tree.point_begin`.
     ///
     /// # Errors
     ///
@@ -356,6 +363,7 @@ impl TreeActor {
         // The last point as built, when the builder has it by now.
         self.caught_up();
         let form = self.member_of(tree, &group.0)?.3;
+        agentfs_failpoints::hit("tree.point_begin")?;
         let area = self.untracked_area(tree)?;
         let t = self.tree(tree)?;
         let mut known: BTreeMap<String, u64> = t.group_members(&group.0).into_iter().collect();
@@ -535,6 +543,7 @@ impl TreeActor {
                 &GroupKey(g.group.clone()),
                 g.members.iter().map(|m| (m.path.clone(), m.object)),
             );
+            self.point_made(tree, &GroupKey(g.group.clone()));
         }
         self.touch(tree, recorded, keys);
         self.count_save(started);
@@ -769,10 +778,11 @@ impl TreeActor {
         &mut self,
         start: PointStart,
     ) -> Result<Option<RecordNo>> {
+        let (tree, group) = (start.tree, start.group.clone());
         if start.unchanged() {
+            self.point_made(tree, &group);
             return Ok(None);
         }
-        let (tree, group) = (start.tree, start.group.clone());
         let mut opened = None;
         let done = (|| {
             let point = *opened.insert(self.point_open()?);

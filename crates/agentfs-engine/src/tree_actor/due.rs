@@ -32,9 +32,10 @@ pub(in crate::tree_actor) enum Answered {
     /// `Due::Save`: the close begun, as RELEASE has always begun it; its
     /// `CloseBegun` record is its receipt.
     Closing(CloseStart),
-    /// `Due::Point`: a point begun under the lock, its first record
-    /// appended; its copy runs off the lock with the group's gate held
-    /// (`Recording::copy_point`), then its step.
+    /// `Due::Point`: a point begun under the lock; it is compared with the
+    /// last and, where it differs, opened and copied off the lock with the
+    /// group's gate held (`Recording::copy_point`), then its step. One
+    /// dropped before [`TreeActor::point_made`] is due again.
     Point(PointStart),
 }
 
@@ -555,6 +556,16 @@ impl TreeActor {
                 self.point_begin(tree, plan.group, plan.written, plan.reason, plan.by)
                     .map(Answered::Point)
             }
+        }
+    }
+
+    /// The due point of `group` is recorded, or is what its last one holds.
+    pub(in crate::tree_actor) fn point_made(&mut self, tree: TreeId, group: &GroupKey) {
+        let Asking {
+            triggers, groups, ..
+        } = &mut self.asking;
+        if let Some(state) = groups.get_mut(&(tree, group.clone())) {
+            triggers.point_made(state);
         }
     }
 

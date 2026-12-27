@@ -17,6 +17,12 @@ design was reviewed on 2026-10-12.
   history, and so a restore, a fork or a mirror, did not. A cut now counts as
   written from its new length on.
 
+- **A database's change could stay unrecorded after a failed fsync.** A point
+  that could not begin (the state area could not be opened, for example out of
+  file handles) failed the call, but the next call took its change for
+  recorded. It is now owed until it is made: the group's next call, or a stop,
+  makes it.
+
 - **Opening a WAL-mode SQLite database to read it made a commit.** Its last
   close makes and unlinks a log, which counted as a change; so did writing the
   bytes already there. A database is now compared with its last point first,

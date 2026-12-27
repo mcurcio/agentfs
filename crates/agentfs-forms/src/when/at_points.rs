@@ -75,6 +75,8 @@ pub struct GroupState {
     writer: Option<WriterAt>,
     /// The `-journal` is in use: a rollback transaction is in flight.
     in_use: bool,
+    /// A point handed over and not yet said made ([`GroupState::made`]).
+    owed: bool,
 }
 
 impl GroupState {
@@ -98,6 +100,20 @@ impl GroupState {
     pub(super) fn lost(&mut self) {
         self.written = None;
         self.dirty = true;
+        self.owed = false;
+    }
+
+    /// The point handed over is made.
+    pub(super) fn made(&mut self) {
+        self.owed = false;
+    }
+
+    /// The state for the next ask: a point still owed was not made.
+    pub(super) fn asked(&mut self) -> &mut Self {
+        if self.owed {
+            self.lost();
+        }
+        self
     }
 
     /// The point due now, for `reason`: what changed since the last is
@@ -109,6 +125,7 @@ impl GroupState {
             .map(|w| w.into_iter().collect());
         self.dirty = false;
         self.bytes = 0;
+        self.owed = true;
         Due::Point(PointPlan {
             group: self.key.clone(),
             written,
@@ -342,6 +359,8 @@ mod tests {
         triggers: Triggers,
         state: TriggerState,
         by: WriterAt,
+        /// Whether each point due is made.
+        makes: bool,
     }
 
     impl Calls {
@@ -355,7 +374,17 @@ mod tests {
                     GroupKey("s.db".into()),
                 ),
                 by: writer("a"),
+                makes: true,
             }
+        }
+
+        /// `due`, its point said made, as the engine does before the
+        /// group's next call.
+        fn made(&mut self, due: Due) -> Due {
+            if self.makes && matches!(due, Due::Point(_)) {
+                self.triggers.point_made(&mut self.state);
+            }
+            due
         }
 
         /// A write whose first byte is not zero: `writing`'s answer, before
@@ -383,6 +412,7 @@ mod tests {
                     member: Some(member(object)),
                 },
             );
+            let before = self.made(before);
             let after = self.triggers.wrote(
                 &mut self.state,
                 &Wrote {
@@ -392,12 +422,13 @@ mod tests {
                     member: Some(member(object)),
                 },
             );
+            let after = self.made(after);
             (before, after)
         }
 
         /// The group's first write-open, its journal found hot or not.
         fn open_first(&mut self, object: u64, journal_hot: bool) -> Due {
-            self.triggers.opened(
+            let due = self.triggers.opened(
                 &mut self.state,
                 &Opened {
                     object,
@@ -406,7 +437,8 @@ mod tests {
                     journal_hot,
                     member: Some(member(object)),
                 },
-            )
+            );
+            self.made(due)
         }
 
         fn truncate(&mut self, object: u64, to: u64) -> (Due, Due) {
@@ -419,6 +451,7 @@ mod tests {
                     member: Some(member(object)),
                 },
             );
+            let before = self.made(before);
             let after = self.triggers.truncated(
                 &mut self.state,
                 &Truncated {
@@ -428,22 +461,24 @@ mod tests {
                     member: Some(member(object)),
                 },
             );
+            let after = self.made(after);
             (before, after)
         }
 
         fn sync(&mut self, object: u64) -> Due {
-            self.triggers.synced(
+            let due = self.triggers.synced(
                 &mut self.state,
                 &Synced {
                     object,
                     by: &self.by,
                     member: Some(member(object)),
                 },
-            )
+            );
+            self.made(due)
         }
 
         fn close(&mut self, object: u64, last: bool) -> Due {
-            self.triggers.closed(
+            let due = self.triggers.closed(
                 &mut self.state,
                 &Closed {
                     object,
@@ -451,7 +486,8 @@ mod tests {
                     last,
                     member: Some(member(object)),
                 },
-            )
+            );
+            self.made(due)
         }
 
         /// An unlink with a write-open of the group left.
@@ -460,7 +496,7 @@ mod tests {
         }
 
         fn unlink_last(&mut self, object: u64, last: bool) -> Due {
-            self.triggers.unlinked(
+            let due = self.triggers.unlinked(
                 &mut self.state,
                 &Unlinked {
                     object,
@@ -468,7 +504,8 @@ mod tests {
                     last,
                     member: Some(member(object)),
                 },
-            )
+            );
+            self.made(due)
         }
 
         /// A rename within the group.
@@ -477,7 +514,7 @@ mod tests {
         }
 
         fn rename_across(&mut self, object: u64, across: bool) -> Due {
-            self.triggers.renamed(
+            let due = self.triggers.renamed(
                 &mut self.state,
                 &Renamed {
                     object,
@@ -485,7 +522,8 @@ mod tests {
                     across,
                     member: Some(member(object)),
                 },
-            )
+            );
+            self.made(due)
         }
     }
 
@@ -509,6 +547,22 @@ mod tests {
             r.insert(range.clone());
         }
         r
+    }
+
+    /// A point due and never made (it could not begin) is owed: the next
+    /// ask makes it, every member whole, though no call came between; and
+    /// once made, nothing is due.
+    #[test]
+    fn a_point_never_made_is_due_again_whole() {
+        let mut c = Calls::new();
+        assert_eq!(c.write(DB, 0..10), Due::Nothing);
+        assert_eq!(plan(c.sync(DB)).written, None);
+        assert_eq!(c.write(DB, 0..10), Due::Nothing);
+        c.makes = false;
+        assert_eq!(plan(c.sync(DB)).written, Some(vec![(DB, ranges(&[0..10]))]));
+        c.makes = true;
+        assert_eq!(plan(c.sync(DB)).written, None, "the dropped point again");
+        assert_eq!(c.sync(DB), Due::Nothing);
     }
 
     /// A delete-mode transaction at `FULL`: the journal written and synced,
@@ -825,6 +879,7 @@ mod tests {
             (point.reason, point.written, point.by),
             (PointReason::Recovery, None, None)
         );
+        t.point_made(&mut c.state);
         assert_eq!(c.write(DB, 0..1), Due::Nothing);
         assert!(plan(c.sync(DB)).written.is_some());
         assert_eq!(c.write(DB, 0..1), Due::Nothing);

@@ -1594,6 +1594,10 @@ impl Recording {
                 .any(|gate| *gate.key() == (start.tree, start.group.clone()))
         });
         if gated && starts.iter().all(PointStart::unchanged) {
+            let mut actor = self.actor()?;
+            for start in &starts {
+                actor.point_made(start.tree, &start.group);
+            }
             return Ok(None);
         }
         let copied: Result<Vec<_>, Error> = if gated {

@@ -1095,7 +1095,7 @@ read, and the group's next point copies every member. A clean stop leaves
 recovery point before any call: each group the tree holds a member of, and
 each adopted by its record with no point yet, so a kill before a group's
 first point leaves it recorded at the next open. A group whose files are
-those of its last point, as built in history (the same names, and each
+those of its last point, as built in history (the same files at the same names, and each
 file's mode, owner, length and bytes), makes no point at any trigger, a
 recovery's among them: a save of nothing commits nothing, so opening a
 database to read it adds no commit
