@@ -578,6 +578,9 @@ pub struct TreeActor {
     take_objects: takes::TakeObjects,
     /// The operator's rules, read once at open: where each new name lives.
     rules: Arc<agentfs_rules::RuleSet>,
+    /// The largest file a tree records, in bytes; none: any size
+    /// ([`Recording::set_largest_file`]).
+    largest_file: Option<u64>,
     /// Each tree's untracked area and its hold.
     areas: untracked::Areas,
     /// The flagged commits by state, which the alarm's gauge reads.
@@ -1305,6 +1308,7 @@ impl TreeActor {
             touched: BTreeMap::new(),
             take_objects: BTreeMap::new(),
             rules,
+            largest_file: None,
             areas: untracked::Areas::new(&root),
             verification,
             lease: Arc::clone(&lock),

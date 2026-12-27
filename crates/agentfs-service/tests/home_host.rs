@@ -737,6 +737,34 @@ fn a_home_is_synced_once_an_interval_and_at_once_at_a_leaving() {
     assert_eq!(made.line_values().len(), values + 1, "one stage for both");
 }
 
+/// A volume records no file larger than its home takes, whatever another
+/// remote of it takes.
+#[test]
+fn a_volume_records_no_file_its_home_would_refuse() {
+    let write = |made: &Made, len: usize| {
+        let mut node = Node::new(made, "pod-a");
+        node.serve();
+        node.write("a.txt", b"one\n");
+        let (session, _) = node.client.unwrap();
+        let domains = node.host.as_mut().unwrap().domains().unwrap();
+        let session = domains.sessions().session(session).unwrap();
+        let mut guard = session.lock().unwrap();
+        let handle = guard.write_open("a.txt", None).unwrap();
+        guard
+            .write(handle, 0, &vec![b'x'; len], false)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.errno()).kind())
+    };
+    let made_with = made("\tagentfsMaxBlobSize = 1k\n");
+    assert_eq!(write(&made_with, 1024), Ok(()));
+    assert_eq!(
+        write(&made_with, 1025),
+        Err(std::io::ErrorKind::FileTooLarge)
+    );
+    let other =
+        made("[remote \"copy\"]\n\turl = /nonexistent/copy.git\n\tagentfsMaxBlobSize = 1k\n");
+    assert_eq!(write(&other, 1025), Ok(()));
+}
+
 /// A home with an interval, away for a moment: what a serving
 /// host asks it is asked again on the retry schedule, so the pod leaves once
 /// the home is back, a stage unresolved or a restart's confirm owed.

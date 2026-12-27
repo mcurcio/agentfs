@@ -906,13 +906,15 @@ fn first_queued(run: &PatchRun, inbox: &[InboxPatch]) -> PatchNumber {
 }
 
 /// A plan the volume's rules refuse, as its patch's verdict: off the
-/// root's line `parent_not_in_history`, else `unsupported`, naming the path.
+/// root's line `parent_not_in_history`, a file over the largest the volume
+/// records `too_large`, else `unsupported`, naming the path.
 fn refused_verdict(refused: PlanRefusal) -> Verdict {
     let held = held;
     match refused {
         PlanRefusal::NotOnLine(_) | PlanRefusal::UnknownCommit(_) => {
             held(HoldReason::ParentNotInHistory, Vec::new())
         }
+        PlanRefusal::TooLarge { path, .. } => held(HoldReason::TooLarge, vec![path]),
         PlanRefusal::Untracked(path)
         | PlanRefusal::GroupMember(path)
         | PlanRefusal::NestedObjects(path)

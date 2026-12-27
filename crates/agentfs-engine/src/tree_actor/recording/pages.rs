@@ -388,7 +388,8 @@ impl TreeActor {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] for an unknown handle; a journal failure as from
+    /// [`Error::NotFound`] for an unknown handle; [`Error::TooLarge`] over
+    /// the largest file the volume records; a journal failure as from
     /// [`TreeActor::write`], which also stops the actor when the journal cannot be
     /// trusted. A failure changes nothing here.
     pub fn page_writeback(&mut self, handle: u64, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -428,6 +429,7 @@ impl TreeActor {
         let recorded = if changed.is_empty() {
             None
         } else {
+            self.recordable(key.0, Some((key.1, None)), super::LenRule::NONE, end)?;
             Some(self.record_page_write(key.0, key.1, &changed)?)
         };
         let mut runs = Vec::with_capacity(changed.len());
@@ -467,6 +469,20 @@ impl TreeActor {
             }
         }
         Ok(())
+    }
+
+    /// Where the last page write of `object` that no close has saved ends; 0
+    /// without one.
+    pub(super) fn unsaved_pages_end(&self, tree: TreeId, object: u64) -> u64 {
+        self.pages.get(&(tree, object)).map_or(0, |state| {
+            state
+                .writes
+                .iter()
+                .filter(|(seq, _)| *seq > state.saved_through)
+                .map(|(_, run)| run.end())
+                .max()
+                .unwrap_or(0)
+        })
     }
 
     /// The size every reply must give the kernel for `object` while the file has

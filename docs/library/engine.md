@@ -130,6 +130,17 @@ lock (`ActorGuard`'s drop) reports every tree's overlay to the gate.
 gives a tree's overlay as last reported, in estimated bytes (0 before any
 report), and `History::lag()` the lags and the builder's health.
 
+`Recording::set_largest_file(bytes)` sets the largest file the volume records:
+a write, an append, a truncate, a page write or a `replace_file` that would
+leave a recorded file larger is `Error::TooLarge` (`EFBIG`) with nothing
+recorded, and `plan_inbox` refuses a patch that writes one
+(`PlanRefusal::TooLarge`), while `plan_outside` lists it as unsupported. A
+call counts what the file's other opens have not saved yet, in whatever order
+they close; it reads every write-open of the volume to do so. The service sets
+it, before anything is served, to the `agentfsMaxBlobSize` of a remote-backed
+volume's home ([a remote's largest
+file](../remotes.md#a-remotes-largest-file)); no other volume has one.
+
 How an open volume keeps its journal, and its database groups' byte
 trigger, is an option of its open, `Upkeep`,
 fixed for the life of the open and stored nowhere:
@@ -281,8 +292,8 @@ the first match wins:
 | `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
 | `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
 | every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
-| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
-| `remote.<name>.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
+| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsMaxBlobSize`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
+| `remote.<name>.agentfsMaxPushSize`, `.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
 | anything else, a remote's `fetch`, `push` and `mirror` among them | `Other` |
 
@@ -664,7 +675,8 @@ file history keeps whole outside any group, or a group's member in a patch,
 which writes no group), `NestedObjects` (a revert
 changing a path the crossing rules never carry whole: a nested repository's
 objects or locks), `NotADirectory` (a patch's file under a path held as a
-file) and `RevertsNothing`. An `ApplyPlan` names its volume's
+file), `TooLarge` (a patch's file over the largest the volume records) and
+`RevertsNothing`. An `ApplyPlan` names its volume's
 state area and is applied only there (`Invalid`).
 
 `SessionGuard::apply(plan, source)` records the plan as one Apply step,

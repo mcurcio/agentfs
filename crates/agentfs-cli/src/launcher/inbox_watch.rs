@@ -433,6 +433,7 @@ mod tests {
             published: None,
             branch: None,
             push_interval: None,
+            max_blob: None,
             files: agentfs_contracts::replication::CredentialFiles::default(),
             proxy: None,
         };

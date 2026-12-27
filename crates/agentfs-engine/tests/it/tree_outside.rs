@@ -323,6 +323,21 @@ fn r20_a_name_the_volume_could_not_write_refuses_the_whole_change() {
     assert_eq!(v.read(ROOT, &"n".repeat(255)).unwrap(), b"x\n");
 }
 
+/// A file over the largest the volume records is refused like any other path
+/// it cannot record.
+#[test]
+fn r20_a_file_over_the_largest_refuses_the_whole_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (v, outside, base) = volume(dir.path());
+    v.rec.set_largest_file(Some(100)).unwrap();
+    let both = [
+        outside.file("fits", &[b'x'; 100]),
+        outside.file("large", &[b'x'; 101]),
+    ];
+    let change = outside.plan(&v, base, &both);
+    assert_eq!(change.unsupported(), ["large"]);
+}
+
 /// A file in the place of a directory that holds what the branch does not
 /// show is refused, naming that path; the rest of the change is kept, so the
 /// next one is judged on it and carries nothing refused in.

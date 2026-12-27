@@ -45,10 +45,16 @@ files branch's keys refused in `config` in any letter case (docs/runbooks/remote
 {{- end }}
 
 {{/*
-One key of the remote's section, its value quoted.
+One key of the remote's section, its value quoted. A whole number is
+written in digits: Helm reads one in a values file as a float, which prints
+as `1e+08`.
 */}}
 {{- define "agentfs-remote.line" -}}
-{{- printf "\t%s = \"%s\"\n" .key (.value | toString | replace "\\" "\\\\" | replace "\"" "\\\"") }}
+{{- $value := .value }}
+{{- if and (kindIs "float64" $value) (eq (floor $value) $value) }}
+{{- $value = printf "%.0f" $value }}
+{{- end }}
+{{- printf "\t%s = \"%s\"\n" .key ($value | toString | replace "\\" "\\\\" | replace "\"" "\\\"") }}
 {{- end }}
 
 {{/*
@@ -69,6 +75,24 @@ claims. Such a name must be a namespace's: a DNS label.
 {{- end }}
 
 {{/*
+The largest file the repository on github.com takes that the remote is
+pushed to (its `pushurl`, else its `url`), empty for any other host or where
+`config` says one in any letter case. GitHub refuses a push that holds a
+file over 100 MiB, for good once the file is in history (docs/remotes.md,
+"A remote's largest file").
+*/}}
+{{- define "agentfs-remote.largestFile" -}}
+{{- $config := dict }}
+{{- range $key, $value := .Values.config }}
+{{- $_ := set $config (lower $key) (toString $value) }}
+{{- end }}
+{{- $pushed := get $config "pushurl" | default (get $config "url") | lower }}
+{{- if and (not (hasKey $config "agentfsmaxblobsize")) (regexMatch "^([a-z+]+://)?([^/@]*@)?((www|ssh)\\.)?github\\.com[:/]" $pushed) }}
+{{- print "100000000" }}
+{{- end }}
+{{- end }}
+
+{{/*
 The remote object's data, as a dict: `config`, the one [remote "<name>"]
 section, its keys sorted and each value quoted; `claimNamespaces`,
 comma-separated; each file's contents under its key; and, with
@@ -78,8 +102,12 @@ own.
 {{- define "agentfs-remote.data" -}}
 {{- include "agentfs-remote.validate" . }}
 {{- $text := printf "[remote %q]\n" .Values.name }}
-{{- range $key := keys .Values.config | sortAlpha }}
-{{- $text = print $text (include "agentfs-remote.line" (dict "key" $key "value" (index $.Values.config $key))) }}
+{{- $config := deepCopy .Values.config }}
+{{- with include "agentfs-remote.largestFile" . }}
+{{- $_ := set $config "agentfsMaxBlobSize" . }}
+{{- end }}
+{{- range $key := keys $config | sortAlpha }}
+{{- $text = print $text (include "agentfs-remote.line" (dict "key" $key "value" (index $config $key))) }}
 {{- end }}
 {{- $data := dict "config" $text "claimNamespaces" (include "agentfs-remote.claimNamespaces" .) }}
 {{- range $key, $value := .Values.files }}

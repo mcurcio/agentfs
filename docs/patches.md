@@ -194,7 +194,7 @@ tip: the producer fixes it with `--replace N` or `--skip N`.
 | held `conflict` | the fork's change collided; the paths are listed, and its change is kept under `refs/collisions/root/<loser>`, named by the losing commit (the `tree Collision` line). Also a fork a crash left before its change was written that then took the root's later lines: nothing is written over them, no paths | held, the queue goes on |
 | held `parent_not_in_history` | the parent is not on the root's line | held |
 | held `merge_commit` | more than one parent | held |
-| held `too_large` | more than 131,072 paths | held |
+| held `too_large` | more than 131,072 paths, or a file larger than the volume's home takes, which is named ([a remote's largest file](remotes.md#a-remotes-largest-file)) | held |
 | held `unsupported` | no parent, a path outside the layout or keyed, a mode no file has, an untracked path or a database group's member | held |
 | held `moved` | a [live patch](#live-patches) whose parent was not the root's head when it was taken; the row names the head it found | held, nothing written, the queue goes on |
 | held `not_fast_forward` | a live patch whose parent was the root's head, but whose change is not a fast-forward of it: its fork took a sync at its start (the root held a nested repository's lock, such as `r/.git/index.lock`); the paths that stand between are listed | held, nothing written, the queue goes on |

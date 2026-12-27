@@ -213,7 +213,7 @@ impl Recording {
             }
         }
         let entries = self
-            .plan_changes(base, &writable, &mut |refusal| {
+            .plan_changes(&store, base, &writable, &mut |refusal| {
                 unsupported.extend(refusal.path().map(|path| path.as_str().to_owned()));
                 Ok(())
             })

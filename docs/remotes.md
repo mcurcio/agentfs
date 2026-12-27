@@ -237,6 +237,41 @@ come sooner wait for the interval's end and go together.
   trails the files by up to the interval, and one built on an older root is
   held `moved`.
 
+### A remote's largest file
+
+`remote.<name>.agentfsMaxBlobSize` is the largest file a remote takes, such
+as `100m` for GitHub, which refuses a push that holds a larger one
+([its limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github)).
+What it does depends on what the remote is to the volume:
+
+- **On a volume's [home](#homes) no larger file is recorded.** A file once
+  recorded is in history for good, and the home would refuse every later
+  push, so the volume could never move or stop. The call that would make a
+  recorded file larger answers `EFBIG` ("File too large") and changes
+  nothing: a write, an append, a `truncate`, and a `rename` or `mv` of an
+  untracked file onto a recorded name. Programs that hold one file open are
+  counted together, as the longest file their closes could leave in any
+  order, so a write can be refused that one order would have let fit. A [patch](patches.md) that writes such a file
+  is held `too_large`.
+- **On a mirrored remote it does nothing**, and saves go on. A larger file
+  has the remote refuse every push from then on, each logged as `tree
+  PushFailed` or `tree PushRefused`, until its history no longer holds the
+  file.
+- **A database group is not counted**, whatever its size: history keeps it in
+  pieces of 4 KiB ([trees](trees.md#members-and-points)). An untracked file
+  is not either.
+- **A file already larger when the key is set** can be read, cut to the limit
+  or less, and removed. It takes no other change.
+- **`agentfs patch apply` does not judge it**: run by hand on a stopped
+  volume, it does not know the volume's home. Let the next start of a
+  remote-backed volume run its queue instead.
+- **What two forks add to one file is not counted together**: a landing that
+  joins both sides' lines can pass the limit. Set it a little under what the
+  remote takes where forks add to files near it.
+
+Unset, no size is refused. The chart `agentfs-remote` sets it to 100 MB for a
+repository on github.com, unless its values give one ([helm](helm.md#remotes)).
+
 ### Held by another volume
 
 A prefix belongs to the volume whose UUID its commits carry
@@ -544,8 +579,8 @@ attempt:
 ### What tree volumes' pushes do not do
 
 - **Not built**, each logged at boot as `not built: <key> (push)` or
-  `(lfs)` where a key asks for it: `agentfsMaxBlobSize` and
-  `agentfsMaxPushSize` (a mirrored remote is pushed to without them),
+  `(lfs)` where a key asks for it: `agentfsMaxPushSize` (a remote is pushed
+  to without it),
   `agentfsPush = changeLine` and fork remotes (`agentfsForkRemote`), both
   left out, `agentfs.pushInterval` (a tree volume's interval is each remote's
   own, [above](#how-often-a-remote-is-synced)), `agentfs.forkRefs`, LFS. `agentfs push` and

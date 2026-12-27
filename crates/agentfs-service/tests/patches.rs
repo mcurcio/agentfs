@@ -1372,3 +1372,36 @@ fn a_live_patch_on_a_volume_that_takes_none_is_held_not_live() {
     assert_eq!(root_file(&v, "b"), None);
     assert_eq!(root_file(&v, "c").unwrap(), b"c\n");
 }
+
+/// A patch that writes a file over the largest the volume records is held
+/// `too_large`, naming it, and the next lands.
+#[test]
+fn a_patch_with_a_file_over_the_largest_is_held_too_large() {
+    let v = Volume::new();
+    let heads = v.written(&[("a", A0)]);
+    let inbox = inbox(&v);
+    let base = heads[0];
+    let large = [("big", &[b'x'; 101][..]), ("b", b"b\n")];
+    queue(&inbox, 1, patch(&inbox, base, &large, "over"));
+    queue(&inbox, 2, patch(&inbox, base, &[("c", b"c\n")], "lands"));
+    let run = {
+        let mut domains = v.open();
+        let recording = domains.sessions().recording();
+        recording.set_largest_file(Some(100)).unwrap();
+        domains
+            .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
+            .unwrap()
+    };
+    let too_large = Verdict::Held {
+        reason: HoldReason::TooLarge,
+        paths: vec![TreeName::new("big").unwrap()],
+        head: None,
+    };
+    assert_eq!(run.verdicts[0], (number(1), too_large));
+    assert!(
+        matches!(run.verdicts[1], (_, Verdict::Landed { .. })),
+        "{run:?}"
+    );
+    assert_eq!(root_file(&v, "b"), None, "nothing of it is written");
+    assert_eq!(root_file(&v, "c").unwrap(), b"c\n");
+}

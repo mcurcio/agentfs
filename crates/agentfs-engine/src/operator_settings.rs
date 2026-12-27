@@ -69,6 +69,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfsfilesfolder",
     "agentfsfilescheck",
     "agentfspushinterval",
+    "agentfsmaxblobsize",
     "http.proxy",
     LOGIN_DIR_KEY,
 ];
@@ -415,7 +416,7 @@ impl OperatorSettings {
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
     /// `url`), `agentfsRootBranch`, the files branch (`agentfsFilesBranch`,
     /// `agentfsFilesFolder`, `agentfsFilesCheck`; one remote's at most),
-    /// `agentfsPushInterval`, the five credential paths (absolute),
+    /// `agentfsPushInterval`, `agentfsMaxBlobSize`, the five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
     /// then `agentfs_transport::program::check`. `agentfsForkRemote =
@@ -669,6 +670,16 @@ fn remote_spec(
             })?,
         ),
     };
+    let max_blob = match last("agentfsMaxBlobSize") {
+        None => None,
+        Some(value) => Some(agentfs_contracts::units::parse_size(&value).ok_or_else(|| {
+            left_out(
+                "agentfsMaxBlobSize",
+                &value,
+                "not a positive size, such as 100m (k, m and g are powers of 1024)".to_owned(),
+            )
+        })?),
+    };
     let mut paths: [Option<PathBuf>; 6] = Default::default();
     for (slot, key) in paths.iter_mut().zip(CREDENTIAL_KEYS) {
         if let Some(value) = last(key) {
@@ -711,6 +722,7 @@ fn remote_spec(
         published,
         branch,
         push_interval,
+        max_blob,
         files: CredentialFiles {
             credentials,
             ssh_key,
@@ -922,7 +934,7 @@ fn quoted(value: &str) -> String {
 /// `lfs.*`, `remote.<n>.lfsurl`, `remote.<n>.lfspushurl`,
 /// `remote.<n>.agentfslfscredentials`, `remote.<n>.agentfsmaxlfsobjectsize`
 /// → Lfs; `agentfs.patch*` → Patches; `remote.<n>.url`,
-/// `remote.<n>.agentfsmaxblobsize`, `remote.<n>.agentfsmaxpushsize`,
+/// `remote.<n>.agentfsmaxpushsize`,
 /// `remote.<n>.agentfspush`, `remote.<n>.agentfsforkremote`,
 /// `agentfs.pushinterval`, `agentfs.forkrefs` → Push (a mirrored remote's
 /// `url` is [`OperatorSettings::not_built`]'s to judge); every other
@@ -982,7 +994,6 @@ fn classify(key: &str) -> Option<Capability> {
     }
     if [
         "url",
-        "agentfsmaxblobsize",
         "agentfsmaxpushsize",
         "agentfspush",
         "agentfsforkremote",
@@ -1325,7 +1336,7 @@ mod tests {
             // A remote's url is `not_built`'s to judge: `Push` here, for a
             // remote left out.
             ("remote.origin.url", Some(Capability::Push)),
-            ("remote.origin.agentfsmaxblobsize", Some(Capability::Push)),
+            ("remote.origin.agentfsmaxblobsize", None),
             ("remote.origin.agentfsMaxPushSize", Some(Capability::Push)),
             ("remote.origin.agentfspush", Some(Capability::Push)),
             ("remote.origin.agentfsforkremote", Some(Capability::Push)),
@@ -1788,6 +1799,22 @@ mod tests {
             let remotes = read(&format!("agentfsPushInterval = {bad}"));
             assert_eq!(remotes.mirrored, [], "{bad}");
             assert_eq!(remotes.left_out[0].key, "remote.a.agentfsPushInterval");
+        }
+    }
+
+    /// The largest blob a remote takes is a size, or its remote is left out.
+    #[test]
+    fn a_remotes_largest_blob_is_read_or_the_remote_left_out() {
+        let read = |keys: &str| {
+            settings_of(&format!("[remote \"a\"]\n\turl = /srv/a.git\n\t{keys}\n")).remotes()
+        };
+        for (keys, want) in [("", None), ("agentfsMaxBlobSize = 100m", Some(100 << 20))] {
+            assert_eq!(read(keys).mirrored[0].max_blob, want, "{keys}");
+        }
+        for bad in ["0", "big", "-1"] {
+            let remotes = read(&format!("agentfsMaxBlobSize = {bad}"));
+            assert_eq!(remotes.mirrored, [], "{bad}");
+            assert_eq!(remotes.left_out[0].key, "remote.a.agentfsMaxBlobSize");
         }
     }
 
