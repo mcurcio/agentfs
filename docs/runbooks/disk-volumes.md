@@ -100,8 +100,8 @@ a new claim.
 
 ## Disks of deleted claims
 
-Deleting a workload's claim never deletes its disk: with no remote, the disk
-is the only copy. Each deleted claim leaves one disk. List them all, with the
+Deleting a workload's claim never deletes its disk: the volume lives there, and
+no remote is sure to hold all of it. Each deleted claim leaves one disk. List them all, with the
 claim each one served:
 
 ```sh

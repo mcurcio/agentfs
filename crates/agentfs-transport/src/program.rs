@@ -264,9 +264,10 @@ impl GitProgram {
         let git = agentfs_git::git_cli::find_git().ok_or(BindError::NoGit)?;
         let remote = spec.name.as_str().to_owned();
         let url = spec.push_url.as_str();
+        let copies = copies_dir(spec, kept);
         let login = spec.files.credentials.as_ref().map(|path| Login {
             file: CredentialFile::new(path, url),
-            store: kept.join(LOGIN_FILE),
+            store: copies.join(LOGIN_FILE),
         });
         let ssh = if remote_url::transport(url) == Transport::Ssh {
             Some(Ssh {
@@ -281,7 +282,7 @@ impl GitProgram {
                     .ssh_key_passphrase
                     .as_ref()
                     .map(|path| PassphraseFile::new(path, url)),
-                dir: kept.join(SSH_DIR),
+                dir: copies.join(SSH_DIR),
             })
         } else {
             None
@@ -357,6 +358,9 @@ impl GitProgram {
         );
         if std::fs::read_to_string(&login.store).ok().as_deref() == Some(line.as_str()) {
             return Ok(());
+        }
+        if let Some(dir) = login.store.parent() {
+            std::fs::create_dir_all(dir)?;
         }
         write_secret(&login.store, line.as_bytes(), 0o400)
     }
@@ -713,6 +717,24 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
+}
+
+/// Where the copies of `spec`'s login and SSH key for the repository `kept`
+/// go: `kept` itself, or, with [`CredentialFiles::copies`], a directory there
+/// named after its last two parts (`remotes-origin.git`), since a volume may
+/// keep several repositories of one remote.
+///
+/// [`CredentialFiles::copies`]: agentfs_contracts::replication::CredentialFiles::copies
+fn copies_dir(spec: &RemoteSpec, kept: &Path) -> PathBuf {
+    let Some(dir) = &spec.files.copies else {
+        return kept.to_path_buf();
+    };
+    let part = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    dir.join(format!("{}-{}", part(kept.parent()), part(Some(kept))))
 }
 
 /// `path` single-quoted for the shell.

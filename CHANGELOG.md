@@ -354,12 +354,15 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
-- **Volumes on a disk of their own, with no remote at all.** A class with
+- **Volumes on a disk of their own, with no remote or with remotes that may be
+  down.** A class with
   `baseStorageClass: <class>` has the CSI driver make each volume a disk of that
   class (iSCSI, a cloud's block storage), which follows the pod between nodes
   and asks no remote anything. A disk moves only once the old node's kernel has
   let it go; after a node's death the volume waits until someone says that the
-  node is off. Such a volume mirrors nowhere yet. The chart installs what it
+  node is off. Its class may name `mirrors`, one of them the `patchRemote`: none
+  holds a start, a stop or a move, and their logins stay off the disk
+  (`agentfs.loginDir`). The chart installs what it
   needs with `disks.enabled: true`
   ([csi](docs/csi.md#16-volumes-on-a-disk-of-their-own),
   [runbook](docs/runbooks/disk-volumes.md)).

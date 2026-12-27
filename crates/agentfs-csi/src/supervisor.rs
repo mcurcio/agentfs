@@ -601,15 +601,25 @@ fn open_refused(view: &ViewSpec, refusal: Refusal) -> Error {
 
 /// `agentfs.patchRemote` as a volume's own settings, `volume.config`:
 /// always explicit, so the engine's "the only remote" rule never applies;
-/// and `agentfs.livePatches = true` when its claim asked for live patches.
-pub fn volume_config(patch_remote: Option<&RemoteName>, live_patches: bool) -> String {
+/// `agentfs.livePatches = true` when its claim asked for live patches; and
+/// `agentfs.loginDir` when its logins stay out of its state area.
+pub fn volume_config(
+    patch_remote: Option<&RemoteName>,
+    live_patches: bool,
+    login_dir: Option<&Path>,
+) -> String {
     let value = patch_remote.map_or(NO_PATCH_REMOTE, RemoteName::as_str);
     let live = if live_patches {
         "\tlivePatches = true\n"
     } else {
         ""
     };
-    format!("[agentfs]\n\tpatchRemote = {value}\n{live}")
+    let logins = login_dir.map_or_else(String::new, |dir| {
+        let dir = dir.display().to_string();
+        let quoted = dir.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\tloginDir = \"{quoted}\"\n")
+    });
+    format!("[agentfs]\n\tpatchRemote = {value}\n{live}{logins}")
 }
 
 /// What a host starts with, from its claim record: its includes in order
@@ -624,12 +634,14 @@ pub struct Prepared {
 }
 
 /// The home a claim names, for [`Supervisor::prepare`]: `remote` `None`
-/// on the node; on the chart's git server its `install` and volume `id`.
+/// on the node or on a `disk` of the volume's own; on the chart's git server
+/// its `install` and volume `id`.
 #[derive(Debug, Clone, Copy)]
 pub struct HomeOf<'a> {
     pub remote: Option<&'a RemoteName>,
     pub install: Option<&'a str>,
     pub id: Option<VolumeId>,
+    pub disk: bool,
 }
 
 impl<'a> HomeOf<'a> {
@@ -638,6 +650,13 @@ impl<'a> HomeOf<'a> {
         remote: None,
         install: None,
         id: None,
+        disk: false,
+    };
+
+    /// A disk of the volume's own: no home remote, and no login on it.
+    pub const DISK: HomeOf<'static> = HomeOf {
+        disk: true,
+        ..Self::NODE
     };
 
     /// A claim's home from its identity.
@@ -650,6 +669,7 @@ impl<'a> HomeOf<'a> {
             remote,
             install,
             id: Some(id),
+            disk: matches!(home, VolumeHome::Disk),
         }
     }
 
@@ -1688,7 +1708,7 @@ impl Supervisor {
         let settings = dir.join("volume.config");
         write_whole(
             &settings,
-            &volume_config(params.patch_remote.as_ref(), params.live_patches),
+            &volume_config(params.patch_remote.as_ref(), params.live_patches, None),
         )?;
         let includes: Vec<PathBuf> = first
             .into_iter()
@@ -1871,10 +1891,22 @@ impl Supervisor {
             }
         }
         includes.extend(definitions);
+        let logins = home.disk.then(|| layout.disk_logins(volume));
+        if let Some(dir) = &logins {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        }
         let config = layout.volume_settings(volume);
         write_whole(
             &config,
-            &volume_config(settings.patch_remote.as_ref(), settings.live_patches),
+            &volume_config(
+                settings.patch_remote.as_ref(),
+                settings.live_patches,
+                logins.as_deref(),
+            ),
         )?;
         includes.push(config);
         let rules = layout.rules_dir(volume);
@@ -2425,6 +2457,7 @@ impl Supervisor {
                     remote: Some(&home),
                     install: install.as_deref(),
                     id: Some(id),
+                    disk: false,
                 },
                 &settings,
                 RemoteIncludes::Copies(refreshed),
@@ -2460,7 +2493,7 @@ impl Supervisor {
         {
             let prepared = self.prepare(
                 volume,
-                HomeOf::NODE,
+                HomeOf::DISK,
                 &settings,
                 RemoteIncludes::Copies(refreshed),
             )?;

@@ -21,8 +21,9 @@ name: f8
 # e2e-csi-remotes adds, rotates, removes and refuses remote objects, each
 # installed by charts/agentfs-remote, and runs its GitHub App token on ESO
 # (ci/e2e-csi-remotes.sh, docs/runbooks/remote-objects.md).
-# e2e-csi-disk moves a volume on a disk of its own, with no remote, between
-# the two workers, and checks that no two nodes ever use its disk
+# e2e-csi-disk moves a volume on a disk of its own, once with no remote and
+# once with remotes that accept and never answer, between the two workers, and
+# checks that no two nodes ever use its disk
 # (ci/e2e-csi-disk.sh, docs/csi.md "Volumes on a disk of their own").
 
 on:
@@ -90,12 +91,18 @@ jobs:
         if: always()
         run: kind delete cluster --name agentfs-move || true
 
-  # A volume on a disk of its own, with no remote (ci/e2e-csi-disk.sh): two
-  # workers, and a test driver whose disks either can be given.
+  # A volume on a disk of its own (ci/e2e-csi-disk.sh), with no remote and with
+  # silent ones: two workers, and a test driver whose disks either can be given.
   e2e-csi-disk:
-    name: e2e (CSI volume on a disk of its own)
+    name: e2e (CSI volume on a disk of its own${{ matrix.silent && ', its remotes silent' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        silent: ['', '1']
+    env:
+      SILENT_REMOTES: ${{ matrix.silent }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1

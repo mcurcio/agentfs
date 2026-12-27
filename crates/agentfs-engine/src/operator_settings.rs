@@ -29,6 +29,10 @@ pub const FILE: &str = "config";
 /// changes history has not built yet (docs/configuration.md).
 pub const OVERLAY_LIMIT_KEY: &str = "agentfs.overlaylimit";
 
+/// Where every remote's login copies are written
+/// ([`CredentialFiles::copies`]); lower-cased as every key is.
+const LOGIN_DIR_KEY: &str = "agentfs.logindir";
+
 /// `agentfs.overlayLimit` when unset: 32 MiB, about 40,000 unbuilt creates
 /// (a design choice; docs/trees.md, "History trails the files").
 pub const DEFAULT_OVERLAY_LIMIT: u64 = 32 << 20;
@@ -434,6 +438,7 @@ impl OperatorSettings {
                 .push((variable.to_ascii_lowercase(), value.clone()));
         }
         let http_proxy = self.last("http.proxy");
+        let login_dir = self.last(LOGIN_DIR_KEY);
         let mut remotes = Remotes::default();
         for (name, values) in sections {
             let last = |variable: &str| {
@@ -444,7 +449,13 @@ impl OperatorSettings {
                     .map(|(_, value)| value.clone())
             };
             let Some(url) = last("url") else { continue };
-            match remote_spec(&name, &url, &last, http_proxy.as_deref()) {
+            match remote_spec(
+                &name,
+                &url,
+                &last,
+                http_proxy.as_deref(),
+                login_dir.as_deref(),
+            ) {
                 // One branch shows a volume's files: its record is one row.
                 Ok(spec)
                     if spec.branch.is_some()
@@ -600,6 +611,7 @@ fn remote_spec(
     url: &str,
     last: &dyn Fn(&str) -> Option<String>,
     http_proxy: Option<&str>,
+    login_dir: Option<&str>,
 ) -> Result<RemoteSpec, LeftOut> {
     let left_out = |variable: &str, value: &str, why: String| LeftOut {
         remote: name.to_owned(),
@@ -660,6 +672,17 @@ fn remote_spec(
         known_hosts,
         ca_info,
     ] = paths;
+    let copies = match login_dir.map(Path::new) {
+        Some(dir) if !dir.is_absolute() => {
+            return Err(LeftOut {
+                remote: name.to_owned(),
+                key: LOGIN_DIR_KEY.to_owned(),
+                value: dir.display().to_string(),
+                why: "not an absolute path".to_owned(),
+            });
+        }
+        dir => dir.map(Path::to_path_buf),
+    };
     let proxy = agentfs_transport::proxy::for_remote(name, last("proxy").as_deref(), http_proxy)
         .map_err(|refused| LeftOut {
             remote: name.to_owned(),
@@ -679,6 +702,7 @@ fn remote_spec(
             ssh_agent,
             known_hosts,
             ca_info,
+            copies,
         },
         proxy,
     };
@@ -914,6 +938,7 @@ fn classify(key: &str) -> Option<Capability> {
         return Some(Capability::Other);
     }
     if key == OVERLAY_LIMIT_KEY
+        || key == LOGIN_DIR_KEY
         || BUILT_PATCH_KEYS.contains(&key.as_str())
         || key.starts_with("agentfspusher.")
     {
@@ -1145,6 +1170,24 @@ mod tests {
             Some("http://proxy.example:1080")
         );
         assert!(settings_of("").remotes().mirrored.is_empty());
+    }
+
+    #[test]
+    fn the_login_directory_is_every_remotes() {
+        let of = |dir: &str| {
+            settings_of(&format!(
+                "[agentfs]\n\tloginDir = {dir}\n[remote \"a\"]\n\turl = /srv/a.git\n"
+            ))
+            .remotes()
+        };
+        let remotes = of("/run/logins");
+        assert_eq!(
+            remotes.mirrored[0].files.copies.as_deref(),
+            Some(Path::new("/run/logins"))
+        );
+        let remotes = of("logins");
+        assert!(remotes.mirrored.is_empty());
+        assert_eq!(remotes.left_out[0].key, LOGIN_DIR_KEY);
     }
 
     #[test]
