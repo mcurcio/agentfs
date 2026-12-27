@@ -13,6 +13,10 @@ metadata:
   labels:
     {{- include "agentfs-common.labels" . | nindent 4 }}
 type: Opaque
-stringData:
-  {{- include "agentfs-remote.data" . | nindent 2 }}
+{{- /* `data`, not `stringData`: a key taken out of the values must leave the
+Secret, and an upgrade never removes one that stringData put there. */}}
+data:
+  {{- range $key, $value := include "agentfs-remote.data" . | fromYaml }}
+  {{ $key }}: {{ $value | b64enc }}
+  {{- end }}
 {{- end }}

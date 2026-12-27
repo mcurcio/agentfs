@@ -57,7 +57,7 @@ accepted "claimNamespaces [a, b]" "$(remote "{$URL}" '["team-a","team-b"]')"
 refused "claimNamespaces [*, a]" "$(remote "{$URL}" '["*","team-a"]')" "claimNamespaces"
 refused "claimNamespaces [a, *]" "$(remote "{$URL}" '["team-a","*"]')" "claimNamespaces"
 accepted "claimNamespaces [] admits the namespace named name" "$(remote "{$URL}" '[]' team-a)"
-grep -Fx '  claimNamespaces: team-a' "$work/out" >/dev/null ||
+grep -Fx "  claimNamespaces: $(printf team-a | base64)" "$work/out" >/dev/null ||
   fail "claimNamespaces []: the object does not admit team-a alone: $(cat "$work/out")"
 refused "claimNamespaces [] beside a name that is no namespace's" \
   "$(remote "{$URL}" '[]' team-a.history)" "no namespace's name"
@@ -77,6 +77,29 @@ for key in agentfsRootBranch AGENTFSROOTBRANCH; do
   refused "config.$key" "$(remote "{$URL,\"$key\":\"main\"}" '["*"]')" "never published"
 done
 refused "an unknown file key" "$(remote "{$URL}" '["*"]' origin '"files":{"agentfsSshAgent":"x"}')" "agentfsSshAgent"
+
+step "a claim's files branch"
+branch() { # filesBranch-json-members
+  remote "{$URL}" '["*"]' origin "\"filesBranch\":{$1}"
+}
+accepted "a files branch" "$(branch '"claim":"team-a/data","branch":"main","folder":"config"')"
+refused "a files branch without its claim" "$(branch '"branch":"main","folder":"config"')" "filesBranch"
+refused "a claim without its namespace" "$(branch '"claim":"data","branch":"main","folder":"config"')" "claim"
+refused "no folder" "$(branch '"claim":"team-a/data","branch":"main"')" "folder"
+for check in soon 500ms 0s; do
+  refused "a check of $check" \
+    "$(branch "\"claim\":\"team-a/data\",\"branch\":\"main\",\"folder\":\"config\",\"check\":\"$check\"")" "check"
+done
+for name in refs/heads/main 'a b' -main agentfs/x agentfs-retry/x; do
+  refused "a branch named '$name'" \
+    "$(branch "\"claim\":\"team-a/data\",\"branch\":\"$name\",\"folder\":\"config\"")" "branch"
+done
+refused "a folder from the root" "$(branch '"claim":"team-a/data","branch":"main","folder":"/config"')" "folder"
+accepted "a branch and a folder with slashes" \
+  "$(branch '"claim":"team-a/data","branch":"live/config","folder":"apps/data","check":"5m"')"
+for key in agentfsFilesBranch AGENTFSFILESFOLDER agentfsfilescheck; do
+  refused "config.$key" "$(remote "{$URL,\"$key\":\"main\"}" '["*"]')" "give it as filesBranch"
+done
 
 step "names"
 refused "the reserved name agentfs-server" "$(remote "{$URL}" '["*"]' agentfs-server)" "agentfs-server"

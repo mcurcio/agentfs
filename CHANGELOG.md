@@ -383,8 +383,9 @@ design was reviewed on 2026-10-12.
   live files, and a commit anyone else puts there lands in them while the
   workload runs, by the rules that land a fork: whole, beside live edits of
   other lines, or not at all. A refused change is told on the branch and kept on
-  `agentfs-retry/<commit>` to try again (docs/branches.md). Not on remote-backed
-  volumes yet, so not on CSI volumes. A volume that used one cannot be opened by
+  `agentfs-retry/<commit>` to try again (docs/branches.md). On Kubernetes a
+  remote's object gives one claim its branch (`filesBranch` in the remote chart;
+  upgrade the driver first). Not on remote-backed volumes yet. A volume that used one cannot be opened by
   an older release.
 
 - **What git costs, how long requests take and how big the store is.** Tree

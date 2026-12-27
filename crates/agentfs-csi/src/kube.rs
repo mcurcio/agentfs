@@ -4,7 +4,9 @@
 //! created by CreateVolume on the chart's git server, which never reads
 //! one, the server's setup reading and publishing its own install's
 //! login and publishing its CA, and the node plugin's eviction watch
-//! listing and watching PersistentVolumes (`crate::evict`), and the node's
+//! listing and watching PersistentVolumes (`crate::evict`), and its hosts'
+//! starts listing them for the claim a files branch is given to
+//! (`crate::bound_claim`), and the node's
 //! switch to a new release watching its two agentfs pods and their
 //! DaemonSets' revisions, and deleting those pods (`crate::rollout`), and
 //! CreateVolume reading the claim it provisions once, for its uid and
@@ -24,10 +26,38 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::DRIVER_NAME;
 use crate::server_home::{INSTALL_SECRET, Unreached, https_first_line, https_request};
 
 /// Where an in-cluster pod finds its token and the cluster's CA.
 pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+
+/// The PersistentVolumes, cluster-wide.
+pub const PVS: &str = "/api/v1/persistentvolumes";
+
+/// The handle of a PersistentVolume of this driver; none for another's.
+pub fn handle_of(pv: &Value) -> Option<&str> {
+    let csi = &pv["spec"]["csi"];
+    (csi["driver"].as_str() == Some(DRIVER_NAME))
+        .then(|| csi["volumeHandle"].as_str())
+        .flatten()
+}
+
+/// A DNS subdomain (RFC 1123), as Kubernetes names a Secret: dot-separated
+/// labels of lowercase letters, digits and '-', each starting and ending
+/// with a letter or digit; at most 253 characters.
+pub fn is_object_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+                && bytes[0] != b'-'
+                && bytes[bytes.len() - 1] != b'-'
+        })
+}
 
 /// How long the API server keeps one watch open (`timeoutSeconds`): under
 /// a request's own limit (`server_home::REQUEST_TIMEOUT`), so the server

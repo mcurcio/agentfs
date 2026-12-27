@@ -351,6 +351,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
     match kube {
         Ok(kube) if !cli.namespace.is_empty() => {
+            cfg.claims = Arc::new(agentfs_csi::bound_claim::LiveBoundClaims { kube: kube.clone() });
             cfg.remotes = Arc::new(agentfs_csi::remotes::LiveRemotes {
                 kube,
                 namespace: cli.namespace.clone(),

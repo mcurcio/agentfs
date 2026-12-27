@@ -154,9 +154,11 @@ the next push) or uninstalled on its own.
   default: the namespace named `name` alone, which the chart refuses when
   `name` is no namespace's name); `files` each
   file's contents (the credentials, CA, SSH key and passphrase, known hosts,
-  LFS credentials), which end up in the release record. The chart refuses
+  LFS credentials), which end up in the release record; `filesBranch` the
+  branch, folder and check of one claim's [files branch](branches.md)
+  (`claim`: `<namespace>/<claim>`), started with the claim's next pod. The chart refuses
   what the driver refuses ([runbook](runbooks/remote-objects.md)): a file
-  key, `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
+  key, `agentfsSshAgent`, `agentfsRootBranch` or an `agentfsFiles...` key in `config` in any letter
   case, `*` beside other namespaces, the name `agentfs-server`, a name no
   Secret can carry, each naming why.
 - `githubAppToken.enabled` makes the External Secrets Operator (ESO 3.x)
@@ -581,8 +583,8 @@ on every push and pull request:
     refuses to render a remote the driver refuses (a `claimNamespaces`
     with `*` beside other names, or empty beside a `name` that is no
     namespace's, no `url`, a file key,
-    `agentfsSshAgent` or `agentfsRootBranch` in `config` in any letter
-    case, the name `agentfs-server`, a name no Secret can carry), a
+    `agentfsSshAgent`, `agentfsRootBranch` or an `agentfsFiles...` key in `config` in any letter
+    case, a files branch without its claim, branch or folder, the name `agentfs-server`, a name no Secret can carry), a
     credential file beside the GitHub App token, an App without its ids
     or key, null `permissions`, a `refreshInterval` of 0 or of an hour or
     more, naming why, and admits the namespace named `name` alone when

@@ -8,7 +8,9 @@
 //! An object holds `config`, its one `[remote "<name>"]` section with no
 //! file key; `claimNamespaces`, the namespaces whose claims may use it
 //! (`*` for any); and the contents of each file the section uses, under the
-//! git key's own name ([`FILE_KEYS`]). The node plugin writes them as the
+//! git key's own name ([`FILE_KEYS`]). It may also give one claim a files
+//! branch there ([`FilesBranch`]), which is no part of the copy: every
+//! volume that uses the remote reads the copy. The node plugin writes them as the
 //! remote's **node-state copy**, `<node-state>/remotes/<name>/`, which the
 //! hosts read (they hold no API token): each file, then `config`, the
 //! section with every file key set to its file's path there
@@ -28,8 +30,9 @@ use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_engine::operator_settings::OperatorSettings;
 use serde_json::Value;
 
+use crate::bound_claim::ClaimName;
 use crate::error::Error;
-use crate::kube::{Kube, KubeError, secret_bytes};
+use crate::kube::{Kube, KubeError, is_object_name, secret_bytes};
 use crate::params::NO_PATCH_REMOTE;
 use crate::server_admin::write_atomic;
 
@@ -47,6 +50,20 @@ pub const CONFIG_KEY: &str = "config";
 
 /// The data key of the namespaces whose claims may use the remote.
 pub const NAMESPACES_KEY: &str = "claimNamespaces";
+
+/// The data key of the one claim that has a files branch on the remote.
+pub const FILES_BRANCH_CLAIM_KEY: &str = "filesBranchClaim";
+
+/// The data key of that files branch: a `[remote "<name>"]` section of the
+/// [`FILES_BRANCH_KEYS`] alone.
+pub const FILES_BRANCH_KEY: &str = "filesBranch";
+
+/// The git keys of a files branch (docs/branches.md).
+pub const FILES_BRANCH_KEYS: [&str; 3] = [
+    "agentfsFilesBranch",
+    "agentfsFilesFolder",
+    "agentfsFilesCheck",
+];
 
 /// The file keys an object may hold, each the contents of the file the git
 /// key of that name points at.
@@ -104,7 +121,7 @@ pub enum RemoteRefusal {
     PathInConfig { remote: String, key: String },
     #[error(
         "remote {remote}'s object holds the data key {key}, which is none of config, \
-         claimNamespaces, {}{} (unknown-data-key, {RUNBOOK})",
+         claimNamespaces, filesBranch, filesBranchClaim, {}{} (unknown-data-key, {RUNBOOK})",
         FILE_KEYS.join(", "),
         if key == SSH_AGENT_KEY { "; no SSH agent socket comes from a Secret" } else { "" }
     )]
@@ -191,22 +208,6 @@ pub fn object_name(remote: &RemoteName) -> Result<String, RemoteRefusal> {
     Ok(name)
 }
 
-/// A DNS subdomain (RFC 1123), as Kubernetes names a Secret: dot-separated
-/// labels of lowercase letters, digits and '-', each starting and ending
-/// with a letter or digit; at most 253 characters.
-fn is_object_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            let bytes = label.as_bytes();
-            !bytes.is_empty()
-                && bytes
-                    .iter()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-                && bytes[0] != b'-'
-                && bytes[bytes.len() - 1] != b'-'
-        })
-}
-
 /// The namespaces whose claims may use a remote (`claimNamespaces`):
 /// `*`, any; else a comma-separated list. Required: an object without it
 /// is refused, so none is open by omission.
@@ -268,6 +269,34 @@ impl std::fmt::Display for ClaimNamespaces {
 /// A remote object's data, each key's bytes.
 pub type ObjectData = BTreeMap<String, Vec<u8>>;
 
+/// A files branch on a remote, for one claim's volume: a branch shows one
+/// volume, and a remote serves many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesBranch {
+    pub claim: ClaimName,
+    /// Its section, as given: what that volume's settings include beside
+    /// the remote's copy.
+    section: String,
+}
+
+impl FilesBranch {
+    /// The file the claim's volume includes: the section under a comment
+    /// that names the claim, so a later start that cannot ask the API knows
+    /// whose it was.
+    pub fn text(&self) -> String {
+        format!("# {}\n{}", self.claim, self.section)
+    }
+
+    /// What [`Self::text`] wrote; none for anything else.
+    pub fn read(text: &str) -> Option<Self> {
+        let (claim, section) = text.strip_prefix("# ")?.split_once('\n')?;
+        Some(Self {
+            claim: ClaimName::parse(claim).ok()?,
+            section: section.to_owned(),
+        })
+    }
+}
+
 /// One remote object, its keys parsed. Its `config` is checked only once
 /// written out ([`lay_out`], [`check`]), as git reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +304,9 @@ pub struct RemoteObject {
     pub remote: RemoteName,
     config: String,
     pub claim_namespaces: ClaimNamespaces,
+    /// The files branch keys it holds, not judged yet
+    /// ([`Self::files_branch`]).
+    branch: ObjectData,
     /// Each file key's contents, by key.
     files: BTreeMap<&'static str, Vec<u8>>,
 }
@@ -285,17 +317,25 @@ impl RemoteObject {
     /// # Errors
     ///
     /// [`RemoteRefusal::UnknownDataKey`] for a key that is none of
-    /// [`CONFIG_KEY`], [`NAMESPACES_KEY`] and [`FILE_KEYS`];
+    /// [`CONFIG_KEY`], [`NAMESPACES_KEY`], [`FILES_BRANCH_KEY`],
+    /// [`FILES_BRANCH_CLAIM_KEY`] and [`FILE_KEYS`];
     /// [`RemoteRefusal::BadDefinition`] for a missing or unreadable
-    /// `config` or `claimNamespaces`.
+    /// `config` or `claimNamespaces`. What is wrong with its files branch
+    /// is told by [`Self::files_branch`] alone: one claim's extra costs no
+    /// other volume the remote.
     pub fn parse(remote: &RemoteName, data: &ObjectData) -> Result<Self, RemoteRefusal> {
         let bad = |why: String| RemoteRefusal::BadDefinition {
             remote: remote.as_str().to_owned(),
             why,
         };
         let mut files = BTreeMap::new();
+        let mut branch = ObjectData::new();
         for (key, value) in data {
             if key == CONFIG_KEY || key == NAMESPACES_KEY {
+                continue;
+            }
+            if key == FILES_BRANCH_KEY || key == FILES_BRANCH_CLAIM_KEY {
+                branch.insert(key.clone(), value.clone());
                 continue;
             }
             match FILE_KEYS.iter().find(|k| **k == key) {
@@ -329,8 +369,42 @@ impl RemoteObject {
             remote: remote.clone(),
             config,
             claim_namespaces,
+            branch,
             files,
         })
+    }
+
+    /// The files branch it gives one claim, checked as git reads it, beside
+    /// the config of the remote's copy in `dir`, in the file `scratch`
+    /// (removed again); none when it holds neither key.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be given: one key without the other, no claim's name,
+    /// or a section that sets another key or binds no branch.
+    pub fn files_branch(&self, dir: &Path, scratch: &Path) -> Result<Option<FilesBranch>, String> {
+        if self.branch.is_empty() {
+            return Ok(None);
+        }
+        let text = |key: &str| {
+            let bytes = self.branch.get(key).ok_or(format!("it has no {key}"))?;
+            String::from_utf8(bytes.clone()).map_err(|_| format!("its {key} is not UTF-8"))
+        };
+        let branch = FilesBranch {
+            claim: ClaimName::parse(&text(FILES_BRANCH_CLAIM_KEY)?)?,
+            section: text(FILES_BRANCH_KEY)?,
+        };
+        let write = |text: &str| write_atomic(scratch, text.as_bytes(), 0o600);
+        let checked = write(&branch.section)
+            .map_err(|e| e.to_string())
+            .and_then(|()| check_branch_keys(&self.remote, scratch))
+            .and_then(|()| {
+                write(&format!("{}{}", self.composed(dir), branch.section))
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|()| check_branch(scratch));
+        let _ = fs::remove_file(scratch);
+        checked.map(|()| Some(branch))
     }
 
     /// Whether a claim in `namespace` may use the remote; `None`, a claim
@@ -480,6 +554,46 @@ fn checked(object: &RemoteObject, dir: &Path, at: &Path) -> Result<(), LayOutErr
     result
 }
 
+/// The files branch's section, alone at `path`, sets only the
+/// [`FILES_BRANCH_KEYS`] of `remote`'s own section: what one claim is given
+/// changes nothing else of a remote.
+fn check_branch_keys(remote: &RemoteName, path: &Path) -> Result<(), String> {
+    let settings = OperatorSettings::read_file(path).map_err(|e| e.to_string())?;
+    if !settings.includes().is_empty() {
+        return Err("it sets include.path".into());
+    }
+    let section = format!("remote.{}.", remote.as_str());
+    let own = |key: &str| {
+        key.strip_prefix(&section).is_some_and(|variable| {
+            FILES_BRANCH_KEYS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(variable))
+        })
+    };
+    match settings.entries().find(|(key, _)| !own(key)) {
+        None => Ok(()),
+        Some((key, _)) => Err(format!(
+            "it sets {key}: it is one [remote \"{}\"] section of {}",
+            remote.as_str(),
+            FILES_BRANCH_KEYS.join(", ")
+        )),
+    }
+}
+
+/// The remote's config and its files branch, together at `path`, bind the
+/// remote with that branch and leave nothing out.
+fn check_branch(path: &Path) -> Result<(), String> {
+    let settings = OperatorSettings::read_file(path).map_err(|e| e.to_string())?;
+    let remotes = settings.remotes();
+    if let Some(left) = remotes.left_out.first() {
+        return Err(format!("{} = {}: {}", left.key, left.value, left.why));
+    }
+    match remotes.mirrored.as_slice() {
+        [spec] if spec.branch.is_some() => Ok(()),
+        _ => Err("it names no agentfsFilesBranch".into()),
+    }
+}
+
 /// The checks of a composed config at `path`: it sets no include; the
 /// object's own section sets no file key (only the section the plugin
 /// appends does, its last entries); it sets only keys of its own
@@ -550,7 +664,9 @@ fn check_config(object: &RemoteObject, path: &Path) -> Result<(), LayOutError> {
             if spec.branch.is_some() {
                 return Err(bad(
                     "its config sets agentfsFilesBranch: a files branch shows one volume, and a \
-                     remote is shared by every volume of every class that names it; remove it"
+                     remote is shared by every volume of every class that names it; give it \
+                     under the data key filesBranch, and the one claim it is for under \
+                     filesBranchClaim"
                         .into(),
                 )
                 .into());
@@ -921,6 +1037,78 @@ mod tests {
         let e = RemoteObject::parse(&remote, &data(&[(NAMESPACES_KEY, "*")])).unwrap_err();
         assert!(e.to_string().contains("no config"), "{e}");
         RemoteObject::parse(&remote, &origin(&[("agentfsCredentials", "u")])).unwrap();
+    }
+
+    /// A files branch and the claim it is for: both keys or neither, the
+    /// claim named whole, and a section that binds, of its own keys alone. A
+    /// bad one is told, and the remote's copy, which every other volume
+    /// reads, is laid out all the same and never holds it.
+    ///
+    /// Mutations: check no key of the section → its url passes; refuse the
+    /// object for it → the remote is lost to every volume.
+    #[test]
+    fn a_files_branch_is_one_claims() {
+        const BRANCH: &str = "[remote \"origin\"]\n\tagentfsFilesBranch = main\n\t\
+                              agentfsFilesFolder = config\n";
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("scratch");
+        let judged = |extra: &[(&str, &str)]| {
+            let object = RemoteObject::parse(&name("origin"), &origin(extra)).unwrap();
+            let dir = root.path().join("origin");
+            let config = lay_out(&object, &dir).unwrap();
+            let copy = fs::read_to_string(config).unwrap();
+            assert!(!copy.contains("Files"), "{copy}");
+            let branch = object.files_branch(&dir, &scratch);
+            assert!(!scratch.exists());
+            branch
+        };
+        assert_eq!(judged(&[]), Ok(None));
+        let claim = (FILES_BRANCH_CLAIM_KEY, "apps/data");
+        let given = judged(&[claim, (FILES_BRANCH_KEY, BRANCH)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(given.claim.to_string(), "apps/data");
+        assert_eq!(given.section, BRANCH);
+        assert_eq!(FilesBranch::read(&given.text()), Some(given));
+        assert_eq!(FilesBranch::read(BRANCH), None);
+        // An SSH remote binds only with its keys, which the copy names.
+        let ssh = "[remote \"origin\"]\n\turl = ssh://git@h.example/r.git\n";
+        let ssh = judged(&[
+            claim,
+            (FILES_BRANCH_KEY, BRANCH),
+            (CONFIG_KEY, ssh),
+            ("agentfsSshKey", "k"),
+            ("agentfsKnownHosts", "h.example ssh-ed25519 AAAA\n"),
+        ]);
+        assert!(matches!(ssh, Ok(Some(_))), "{ssh:?}");
+        let url = format!("{BRANCH}\turl = /elsewhere\n");
+        let other = BRANCH.replace("origin", "other");
+        let include = format!("{BRANCH}[include]\n\tpath = /none\n");
+        let rooted = BRANCH.replace("= config", "= /config");
+        let no_folder = "[remote \"origin\"]\n\tagentfsFilesBranch = main\n";
+        for (extra, says) in [
+            (vec![claim], "it has no filesBranch"),
+            (
+                vec![(FILES_BRANCH_KEY, BRANCH)],
+                "it has no filesBranchClaim",
+            ),
+            (
+                vec![(FILES_BRANCH_CLAIM_KEY, "data"), (FILES_BRANCH_KEY, BRANCH)],
+                "<namespace>/<claim>",
+            ),
+            (vec![claim, (FILES_BRANCH_KEY, &url)], "remote.origin.url"),
+            (vec![claim, (FILES_BRANCH_KEY, &other)], "remote.other."),
+            (vec![claim, (FILES_BRANCH_KEY, &include)], "include.path"),
+            (vec![claim, (FILES_BRANCH_KEY, &rooted)], "/config"),
+            (vec![claim, (FILES_BRANCH_KEY, "")], "no agentfsFilesBranch"),
+            (
+                vec![claim, (FILES_BRANCH_KEY, no_folder)],
+                "agentfsFilesFolder is not set",
+            ),
+        ] {
+            let why = judged(&extra).unwrap_err();
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     /// A copy: the directory 0700, each file 0600 with the object's bytes,

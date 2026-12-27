@@ -18,7 +18,8 @@ name: ""
 # `proxy`, ... Never a file key (`agentfsCredentials`, `agentfsCAInfo`,
 # `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`,
 # `agentfsLfsCredentials`: give their contents in `files`),
-# `agentfsSshAgent` or `agentfsRootBranch`, in any letter case.
+# `agentfsSshAgent`, `agentfsRootBranch` or an `agentfsFiles...` key
+# (`filesBranch` below), in any letter case.
 config: {}
 
 # -- The namespaces whose claims may use the remote: names, or `["*"]`
@@ -28,6 +29,24 @@ config: {}
 # namespace's name: that namespace's claims on the shared class would
 # reach it.
 claimNamespaces: []
+
+# A branch of this remote that shows one claim's live files as plain files
+# and lands what others commit there, a merged pull request included
+# (docs/branches.md). It starts with the claim's next pod.
+filesBranch:
+  # -- The one claim it is for, `<namespace>/<claim>`; empty: no files
+  # branch. Its volume must use this remote as a mirror, and have no
+  # `homeRemote`.
+  claim: ""
+  # -- The branch, which must exist. The remote's login pushes to it
+  # directly.
+  branch: ""
+  # -- The folder of the branch that shows the volume's files; nothing else
+  # may be in it.
+  folder: ""
+  # -- How often the branch is read (`30s`, `5m`); empty: the driver's
+  # default, 30 seconds.
+  check: ""
 
 # -- Each file's contents, by its key: `agentfsCredentials`,
 # `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,

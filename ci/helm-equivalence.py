@@ -12,6 +12,7 @@ Only what Helm adds by design is ignored:
   - kustomize's content-hash suffix on the names given with --unhash;
   - with --object-namespace, the namespace of an expected object that has
     none (a plain manifest, applied with `kubectl -n`).
+A Secret's `stringData` counts as the `data` the API server makes of it.
 Everything else, every field and value, must be equal.
 
 Usage: helm-equivalence.py EXPECTED ACTUAL [--namespace NS] [--unhash NAME]...
@@ -20,6 +21,7 @@ Exit status 0 when equal, 1 with a unified diff otherwise.
 """
 
 import argparse
+import base64
 import difflib
 import json
 import re
@@ -56,8 +58,18 @@ def strip_metadata(meta):
             del meta["annotations"]
 
 
+def secret_text(doc):
+    """A Secret's `stringData` as the API server keeps it, in `data`."""
+    text = doc.pop("stringData", None) or {}
+    if text:
+        encoded = {k: base64.b64encode(v.encode()).decode() for k, v in text.items()}
+        doc["data"] = {**(doc.get("data") or {}), **encoded}
+
+
 def normalize(doc):
     strip_metadata(doc.setdefault("metadata", {}))
+    if doc.get("kind") == "Secret":
+        secret_text(doc)
     template = doc.get("spec", {}).get("template")
     if isinstance(template, dict):
         strip_metadata(template.setdefault("metadata", {}))

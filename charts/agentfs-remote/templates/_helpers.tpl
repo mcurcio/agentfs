@@ -14,8 +14,8 @@ agentfs-remote-{{ .Values.name }}
 What the driver refuses and the schema cannot say, naming why: the
 reserved names (agentfs-server, none); a credential file beside the minted token (two writers of
 one key); and, since git config keys are
-case-insensitive, a file key, agentfsSshAgent and agentfsRootBranch
-refused in `config` in any letter case (docs/runbooks/remote-objects.md).
+case-insensitive, a file key, agentfsSshAgent, agentfsRootBranch and a
+files branch's keys refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 */}}
 {{- define "agentfs-remote.validate" -}}
 {{- if eq .Values.name (include "agentfs-common.serverRemote" .) }}
@@ -32,6 +32,9 @@ refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 {{- if eq (lower $key) "agentfsrootbranch" }}
 {{- fail "config.agentfsRootBranch: a volume's history is never published on a remote of the CSI driver (docs/runbooks/remote-objects.md)" }}
 {{- end }}
+{{- if hasPrefix "agentfsfiles" (lower $key) }}
+{{- fail (printf "config.%s: a files branch shows one volume, and a remote serves many: give it as filesBranch, with the claim it is for (docs/runbooks/remote-objects.md)" $key) }}
+{{- end }}
 {{- if hasKey $fileKeys (lower $key) }}
 {{- fail (printf "config.%s: a path is not a remote object's: give the file's contents as files.%s (docs/runbooks/remote-objects.md)" $key (get $fileKeys (lower $key))) }}
 {{- end }}
@@ -39,6 +42,13 @@ refused in `config` in any letter case (docs/runbooks/remote-objects.md).
 {{- fail (printf "config.%s: no SSH agent socket comes from a Secret: give the key itself as files.agentfsSshKey (docs/runbooks/remote-objects.md)" $key) }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{/*
+One key of the remote's section, its value quoted.
+*/}}
+{{- define "agentfs-remote.line" -}}
+{{- printf "\t%s = \"%s\"\n" .key (.value | toString | replace "\\" "\\\\" | replace "\"" "\\\"") }}
 {{- end }}
 
 {{/*
@@ -61,18 +71,31 @@ claims. Such a name must be a namespace's: a DNS label.
 {{/*
 The remote object's data, as a dict: `config`, the one [remote "<name>"]
 section, its keys sorted and each value quoted; `claimNamespaces`,
-comma-separated; and each file's contents under its key.
+comma-separated; each file's contents under its key; and, with
+filesBranch.claim, `filesBranchClaim` and `filesBranch`, a section of its
+own.
 */}}
 {{- define "agentfs-remote.data" -}}
 {{- include "agentfs-remote.validate" . }}
 {{- $text := printf "[remote %q]\n" .Values.name }}
 {{- range $key := keys .Values.config | sortAlpha }}
-{{- $value := index $.Values.config $key | toString | replace "\\" "\\\\" | replace "\"" "\\\"" }}
-{{- $text = printf "%s\t%s = \"%s\"\n" $text $key $value }}
+{{- $text = print $text (include "agentfs-remote.line" (dict "key" $key "value" (index $.Values.config $key))) }}
 {{- end }}
 {{- $data := dict "config" $text "claimNamespaces" (include "agentfs-remote.claimNamespaces" .) }}
 {{- range $key, $value := .Values.files }}
 {{- $_ := set $data $key $value }}
+{{- end }}
+{{- with .Values.filesBranch }}
+{{- if .claim }}
+{{- $branch := printf "[remote %q]\n" $.Values.name }}
+{{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesBranch" "value" .branch)) }}
+{{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesFolder" "value" .folder)) }}
+{{- if .check }}
+{{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesCheck" "value" .check)) }}
+{{- end }}
+{{- $_ := set $data "filesBranchClaim" .claim }}
+{{- $_ := set $data "filesBranch" $branch }}
+{{- end }}
 {{- end }}
 {{- toYaml $data }}
 {{- end }}
