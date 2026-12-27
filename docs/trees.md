@@ -1450,6 +1450,15 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   3. `git multi-pack-index write --preferred-pack=<the new pack>`, so the
      packs it rolled up hold no object the index finds there; `objects/pack`
      is fsynced before any of them can go.
+  4. `git commit-graph write --reachable --split` adds the commits built
+     since the last roll-up to the store's commit-graph, so a push's
+     ancestry check does not read the whole history again
+     ([transport](library/transport.md)). The first write reads every commit;
+     a later one only the new ones, but for the layers git merges. A failed
+     write is logged as a failed run and its graph removed; the next roll-up
+     writes it whole, and the multi-pack index is not in doubt. A start
+     removes what a killed write left, and a graph whose files do not match
+     their checksums, so a damaged one never fails a read of whole history.
 
   A pack is deleted only at a run that starts on a built event after the
   roll-up that superseded it, because git and libgit2 find a pack through the

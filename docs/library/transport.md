@@ -85,6 +85,23 @@ and every push runs there. Its objects borrow the state area's. A fetch of
 full history lands in the state area, so a later fetch sends only the
 difference.
 
+git checks each pushed ref's new value against its old one, by walking
+history. A line commit names every tip as a parent, so with one tip that has
+not moved for long that walk visits every commit made since. The state
+area's commit-graph, which the tree engine's repack keeps
+([trees](../trees.md)), cuts it to the commits no graph layer holds yet. git
+reads no commit-graph from a shallow repository, and a depth-1 read makes the
+kept repository shallow. That matters for more than speed: a home that lost
+its newest line refuses that line from a repository still shallow at it
+(`shallow update not allowed`), however often it is sent. So git runs without
+the shallow marks (`GIT_SHALLOW_FILE` empty) for a push whose whole history
+this side holds: that of every commit it sends and of every value it
+replaces. One walk decides it, to what the state area's refs reach (`git
+rev-list <commits> --not --all`, over the state area's objects and the kept
+repository's). Any other push reads the marks and walks the history: a take,
+for example, is pushed before the history it takes is fetched. The marks are
+never edited, since a later push may need one this push does not.
+
 ## What a push does
 
 `Remote::push(&updates, atomic)` is one `git push --porcelain --no-verify`

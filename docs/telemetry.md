@@ -249,9 +249,10 @@ and `agentfs.object.writes`, `agentfs.history.unbuilt_age` and
 
 `agentfs.git.runs`, `.time`, `.cpu_time` and `.written` split a tree
 volume's `git` programs by `command`: `fast-import` (the builder's pack of
-each batch), `pack-objects`, `multi-pack-index write` and `multi-pack-index
-expire` (the repack), `push`, `fetch` and `ls-remote` (its remotes),
-`cat-file`, `diff`, `log` and `rev-list`, and `other` for the rest. Each
+each batch), `pack-objects`, `multi-pack-index write`, `multi-pack-index
+expire` and `commit-graph write` (the repack), `push`, `fetch` and
+`ls-remote` (its remotes), `cat-file`, `diff`, `log` and `rev-list`, and
+`other` for the rest. Each
 program counts once it has ended and been waited for, with what the programs
 it started itself used, so a `push` includes its transport's. A command that
 never ran reads 0.
