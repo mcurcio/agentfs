@@ -23,7 +23,7 @@ kubectl apply -f deploy/csi/namespace.yaml
 kubectl apply -f ci/k8s-csi/driver/git-server.yaml
 # The CI-only password of the throwaway git server (ci/e2e-csi.sh).
 kubectl -n "$NS" create secret generic agentfs-remote-origin \
-  --from-literal=config=$'[remote "origin"]\n\turl = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git\n' \
+  --from-literal=config=$'[remote "origin"]\n\turl = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git\n\tagentfsPushInterval = 0\n' \
   --from-literal=claimNamespaces='*' \
   --from-literal=agentfsCredentials=$'username=agentfs\npassword=ci-csi-password\n' \
   --from-file=agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \

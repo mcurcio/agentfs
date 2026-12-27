@@ -2,8 +2,11 @@
 # sidecar logs it at every boot (`not built: remote.origin.url (alarms)`)
 # and pushes the volume's prefix and its root as `main` there, over https
 # with the runner's CA: a login is never sent over http:// (docs/remotes.md).
+# A push follows every save: the script compares the remote's root with one
+# that its writer keeps moving.
 [remote "origin"]
 	url = https://git-server.agentfs-e2e.svc.cluster.local:8443/git/history.git
+	agentfsPushInterval = 0
 	agentfsCredentials = /run/secrets/agentfs/origin
 	agentfsCAInfo = /run/secrets/agentfs/origin-ca
 	agentfsRootBranch = main

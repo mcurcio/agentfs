@@ -5,7 +5,9 @@
 # https: a login is never sent over http:// (docs/remotes.md). The
 # runner's CA is the object's key agentfsCAInfo, which each script adds
 # before applying this overlay (runner_ca_secret in ci/lib.sh). Claims of
-# any namespace may use it: the scripts make their own.
+# any namespace may use it: the scripts make their own. A push follows every
+# save (agentfsPushInterval): the scripts compare the remote's root with one
+# that a writer keeps moving.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -15,6 +17,7 @@ stringData:
   config: |
     [remote "origin"]
     	url = https://git-server.agentfs-csi.svc.cluster.local:8443/git/history.git
+    	agentfsPushInterval = 0
   claimNamespaces: "*"
   # A CI-only password for the throwaway git server (ci/e2e-csi.sh).
   agentfsCredentials: |
