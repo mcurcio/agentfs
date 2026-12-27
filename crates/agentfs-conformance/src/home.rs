@@ -1214,7 +1214,7 @@ impl HomeReplay {
         if let Err(e) = domains.finish_integrations(by) {
             eprintln!("node {n}'s integrations did not finish: {e}");
         }
-        if let Err(e) = domains.run_patches(by, &state, &settings) {
+        if let Err(e) = domains.run_patches(by, &state, &settings, &Default::default()) {
             eprintln!("node {n}'s patch run failed: {e}");
         }
     }

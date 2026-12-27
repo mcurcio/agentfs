@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use agentfs_contracts::caps::IntegratorCap;
@@ -32,9 +32,10 @@ use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_fuse::stale::{MountState, mount_state};
 use agentfs_fuse::tree_view::{HostEvent, OpenFiles, ViewHost};
 use agentfs_service::{
-    CredentialUnderView, Domains, HomeEvent, HomeHost, HomeTurn, HostWork, Launcher, QueueRun,
-    ServiceError, TakeEvent, Unstaged,
+    CredentialUnderView, Domains, Fetch, FetchHold, HomeEvent, HomeHost, HomeTurn, HostWork,
+    Launcher, QueueRun, ServiceError, TakeEvent, Unstaged,
 };
+use agentfs_transport::stop::PushStop;
 use anyhow::{Context as _, Result, bail};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -70,6 +71,9 @@ pub(super) struct Staged<T> {
     pub(super) patches: PatchReadings,
     /// What its live runs act as and read.
     live: LiveQueue,
+    /// The boot's fetch failed or was given up for the time a start may
+    /// take: the served volume fetches again.
+    fetch_again: bool,
     pub(super) sender: mpsc::Sender<Trigger<T>>,
     triggers: mpsc::Receiver<Trigger<T>>,
 }
@@ -78,7 +82,15 @@ pub(super) struct Staged<T> {
 /// gauges read (`agentfs.patch.*`, docs/telemetry.md), shared by the loop
 /// that runs the queue and the gauges that read it.
 #[derive(Clone, Default)]
-pub(super) struct PatchReadings(Arc<Mutex<PatchesNow>>);
+pub(super) struct PatchReadings(Arc<Mutex<Readings>>);
+
+#[derive(Default)]
+struct Readings {
+    now: PatchesNow,
+    /// The served volume's last fetch failed: patches may wait at the remote
+    /// that it cannot see, whatever its runs of the inbox find.
+    unfetched: bool,
+}
 
 /// What [`PatchReadings`] holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,13 +102,27 @@ pub(super) struct PatchesNow {
 }
 
 impl PatchReadings {
+    /// As the last run left it, and blocked too while the patch remote
+    /// cannot be fetched from.
     pub(super) fn now(&self) -> PatchesNow {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let readings = self.readings();
+        let mut now = readings.now;
+        now.counts.blocked |= readings.unfetched;
+        now
+    }
+
+    fn readings(&self) -> MutexGuard<'_, Readings> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A served volume's fetch ended.
+    fn fetched(&self, failed: bool) {
+        self.readings().unfetched = failed;
     }
 
     /// A start's run: its counts, and nothing waiting.
     pub(super) fn started(&self, counts: QueueCounts) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = PatchesNow {
+        self.readings().now = PatchesNow {
             counts,
             waiting: false,
         };
@@ -104,7 +130,7 @@ impl PatchReadings {
 
     /// A live run's counts and whether a live patch waits.
     fn live(&self, run: &QueueRun) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = PatchesNow {
+        self.readings().now = PatchesNow {
             counts: run.counts,
             waiting: run.waiting.is_some(),
         };
@@ -119,6 +145,20 @@ struct LiveQueue {
     settings: OperatorSettings,
 }
 
+/// How long a volume whose state is its own, not a home remote's, waits at
+/// its start for the patch remote, transfer included: a remote never keeps it
+/// from serving.
+const START_FETCH: Duration = Duration::from_secs(30);
+
+/// How far such a volume's start is held by its fetch: [`START_FETCH`], or
+/// its stop.
+pub(super) fn start_hold() -> FetchHold {
+    FetchHold {
+        within: Some(START_FETCH),
+        stop: Arc::default(),
+    }
+}
+
 /// Installs the stop on SIGTERM and SIGINT, then stages the volume as
 /// `launcher` with the operator settings read at boot
 /// ([`Domains::stage`]: it recovers it, and never creates one; the lag
@@ -129,8 +169,9 @@ struct LiveQueue {
 /// ([`Domains::finish_integrations`]: a failure is the line `tree
 /// IntegrationFailed: <error>` and never fails the boot), runs the patch
 /// queue as `by` (`crate::patch_cmd::at_boot`, which never fails the boot
-/// either), and follows the files branch ([`Domains::follow_branches`]). A
-/// stop while it boots waits in the channel for the loop, so
+/// either; its fetch holds the boot as `hold` says), and follows the files
+/// branch ([`Domains::follow_branches`]). A stop while it boots cancels that
+/// fetch and waits in the channel for the loop, so
 /// the boot ends and the volume drains, never killed by the signal's
 /// default. `Err` holds the exit status of a refusal: busy (75) or another
 /// format (1).
@@ -143,9 +184,10 @@ pub(super) fn stage<T: Send + 'static>(
     launcher: Launcher,
     by: &IntegratorCap,
     settings: &OperatorSettings,
+    hold: &FetchHold,
     observe: impl FnOnce(&Domains),
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
-    stage_with(state, by, settings, observe, || {
+    stage_with(state, by, settings, hold, observe, || {
         Domains::stage(state, launcher, settings)
     })
 }
@@ -154,11 +196,12 @@ fn stage_with<T: Send + 'static>(
     state: &Path,
     by: &IntegratorCap,
     settings: &OperatorSettings,
+    hold: &FetchHold,
     observe: impl FnOnce(&Domains),
     staged: impl FnOnce() -> std::result::Result<Domains, ServiceError>,
 ) -> Result<std::result::Result<Staged<T>, ExitCode>> {
     let (sender, triggers) = mpsc::channel();
-    stop_on_signals(sender.clone())?;
+    stop_on_signals(sender.clone(), Arc::clone(&hold.stop))?;
     let mut domains = match staged() {
         Ok(domains) => domains,
         Err(ServiceError::Volume(VolumeError::Busy)) => return Ok(Err(busy())),
@@ -173,7 +216,8 @@ fn stage_with<T: Send + 'static>(
         eprintln!("tree IntegrationFailed: {e}");
     }
     let patches = PatchReadings::default();
-    patches.started(crate::patch_cmd::at_boot(&mut domains, by, state, settings));
+    let (counts, failed) = crate::patch_cmd::at_boot(&mut domains, by, state, settings, hold);
+    patches.started(counts);
     // Last: a commit of the branch landing meanwhile would move the forks
     // those two write.
     domains.follow_branches()?;
@@ -184,6 +228,7 @@ fn stage_with<T: Send + 'static>(
             by: by.clone(),
             settings: settings.clone(),
         },
+        fetch_again: failed,
         sender,
         triggers,
     }))
@@ -191,13 +236,17 @@ fn stage_with<T: Send + 'static>(
 
 /// Sends a [`Trigger::Stop`] at each SIGTERM or SIGINT, from a thread of its
 /// own: installed before the volume is staged, so a signal while it boots
-/// waits in the channel for the loop.
-pub(super) fn stop_on_signals<T: Send + 'static>(sender: mpsc::Sender<Trigger<T>>) -> Result<()> {
+/// waits in the channel for the loop, and cancels the boot's `fetch`.
+pub(super) fn stop_on_signals<T: Send + 'static>(
+    sender: mpsc::Sender<Trigger<T>>,
+    fetch: Arc<PushStop>,
+) -> Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT]).context("installing signal handlers")?;
     std::thread::Builder::new()
         .name("tree-signals".into())
         .spawn(move || {
             for _ in signals.forever() {
+                fetch.cancel();
                 if sender.send(Trigger::Stop).is_err() {
                     break;
                 }
@@ -240,6 +289,8 @@ pub(super) struct HomeServing {
     /// The integrator a lay-out's patch run and finish act as.
     pub(super) by: IntegratorCap,
     pub(super) settings: OperatorSettings,
+    /// How far a lay-out's fetch may hold it: a stop cancels it.
+    hold: FetchHold,
     /// The cache's state area.
     pub(super) state: PathBuf,
     /// `HostWork::CloseViews` asked: once every view has ended and Volume
@@ -267,6 +318,7 @@ impl HomeServing {
         host: HomeHost,
         by: IntegratorCap,
         settings: OperatorSettings,
+        hold: FetchHold,
         state: PathBuf,
         observe: Observe,
         observe_history: ObserveHistory,
@@ -275,6 +327,7 @@ impl HomeServing {
             host,
             by,
             settings,
+            hold,
             state,
             closing: false,
             ended: false,
@@ -350,22 +403,33 @@ pub(super) struct Serving<T> {
 /// The inbox's fetch of a served volume, off the serving loop: one at a
 /// time, so a remote that is slow to answer never holds the loop (a stop,
 /// a take's trigger); a change heard while one runs fetches once more
-/// after it. Each fetch ends in [`Trigger::Inbox`] with no fetch, and the
-/// loop runs the queue live then.
+/// after it. A fetch that failed is run again after [`RETRY_FIRST`], doubled
+/// to [`RETRY_MOST`], or at the next change heard, until one succeeds. Each
+/// fetch but such a retry's failure ends in [`Trigger::Inbox`] with no
+/// fetch, and the loop runs the queue live then.
 /// At the host's stop ([`Fetcher::end`]) no fetch starts again, and a running
-/// one is waited for, at most its fetch timeout and [`FETCH_END_SLACK`], so
-/// no git fetch writes the state area once the host has stopped.
+/// one is cancelled and waited for, so no git fetch writes the state area
+/// once the host has stopped.
 #[derive(Default)]
 struct Fetcher {
     /// (a fetch runs, another is asked after it, the host stopped).
     state: Mutex<(bool, bool, bool)>,
-    /// The running thread and its fetch's timeout.
-    thread: Mutex<Option<(std::thread::JoinHandle<()>, Duration)>>,
+    /// Another was asked, or the host stopped: ends a retry's wait.
+    asked: Condvar,
+    /// The running thread.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Cancels the running fetch; its time is not limited.
+    hold: FetchHold,
 }
 
-/// How much longer than its fetch timeout a stop waits for a running fetch:
-/// the git child's end after its timeout.
-const FETCH_END_SLACK: Duration = Duration::from_secs(5);
+/// How long after a failed fetch the next one runs; doubled at each failure.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// And at most.
+const RETRY_MOST: Duration = Duration::from_secs(600);
+
+/// How long a stop waits for the fetch it has cancelled: the git child's
+/// end, or, from a path remote, the copy it finishes.
+const FETCH_END: Duration = Duration::from_secs(10);
 
 impl Fetcher {
     /// Asks for a fetch: `true` when the caller is to start the thread (no
@@ -377,6 +441,7 @@ impl Fetcher {
             false
         } else if state.0 {
             state.1 = true;
+            self.asked.notify_all();
             false
         } else {
             *state = (true, false, false);
@@ -386,8 +451,17 @@ impl Fetcher {
 
     /// A fetch ended: `true` when another was asked meanwhile and the host
     /// has not stopped (the thread fetches again), else the thread ends.
-    fn again(&self) -> bool {
+    /// After a failure, `retry`, one is asked once that time has passed.
+    fn again(&self, retry: Option<Duration>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(retry) = retry {
+            let timed_out;
+            (state, timed_out) = self
+                .asked
+                .wait_timeout_while(state, retry, |state| !state.1 && !state.2)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.1 |= timed_out.timed_out();
+        }
         if state.1 && !state.2 {
             state.1 = false;
             true
@@ -398,18 +472,19 @@ impl Fetcher {
         }
     }
 
-    /// The thread [`Fetcher::ask`] had started, whose fetches each end
-    /// within `timeout`.
-    fn started(&self, thread: std::thread::JoinHandle<()>, timeout: Duration) {
-        *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some((thread, timeout));
+    /// The thread [`Fetcher::ask`] had started.
+    fn started(&self, thread: std::thread::JoinHandle<()>) {
+        *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
     }
 
-    /// The host stops: no fetch starts again, and a running one is joined,
-    /// waited for at most its timeout and [`FETCH_END_SLACK`]; one still
+    /// The host stops: no fetch starts again, and a running one is
+    /// cancelled and joined, waited for at most [`FETCH_END`]; one still
     /// running then is logged (`tree PatchFetchLeft`).
     fn end(&self) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).2 = true;
-        let Some((thread, timeout)) = self
+        self.asked.notify_all();
+        self.hold.stop.cancel();
+        let Some(thread) = self
             .thread
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -417,7 +492,7 @@ impl Fetcher {
         else {
             return;
         };
-        let deadline = std::time::Instant::now() + timeout + FETCH_END_SLACK;
+        let deadline = std::time::Instant::now() + FETCH_END;
         while !thread.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -426,7 +501,7 @@ impl Fetcher {
         } else {
             eprintln!(
                 "tree PatchFetchLeft: the inbox's fetch did not end within {}s of the stop",
-                (timeout + FETCH_END_SLACK).as_secs()
+                FETCH_END.as_secs()
             );
         }
     }
@@ -452,9 +527,14 @@ impl<T: Send + 'static> Serving<T> {
             domains,
             patches,
             live,
+            fetch_again,
             sender,
             triggers,
         } = staged;
+        if fetch_again {
+            // The receiver is held here: the send cannot fail.
+            let _ = sender.send(Trigger::Inbox { fetch: true });
+        }
         let mut serving = Self::new(Held::Volume(domains), sender.clone(), triggers, state);
         serving.patches = patches;
         serving.live = Some(live);
@@ -522,33 +602,50 @@ impl<T: Send + 'static> Serving<T> {
         if !self.fetcher.ask() {
             return;
         }
-        let (fetcher, sender, state) = (
+        let (fetcher, sender, state, patches) = (
             Arc::clone(&self.fetcher),
             self.sender.clone(),
             self.state.clone(),
+            self.patches.clone(),
         );
-        let timeout = settings.fetch_timeout.unwrap_or_default();
         let started = std::thread::Builder::new()
             .name("inbox-fetch".into())
             .spawn(move || {
+                let mut retry = None;
                 loop {
-                    if let Err(e) = agentfs_service::fetch_inbox(&recording, &state, &settings) {
+                    let fetched =
+                        agentfs_service::fetch_inbox(&recording, &state, &settings, &fetcher.hold);
+                    if let Err(e) = &fetched {
                         eprintln!(
                             "tree PatchFetchFailed: {e}; the queue runs with what the inbox holds"
                         );
                     }
-                    if sender.send(Trigger::Inbox { fetch: false }).is_err() || !fetcher.again() {
+                    let failed = matches!(fetched, Err(_) | Ok(Fetch::Failed(_)));
+                    // A fetch the host's own stop cut says nothing of the remote.
+                    if !fetcher.hold.stop.cancelled() {
+                        patches.fetched(failed);
+                    }
+                    if !(failed && retry.is_some())
+                        && sender.send(Trigger::Inbox { fetch: false }).is_err()
+                    {
+                        return;
+                    }
+                    retry = failed.then(|| {
+                        retry.map_or(RETRY_FIRST, |last: Duration| (last * 2).min(RETRY_MOST))
+                    });
+                    if !fetcher.again(retry) {
                         return;
                     }
                 }
             });
         match started {
-            Ok(thread) => self.fetcher.started(thread, timeout),
+            Ok(thread) => self.fetcher.started(thread),
             Err(e) => {
                 eprintln!(
                     "tree PatchFetchFailed: starting the fetch: {e}; the queue runs with what the inbox holds"
                 );
-                self.fetcher.again();
+                self.patches.fetched(true);
+                self.fetcher.again(None);
                 self.run_live(false);
             }
         }
@@ -663,8 +760,13 @@ impl<T: Send + 'static> Serving<T> {
                     if let Err(e) = domains.finish_integrations(&home.by) {
                         eprintln!("tree IntegrationFailed: {e}");
                     }
-                    let counts =
-                        crate::patch_cmd::at_boot(domains, &home.by, &home.state, &home.settings);
+                    let (counts, _) = crate::patch_cmd::at_boot(
+                        domains,
+                        &home.by,
+                        &home.state,
+                        &home.settings,
+                        &home.hold,
+                    );
                     self.patches.started(counts);
                     HomeEvent::PatchesRun
                 }
@@ -1082,9 +1184,33 @@ mod tests {
         assert!(fetcher.ask(), "none runs: start the thread");
         assert!(!fetcher.ask(), "one runs: it fetches again");
         assert!(!fetcher.ask());
-        assert!(fetcher.again(), "once more");
-        assert!(!fetcher.again(), "then the thread ends");
+        assert!(fetcher.again(None), "once more");
+        assert!(!fetcher.again(None), "then the thread ends");
         assert!(fetcher.ask(), "a later change starts a thread again");
+    }
+
+    /// A failed fetch is asked again once its time has passed, at once when a
+    /// change is heard meanwhile, and never once the host has stopped.
+    /// Mutation: end the thread at a failure → red.
+    #[test]
+    fn a_failed_fetch_runs_again() {
+        use std::time::{Duration, Instant};
+        const LONG: Duration = Duration::from_secs(600);
+        let fetcher = std::sync::Arc::new(Fetcher::default());
+        assert!(fetcher.ask());
+        assert!(fetcher.again(Some(Duration::from_millis(1))), "its time");
+        let began = Instant::now();
+        let wait = || {
+            let fetcher = std::sync::Arc::clone(&fetcher);
+            std::thread::spawn(move || fetcher.again(Some(LONG)))
+        };
+        let heard = wait();
+        assert!(!fetcher.ask(), "the waiting thread fetches");
+        assert!(heard.join().unwrap(), "a change");
+        let stopped = wait();
+        fetcher.end();
+        assert!(!stopped.join().unwrap(), "the stop");
+        assert!(began.elapsed() < LONG / 10);
     }
 
     /// The host's stop waits for a running fetch, so no git fetch writes
@@ -1102,10 +1228,10 @@ mod tests {
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             finished.store(true, Ordering::SeqCst);
-            assert!(!running.again(), "no fetch again after the stop");
+            assert!(!running.again(None), "no fetch again after the stop");
         });
         assert!(!fetcher.ask(), "asked again while it runs");
-        fetcher.started(thread, Duration::from_secs(5));
+        fetcher.started(thread);
         fetcher.end();
         assert!(done.load(Ordering::SeqCst), "the stop waited for the fetch");
         assert!(!fetcher.ask(), "no fetch starts after the stop");

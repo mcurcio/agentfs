@@ -12,7 +12,7 @@
 //! | `onDelete` | `retain` only: DeleteVolume keeps the volume |
 //! | `fork` | `"true"`: a fork class ([`is_fork_class`], read by [`ForkClass`]); `"false"` or absent: an ordinary one |
 //! | `homeRemote` | a remote-backed volume: the remote (its remote object) that is its home, or `agentfs-server`, the chart's git server (`VolumeHome::Server`); its claims are ReadWriteOncePod only |
-//! | `baseStorageClass` | a volume on a disk of its own, claimed from this StorageClass (`VolumeHome::Disk`), which follows its pod between nodes; it takes no remote yet |
+//! | `baseStorageClass` | a volume on a disk of its own, claimed from this StorageClass (`VolumeHome::Disk`), which follows its pod between nodes; its remotes are its `mirrors`, never a home or a `serverMirror` |
 //! | `mirrors` | remotes the volume also pushes to, comma-separated; never the home, never `agentfs-server`; [`CLAIM_NAMESPACE`] for the remote named after the claim's namespace |
 //! | `patchRemote` | where the patch queue reads: `none`, the home, a mirror ([`CLAIM_NAMESPACE`] included), or `agentfs-server` beside `serverMirror`; default the home, else `none` |
 //! | `serverMirror` | `"true"`: a plain repository for the claim on the chart's git server, `<install>/<id>.git`, beside any home but the server, with its own logins; `"false"` or absent: none |
@@ -152,12 +152,18 @@ pub enum ParamError {
     /// `baseStorageClass` that is no StorageClass name.
     #[error("baseStorageClass {0:?} is not the name of a StorageClass")]
     BadBaseClass(String),
-    /// `baseStorageClass` beside a remote.
+    /// `homeRemote` beside `baseStorageClass`: a volume has one base.
     #[error(
-        "baseStorageClass gives the volume a disk of its own, and {0} beside it is not built: \
-         such a volume has no remote yet"
+        "baseStorageClass gives the volume a disk of its own, so it has no homeRemote: name the \
+         remotes it pushes to in mirrors"
     )]
-    DiskWithRemote(&'static str),
+    DiskWithHome,
+    /// `serverMirror` beside `baseStorageClass`.
+    #[error(
+        "serverMirror beside baseStorageClass is not built: name the remotes the volume pushes \
+         to in mirrors"
+    )]
+    DiskWithServerMirror,
     /// A server-homed create without the install it is made under.
     #[error(
         "homeRemote agentfs-server makes the volume under the install of the install login, \
@@ -398,17 +404,6 @@ fn parse_patch_remote(
     )))
 }
 
-/// A volume on a disk of its own takes no remote: refuses the first key of
-/// `asked` that is set.
-fn no_remote_beside_a_disk<const N: usize>(
-    asked: [(&'static str, bool); N],
-) -> Result<(), ParamError> {
-    match asked.into_iter().find(|(_, set)| *set) {
-        Some((key, _)) => Err(ParamError::DiskWithRemote(key)),
-        None => Ok(()),
-    }
-}
-
 impl VolumeParams {
     /// From CreateVolume: `request_name` is the PV name the CO chose,
     /// `parameters` the StorageClass's (plus the provisioner's metadata),
@@ -465,16 +460,11 @@ impl VolumeParams {
                 other => return Err(ParamError::UnknownKey(other.to_owned())),
             }
         }
-        if base_class.is_some() {
-            no_remote_beside_a_disk([
-                (HOME_REMOTE, remote.is_some()),
-                (MIRRORS_PARAM, mirrors.is_some_and(|m| !m.is_empty())),
-                (
-                    PATCH_REMOTE_PARAM,
-                    patch_remote.is_some_and(|p| p != NO_PATCH_REMOTE),
-                ),
-                (SERVER_MIRROR, mirror),
-            ])?;
+        if base_class.is_some() && remote.is_some() {
+            return Err(ParamError::DiskWithHome);
+        }
+        if base_class.is_some() && mirror {
+            return Err(ParamError::DiskWithServerMirror);
         }
         let name = unique_volume_name(request_name, template, parameters)?;
         let id = claim_id(request_name);
@@ -599,12 +589,8 @@ impl VolumeParams {
             base_class: None,
             live_patches,
         };
-        if params.is_disk() {
-            no_remote_beside_a_disk([
-                (MIRRORS_PARAM, !params.mirrors.is_empty()),
-                (PATCH_REMOTE_PARAM, params.patch_remote.is_some()),
-                (SERVER_MIRROR, params.identity.server_mirror.is_some()),
-            ])?;
+        if params.is_disk() && params.identity.server_mirror.is_some() {
+            return Err(ParamError::DiskWithServerMirror);
         }
         claim::check_size(&params.to_context())?;
         Ok(params)
@@ -1306,11 +1292,11 @@ mod tests {
         bad.insert(LIVE_PATCHES.into(), "yes".into());
         assert!(VolumeParams::from_context(&p.handle(), &bad).is_err());
         assert_eq!(
-            crate::supervisor::volume_config(None, true),
+            crate::supervisor::volume_config(None, true, None),
             "[agentfs]\n\tpatchRemote = none\n\tlivePatches = true\n"
         );
         assert_eq!(
-            crate::supervisor::volume_config(None, false),
+            crate::supervisor::volume_config(None, false, None),
             "[agentfs]\n\tpatchRemote = none\n"
         );
     }
@@ -1431,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_of_its_own_is_the_classs_choice_and_takes_no_remote() {
+    fn a_disk_of_its_own_is_the_classs_choice_and_takes_mirrors() {
         let on_disk = |extra: &[(&str, &str)]| {
             let mut m = with_meta(&[(BASE_STORAGE_CLASS, "fast")]);
             m.extend(map(extra));
@@ -1442,27 +1428,27 @@ mod tests {
         assert_eq!(p.base_class.as_deref(), Some("fast"));
         assert_eq!(p.definitions(), []);
         // The PV names no class: the disk is found by the volume's id.
-        let mut context = p.to_context();
-        let read = VolumeParams::from_context(&p.handle(), &context).unwrap();
+        let read = VolumeParams::from_context(&p.handle(), &p.to_context()).unwrap();
         assert!(read.is_disk());
         assert_eq!(read.base_class, None);
-        for (key, value) in [
-            (HOME_REMOTE, "origin"),
-            (MIRRORS_PARAM, "origin"),
-            (PATCH_REMOTE_PARAM, "origin"),
-            (SERVER_MIRROR, "true"),
-        ] {
-            assert_eq!(
-                on_disk(&[(key, value)]),
-                Err(ParamError::DiskWithRemote(key)),
-                "{key}"
-            );
-        }
-        // A static PV is held to the same.
-        context.insert(MIRRORS.into(), "origin".into());
+        // Its remotes are mirrors, one of them the patch remote if asked.
+        let p = on_disk(&[(MIRRORS_PARAM, "b,a")]).unwrap();
+        assert_eq!(p.definitions(), [remote("a"), remote("b")]);
+        assert_eq!(p.patch_remote, None);
+        let p = on_disk(&[(MIRRORS_PARAM, "b,a"), (PATCH_REMOTE_PARAM, "b")]).unwrap();
+        assert_eq!(p.patch_remote, Some(remote("b")));
+        let read = VolumeParams::from_context(&p.handle(), &p.to_context()).unwrap();
         assert_eq!(
-            VolumeParams::from_context(&p.handle(), &context),
-            Err(ParamError::DiskWithRemote(MIRRORS_PARAM))
+            (read.is_disk(), read.mirrors, read.patch_remote),
+            (true, p.mirrors, p.patch_remote)
+        );
+        assert_eq!(
+            on_disk(&[(HOME_REMOTE, "origin")]),
+            Err(ParamError::DiskWithHome)
+        );
+        assert_eq!(
+            on_disk(&[(SERVER_MIRROR, "true")]),
+            Err(ParamError::DiskWithServerMirror)
         );
         for bad in ["", "Fast", "a..b", "-a", "a/b"] {
             assert_eq!(

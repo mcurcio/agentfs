@@ -115,7 +115,7 @@ impl Setup {
         self.state().join("history.git")
     }
 
-    fn remote(&self) -> PathBuf {
+    pub(crate) fn remote(&self) -> PathBuf {
         self.dir.path().join("origin.git")
     }
 

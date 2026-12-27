@@ -642,7 +642,8 @@ on every push and pull request:
   (csi.md §13).
 - **e2e (CSI volume on a disk of its own)**, in the f8 workflow: `helm
   install` with `disks.enabled` on a two-worker kind cluster, and
-  [`ci/e2e-csi-disk.sh`](../ci/e2e-csi-disk.sh) (csi.md §13).
+  [`ci/e2e-csi-disk.sh`](../ci/e2e-csi-disk.sh) (csi.md §13), once with no
+  remote and once with two that never answer.
 - **e2e (the chart's git server)**, in the f8 workflow: `helm lint
   --strict` and rendering checks with
   [`charts/agentfs-csi/ci/server.yaml`](../charts/agentfs-csi/ci/server.yaml)

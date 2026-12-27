@@ -121,15 +121,20 @@ fn ssh_key_with_a_passphrase() {
     let client = SshClient::new(Some("open sesame")).unwrap();
     let front = home.ssh(&client).unwrap();
     let node = Node::new();
-    let spec = ssh_spec(
+    let mut spec = ssh_spec(
         node.dir.path(),
         front.url(),
         &client,
         front.known_hosts_line(),
     );
+    // Where `agentfs.loginDir` says, and nothing beside the repository.
+    let copies = node.dir.path().join("node/logins");
+    spec.files.copies = Some(copies.clone());
     let mut program = bind(&node, &spec);
     program.list(&["refs/*"]).unwrap();
-    let ssh = node.dir.path().join("remotes/home.git").join(SSH_DIR);
+    let beside = node.dir.path().join("remotes/home.git").join(SSH_DIR);
+    assert!(!beside.exists());
+    let ssh = copies.join("remotes-home.git").join(SSH_DIR);
     for (file, mode) in [("key", 0o600), ("passphrase", 0o400), ("askpass", 0o500)] {
         let found = std::fs::metadata(ssh.join(file))
             .unwrap()

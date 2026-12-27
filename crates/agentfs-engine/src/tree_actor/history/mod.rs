@@ -355,8 +355,9 @@ pub(in crate::tree_actor) fn check_objects(repo: &TreeGit, pointers: &Pointers) 
     })
 }
 
-// The exclusive actor lock is held first; no other writer can own these.
-pub(in crate::tree_actor) fn remove_stale_locks(gitdir: &Path) -> io::Result<()> {
+// The store's one writer calls it, before any program of its own runs there:
+// no one else can own these.
+pub(crate) fn remove_stale_locks(gitdir: &Path) -> io::Result<()> {
     fn refs(dir: &Path) -> io::Result<()> {
         if !dir.exists() {
             return Ok(());
@@ -512,10 +513,10 @@ pub(in crate::tree_actor) fn sync_marker() -> Oid {
     Oid::hash_object(git2::ObjectType::Blob, b"sync").unwrap_or(Oid::ZERO_SHA1)
 }
 
-/// What a cut-short build or a killed repack left in the store, which nothing
-/// names: fast-import's temporary packs, `.keep` files, an index without its
+/// What a cut-short build, a killed repack or a killed fetch left in the
+/// store, which nothing names: fast-import's and index-pack's temporary packs, `.keep` files, an index without its
 /// pack, and `git repack`'s `.tmp-*` files.
-pub(in crate::tree_actor) fn clean_packs(gitdir: &Path) -> io::Result<()> {
+pub(crate) fn clean_packs(gitdir: &Path) -> io::Result<()> {
     let dir = gitdir.join("objects").join("pack");
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(());

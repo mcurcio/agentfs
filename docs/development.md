@@ -546,7 +546,7 @@ them to where they run. The CI jobs are described above.
 | The patch queue: a conflicting patch is set aside and the rest go on, the volume mounts, and a crash and replay never applies a patch twice | the unit tests of `agentfs_core::patch`, `cli_patch.rs` |
 | Several pods on one node (the recording engine): each pod's changes carry its own committer identity and history keeps every boundary | `history_service.rs` |
 | A CSI claim serves one pod, its saves carry that pod's trailers, a crashed host comes back live | `crates/agentfs-cli/tests/csi_trees.rs`, `ci/e2e-csi.sh` on kind |
-| A volume on a disk of its own moves between nodes with no remote, loses no fsynced write, and no two nodes use its disk | `ci/e2e-csi-disk.sh` on kind, and the unit tests of `disk.rs`, `disk_holding.rs` and `node_disk.rs` |
+| A volume on a disk of its own moves between nodes with no remote and with remotes that never answer, loses no fsynced write, and no two nodes use its disk | `ci/e2e-csi-disk.sh` on kind, and the unit tests of `disk.rs`, `disk_holding.rs` and `node_disk.rs` |
 | A `ReadWriteMany` claim, `onDelete: delete` and `startFrom` are refused | `ci/e2e-csi.sh`, `ci/e2e-csi-move.sh` and the unit tests of `agentfs-csi` |
 | Forks: a recording fork publishes one change create-only and a refused publish stays refused; a CSI fork claim of a claim in use lands in its source, and a fork of a fork claim is refused | `fork/tests.rs`, `cli_fork.rs`, `cli_fork_deliver.rs`, `ci/e2e-csi-forks.sh`, `ci/e2e-csi-fork-of-fork.sh` |
 

@@ -109,6 +109,14 @@ impl Layout {
         self.volume_dir(handle).join("volume.config")
     }
 
+    /// `<base>/<handle>/logins` (mode 0700): where the host of a volume on a
+    /// disk of its own keeps its copies of its remotes' logins
+    /// (`agentfs.loginDir`), so none is ever on that disk. Removed with the
+    /// volume directory, when the disk leaves this node.
+    pub fn disk_logins(&self, handle: &str) -> PathBuf {
+        self.volume_dir(handle).join("logins")
+    }
+
     /// `<node_state>/remotes/<name>`: the remote's node-state copy (mode
     /// 0700), which the hosts read (`crate::remotes::lay_out`).
     pub fn remote_copy(&self, remote: &str) -> PathBuf {
@@ -269,6 +277,7 @@ mod tests {
         assert_eq!(l.cache_root(), Path::new("/n"));
         assert_eq!(l.rules_dir("h"), Path::new("/b/h/rules"));
         assert_eq!(l.volume_settings("h"), Path::new("/b/h/volume.config"));
+        assert_eq!(l.disk_logins("h"), Path::new("/b/h/logins"));
         assert_eq!(l.login("v"), Path::new("/n/logins/v"));
         assert_eq!(l.home_settings("v"), Path::new("/n/homes/v.config"));
         assert_eq!(l.run_dir(), Path::new("/n/run"));

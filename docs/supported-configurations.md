@@ -190,7 +190,8 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 | A second pod of a fork claim after its writer detached | **not built** | the fork `has had its writer` |
 | A remote-backed volume moving with its pod (`homeRemote`, `ReadWriteOncePod`, a plain drain) | **built** ([csi.md](csi.md#15-remote-backed-volumes)) | the new pod's `FailedAttachVolume` event until the old node's leaving settles; `volume <pv> left this node: ...` in the old node's plugin log |
 | A volume on a disk of its own, made by another storage class (`baseStorageClass`), moving with its pod | **built** ([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)) | the claim's events `DiskNotFree` and `DiskStillInUse` while it waits |
-| Remotes for such a volume, or a fork claim of it | **not built** | CreateVolume's refusal, which names what it refuses |
+| Remotes for such a volume (`mirrors`, `patchRemote`), down or not | **built** ([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)) | the volume's `PushFailed` and `PatchFetchFailed` lines |
+| The chart's git server as its remote (`serverMirror`), or a fork claim of it | **not built** | CreateVolume's refusal, which names what it refuses |
 | Moving a node-homed volume (`startFrom`) | **not built** | CreateVolume: `startFrom is not built on tree volumes: ...` |
 | `workloadMounts` | **not built** | CreateVolume: `workloadMounts is not built on tree volumes: ...` |
 | Unlinked forks (`link: unlinked`, `remotes`) | **not built** | CreateVolume: `unlinked forks are not built` |

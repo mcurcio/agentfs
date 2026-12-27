@@ -80,7 +80,7 @@ SDK and the exporter.
 | `agentfs.remotes.mode` | gauge, by `mode` | 1, with the volume's remotes mode: `pushed`, `none_valid` or `local_only` |
 | `agentfs.precheck.rejected_paths` | counter | Paths refused by fsck or limit checks, by stage and reason |
 | `agentfs.patch.queue_depth` | gauge | Patches queued after the last applied one, the blocked one included. On a tree volume (`mount`, `host`): the inbox's patches with no final verdict after the last run, the boot's or a live run's |
-| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the boot run stopped (a gap or a failure) or could not run |
+| `agentfs.patch.blocked` | gauge | 1 while the patch queue is blocked. On a tree volume: 1 when the last run stopped (a gap or a failure) or could not run, and while the served volume's last fetch from its patch remote failed |
 | `agentfs.patch.held` | gauge | Patches set aside (held, waiting, awaiting or not judged) at the last run. On a tree volume: patches held for the tip the inbox holds (`not_judged` included) after the last run |
 | `agentfs.patch.live_waiting` | gauge | A served tree volume's: 1 while its last live run stopped at an at-start patch with a live patch behind it, which waits for the next start ([patches](patches.md#live-patches)); 0 otherwise, observed from the start. Alert `AgentfsLivePatchWaiting` |
 | `agentfs.patch.live_verdicts` | counter (`{patch}`), by `verdict` | A served tree volume's live patches judged since the process started: `landed` (a fast-forward of the root), `moved` (held, the root's head was not the patch's parent) and `not_fast_forward` (held, its fork took a sync at its start), zero included |

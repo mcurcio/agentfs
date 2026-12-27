@@ -80,7 +80,8 @@ pub use history::verify::{
     Checked, EVIDENCE_REF, Flag, Outcome, UnverifiedCounts, VERIFY_REF, Verdict, Verification,
     VerifyReport, release, verify_flagged,
 };
-use history::{check_objects, clean_packs, read_trees, refs, remove_stale_locks, sync_marker};
+use history::{check_objects, read_trees, refs, sync_marker};
+pub(crate) use history::{clean_packs, remove_stale_locks};
 #[cfg_attr(feature = "test-util", visibility::make(pub))]
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]

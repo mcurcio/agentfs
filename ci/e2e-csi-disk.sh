@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end test of a volume on a disk of its own, with no remote anywhere
-# (docs/csi.md "Volumes on a disk of their own"), on a kind cluster with two
+# End-to-end test of a volume on a disk of its own (docs/csi.md "Volumes on a
+# disk of their own"), with no remote anywhere or, with SILENT_REMOTES=1, two
+# that accept every connection and never answer, on a kind cluster with two
 # workers. The disks come from the test driver ci/disk-driver, which attaches a
 # disk to any node it is asked to, as many iSCSI drivers do, and writes a
 # violation whenever a disk is staged while a filesystem anywhere still has it.
@@ -21,6 +22,10 @@
 #      pod runs on A;
 #   d. the volume's host is killed by SIGKILL: the disk is mounted afresh, a
 #      new host serves the same pod, and it writes on;
+#      With silent remotes that host is killed too, while it waits for its
+#      patch remote: none of its git calls stays, the disk is mounted afresh
+#      once more, and a drain of A ends inside its limit with the pod on B.
+#      No login is ever on the disk, and none stays on A;
 #   e. the node plugin and the controller are refused what the admission
 #      policies and roles leave out: another node's helper, a made disk's
 #      claim, a privileged pod;
@@ -33,6 +38,7 @@
 # images agentfs:ci and disk-driver:ci (ci/disk-driver/Dockerfile) loaded.
 #
 #   ci/e2e-csi-disk.sh            # ci/e2e-csi-disk.sh diagnose after a failure
+#   SILENT_REMOTES=1 ci/e2e-csi-disk.sh
 
 . "$(dirname "$0")/lib.sh"
 . "$(dirname "$0")/tree-git-test-lib.sh"
@@ -45,6 +51,12 @@ DISKS=agentfs-disks
 APPS=agentfs-csi-e2e-disk
 IN_USE=agentfs.mcurcio.github.io/disk-in-use
 SHARED=/var/lib/test-disks
+VOLUMES=/var/lib/agentfs-csi/volumes
+SILENT_REMOTES=${SILENT_REMOTES:-}
+SILENT_LOGIN=never-on-the-disk
+# How long a drain may take, its remotes silent or not, once nothing but the
+# volume's own host has the disk; and how long until the pod runs after it.
+MOVE_LIMIT=120
 
 kd() { kubectl -n "$DNS" "$@"; }
 kh() { kubectl -n "$DISKS" "$@"; }
@@ -174,6 +186,34 @@ storageClasses:
       baseStorageClass: test-disk
 EOF
 kubectl apply -f deploy/csi/namespace.yaml
+if [ -n "$SILENT_REMOTES" ]; then
+  cat >>"$W/values.yaml" <<'EOF'
+      mirrors: silent-a,silent-b
+      patchRemote: silent-a
+EOF
+  GW=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' |
+    tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p)
+  [ -n "$GW" ] || fail "no IPv4 gateway on the kind network"
+  # Accepts, reads nothing, answers nothing, and keeps every connection.
+  python3 -c '
+import socket, sys
+server = socket.create_server((sys.argv[1], 0), backlog=128)
+print(server.getsockname()[1], flush=True)
+kept = []
+while True:
+    kept.append(server.accept())
+    print("asked", flush=True)
+' "$GW" >"$W/silent" &
+  JOBS+=($!)
+  until_ok 10 "the silent remotes listen" test -s "$W/silent"
+  SILENT=$GW:$(sed -n 1p "$W/silent")
+  for remote in silent-a silent-b; do
+    helm install "agentfs-remote-$remote" charts/agentfs-remote --namespace "$DNS" \
+      --set name="$remote" --set "config.url=https://$SILENT/$remote.git" \
+      --set "claimNamespaces={$APPS}" \
+      --set-string "files.agentfsCredentials=$SILENT_LOGIN"
+  done
+fi
 helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
 kubectl -n disk-driver rollout status deployment/controller --timeout=120s
 kubectl -n disk-driver rollout status daemonset/node --timeout=120s
@@ -258,6 +298,10 @@ assert_eq Retain "$(kubectl get pv "$DISK_PV" -o jsonpath='{.spec.persistentVolu
 assert_eq true "$(kh get pvc "$DISK_CLAIM" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/made}')" \
   "the disk's claim says that a volume was made on it"
 nothing_lost "$NODE_A"
+if [ -n "$SILENT_REMOTES" ]; then
+  [ "$(grep -c asked "$W/silent")" -gt 0 ] || fail "no silent remote was ever asked"
+  pass "the pod started and writes, its remotes asked and silent"
+fi
 
 step "(b) $NODE_A is drained, its kubelet restarted between the two unmounts"
 FIRST_POD=$(running_pod_on "$NODE_A")
@@ -353,10 +397,59 @@ until_ok 120 "the disk is unmounted" called_since "$NODE_A unstage" "$UNSTAGED"
 until_ok 60 "and mounted afresh" called_since "$NODE_A stage" "$STAGED"
 printed=$(wc -l <"$W/printed.$POD")
 writes_on() { [ "$(wc -l <"$W/printed.$POD")" -gt $((printed + 5)) ]; }
-until_ok 60 "the same pod writes on" writes_on
+until_ok 90 "the same pod writes on" writes_on
 assert_eq "$POD" "$(running_pod_on "$NODE_A")" "and was never replaced"
 nothing_lost "$NODE_A"
 no_violation
+
+AT=$NODE_A
+AWAY=$NODE_B
+MOUNTS=4 # A, B, A and, after the host was killed, A again.
+if [ -n "$SILENT_REMOTES" ]; then
+  step "(d) killed again while it waits for a silent remote, then drained"
+  # The calls to the silent remotes on A, by process id.
+  asking() { docker exec "$NODE_A" pgrep -f "remote-http.*$SILENT"; }
+  left() { docker exec "$NODE_A" sh -c "for p in $1; do [ ! -d /proc/\$p ] || exit 1; done"; }
+  kill_host() { docker exec "$NODE_A" pkill -KILL -f 'agentfs .*host'; }
+  history_seen() { [ -n "$(history_on "$NODE_A")" ]; }
+  fresh() { called_since "$NODE_A stage" "$STAGED"; }
+  # A start asks its patch remote first and serves only then: the host of a
+  # fresh mount is killed at its first call.
+  STAGED=$(calls "$NODE_A stage")
+  kill_host || fail "no host runs on $NODE_A"
+  until_ok 120 "the disk is mounted afresh" fresh
+  until_ok 60 "its new host asks a silent remote" asking
+  CALLS=$(asking | tr '\n' ' ')
+  printed=$(wc -l <"$W/printed.$POD")
+  STAGED=$(calls "$NODE_A stage")
+  kill_host || fail "no host runs on $NODE_A"
+  assert_eq "$printed" "$(wc -l <"$W/printed.$POD")" "it was killed before it served"
+  [ -n "$CALLS" ] || fail "its call to the silent remote was not seen"
+  # Well inside the 30 s after which git gives such a connection up itself.
+  until_ok 5 "none of its calls outlives it" left "$CALLS"
+  until_ok 120 "the disk is mounted afresh once more" fresh
+  until_ok 90 "the disk is in the pod again" history_seen
+  disk=$(dirname "$(dirname "$(history_on "$NODE_A")")")
+  if on "$NODE_A" grep -rlF "$SILENT_LOGIN" "$disk"; then fail "a login is on the disk"; fi
+  on "$NODE_A" sh -c "grep -rlF '$SILENT_LOGIN' $VOLUMES/$ID/logins" >/dev/null ||
+    fail "no login copy is on $NODE_A"
+  pass "the login is on the node, never on the disk"
+  began=$SECONDS
+  drain "$NODE_A" >"$W/drain" 2>&1 || fail "the drain failed: $(tail -n 5 "$W/drain")"
+  took=$((SECONDS - began))
+  [ $took -le $MOVE_LIMIT ] || fail "the drain took $took s"
+  pass "the drain exits 0 after $took s"
+  until_ok $MOVE_LIMIT "the pod runs on $NODE_B" running_pod_on "$NODE_B"
+  follow "$NODE_B"
+  nothing_lost "$NODE_B"
+  on "$NODE_A" test ! -e "$VOLUMES/$ID" || fail "$NODE_A keeps the volume's logins"
+  pass "$NODE_A keeps no login of the volume"
+  no_violation
+  kubectl uncordon "$NODE_A"
+  AT=$NODE_B
+  AWAY=$NODE_A
+  MOUNTS=7 # And A twice more, then B.
+fi
 
 step "(e) what the driver's own accounts are refused"
 kubectl config view --raw --minify >"$W/kubeconfig"
@@ -374,9 +467,9 @@ config["users"][0]["user"].update({
 print(json.dumps(config))
 EOF
 }
-as_user agentfs-csi-node "$NODE_A" >"$W/own"
-as_user agentfs-csi-node "$NODE_B" >"$W/other"
-as_user agentfs-csi-attacher "$NODE_B" >"$W/controller"
+as_user agentfs-csi-node "$AT" >"$W/own"
+as_user agentfs-csi-node "$AWAY" >"$W/other"
+as_user agentfs-csi-attacher "$AWAY" >"$W/controller"
 refused() { # message words command...
   local message=$1 words=$2 said
   shift 2
@@ -407,15 +500,14 @@ ka delete deployment app --wait --timeout=120s
 ka delete pvc data --wait --timeout=120s
 pv_gone() { ! kubectl get pv "$PV"; }
 until_ok 120 "the volume's PV is gone" pv_gone
-until_ok 120 "no node has the disk" no_helper_on "$NODE_A"
+until_ok 120 "no node has the disk" no_helper_on "$AT"
 assert_eq Bound "$(kh get pvc "$DISK_CLAIM" -o jsonpath='{.status.phase}')" "the disk's claim is kept"
 shared "test -s $DISK_PV.img" || fail "the disk is gone"
 assert_eq 0 "$(shared "grep -c ' delete ' events" || true)" "nothing asked for the disk's deletion"
-nothing_mounted_on "$NODE_A" || fail "a disk is still mounted on $NODE_A"
+nothing_mounted_on "$AT" || fail "a disk is still mounted on $AT"
 no_violation
 
 sort -u "$W/helpers" | grep -v '^ ' >"$W/helpers.each" || true
-# A, B, A and, after the host was killed, A again.
-assert_eq 4 "$(wc -l <"$W/helpers.each")" "one helper pod for each time the disk was mounted"
+assert_eq "$MOUNTS" "$(wc -l <"$W/helpers.each")" "one helper pod for each time the disk was mounted"
 
 step "e2e-csi-disk passed"

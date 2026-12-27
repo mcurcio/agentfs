@@ -255,7 +255,8 @@ groups:
           summary: "the agentfs patch queue is blocked ({{ $labels.instance }})"
           description: >-
             A patch could not be applied at mount, so it and the patches after
-            it wait for their producer. The volume mounted anyway.
+            it wait for their producer; or the volume cannot fetch from its patch
+            remote, which it asks again by itself. The volume serves anyway.
           runbook_url: https://github.com/mcurcio/agentfs/blob/main/docs/runbooks/patch-queue.md#4-a-blocked-queue
       - alert: AgentfsLivePatchWaiting
         expr: agentfs_patch_live_waiting > 0

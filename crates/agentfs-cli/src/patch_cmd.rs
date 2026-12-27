@@ -40,7 +40,7 @@ use agentfs_contracts::replication::{CarriedRef, Prefix};
 use agentfs_engine::layout;
 use agentfs_engine::operator_settings::OperatorSettings;
 use agentfs_engine::tree_actor::rules_dir;
-use agentfs_service::{Domains, Fetch, QueueRun};
+use agentfs_service::{Domains, Fetch, FetchHold, QueueRun};
 use agentfs_transport::remote_url::without_userinfo;
 
 use crate::launcher;
@@ -180,7 +180,7 @@ fn apply(state: &Path, args: &ApplyArgs, minter: Minter) -> Result<ExitCode> {
     if args.no_fetch {
         settings.fetch_timeout = None;
     }
-    let run = domains.run_patches(&by, state, &settings)?;
+    let run = domains.run_patches(&by, state, &settings, &FetchHold::default())?;
     for line in run_lines(&run) {
         println!("{line}");
     }
@@ -196,13 +196,15 @@ fn apply(state: &Path, args: &ApplyArgs, minter: Minter) -> Result<ExitCode> {
 /// `Domains::finish_integrations` and before any view is bound. Never
 /// fails the boot: settings it cannot read or a run that cannot record are
 /// one line each, and the counts then say the queue is blocked. Its counts
-/// are what the patch gauges read until the next boot.
+/// are what the patch gauges read until the next boot. Answers too whether
+/// its fetch, held to `hold`, failed: a served volume then fetches again.
 pub(crate) fn at_boot(
     domains: &mut Domains,
     by: &IntegratorCap,
     state: &Path,
     settings: &OperatorSettings,
-) -> QueueCounts {
+    hold: &FetchHold,
+) -> (QueueCounts, bool) {
     let blocked = QueueCounts {
         blocked: true,
         ..QueueCounts::default()
@@ -212,10 +214,10 @@ pub(crate) fn at_boot(
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("tree PatchBlocked: the queue did not run: {e}");
-            return blocked;
+            return (blocked, false);
         }
     };
-    match domains.run_patches(by, state, &settings) {
+    match domains.run_patches(by, state, &settings, hold) {
         Ok(run) => {
             // On stderr with the boot's other lines; a quiet queue says
             // nothing.
@@ -227,11 +229,11 @@ pub(crate) fn at_boot(
                     eprintln!("{line}");
                 }
             }
-            run.counts
+            (run.counts, matches!(run.fetch, Fetch::Failed(_)))
         }
         Err(e) => {
             eprintln!("tree PatchBlocked: the queue did not run: {e}");
-            blocked
+            (blocked, false)
         }
     }
 }

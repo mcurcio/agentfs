@@ -422,6 +422,7 @@ impl RemoteSettings {
                 ssh_agent: self.ssh_agent.clone(),
                 known_hosts: self.known_hosts.clone(),
                 ca_info: None,
+                copies: None,
             },
             proxy: self.proxy.clone(),
         }
