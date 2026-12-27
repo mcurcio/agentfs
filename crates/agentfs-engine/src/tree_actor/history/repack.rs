@@ -34,7 +34,9 @@
 //! it for each save, since a line commit names every tip as a parent
 //! (docs/library/transport.md), so a tip that has not moved for long would make a
 //! save's cost grow with the history. Its failure is said and its files
-//! dropped, and leaves the multi-pack index as it was.
+//! dropped, and leaves the multi-pack index as it was. The next start
+//! removes what a killed write left and a graph that is damaged
+//! (history/mod.rs, `settle_commit_graph`).
 //!
 //! Which pack goes is git's judgement, from the index, not a list of names
 //! the task keeps. A roll-up whose pack has the name of one the store
@@ -152,7 +154,7 @@ const FSYNC: [&str; 4] = [
 
 /// The commit-graph's write: the commits the refs reach that no layer
 /// holds yet go into a new layer, and git merges layers as they grow
-/// (`--split`'s own rule). Fsynced before it is renamed in.
+/// (`--split`'s own rule). A layer is fsynced before it is renamed in.
 const COMMIT_GRAPH: [&str; 7] = [
     "-c",
     "core.fsync=commit-graph",
@@ -464,12 +466,11 @@ fn add_to_graph(
         Ok(Ran::Done(_)) => Ok(Ran::Done(())),
         Ok(Ran::Stopped) => Ok(Ran::Stopped),
         Err(error) => {
-            let graphs = git_dir.join("objects/info/commit-graphs");
-            match std::fs::remove_dir_all(&graphs) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    eprintln!("tree RepackFailed: removing {}: {e}", graphs.display());
-                }
-                _ => {}
+            if let Err(e) = super::drop_commit_graph(git_dir) {
+                eprintln!(
+                    "tree RepackFailed: removing the commit-graph of {}: {e}",
+                    git_dir.display()
+                );
             }
             Err(error)
         }
@@ -1287,6 +1288,47 @@ exec git "$@""#;
         assert!(ran(&git_dir, "pack-objects") >= 1, "no roll-up by bytes");
         git_reads_everything(&git_dir, "after the roll-up");
         fsck(&git_dir, "after the stop");
+    }
+
+    /// A start on a store whose commit-graph is damaged drops the graph and
+    /// serves the whole history, and removes what killed graph writes left;
+    /// a sound graph stays. Mutations: skip `settle_commit_graph` → the
+    /// damaged store does not open; keep `tmp_graph_*` → red.
+    #[test]
+    fn a_damaged_commit_graph_goes_at_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        let graphs = git_dir.join("objects/info/commit-graphs");
+        let slot = Mutex::new(Slot::default());
+        let mut memory = Memory::default();
+        let git = Path::new("git");
+        run_once(git, &git_dir, &slot, &lease(), EAGER, &mut memory).unwrap();
+        for left in ["tmp_graph_a1b2c3", "commit-graph-chain.lock"] {
+            std::fs::write(graphs.join(left), b"cut").unwrap();
+        }
+        crate::tree_actor::history::settle_commit_graph(&git_dir);
+        let names: Vec<String> = std::fs::read_dir(&graphs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "one layer and its chain: {names:?}");
+        let layer = names.iter().find(|name| name.starts_with("graph-"));
+        let layer = graphs.join(layer.unwrap());
+
+        // The commit data, before the closing checksum: every parent and
+        // date a reader would take from it.
+        let mut bytes = std::fs::read(&layer).unwrap();
+        let end = bytes.len() - 20;
+        bytes[end - 200..end].fill(0x5a);
+        std::fs::remove_file(&layer).unwrap();
+        std::fs::write(&layer, bytes).unwrap();
+        drop(reopen(tmp.path()));
+        assert!(!layer.exists());
+        let log = agentfs_git::git_cli::command(git, &git_dir)
+            .args(["rev-list", "--count", "--all"])
+            .output()
+            .unwrap();
+        assert!(log.status.success(), "{log:?}");
     }
 
     /// A roll-up adds the store's commits to its commit-graph, one layer or

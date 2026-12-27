@@ -91,15 +91,15 @@ not moved for long that walk visits every commit made since. The state
 area's commit-graph, which the tree engine's repack keeps
 ([trees](../trees.md)), cuts it to the commits no graph layer holds yet. git
 reads no commit-graph from a shallow repository, and a depth-1 read makes the
-kept repository shallow. So a push first drops the shallow mark of each
-commit whose whole history this side holds, by git's own connectivity check
-(`git rev-list <parents> --not --all`, over the state area's objects and the
-kept repository's). It matters for more than speed: a home that lost its
-newest line refuses that line from a repository still shallow at it
-(`shallow update not allowed`), however often it is sent. The mark of a commit with a
-missing ancestor stays, and pushes from that repository walk the history
-until a full fetch brings it. A take, for example, is pushed before the
-history it takes is fetched.
+kept repository shallow. That matters for more than speed: a home that lost
+its newest line refuses that line from a repository still shallow at it
+(`shallow update not allowed`), however often it is sent. So a push whose
+whole history this side holds first drops every shallow mark. One walk
+decides it, from the pushed commits to what the state area's refs reach
+(`git rev-list <pushed> --not --all`, over the state area's objects and the
+kept repository's). A push whose history is not all here keeps the marks and
+walks the history: a take, for example, is pushed before the history it takes
+is fetched. The next push after that fetch drops them.
 
 ## What a push does
 

@@ -1003,6 +1003,7 @@ impl TreeActor {
         let git_dir = root.join("history.git");
         remove_stale_locks(&git_dir)?;
         clean_packs(&git_dir)?;
+        history::settle_commit_graph(&git_dir);
         let repo = history::open_store(&git_dir, Arc::clone(lock))?;
         // Before any git command: an empty config silently loses core.fsync,
         // and an empty HEAD is "not a git repository".
