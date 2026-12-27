@@ -101,6 +101,11 @@ agentfs reads the branch every `agentfsFilesCheck` (30 seconds unless set)
 and before each publish. A read is two connections: what the branch is, then
 what it lacks here.
 
+Saves are published at most once every `agentfsPushInterval` of the remote, a
+minute unless set
+([how often a remote is synced](remotes.md#how-often-a-remote-is-synced)). The
+publish that carries a merged commit's verdict does not wait.
+
 A crash or a restart at any point goes on from the volume's own record. A
 publish is recorded before its push, and sent again until the branch shows
 whether it arrived. A commit is settled in the same journal step that lands or

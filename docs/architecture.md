@@ -244,6 +244,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `admit.rs` | What a writer's push may change on the chart's git server, judged whole before git keeps it: a home by Rule L (`admit::home`: every changed tip the new line's, `line` moved only to the value naming it as previous, fenced and diverged saves created or moved forward), a plain repository (`admit::plain`: the volume's refs and its published branch, created or moved forward); nothing deleted |
 | `branch.rs` | A files branch's one next step (`next`), decided from its row, the branch's tip and the live files; how a commit with nothing to queue settles; a publish's message |
 | `mirror.rs` | One remote's mirror of one volume (`Mirror`): when an attempt is due and what its driver waits for (`Book`, shared with the home's mirror), an attempt's pushes of the carried refs, the owner check of a prefix another volume holds, divergence saves, the stop's last attempt, and whether an outcome settles (`settles`) |
+| `pace.rs` | How often one remote is synced (`Pace`): the least time between two syncs' starts, for a mirror, a home and a files branch alike, and the wait after a failed one |
 | `lease.rs` | Rule L on a home (`HomeLease`): create, read, take under a grant, stage and release, each send of the one recorded pending, its judgement by a read of `line`, overtaken by content, a take's save of the line it fenced, divergences saved under `diverged/`, fenced saves |
 
 ### `agentfs-transport`

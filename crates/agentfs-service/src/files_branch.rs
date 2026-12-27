@@ -7,12 +7,13 @@
 //! repository of its own, `<state>/branches/<remote>.git`, a cache: losing
 //! it loses nothing. Beside the mirrors, never through them: a refused push
 //! of the branch stops no history, and the reverse. The stop waits for no
-//! publish: the next start sends what is due.
+//! publish: the next start sends what is due. A publish of changes waits out
+//! the remote's interval; one that answers a merge does not.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::branch::{
     BranchEvent, BranchRow, BranchSource, FilesBranch, Place, Publish, Tip, Unsettled,
@@ -26,6 +27,7 @@ use agentfs_engine::plain::{PlainError, PlainRepo, PlainTree};
 use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::{self, Recording};
 use agentfs_replication::branch::{self, Did, Step};
+use agentfs_replication::{Pace, Why};
 use agentfs_transport::program::{BindError, GitProgram};
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
@@ -42,6 +44,9 @@ pub enum FilesBranchState {
     Starting,
     /// It shows the live files and every verdict.
     UpToDate,
+    /// It shows every verdict, and not yet the newest files: they go once
+    /// the remote's interval has passed since the last publish.
+    Resting,
     /// A commit of it waits for the root's take, which waits for the files
     /// it writes to be closed; nothing is published meanwhile.
     Landing,
@@ -109,7 +114,8 @@ impl FilesBranches {
                 source: Arc::clone(&source),
                 stop: Arc::clone(&stop),
                 status: Arc::clone(&status),
-                retry,
+                pace: Pace::of_mirror(spec.push_interval, retry),
+                published: None,
                 plain: None,
             };
             branches.running.push(Running {
@@ -251,7 +257,9 @@ struct Worker {
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
     status: Arc<Mutex<FilesBranchStatus>>,
-    retry: RetrySchedule,
+    pace: Pace,
+    /// When the last publish was made; none before the first.
+    published: Option<Instant>,
     /// The last version made into a plain tree, and that tree.
     plain: Option<(CommitId, PlainTree)>,
 }
@@ -291,10 +299,12 @@ impl Worker {
                 (Err(Failure::Stopped), _) | (_, Err(StoreError::Stopped)) => return,
                 (Ok(state), Ok(seen)) => {
                     failures = 0;
+                    let mut at_most = due.saturating_duration_since(Instant::now());
+                    if state == FilesBranchState::Resting {
+                        at_most = at_most.min(self.rest(Why::Changes));
+                    }
                     self.tell(state);
-                    self.source
-                        .moved_within(seen, due.saturating_duration_since(Instant::now()))
-                        .map(|_| ())
+                    self.source.moved_within(seen, at_most).map(|_| ())
                 }
                 (Ok(_), Err(e)) => self.failed(&Failure::Store(e), &mut failures, &mut read),
                 (Err(e), _) => self.failed(&e, &mut failures, &mut read),
@@ -303,6 +313,11 @@ impl Worker {
                 return;
             }
         }
+    }
+
+    /// How long a publish for `why` still waits.
+    fn rest(&self, why: Why) -> Duration {
+        self.pace.rest(self.published.map(|at| at.elapsed()), why)
     }
 
     /// A line, once for each commit, where the one queued at this check was
@@ -335,7 +350,7 @@ impl Worker {
         *failures = failures.saturating_add(1);
         *read = None;
         self.tell(FilesBranchState::Failed(why.to_string()));
-        self.source.rest(self.retry.delay(*failures))
+        self.source.rest(self.pace.retry(*failures))
     }
 
     /// The state shared, and a line where it became one to act on.
@@ -421,9 +436,21 @@ impl Worker {
                     let bound = self.bound(bound)?;
                     self.judge(&bound.repo, &row, &judged)?;
                 }
+                Step::Publish { .. }
+                    if !self
+                        .rest(if row.untold.is_empty() {
+                            Why::Changes
+                        } else {
+                            Why::Answer
+                        })
+                        .is_zero() =>
+                {
+                    return Ok(FilesBranchState::Resting);
+                }
                 // Decided on an earlier read: read again first.
                 Step::Publish { .. } if !fresh => *read = None,
                 Step::Publish { on } => {
+                    self.published = Some(Instant::now());
                     let bound = self.bound(bound)?;
                     let retries = self.retries(bound, &row)?;
                     let tree = self.plain(&bound.repo, version)?;

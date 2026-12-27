@@ -414,6 +414,7 @@ impl RemoteSettings {
             name: RemoteName::parse(&self.name).expect("a remote's name is checked when read"),
             push_url: self.push_url().to_owned(),
             branch: None,
+            push_interval: None,
             published: None,
             files: CredentialFiles {
                 credentials: self.credentials.clone(),

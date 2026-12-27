@@ -701,13 +701,49 @@ fn publish_while_leaving_waits() {
     node.until("removed", |n| n.ended);
 }
 
+/// A home with an interval: a serving cache's changes wait it out, all in
+/// one stage at its end, and the pod's leaving waits for none of it.
+#[test]
+fn a_home_is_synced_once_an_interval_and_at_once_at_a_leaving() {
+    let made_with = |interval: &str| made(&format!("\tagentfsPushInterval = {interval}\n"));
+    let made = made_with("1h");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    let values = made.line_values().len();
+    node.write("a.txt", b"one\n");
+    node.write("a.txt", b"two\n");
+    let head = node.root_head();
+    node.handle_for(Duration::from_millis(500));
+    assert_eq!(made.line_values().len(), values, "nothing before its end");
+    assert!(node.serving());
+    let _ = node.unpublish();
+    node.until("settled", |node| node.ended);
+    let (_, line) = made.line();
+    assert_eq!(line.kind(), LineKind::Release);
+    assert_eq!(line.tips().root, head);
+    assert_eq!(made.line_values().len(), values + 1);
+
+    let made = made_with("2s");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"one\n");
+    node.handle_for(Duration::from_millis(100));
+    node.write("a.txt", b"two\n");
+    let head = node.root_head();
+    let values = made.line_values().len();
+    node.until("the interval's stage", |_| {
+        made.line().1.tips().root == head
+    });
+    assert_eq!(made.line_values().len(), values + 1, "one stage for both");
+}
+
 /// A second remote gets nothing before the lay-out's stage lands on the
 /// home, the landed point after, and nothing once the cache is fenced.
 #[test]
 fn followers_see_only_landed() {
     let mirror = TestHome::new().unwrap();
     let made = made(&format!(
-        "[remote \"mirror\"]\n\turl = {}\n",
+        "[remote \"mirror\"]\n\turl = {}\n\tagentfsPushInterval = 0\n",
         mirror.path().display()
     ));
     let root = prefix().carried(CarriedRef::Root);

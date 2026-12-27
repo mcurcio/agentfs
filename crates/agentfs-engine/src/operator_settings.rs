@@ -68,6 +68,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfsfilesbranch",
     "agentfsfilesfolder",
     "agentfsfilescheck",
+    "agentfspushinterval",
     "http.proxy",
     LOGIN_DIR_KEY,
 ];
@@ -413,8 +414,8 @@ impl OperatorSettings {
 
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
     /// `url`), `agentfsRootBranch`, the files branch (`agentfsFilesBranch`,
-    /// `agentfsFilesFolder`, `agentfsFilesCheck`; one remote's at most), the
-    /// five credential paths (absolute),
+    /// `agentfsFilesFolder`, `agentfsFilesCheck`; one remote's at most),
+    /// `agentfsPushInterval`, the five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
     /// then `agentfs_transport::program::check`. `agentfsForkRemote =
@@ -655,6 +656,19 @@ fn remote_spec(
     };
     let branch = files_branch(last, published.as_ref())
         .map_err(|(variable, value, why)| left_out(variable, &value, why))?;
+    let push_interval = match last("agentfsPushInterval") {
+        None => None,
+        Some(value) if value.trim() == "0" => Some(Duration::ZERO),
+        Some(value) => Some(
+            agentfs_contracts::units::parse_duration(&value).ok_or_else(|| {
+                left_out(
+                    "agentfsPushInterval",
+                    &value,
+                    "not a duration, such as 5m, or 0 for a sync after every change".to_owned(),
+                )
+            })?,
+        ),
+    };
     let mut paths: [Option<PathBuf>; 6] = Default::default();
     for (slot, key) in paths.iter_mut().zip(CREDENTIAL_KEYS) {
         if let Some(value) = last(key) {
@@ -696,6 +710,7 @@ fn remote_spec(
         push_url,
         published,
         branch,
+        push_interval,
         files: CredentialFiles {
             credentials,
             ssh_key,
@@ -1746,6 +1761,34 @@ mod tests {
             matches!(&bad, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.livePatches"),
             "{bad:?}"
         );
+    }
+
+    /// How often a remote is synced: unset, zero or a duration; another value
+    /// leaves the remote out.
+    #[test]
+    fn a_remotes_push_interval_is_read_or_the_remote_left_out() {
+        let read = |keys: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let url = dir.path().display();
+            fs::write(
+                dir.path().join(FILE),
+                format!("[remote \"a\"]\n\turl = {url}\n\t{keys}\n"),
+            )
+            .unwrap();
+            OperatorSettings::read(dir.path()).unwrap().remotes()
+        };
+        for (keys, want) in [
+            ("", None),
+            ("agentfsPushInterval = 0", Some(Duration::ZERO)),
+            ("agentfsPushInterval = 5m", Some(Duration::from_secs(300))),
+        ] {
+            assert_eq!(read(keys).mirrored[0].push_interval, want, "{keys}");
+        }
+        for bad in ["5", "often", "-1m"] {
+            let remotes = read(&format!("agentfsPushInterval = {bad}"));
+            assert_eq!(remotes.mirrored, [], "{bad}");
+            assert_eq!(remotes.left_out[0].key, "remote.a.agentfsPushInterval");
+        }
     }
 
     /// The files branch is read whole or its remote is left out, naming the

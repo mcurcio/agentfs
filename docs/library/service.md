@@ -243,7 +243,8 @@ repository `<state>/replication/<remote>.git`. Zero remotes start none. Each
 thread only waits as its Replication `Mirror` asks and offers it what is
 built, read from History's built pointers
 (`agentfs_engine::built_refs::BuiltRefs`), never the store's refs; every
-decision is the domain's ([domains](domains.md#replication)). Mirrors read
+decision is the domain's, the wait of the remote's interval included
+([domains](domains.md#replication)). Mirrors read
 only built values, so a remote never delays a save. When an attempt's
 result changes what an operator sees, the thread prints a `tree Push...`
 line ([remotes](../remotes.md#the-log-lines)).

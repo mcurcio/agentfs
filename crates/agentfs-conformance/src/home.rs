@@ -305,7 +305,7 @@ impl HomeReplay {
         let mut mirrors = String::new();
         for (i, f) in followers.iter().enumerate() {
             mirrors.push_str(&format!(
-                "[remote \"mirror{i}\"]\n\turl = {}\n",
+                "[remote \"mirror{i}\"]\n\turl = {}\n\tagentfsPushInterval = 0\n",
                 f.path().display()
             ));
         }

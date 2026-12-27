@@ -175,9 +175,9 @@ remote never delays a save, a landing or another remote.
   events that come meanwhile are read after the wait. Any result resets it.
 - **A divergence, a refused ref or another volume's prefix** do not back
   off: the next due attempt tries again.
-- There is no spacing between attempts (`agentfs.pushInterval` is not built
-  on tree volumes): on a busy volume one attempt follows another on each
-  remote, one connection at a time.
+- **Attempts start an interval apart**, one connection at a time
+  ([below](#how-often-a-remote-is-synced)); a retry is never sooner than
+  the interval either.
 - Network timeouts are the recording engine's: 30 s to connect, 5 min for a
   stalled transfer.
 
@@ -193,6 +193,41 @@ git's text: a ref that holds
 its value landed; one another writer moved meanwhile fails the attempt
 (`non_fast_forward`), retried on the schedule; any other was refused, with
 what the push said.
+
+### How often a remote is synced
+
+Saving and syncing are separate: a save is recorded on the volume whatever
+its remotes do, and each remote is synced on its own interval,
+`remote.<name>.agentfsPushInterval`, the least time between the starts of
+two syncs. After a quiet interval the next change goes at once; changes that
+come sooner wait for the interval's end and go together.
+
+| | A mirrored remote | A [home](#homes) |
+|---|---|---|
+| Not set | one minute | after every change |
+| `0` | after every change | after every change |
+| At a stop or a move | sent at once, one attempt within the push grace | sent at once; the volume leaves only once the home has everything |
+| Changes since the last sync are | on the volume alone | on this node alone, lost with it |
+
+```
+[remote "origin"]
+	url = https://git.example.com/acme/history.git
+	agentfsPushInterval = 5m
+```
+
+- **A changed interval applies at the volume's next start**, as every key of
+  a remote does.
+- **A [files branch](branches.md) follows its remote's interval**, counted
+  apart from the history's: a publish of saves waits for it, and one that
+  answers a merge goes at once.
+- **On a forge that limits pushes**, set one that every volume of the
+  repository fits in together. GitHub asks for at most 6 pushes a minute per
+  repository ([its limits](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits)):
+  one volume with a files branch makes two a minute at `1m`.
+- **An interval on a home makes [live patches](patches.md#live-patches) miss
+  more often**: a producer builds one on the root the home shows, which
+  trails the files by up to the interval, and one built on an older root is
+  held `moved`.
 
 ### Held by another volume
 
@@ -504,7 +539,8 @@ attempt:
   `(lfs)` where a key asks for it: `agentfsMaxBlobSize` and
   `agentfsMaxPushSize` (a mirrored remote is pushed to without them),
   `agentfsPush = changeLine` and fork remotes (`agentfsForkRemote`), both
-  left out, `agentfs.pushInterval`, `agentfs.forkRefs`, LFS. `agentfs push` and
+  left out, `agentfs.pushInterval` (a tree volume's interval is each remote's
+  own, [above](#how-often-a-remote-is-synced)), `agentfs.forkRefs`, LFS. `agentfs push` and
   `agentfs status` refuse a tree volume, and there is no operator lease push
   that replaces a diverged ref: an operator repairs one with the host's own
   tools ([runbooks/divergence.md](runbooks/divergence.md#tree-volumes)).

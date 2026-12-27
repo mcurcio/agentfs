@@ -93,6 +93,13 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A mirrored remote is synced at most once a minute unless its settings say
+  otherwise.** `remote.<name>.agentfsPushInterval` is the least time between two
+  syncs to that remote, apart from saves: `5m`, or `0` for one after every
+  change, which was the only behaviour before. A stop still sends the last
+  changes at once, and a home with no interval is still sent every change
+  (docs/remotes.md, "How often a remote is synced").
+
 - **Breaking: a volume's producer login has a Secret of its own.** On the
   CSI chart's git server, CreateVolume writes the producer login into
   `agentfs-producer-<pv>` (`username`, `password`) and the writer login

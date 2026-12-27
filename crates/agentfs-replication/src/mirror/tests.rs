@@ -13,6 +13,7 @@ use agentfs_contracts::replication::RowRef;
 use agentfs_contracts::replication::line::{LineCommit, LineValue};
 
 use super::*;
+use agentfs_contracts::replication::RetrySchedule;
 
 /// The remote's refs, what this side holds, and what each call is asked
 /// and answers.
@@ -201,7 +202,7 @@ fn mirror(published: Option<&str>) -> (Mirror<Fake>, Fake) {
         RemoteName::parse("origin").unwrap(),
         published.map(|p| PublishedName::parse(p).unwrap()),
         identity(),
-        SCHEDULE,
+        Pace::of_mirror(Some(Duration::ZERO), SCHEDULE),
         fake.clone(),
     );
     (mirror, fake)

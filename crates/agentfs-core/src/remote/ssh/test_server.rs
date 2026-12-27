@@ -377,6 +377,7 @@ impl Fixture {
             push_url: url.into(),
             published: None,
             branch: None,
+            push_interval: None,
             files: CredentialFiles {
                 ssh_key: Some(key_path),
                 known_hosts: Some(kh),

@@ -242,7 +242,10 @@ fn prefixed(rest: &str) -> String {
 }
 
 fn origin(remote: &Path, root_branch: Option<&str>) -> String {
-    let mut text = format!("[remote \"origin\"]\n\turl = {}\n", remote.display());
+    let mut text = format!(
+        "[remote \"origin\"]\n\turl = {}\n\tagentfsPushInterval = 0\n",
+        remote.display()
+    );
     if let Some(branch) = root_branch {
         text.push_str(&format!("\tagentfsRootBranch = {branch}\n"));
     }

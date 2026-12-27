@@ -16,6 +16,7 @@ fn ssh_spec(dir: &Path, url: &str, client: &SshClient, known_hosts: &str) -> Rem
         push_url: url.to_owned(),
         published: None,
         branch: None,
+        push_interval: None,
         files: CredentialFiles {
             ssh_key: Some(client.key_file().to_path_buf()),
             ssh_key_passphrase: client.passphrase_file().map(Path::to_path_buf),

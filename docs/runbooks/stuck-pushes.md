@@ -205,7 +205,9 @@ git --git-dir "$STATE/history.git" rev-parse root
 ```
 
 The root on the remote trails the volume's while saves are being built or
-an attempt is due; it catches up at the next attempt.
+an attempt is due, by up to the remote's interval, a minute unless set
+([remotes](../remotes.md#how-often-a-remote-is-synced)); it catches up at the
+next attempt.
 
 **At a stop**, `agentfs mount` and `agentfs host` print one `final push:
 <remote>: <outcome>` line per remote ([remotes](../remotes.md#at-a-tree-volumes-stop)).

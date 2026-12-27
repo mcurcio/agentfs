@@ -492,6 +492,7 @@ mod tests {
             push_url: url.into(),
             published: None,
             branch: None,
+            push_interval: None,
             files: CredentialFiles::default(),
             proxy: None,
         }

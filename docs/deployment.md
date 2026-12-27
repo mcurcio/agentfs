@@ -880,7 +880,7 @@ also tested without Hermes (`ci/e2e-csi-node-death.sh`).
 ## 11. Limitations
 
 - `linux/amd64` images only.
-- Push alarms, push intervals and limits, landing approvals and LFS are not
+- Push alarms, push limits, landing approvals and LFS are not
   built on tree volumes yet: their settings are logged and gauged (§4), and
   a failed push is a stderr line, not an alarm. `status`, `push` and `flush` refuse a tree volume
   (§6).
