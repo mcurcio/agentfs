@@ -1821,6 +1821,69 @@ fn a_host_holds_its_disks_open_mark_until_it_ends() {
     assert!(!mark.exists());
 }
 
+/// A volume on a disk of its own whose patch remote accepts every connection
+/// and never answers: its host serves all the same, asks again while it
+/// serves, and a stop ends it at once, whether it serves or still starts.
+///
+/// Mutation: let no signal cancel the start's fetch, or never ask again.
+#[test]
+fn a_silent_patch_remote_holds_no_disk_volume() {
+    use std::time::{Duration, Instant};
+    const SOON: Duration = Duration::from_secs(15);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/silent.git", silent.local_addr().unwrap());
+    let (asking, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for connection in silent.incoming() {
+            kept.push(connection);
+            if asking.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let include = dir.path().join("operator.conf");
+    let settings = |timeout: &str| {
+        let text = format!(
+            "[agentfs]\n\tpatchRemote = silent\n\tpatchFetchTimeout = {timeout}\n\
+             [remote \"silent\"]\n\turl = {url}\n"
+        );
+        std::fs::write(&include, text).unwrap();
+    };
+    settings("10m");
+    let v = Volume::with_init(&["--include", include.to_str().unwrap()]);
+    let mark = v.p("agentfs.open");
+    let _kept = agentfs_os::open_mark::make(&mark).unwrap();
+    let flags = ["--open-mark", mark.to_str().unwrap(), "--push-grace", "1s"];
+
+    let mut starting = v.host(&flags);
+    asked.recv_timeout(SOON).expect("its start asks the remote");
+    let began = Instant::now();
+    let pid = rustix::process::Pid::from_child(&starting.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let (status, log) = starting.wait();
+    assert!(began.elapsed() < SOON, "{:?}: {log}", began.elapsed());
+    assert_eq!(status.code(), Some(0), "{log}");
+
+    settings("1s");
+    let mut serving = v.host(&flags);
+    serving.hello();
+    for time in ["at the start", "while it serves"] {
+        let ends = Instant::now() + SOON;
+        while !serving
+            .logged
+            .recv_timeout(ends.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("no failed fetch {time}"))
+            .contains("PatchFetchFailed")
+        {}
+    }
+    let began = Instant::now();
+    let (status, log) = serving.stop();
+    assert!(began.elapsed() < SOON, "{:?}: {log}", began.elapsed());
+    assert_eq!(status.code(), Some(0), "{log}");
+}
+
 /// A host given `--open-mark` ends by itself, exit 1, once its disk refuses
 /// a write, with a view open: the view is left stale, for the next host.
 /// The volume is on an ext4 disk of its own (a loop device) that the kernel
