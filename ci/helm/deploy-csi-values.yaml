@@ -1,6 +1,8 @@
 # The values under which charts/agentfs-csi, with charts/agentfs-remote
 # under ci/helm/remote-origin-values.yaml, renders exactly deploy/csi plus
 # the StorageClasses of deploy/csi/example (ci/helm-equivalence.sh).
+disks:
+  enabled: true
 storageClasses:
   - name: agentfs
     parameters:
@@ -14,3 +16,7 @@ storageClasses:
     parameters:
       volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
       homeRemote: origin
+  - name: agentfs-disk
+    parameters:
+      volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
+      baseStorageClass: iscsi

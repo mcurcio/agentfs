@@ -22,7 +22,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
@@ -305,26 +305,47 @@ fn identity_args(plugin: &PluginIdentity) -> [OsString; 6] {
     ]
 }
 
+/// The state area of a volume: on its own disk, mounted at `disk`, or in
+/// its volume directory.
+pub fn state_of(layout: &Layout, volume: &str, disk: Option<&Path>) -> PathBuf {
+    disk.map_or_else(|| layout.state(volume), |disk| disk.join("state"))
+}
+
+/// `--open-mark <disk>/agentfs.open` for a volume on a disk of its own.
+fn open_mark(disk: Option<&Path>) -> Vec<OsString> {
+    disk.map_or_else(Vec::new, |disk| {
+        vec![
+            os("--open-mark"),
+            crate::helper::mark_of(disk).into_os_string(),
+        ]
+    })
+}
+
 /// `agentfs --state <base>/<h>/state init --volume <name> --volume-id <id>
-/// [--include <file>]... --namespace .. --pod .. --node ..`, label
-/// `init <h>`: every volume is created with its claim's id and its includes
-/// in order (`crate::supervisor::Supervisor::prepare`).
+/// [--open-mark <file>] [--include <file>]... --namespace .. --pod ..
+/// --node ..`, label `init <h>`: every volume is created with its claim's
+/// id and its includes in order
+/// (`crate::supervisor::Supervisor::prepare`); on its own disk when it has
+/// one, mounted at `disk` ([`state_of`]).
 pub fn init_spec(
     layout: &Layout,
     handle: &str,
-    params: &VolumeParams,
+    disk: Option<&Path>,
+    name: &VolumeName,
+    id: VolumeId,
     includes: &[PathBuf],
     plugin: &PluginIdentity,
 ) -> ProcessSpec {
     let mut args = vec![
         os("--state"),
-        layout.state(handle).into_os_string(),
+        state_of(layout, handle, disk).into_os_string(),
         os("init"),
         os("--volume"),
-        os(params.name().as_str()),
+        os(name.as_str()),
         os("--volume-id"),
-        os(params.handle()),
+        os(id.0.hyphenated().to_string()),
     ];
+    args.extend(open_mark(disk));
     for include in includes {
         args.extend([os("--include"), include.clone().into_os_string()]);
     }
@@ -338,12 +359,14 @@ pub fn init_spec(
 }
 
 /// `agentfs --state <base>/<v>/state host --launcher csi --volume <name>
-/// [--dropped-remote <remote>=<kind>]... --namespace .. --pod .. --node ..`,
+/// [--open-mark <file>] [--dropped-remote <remote>=<kind>]... --namespace .. --pod .. --node ..`,
 /// label `host <v>`, its standard input the listening socket `control`:
-/// one `--dropped-remote` for each mirror the start leaves out.
+/// one `--dropped-remote` for each mirror the start leaves out. A volume
+/// with a disk of its own is served from it, mounted at `disk`.
 pub fn host_spec(
     layout: &Layout,
     volume: &str,
+    disk: Option<&Path>,
     name: &VolumeName,
     plugin: &PluginIdentity,
     dropped: &[DroppedRemote],
@@ -351,13 +374,14 @@ pub fn host_spec(
 ) -> ProcessSpec {
     let mut args = vec![
         os("--state"),
-        layout.state(volume).into_os_string(),
+        state_of(layout, volume, disk).into_os_string(),
         os("host"),
         os("--launcher"),
         os(LAUNCHER_ID),
         os("--volume"),
         os(name.as_str()),
     ];
+    args.extend(open_mark(disk));
     for remote in dropped {
         args.extend([os("--dropped-remote"), os(remote.to_string())]);
     }
@@ -383,7 +407,15 @@ pub fn home_init_spec(
     plugin: &PluginIdentity,
     includes: &[PathBuf],
 ) -> ProcessSpec {
-    let mut spec = init_spec(layout, handle, params, includes, plugin);
+    let mut spec = init_spec(
+        layout,
+        handle,
+        None,
+        params.name(),
+        params.id(),
+        includes,
+        plugin,
+    );
     spec.args.extend([os("--home"), os(home.as_str())]);
     spec
 }
@@ -421,7 +453,7 @@ pub fn home_host_spec(
     dropped: &[DroppedRemote],
     control: PathBuf,
 ) -> ProcessSpec {
-    let mut spec = host_spec(layout, volume, name, plugin, dropped, control);
+    let mut spec = host_spec(layout, volume, None, name, plugin, dropped, control);
     spec.args.extend([
         os("--home"),
         os(home.home.as_str()),
@@ -494,7 +526,15 @@ mod tests {
             PathBuf::from("/r/origin"),
             format!("/b/{id}/volume.config").into(),
         ];
-        let spec = init_spec(&layout(), &id, &params, &includes, &plugin());
+        let spec = init_spec(
+            &layout(),
+            &id,
+            None,
+            params.name(),
+            params.id(),
+            &includes,
+            &plugin(),
+        );
         assert_eq!(spec.label, format!("init {id}"));
         assert!(spec.control.is_none());
         assert!(spec.env.is_empty());
@@ -514,6 +554,7 @@ mod tests {
         let spec = host_spec(
             &layout(),
             "pvc-1",
+            None,
             &name,
             &plugin(),
             &[],
@@ -532,7 +573,15 @@ mod tests {
             DroppedRemote::new(RemoteName::parse("backup").unwrap(), "missing").unwrap(),
             DroppedRemote::new(RemoteName::parse("audit").unwrap(), "unreached").unwrap(),
         ];
-        let spec = host_spec(&layout(), "pvc-1", &name, &plugin(), &dropped, "/s".into());
+        let spec = host_spec(
+            &layout(),
+            "pvc-1",
+            None,
+            &name,
+            &plugin(),
+            &dropped,
+            "/s".into(),
+        );
         assert!(
             strings(&spec).join(" ").contains(
                 "--volume apps.data.pvc-1 --dropped-remote backup=missing --dropped-remote \
@@ -540,6 +589,34 @@ mod tests {
             ),
             "{:?}",
             strings(&spec)
+        );
+    }
+
+    /// A volume on a disk of its own is made and served there, and nowhere
+    /// but behind the disk's open mark.
+    #[test]
+    fn disk_arguments() {
+        let name = VolumeName::parse("n").unwrap();
+        let disk = Some(Path::new("/k/mount"));
+        let id = VolumeId(uuid::Uuid::from_u128(1));
+        let init = init_spec(&layout(), "pvc-1", disk, &name, id, &[], &plugin());
+        assert!(
+            strings(&init).join(" ").starts_with(&format!(
+                "--state /k/mount/state init --volume n --volume-id {} --open-mark \
+                 /k/mount/agentfs.open --namespace",
+                id.0.hyphenated()
+            )),
+            "{:?}",
+            strings(&init)
+        );
+        let host = host_spec(&layout(), "pvc-1", disk, &name, &plugin(), &[], "/s".into());
+        assert!(
+            strings(&host).join(" ").starts_with(
+                "--state /k/mount/state host --launcher csi --volume n --open-mark \
+                 /k/mount/agentfs.open --namespace"
+            ),
+            "{:?}",
+            strings(&host)
         );
     }
 

@@ -175,6 +175,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the operating-system leaves' overview |
 | `allocator.rs` | The process's allocator settings, one home: `limit_arenas` caps glibc's malloc arenas (`M_ARENA_MAX`), called first thing by each binary, never by the library |
+| `block_device.rs` | Which block device a mount is on, and whether the kernel still uses it (an exclusive open), in any mount namespace |
 | `confined.rs` | `openat2`-confined access to a directory tree (`Dir`, and the resolution flags `RESOLVE` and `proc_path` that agentfs-fuse's `backing.rs` shares), for restores, the recording engine's reads of the backing tree and the tree engine's untracked areas |
 | `durable.rs` | `Durable`: a file system synced by many processes, closed to all of them by the first sync that fails, since the kernel reports a failed write once |
 | `file_lock.rs` | `FileLock`, the one way agentfs takes an advisory file lock (`flock`, shared or exclusive, waiting or not), unlocked before its file is closed so a child process still sharing the file cannot hold it on; `clippy.toml` disallows the lock calls elsewhere. With the `test-util` feature, the lock tests' shared helper |
@@ -182,6 +183,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `inherited_lock.rs` | `InheritedLock`, a file lock its holder shares with the child processes it starts through it (the tree engine's lease on a state area): each child keeps the lock's open file across its exec, dies with the thread that started it, and is registered by a pidfd, so `end_children` ends them all and, when no child has started a process of its own, the lock is free once its holder exits; dropping it ends them before it unlocks. `exited`, the wait for a child's exit that leaves it unreaped. `clippy.toml` disallows the calls that share a descriptor elsewhere |
 | `listening_socket.rs` | `Listener`, the one way agentfs listens on a Unix socket (control socket, history service, agentfs-csi), shut down (`SHUT_RDWR`) when stopped or dropped so a child process still sharing it cannot take connections no one answers; `clippy.toml` disallows raw listener construction elsewhere |
 | `mountinfo.rs` | The one parser of `/proc/self/mountinfo`: device, root, mount point, fstype, source and super options of each mount, and the mount holding a path |
+| `open_mark.rs` | A file on a disk that its writers hold for as long as they write it, and that the keeper of the mount withdraws once the last let go |
 | `shared_fs.rs` | Which filesystems a state area may live on: refuses NFS below 4.1, `nolock` and `local_lock` other than `none` whenever the lock is taken; tells a network filesystem from a node's own disk for agentfs-csi's base path |
 
 ### `agentfs-git`
@@ -607,6 +609,14 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `mounter.rs` | The node plugin's mount operations: what is mounted at a target, lazy detaches |
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
 | `volume.rs` | The supported access modes |
+| `disk.rs` | Which node may hold a volume's base disk, pure: from the helpers and nodes the cluster shows, the attach or detach step's next move |
+| `disk_objects.rs` | The objects volumes' own disks are made of: the disk's claim, the helper's StatefulSet and its finalizer, the events; and what is read back from them |
+| `disk_api.rs` | What both sides of a volume's own disk do through the cluster's API: take a hold off, say something on a claim |
+| `volume_locks.rs` | One lock per volume of the node, for whoever changes what a host of it would start on |
+| `disk_holding.rs` | The controller's side of a volume's own disk: makes and ends helpers until one node has the disk, or none, and says on the claim what it waits for ([csi](csi.md#16-volumes-on-a-disk-of-their-own)) |
+| `node_disk.rs` | The node plugin's side (`NodeDisks`): claims the disk, finds its mount and the device behind it, asks for a fresh mount, and takes a helper's finalizer off once this node's kernel no longer uses the device |
+| `fake_cluster.rs` | Tests only: an in-memory Kubernetes API with the kubelet's and the StatefulSet controller's part |
+| `helper.rs` | The helper pod's process, `agentfs-csi helper`: keeps a base disk open for its volume's hosts and ends once the last let go |
 | `claim.rs` | A claim's settings: its three annotations checked (the Rules domain's checks, the SQLite switch, unknown keys, a fork claim's), the rule files they make, the context's 4096-byte limit ([csi](csi.md#4-install)) |
 | `remotes.rs` | The remote objects: each remote's Secret `agentfs-remote-<remote>` read by name through its grant (`LiveRemotes`) where a class names it, parsed and checked (the refusals, `claimNamespaces`), and laid out as the node's copy of it ([csi](csi.md#4-install)) |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |

@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::tree_actor::stages::{InnerLock, Unlocked, assert_unlocked};
 
@@ -107,11 +107,16 @@ pub struct Durability {
     relocations: Relocations,
     /// Signalled whenever a leader's fsync ends.
     ended: Condvar,
+    /// Called at each failed fsync, with nothing of this locked.
+    on_failure: OnceLock<OnFailure>,
     /// The waiter thread's queue of deferred waits ([`Durability::then`]).
     queue: Mutex<Sender<(Recorded, Then)>>,
     #[cfg(test)]
     in_fsync: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
+
+/// What a failed fsync tells ([`Durability::on_failure`]).
+type OnFailure = Box<dyn Fn() + Send + Sync>;
 
 struct State {
     /// The segment table: every linked segment, in order. The leader fsyncs
@@ -199,6 +204,7 @@ impl Durability {
                 }),
                 relocations: Relocations::default(),
                 ended: Condvar::new(),
+                on_failure: OnceLock::new(),
                 queue: Mutex::new(sender),
                 #[cfg(test)]
                 in_fsync: Mutex::new(None),
@@ -353,6 +359,9 @@ impl Durability {
         };
         drop(state);
         self.ended.notify_all();
+        if result.is_err() {
+            self.tell_failure();
+        }
         result
     }
 
@@ -480,6 +489,20 @@ impl Durability {
     pub(in crate::tree_actor) fn fsync_failed(&self, e: &io::Error) {
         Self::record_failure(&mut self.state(), e);
         self.ended.notify_all();
+        self.tell_failure();
+    }
+
+    /// `tell` hears of each failed fsync, on the thread that made it. Set
+    /// once, by who serves the actor: a failure outside the actor's lock is
+    /// one nobody would otherwise see until the next call.
+    pub(in crate::tree_actor) fn on_failure(&self, tell: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_failure.set(Box::new(tell));
+    }
+
+    fn tell_failure(&self) {
+        if let Some(tell) = self.on_failure.get() {
+            tell();
+        }
     }
 
     /// An fsync of this journal failed: the actor stops.

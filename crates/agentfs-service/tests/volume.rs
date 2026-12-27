@@ -258,6 +258,7 @@ fn a_forks_change_lands_with_only_the_library_running() {
             TakeEvent::Changed(changed) => format!("changed {}", changed.len()),
             TakeEvent::Landed => "landed".to_owned(),
             TakeEvent::Failed => "failed".to_owned(),
+            TakeEvent::Stopped => "stopped".to_owned(),
         };
         let _ = heard.lock().unwrap().send(said);
     }));
@@ -736,4 +737,104 @@ fn a_failed_take_gate_leaves_the_worker_taking() {
     events
         .recv_timeout(Duration::from_secs(60))
         .expect("the worker took nothing after its gate failed");
+}
+
+/// A failed journal fsync is told to the takes' observer, with nothing else
+/// asked of the volume: a host that must end once recording has stopped has
+/// no other event to end at.
+///
+/// Mutation: wake no worker at a failed journal fsync.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_recording_failure_is_told_to_the_observer() {
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    use agentfs_service::TakeEvent;
+
+    let dir = volume();
+    let mut domains = stage(dir.path()).unwrap();
+    let (told, stopped) = mpsc::channel();
+    let told = Mutex::new(told);
+    domains.observe_takes(std::sync::Arc::new(move |event: TakeEvent<'_>| {
+        if event == TakeEvent::Stopped {
+            let _ = told.lock().unwrap().send(());
+        }
+    }));
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("root"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let root = domains.sessions().session(binding.session).unwrap();
+    let recording = domains.sessions().recording().clone();
+    recording.settle().unwrap();
+    let _fails = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    let file = agentfs_contracts::meta::Attrs {
+        perm: agentfs_contracts::meta::Perm::from_mode(0o644),
+        owner: agentfs_contracts::clients::FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    // A sync of the actor's own may meet the failure first: the session, or
+    // the write, is then refused, and the stop is told all the same.
+    if let Ok(mut root) = root.lock() {
+        let _ = root.write_open("f", Some(file));
+    }
+    recording.durable_all().unwrap_err();
+    // The bound only fails a test whose observer never hears.
+    stopped
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the observer never heard of the stop");
+    assert!(domains.stopped());
+}
+
+/// A stop answers for its last writes: one whose journal fsync failed says
+/// so once the domains are gone, and a clean one says that too. Before the
+/// domains are gone it answers neither.
+///
+/// Mutation: drop the failure in `TreeActor::shut_down`.
+#[cfg(feature = "failpoints")]
+#[test]
+fn a_stop_that_could_not_write_says_so() {
+    let dir = volume();
+    let domains = stage(dir.path()).unwrap();
+    let report = domains.stop_report();
+    assert!(report.outcome().is_err(), "the volume is open");
+    drop(domains);
+    report.outcome().unwrap();
+
+    let mut domains = stage(dir.path()).unwrap();
+    let binding = domains
+        .bind(
+            TreeId::Root,
+            label("root"),
+            Access::ReadWrite,
+            PodContext::default(),
+        )
+        .unwrap();
+    let root = domains.sessions().session(binding.session).unwrap();
+    let file = agentfs_contracts::meta::Attrs {
+        perm: agentfs_contracts::meta::Perm::from_mode(0o644),
+        owner: agentfs_contracts::clients::FileOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+    };
+    let report = domains.stop_report();
+    // Before the write: the actor may sync it by itself, before the stop.
+    let _fails = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    if let Ok(mut root) = root.lock() {
+        let _ = root.write_open("f", Some(file));
+    }
+    drop((root, domains));
+    let failed = report.outcome().unwrap_err().to_string();
+    assert!(
+        failed.contains("an fsync of the journal failed"),
+        "{failed}"
+    );
 }

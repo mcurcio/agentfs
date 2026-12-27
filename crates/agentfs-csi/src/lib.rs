@@ -5,8 +5,9 @@
 //! three CSI services on a Unix socket; with `--controller-only` it runs in
 //! the controller Deployment beside external-attacher and serves the attach
 //! step ([`attach`]). Every volume is a tree volume: a node-homed one on
-//! one node's own disk, for good, or a remote-backed one on its home, a git
-//! remote, with a cache on its pod's node:
+//! one node's own disk, for good, one on a disk of its own, which follows
+//! its pod ([`disk_holding`], [`node_disk`]), or a remote-backed one on its
+//! home, a git remote, with a cache on its pod's node:
 //!
 //! - the controller ([`controller`]) makes a claim's tree volume on this
 //!   node with `agentfs init` and answers this node's topology, or makes a
@@ -37,7 +38,14 @@ pub mod remotes;
 pub use error::Error;
 pub mod attach;
 pub mod controller;
+pub mod disk;
+pub mod disk_api;
+pub mod disk_holding;
+pub mod disk_objects;
 pub mod evict;
+#[cfg(test)]
+mod fake_cluster;
+pub mod helper;
 pub mod host_client;
 pub mod hosts;
 pub mod identity;
@@ -48,6 +56,7 @@ pub mod kube;
 pub mod launcher;
 pub mod mounter;
 pub mod node;
+pub mod node_disk;
 pub mod node_switch;
 pub mod rollout;
 pub mod server;
@@ -57,3 +66,4 @@ pub mod server_setup;
 pub mod server_watch;
 pub mod supervisor;
 pub mod volume;
+pub mod volume_locks;

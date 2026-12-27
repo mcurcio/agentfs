@@ -19,10 +19,12 @@ use agentfs_contracts::identity::{ClaimIdentity, IDENTITY_VERSION, claim_id};
 use agentfs_contracts::name::{ClientLabel, ForkKey, Label, RemoteName, VolumeName};
 use agentfs_contracts::phase::{Answer, Blocked, PhaseRecord, PhaseStamp, Writer};
 use agentfs_contracts::pod::PodContext;
+use agentfs_contracts::ports::StateArea as _;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{VolumeHome, VolumeId, VolumeIdentity};
 use agentfs_csi::claim::ClaimSettings;
+use agentfs_csi::disk_objects::ClaimRef;
 use agentfs_csi::error::Error;
 use agentfs_csi::hosts::{Generation, HostSpec, Hosts, HostsError, HostsFuture, KeptHost};
 use agentfs_csi::launcher::{
@@ -30,7 +32,8 @@ use agentfs_csi::launcher::{
     host_spec, push_line,
 };
 use agentfs_csi::layout::{Layout, target_key};
-use agentfs_csi::mounter::Mounter;
+use agentfs_csi::mounter::{MountHolder, Mounter};
+use agentfs_csi::node_disk::{DiskHere, MountUse, NodeDisks};
 use agentfs_csi::node_switch::{
     Holder, NodePod, PodUid, RolloutState, SwitchEvent, SwitchState, SwitchStep,
 };
@@ -41,8 +44,10 @@ use agentfs_csi::records::{
 use agentfs_csi::remotes::{FixedRemotes, SourceError};
 use agentfs_csi::server_home::ServerConfig;
 use agentfs_csi::supervisor::{Backoff, NodeConfig, Supervisor, ViewSpec};
+use agentfs_engine::state_area::TreeStateArea;
 use agentfs_fuse::MountState;
 use agentfs_os::file_lock::{FileLock, Mode};
+use agentfs_os::open_mark::{self, Mark};
 use rustix::process::Signal;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
@@ -219,7 +224,20 @@ impl Launcher for Fake {
         let state = PathBuf::from(arg_after(&spec, "--state").unwrap());
         self.world.lock().unwrap().specs.push(spec.clone());
         let (exit_tx, exited) = watch::channel(None);
-        fs::create_dir_all(state.join("history.git")).unwrap();
+        match arg_after(&spec, "--open-mark") {
+            Some(mark) => {
+                assert!(Path::new(&mark).exists(), "a volume made behind no mark");
+                TreeStateArea::at(&state)
+                    .create(
+                        &VolumeName::parse(&arg_after(&spec, "--volume").unwrap()).unwrap(),
+                        Some(arg_after(&spec, "--volume-id").unwrap().parse().unwrap()),
+                        None,
+                        &PodContext::default(),
+                    )
+                    .unwrap();
+            }
+            None => fs::create_dir_all(state.join("history.git")).unwrap(),
+        }
         Self::event(&self.log, spec.label.clone());
         let recent_log: RecentLog = Arc::default();
         if arg_after(&spec, "--home").is_some() {
@@ -300,6 +318,7 @@ impl Fake {
             None => host_spec(
                 &layout,
                 &spec.volume,
+                spec.disk.as_deref(),
                 &spec.name,
                 &PluginIdentity::default(),
                 &spec.dropped,
@@ -557,6 +576,15 @@ impl Mounter for Table {
             .get(path)
             .and_then(|s| s.last().cloned())
             .unwrap_or(MountState::NotMounted))
+    }
+    fn filesystem(&self, path: &Path) -> Option<String> {
+        Some(format!("fs of {}", path.display()))
+    }
+    fn holders(&self, filesystem: &str) -> Vec<MountHolder> {
+        vec![MountHolder {
+            process: "backup (pid 7)".into(),
+            mounted_at: Some(format!("/copy of {filesystem}").into()),
+        }]
     }
 }
 
@@ -1038,6 +1066,7 @@ async fn ensure_runs_init_and_installs_the_rules() {
 /// of that name.
 fn node_params(name: &str) -> agentfs_csi::params::VolumeParams {
     agentfs_csi::params::VolumeParams {
+        base_class: None,
         live_patches: false,
         mirrors: Vec::new(),
         patch_remote: None,
@@ -2299,6 +2328,7 @@ async fn a_remote_backed_hosts_adoption_asks_no_publish() {
             exclude: None,
             attributes: None,
         }),
+        disk: None,
         dropped: Vec::new(),
     });
     let report = n.sup.reconcile(n.fake.running()).await;
@@ -3050,4 +3080,368 @@ async fn a_home_refused_without_a_copy_refuses_the_start() {
             n.layout.volume_settings("w")
         ]
     );
+}
+
+/// The volume id fake hosts' hellos name.
+const DISK_ID: &str = "01234567-89ab-4def-8123-456789abcdef";
+
+/// A volume's own disk, as the cluster and the kubelet show it: a directory
+/// with a mark, mounted anew at each [`NodeDisks::fresh_mount`].
+#[derive(Debug)]
+struct FakeDisk {
+    dir: PathBuf,
+    state: Mutex<DiskSeen>,
+}
+
+#[derive(Debug, Default)]
+struct DiskSeen {
+    /// How many mounts there have been.
+    mounts: u32,
+    made: bool,
+    /// Classes asked for a disk.
+    classes: Vec<String>,
+    mark: Option<Mark>,
+    /// What the claim was told.
+    told: Vec<String>,
+}
+
+impl FakeDisk {
+    fn new(dir: PathBuf) -> Arc<Self> {
+        fs::create_dir_all(&dir).unwrap();
+        let mark = open_mark::make(&dir.join("agentfs.open")).unwrap();
+        Arc::new(Self {
+            dir,
+            state: Mutex::new(DiskSeen {
+                mounts: 1,
+                mark: Some(mark),
+                ..DiskSeen::default()
+            }),
+        })
+    }
+
+    fn mounts(&self) -> u32 {
+        self.state.lock().unwrap().mounts
+    }
+}
+
+#[tonic::async_trait]
+impl NodeDisks for FakeDisk {
+    async fn make(&self, _: &str, class: &str, _: u64, _: Option<&ClaimRef>) -> Result<(), Error> {
+        self.state.lock().unwrap().classes.push(class.into());
+        Ok(())
+    }
+    async fn here(&self, _: &str) -> Result<DiskHere, Error> {
+        let state = self.state.lock().unwrap();
+        Ok(DiskHere {
+            dir: self.dir.clone(),
+            mount: MountUse {
+                helper: format!("helper-{}", state.mounts),
+                boot: "boot".into(),
+            },
+            made: state.made,
+        })
+    }
+    async fn mark_made(&self, _: &str) -> Result<(), Error> {
+        self.state.lock().unwrap().made = true;
+        Ok(())
+    }
+    async fn fresh_mount(&self, _: &str, spent: &MountUse) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap();
+        assert_eq!(spent.helper, format!("helper-{}", state.mounts));
+        state.mounts += 1;
+        Ok(())
+    }
+    async fn tell(&self, _: &str, _: &str, message: &str) {
+        self.state.lock().unwrap().told.push(message.into());
+    }
+}
+
+/// A node whose claim [`DISK_ID`] is on a disk of its own.
+fn disk_node() -> (Node, Arc<FakeDisk>, Arc<Supervisor>) {
+    let n = Node::new();
+    let disk = FakeDisk::new(n.dir.path().join("disk"));
+    let sup = disk_supervisor(&n, &disk);
+    records::store_claim(
+        &n.layout,
+        DISK_ID,
+        &ClaimRecord {
+            v: CLAIM_RECORD_VERSION,
+            capacity_bytes: 0,
+            claim: ClaimKind::Disk {
+                name: VolumeName::parse("n-v").unwrap(),
+                settings: settings(),
+                id: DISK_ID.parse().unwrap(),
+                opened: None,
+            },
+        },
+    )
+    .unwrap();
+    (n, disk, sup)
+}
+
+fn disk_supervisor(n: &Node, disk: &Arc<FakeDisk>) -> Arc<Supervisor> {
+    let mut config = NodeConfig::new("node-1", n.layout.clone());
+    config.disks = disk.clone();
+    Supervisor::new(
+        config,
+        Arc::new(n.fake.clone()),
+        Arc::new(n.fake.clone()),
+        n.table.clone(),
+    )
+}
+
+/// The mount the claim record says was left open.
+fn opened(n: &Node) -> Option<String> {
+    let record = records::load_claim(&n.layout, DISK_ID).unwrap().unwrap();
+    let ClaimKind::Disk { opened, .. } = record.claim else {
+        panic!("{record:?}");
+    };
+    opened.map(|mount| mount.helper)
+}
+
+/// A closed view another container still has mounted keeps the disk: the claim
+/// is told who has it, once, and the unpublish ends when they let go.
+#[tokio::test(start_paused = true)]
+async fn a_claim_is_told_who_keeps_its_closed_view() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    let close = format!("close {}", a.display());
+    n.fake.hold(&close);
+    let unpublish = {
+        let (sup, a) = (sup.clone(), a.clone());
+        tokio::spawn(async move { sup.unpublish(DISK_ID, &a).await })
+    };
+    n.fake.until(&close, 1).await;
+    assert!(disk.state.lock().unwrap().told.is_empty());
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let told = disk.state.lock().unwrap().told.clone();
+    let [told] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let copy = format!(
+        "backup (pid 7) has it mounted at /copy of fs of {}",
+        a.display()
+    );
+    assert!(told.contains(&copy), "{told}");
+    assert!(!unpublish.is_finished());
+    n.fake.release(&close);
+    unpublish.await.unwrap().unwrap();
+}
+
+/// The first publish makes the volume on its disk, once; a later one finds
+/// it, on the same mount when the last host ended cleanly.
+///
+/// Mutation: never clear the record at a clean end.
+#[tokio::test(start_paused = true)]
+async fn a_volume_is_made_on_its_disk_once_and_served_from_it() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    assert_eq!(opened(&n).as_deref(), Some("helper-1"));
+    assert!(disk.state.lock().unwrap().made);
+    let state = disk.dir.join("state");
+    for i in [0, 1] {
+        let spec = n.spec(i);
+        assert_eq!(PathBuf::from(arg_after(&spec, "--state").unwrap()), state);
+        assert_eq!(
+            PathBuf::from(arg_after(&spec, "--open-mark").unwrap()),
+            disk.dir.join("agentfs.open")
+        );
+    }
+    assert!(!n.layout.state(DISK_ID).exists(), "nothing on the node");
+    sup.unpublish(DISK_ID, &a).await.unwrap();
+    assert_eq!(opened(&n), None);
+
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    let inits = n
+        .fake
+        .events()
+        .iter()
+        .filter(|e| e.starts_with("init"))
+        .count();
+    assert_eq!((inits, disk.mounts()), (1, 1));
+}
+
+/// A killed host's mount is not used again: the disk is mounted afresh,
+/// then the view opens again by itself.
+///
+/// Mutation: start a host on a spent mount.
+#[tokio::test(start_paused = true)]
+async fn a_killed_hosts_disk_is_mounted_afresh() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    n.fake.kill(0);
+    n.fake.until(&format!("open {}", a.display()), 2).await;
+    assert_eq!(disk.mounts(), 2);
+    assert_eq!(n.fake.hosts(), 2, "no host on the spent mount");
+}
+
+/// So it is for a host nobody saw end: the plugin was gone meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_ended_unseen_spent_its_mount() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    sup.shutdown().await;
+    n.fake.exit(0, Exit::Code(0));
+    let sup = disk_supervisor(&n, &disk);
+    sup.reconcile(Vec::new()).await;
+    n.fake.until(&format!("open {}", a.display()), 2).await;
+    assert_eq!(disk.mounts(), 2);
+}
+
+/// A host that never opened the volume, another process holding it, spends
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn a_busy_volume_does_not_spend_its_mount() {
+    let (n, disk, sup) = disk_node();
+    n.fake.world.lock().unwrap().busy_starts = 1;
+    let a = n.target("a");
+    let view = n.view(DISK_ID, DISK_ID, &a);
+    let err = sup.publish(view.clone()).await.unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    assert_eq!(opened(&n), None);
+    sup.publish(view).await.unwrap();
+    assert_eq!(disk.mounts(), 1);
+}
+
+/// A disk that answers an error to whoever opens it is mounted afresh, though
+/// no host ran when it broke.
+///
+/// Mutation: answer the error and record nothing.
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_broke_while_idle_is_mounted_afresh() {
+    let (n, disk, sup) = disk_node();
+    let mark = disk.dir.join("agentfs.open");
+    fs::remove_file(&mark).unwrap();
+    // Opening it for writing is an error, though it is there.
+    fs::create_dir(&mark).unwrap();
+    let view = n.view(DISK_ID, DISK_ID, &n.target("a"));
+    let err = sup.publish(view.clone()).await.unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    assert_eq!(opened(&n).as_deref(), Some("helper-1"));
+    let err = sup.publish(view.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("mounted afresh"), "{err:?}");
+    assert_eq!(disk.mounts(), 2);
+    fs::remove_dir(&mark).unwrap();
+    let _mark = open_mark::make(&mark).unwrap();
+    sup.publish(view).await.unwrap();
+}
+
+/// A host asked to stop because its pod left, whose last writes failed: the
+/// disk may leave all the same, and the claim is told.
+///
+/// Mutation: drop the exit of a planned stop.
+#[tokio::test(start_paused = true)]
+async fn a_claim_is_told_of_a_stop_that_failed() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    n.fake.world.lock().unwrap().eof_exit = Some(1);
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    sup.unpublish(DISK_ID, &a).await.unwrap();
+    assert_eq!(
+        opened(&n).as_deref(),
+        Some("helper-1"),
+        "its mount is spent"
+    );
+    tokio::task::yield_now().await;
+    let told = disk.state.lock().unwrap().told.join("; ");
+    assert!(told.contains("ended badly"), "{told}");
+}
+
+/// A volume was made on the disk and the disk is blank: it is lost, and no
+/// empty one takes its place.
+///
+/// Mutation: make a volume on any blank disk.
+#[tokio::test(start_paused = true)]
+async fn a_blank_disk_that_held_a_volume_is_a_lost_volume() {
+    let (n, disk, sup) = disk_node();
+    disk.state.lock().unwrap().made = true;
+    let view = n.view(DISK_ID, DISK_ID, &n.target("a"));
+    let err = sup.publish(view).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::FailedPrecondition(m) if m.contains("the disk is blank")),
+        "{err:?}"
+    );
+    assert_eq!(n.fake.events(), Vec::<String>::new());
+}
+
+/// A disk on its way out, its mark withdrawn, is not written.
+///
+/// Mutation: ignore the open mark.
+#[tokio::test(start_paused = true)]
+async fn a_disk_without_its_mark_is_not_opened() {
+    let (n, disk, sup) = disk_node();
+    let mark = disk.state.lock().unwrap().mark.take().unwrap();
+    mark.withdraw().unwrap();
+    let view = n.view(DISK_ID, DISK_ID, &n.target("a"));
+    let err = sup.publish(view).await.unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    assert_eq!(n.fake.events(), Vec::<String>::new());
+    assert!(!disk.dir.join("state").exists());
+}
+
+/// CreateVolume of a class with `baseStorageClass` claims a disk from it
+/// and writes nothing on the node; NodePublish of the PV it answers serves
+/// the volume from that disk, wherever the pod lands.
+#[tokio::test(start_paused = true)]
+async fn a_disk_volumes_pv_names_no_node() {
+    use agentfs_csi::controller::ControllerService;
+    use agentfs_csi::csi::v1::controller_server::Controller as _;
+    use agentfs_csi::csi::v1::node_server::Node as _;
+    use agentfs_csi::csi::v1::volume_capability::access_mode::Mode;
+    use agentfs_csi::csi::v1::volume_capability::{AccessMode, AccessType, MountVolume};
+    use agentfs_csi::csi::v1::{
+        CapacityRange, CreateVolumeRequest, NodeGetInfoRequest, VolumeCapability,
+    };
+    use agentfs_csi::identity::DISK_TOPOLOGY_KEY;
+    use agentfs_csi::node::NodeService;
+    use tonic::Request as Rpc;
+
+    let (n, disk, sup) = disk_node();
+    let controller = ControllerService::new(n.layout.clone(), "node-1".into(), sup.clone());
+    let mut asked = CreateVolumeRequest {
+        name: "pvc-1".into(),
+        volume_capabilities: vec![VolumeCapability {
+            access_mode: Some(AccessMode {
+                mode: Mode::SingleNodeWriter as i32,
+            }),
+            access_type: Some(AccessType::Mount(MountVolume::default())),
+        }],
+        parameters: [("baseStorageClass".to_owned(), "fast".to_owned())].into(),
+        ..CreateVolumeRequest::default()
+    };
+    // A disk has a size.
+    let err = controller
+        .create_volume(Rpc::new(asked.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    asked.capacity_range = Some(CapacityRange {
+        required_bytes: 1 << 30,
+        limit_bytes: 0,
+    });
+    let made = controller
+        .create_volume(Rpc::new(asked))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(disk.state.lock().unwrap().classes, ["fast"]);
+    assert!(!n.layout.volume_dir(&made.volume_id).exists());
+    let topology = &made.accessible_topology[0].segments;
+    assert_eq!(topology.len(), 1);
+    assert_eq!(topology[DISK_TOPOLOGY_KEY], "true");
+
+    let node = NodeService::new(sup);
+    let info = node
+        .node_get_info(Rpc::new(NodeGetInfoRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let here = info.accessible_topology.unwrap().segments;
+    assert_eq!(here[DISK_TOPOLOGY_KEY], "true");
 }

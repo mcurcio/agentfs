@@ -79,6 +79,7 @@ thread. Its calls:
 | `fork(upstream, key, settings)` | A fork of `upstream`: the open one under `key`, or a new one. Its branch and its row are one step, durable when it returns |
 | `end_keyed(key)` | Ends the keyed fork under `key`; it drops once nothing holds it |
 | `keyed(key)` | The fork under `key` and its phase, whatever the phase; never makes one |
+| `stop_report()` | A `StopReport`: once the `Domains` and everything it gave out are dropped, its `outcome()` says whether the volume's stop wrote everything. An error means that recording had failed or failed in the stop; `agentfs host` then exits 1 |
 | `unstage(views)` | The drain begins (below); answers `Unstaged` |
 | `abandon()` | The stop with no drain, which consumes the domains (below) |
 | `released()` | Whether Volume has released the volume |
@@ -114,6 +115,7 @@ The consumer installs it with `Domains::observe_takes(observer)`, an
 | `TakeEvent::Changed(changed)` | The files the take changed, each as its tree and object number: whoever caches their contents drops them. The `agentfs` binary passes the view host's `ViewHost::page_dropper()`, which drops the kernel's pages ([the filesystem](filesystem.md)). It comes before the take's `Landed` |
 | `TakeEvent::Landed` | A take landed. Have the `Domains`' own thread call `Domains::settle()`: it ends and drops the forks the landing let go, and re-judges the release |
 | `TakeEvent::Failed` | A take failed and none landed: its entry stays queued. Call `Domains::settle()` as for `Landed`: a drain does not wait for a failing tree |
+| `TakeEvent::Stopped` | Recording has stopped after a failure (`Domains::stopped`): nothing more is recorded, and the observer hears nothing more. `agentfs host --open-mark` ends at it |
 
 A `Domains` is not `Send`, so the worker cannot settle it: the observer
 hands the event to the domains' thread, as the binary's loop does over its

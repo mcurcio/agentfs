@@ -75,6 +75,10 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --base-path={{ .Values.basePath.path }}
             - --node-state={{ .Values.node.stateDir }}
+            - --kubelet-dir={{ $kubelet }}
+            {{- if .Values.disks.enabled }}
+            - --disks-namespace={{ include "agentfs-csi.disksNamespace" . }}
+            {{- end }}
             {{- with $homeServer }}
             - --server-url={{ . }}
             - --server-ca=/etc/agentfs-csi/server-ca/ca.crt

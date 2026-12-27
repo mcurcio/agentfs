@@ -389,6 +389,20 @@ other way still shares every open file of its parent, this lock's among
 them, from its fork to its exec: the lock is free at the holder's exit once
 no such start is in flight.
 
+`agentfs_os::open_mark` says when a mounted disk may be let go. The process
+that keeps the mount makes the mark (`make`); every process that writes the
+disk holds it (`hold`), which never makes it. `Mark::withdraw` waits, with no
+time limit, until the last holder is gone and removes the file, so a later
+`hold` is refused (`HoldError::NotOpen`), as it is where the disk is not
+mounted.
+
+`agentfs_os::block_device::BlockDevice` answers whether the kernel still uses
+a mount's disk: `of(&mount)` names the device, `in_use(scratch)` opens it
+exclusively through a device node made in `scratch`, which needs root. It is
+true while a filesystem on it is alive anywhere on the machine, a mount kept in
+another container or a lazy unmount with a file still open included. Tested
+on ext4.
+
 `lock::StateLock::acquire(&state, "command", wait)` takes the
 state-area lock, `meta/lock`. It is exclusive and the kernel releases it
 when the holder exits, even after `kill -9`. The file also holds a one-line

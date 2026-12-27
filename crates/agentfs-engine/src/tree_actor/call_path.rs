@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use agentfs_contracts::clients::FileOwner;
 use agentfs_contracts::pod::{PodContext, WriterAt};
@@ -85,7 +86,11 @@ impl<'a> ActorGuard<'a> {
                     .map(|(tree, saved)| (*tree, saved.overlay_bytes())),
             );
             drop(self.held.take());
+            let stopped = std::thread::panicking() || guard.is_stopped();
             drop(guard);
+            if stopped {
+                self.recording.tell_stopped();
+            }
         }
         drop(self.held.take());
     }
@@ -406,8 +411,13 @@ pub struct Recording {
     /// The state area's lease, reached without the actor's lock: its
     /// children are ended through it ([`Recording::end_git_children`]).
     lease: Arc<agentfs_os::inherited_lock::InheritedLock>,
+    /// How the stop went, told once it has ended ([`Recording::stop_report`]).
+    stop_report: StopReport,
     /// The actor's failed takes, reached without its lock.
     take_failures: takes::TakeFailures,
+    /// Whether the end of a hold that found the actor stopped has woken
+    /// the workers ([`Recording::tell_stopped`]).
+    stop_told: AtomicBool,
     /// Held across each take ([`Recording::take_next`]): takes run one at
     /// a time per volume, whoever calls them (the service's take worker, a
     /// test's gate, or a library caller beside them).
@@ -457,13 +467,15 @@ impl Drop for Recording {
         // Every group's worker first: what is queued runs, so the stop's
         // point follows every member call.
         self.groups.close(None);
-        // A failure is logged where the fsync failed; the next open recovers.
+        // A failure is logged where the fsync failed, and the stop's report
+        // says it; the next open recovers.
         let _ = self.durability.make_all_durable();
         // Build every record appended, then stop the builder and the gate
         // thread, so the lease is free once the drop returns. A drop on the
         // gate thread itself (its last reply held the last handle) leaves it
         // to end on its own.
-        self.actor
+        let stopped = self
+            .actor
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .shut_down();
@@ -472,6 +484,38 @@ impl Drop for Recording {
         {
             let _ = gate.join();
         }
+        self.stop_report.tell(stopped);
+    }
+}
+
+/// How a volume's stop went, for whoever outlives its [`Recording`]: a drop
+/// answers nobody.
+#[derive(Debug, Clone, Default)]
+pub struct StopReport(Arc<OnceLock<Result<(), StopFailed>>>);
+
+/// The stop's last writes may not be on disk, though every write an fsync
+/// confirmed is. What the page cache shows of them says nothing about the
+/// disk: they are to be read again from it, on a new mount.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the stop did not write everything: {0}")]
+pub struct StopFailed(pub(in crate::tree_actor) String);
+
+impl StopReport {
+    fn tell(&self, stopped: Result<(), StopFailed>) {
+        let _ = self.0.set(stopped);
+    }
+
+    /// The stop's outcome.
+    ///
+    /// # Errors
+    ///
+    /// Recording had failed before the stop or failed in it, or the volume
+    /// has not stopped: something still holds its [`Recording`].
+    pub fn outcome(&self) -> Result<(), StopFailed> {
+        self.0
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Err(StopFailed("the volume is still open".into())))
     }
 }
 
@@ -527,6 +571,12 @@ impl Recording {
         let rules = Arc::clone(actor.rules());
         let lease = Arc::clone(actor.lease());
         let take_failures = actor.take_failures();
+        let failed = history.downgrade();
+        durability.on_failure(move || {
+            if let Some(history) = failed.upgrade() {
+                history.wake_waiters();
+            }
+        });
         let gate = history.clone();
         let owner = agentfs_failpoints::owner();
         let gate = std::thread::Builder::new()
@@ -541,7 +591,9 @@ impl Recording {
             history,
             rules,
             lease,
+            stop_report: StopReport::default(),
             take_failures,
+            stop_told: AtomicBool::new(false),
             taking: Mutex::new(()),
             gate: Some(gate),
             #[cfg(test)]
@@ -1104,6 +1156,22 @@ impl Recording {
         })
     }
 
+    /// Wakes every [`Recording::wait_for_work`] caller, once, at the first
+    /// hold of the actor that ends with it stopped: a worker's next call
+    /// then answers [`Error::Stopped`]. A failed journal fsync, which holds
+    /// no actor, wakes them itself.
+    fn tell_stopped(&self) {
+        if !self.stop_told.swap(true, Ordering::AcqRel) {
+            self.wake_workers();
+        }
+    }
+
+    /// What will say how the stop went, once the last holder of this has let
+    /// go of it.
+    pub fn stop_report(&self) -> StopReport {
+        self.stop_report.clone()
+    }
+
     /// Whether the actor has stopped (or its lock is poisoned).
     fn is_stopped(&self) -> bool {
         self.actor.lock().map_or(true, |actor| actor.is_stopped())
@@ -1183,7 +1251,7 @@ impl Recording {
     }
 
     /// Blocks until something a take may wait for has happened since `seen`
-    /// (a built or failed event): returns the new epoch. Event-driven; no
+    /// (a built or failed event), or the actor has stopped: returns the new epoch. Event-driven; no
     /// timer.
     pub fn wait_for_work(&self, seen: u64) -> u64 {
         self.history.wait_epoch(seen)

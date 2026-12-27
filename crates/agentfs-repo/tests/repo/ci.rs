@@ -409,6 +409,8 @@ fn outside_tool_problems(name: &str, text: &str) -> Vec<String> {
 /// archive, kind and kubectl through the kind action, which caches the
 /// binaries `ci/install-kind.sh` verified, mdBook through
 /// `ci/install-mdbook.sh` and csi-sanity through `ci/install-csi-sanity.sh`.
+/// A Dockerfile's packages come from its base image's own archive, as the
+/// root Dockerfile's do.
 #[test]
 fn ci_installs_outside_tools_through_their_homes() {
     let root = root();
@@ -422,6 +424,9 @@ fn ci_installs_outside_tools_through_their_homes() {
         let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
+        if path.file_name().is_some_and(|f| f == "Dockerfile") {
+            continue;
+        }
         let name = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
         apt += text.matches("apt-install.sh").count();
         kind += text.matches("uses: ./.github/actions/kind").count();

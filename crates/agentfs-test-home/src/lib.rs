@@ -847,6 +847,11 @@ impl HeldPush {
         Ok(())
     }
 
+    /// What the home answered, once applied.
+    pub fn answer(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.answer.as_deref().map(String::from_utf8_lossy)
+    }
+
     /// The client's connection closed now: the client ends, its reply
     /// lost. A request not yet applied still applies at
     /// [`HeldPush::apply`], its answer then dropped.

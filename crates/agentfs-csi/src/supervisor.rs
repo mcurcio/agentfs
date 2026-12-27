@@ -136,7 +136,8 @@ use agentfs_contracts::volume::VolumeId;
 use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{RuleFiles, install_rules};
 use agentfs_engine::state_area::TreeStateArea;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot, watch};
+use agentfs_os::open_mark::{self, HoldError};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 
 use crate::error::Error;
 use crate::host_client::{HostClient, HostGone, PhaseReply, StartError};
@@ -144,6 +145,7 @@ use crate::hosts::{Generation, HostSpec, Hosts, HostsError, KeptHost};
 use crate::launcher::{self, Exit, HomeHost, Launcher, PluginIdentity, RecentLog, Spawned};
 use crate::layout::{Layout, target_key, validate_handle};
 use crate::mounter::{Mounter, detach_agentfs};
+use crate::node_disk::{DiskHere, IN_USE_REASON, MountUse, NoDisks, NodeDisks};
 use crate::node_switch::{Holder, NodeSwitch, SwitchEvent, SwitchState, SwitchStep};
 use crate::params::{NO_PATCH_REMOTE, VolumeParams};
 use crate::records::{
@@ -152,6 +154,7 @@ use crate::records::{
 use crate::remotes::{self, Change, RemoteObject, RemoteSource, SourceError, object_name};
 use crate::server_admin::write_atomic;
 use crate::server_home::{Login, ServerConfig, home_settings, repo_url};
+use crate::volume_locks::VolumeLocks;
 use agentfs_contracts::identity::{InstallId, SERVER_REMOTE, ServerPath};
 use agentfs_contracts::volume::VolumeHome;
 
@@ -183,6 +186,9 @@ pub fn next_backoff(prev: Option<Duration>, uptime: Duration, cfg: &Backoff) -> 
     }
 }
 
+/// How long a closed view may stay in use before the log says by whom.
+const VIEW_HELD_AFTER: Duration = Duration::from_secs(10);
+
 /// The node plugin's settings.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -197,6 +203,11 @@ pub struct NodeConfig {
     /// Where the remote objects are read (`crate::remotes`): by default
     /// none, so only classes that name no remote serve.
     pub remotes: Arc<dyn RemoteSource>,
+    /// Volumes' own disks (`baseStorageClass`): by default none, so a class
+    /// asking for one is refused.
+    pub disks: Arc<dyn NodeDisks>,
+    /// Each volume's start lock.
+    pub starts: VolumeLocks,
 }
 
 impl NodeConfig {
@@ -209,6 +220,8 @@ impl NodeConfig {
             backoff: Backoff::default(),
             server: None,
             remotes: Arc::new(remotes::NoRemotes),
+            disks: Arc::new(NoDisks),
+            starts: VolumeLocks::default(),
         }
     }
 }
@@ -314,6 +327,24 @@ impl Next {
     }
 }
 
+/// A host to start, and what its hello must say.
+struct ToStart {
+    spec: HostSpec,
+    name: VolumeName,
+    /// `None`: whichever the state area holds.
+    id: Option<VolumeId>,
+    /// A remote-backed volume's.
+    remote: bool,
+}
+
+/// What a claim record says of a volume on a disk of its own.
+struct DiskVolume<'a> {
+    name: &'a VolumeName,
+    id: VolumeId,
+    /// The mount it was left open on.
+    opened: Option<&'a MountUse>,
+}
+
 /// A host that did not start; nothing of it runs.
 struct NotStarted {
     error: Error,
@@ -335,11 +366,12 @@ impl From<NotStarted> for Error {
     }
 }
 
+/// The reason of the event on a volume's claim whose process on a disk of
+/// its own did not end cleanly.
+pub const ENDED_BADLY_REASON: &str = "VolumeEndedBadly";
+
 /// Each volume's claims whose open is in flight.
 type Using = HashMap<String, BTreeSet<String>>;
-
-/// One async lock per name, made on first use.
-type Locks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 
 /// A volume's start lock, held ([`Supervisor::hold_start`]): what a
 /// create on its home runs under. A create on the chart's git server holds
@@ -385,9 +417,7 @@ pub struct Supervisor {
     /// to stop: its exit is no crash.
     hosts: Mutex<HashMap<String, Host>>,
     /// Each claim's lock, by handle.
-    claims: Locks,
-    /// Each volume's start lock.
-    starts: Locks,
+    claims: VolumeLocks,
     using: Mutex<Using>,
     shutting_down: AtomicBool,
     /// The node's judge of its release, and where its steps go.
@@ -614,7 +644,7 @@ impl<'a> HomeOf<'a> {
     pub fn of(home: &'a VolumeHome, remote: Option<&'a RemoteName>, id: VolumeId) -> Self {
         let install = match home {
             VolumeHome::Server(repo) => Some(repo.install().as_str()),
-            VolumeHome::Node | VolumeHome::Remote(_) => None,
+            VolumeHome::Node | VolumeHome::Disk | VolumeHome::Remote(_) => None,
         };
         Self {
             remote,
@@ -856,16 +886,6 @@ fn write_whole(path: &Path, text: &str) -> Result<(), Error> {
     write_atomic(path, text.as_bytes(), 0o600).map_err(|e| Error::Internal(e.to_string()))
 }
 
-/// The lock of `name` in `locks`, made on first use.
-fn lock_of(locks: &Locks, name: &str) -> Arc<AsyncMutex<()>> {
-    locks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(name.to_owned())
-        .or_default()
-        .clone()
-}
-
 /// Runs `work` to its end as a task of its own: a CO call that gives up
 /// (a provisioner timeout, a kubelet deadline) drops only its wait, never
 /// the work half done, and its retry finds the work finished. A panic in
@@ -920,6 +940,68 @@ fn not_started(volume: &str, e: HostsError) -> NotStarted {
     }
 }
 
+/// A volume's includes and rules into its state area: only while no
+/// process serves it, as rules are read at open.
+fn install(volume: &str, state: &Path, prepared: &Prepared) -> Result<(), Error> {
+    agentfs_engine::operator_settings::write_includes(state, &prepared.includes)
+        .map_err(|e| Error::Internal(format!("volume {volume}: writing its includes: {e}")))?;
+    install_rules(
+        state,
+        RuleFiles {
+            exclude: Some(&prepared.exclude),
+            attributes: Some(&prepared.attributes),
+        },
+    )
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::FailedPrecondition(format!(
+            "volume {volume}: installing its claim's rules: {e}"
+        )),
+        _ => Error::io(format!("volume {volume}: installing its claim's rules"), e),
+    })
+}
+
+/// Work on a volume's own disk, which may not answer for long: off the
+/// runtime's threads, the disk held open meanwhile
+/// ([`agentfs_os::open_mark`]).
+async fn on_disk<T: Send + 'static>(
+    volume: &str,
+    disk: &Path,
+    work: impl FnOnce(&Path) -> Result<T, Error> + Send + 'static,
+) -> Result<T, OnDisk> {
+    let (volume, disk) = (volume.to_owned(), disk.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let _open = open_mark::hold(&crate::helper::mark_of(&disk)).map_err(|e| {
+            let failed = matches!(e, HoldError::Io { .. });
+            let error = Error::Unavailable(format!("volume {volume}: {e}"));
+            if failed {
+                OnDisk::Broken(error)
+            } else {
+                OnDisk::NotDone(error)
+            }
+        })?;
+        work(&disk).map_err(OnDisk::NotDone)
+    })
+    .await
+    .map_err(|e| OnDisk::NotDone(Error::Internal(e.to_string())))?
+}
+
+/// Why [`on_disk`] did nothing, or not all.
+enum OnDisk {
+    /// The mount answers an error to a mere open for writing, as one does
+    /// that the kernel turned read-only or shut down: it stays so until the
+    /// disk is mounted afresh.
+    Broken(Error),
+    NotDone(Error),
+}
+
+impl From<OnDisk> for Error {
+    fn from(why: OnDisk) -> Self {
+        match why {
+            OnDisk::Broken(e) | OnDisk::NotDone(e) => e,
+        }
+    }
+}
+
 impl Supervisor {
     /// The supervisor of `config`'s node: `launcher` runs its `agentfs
     /// init`, `hosts` starts and reaches its hosts.
@@ -936,8 +1018,7 @@ impl Supervisor {
             port: hosts,
             mounter,
             hosts: Mutex::new(HashMap::new()),
-            claims: Mutex::new(HashMap::new()),
-            starts: Mutex::new(HashMap::new()),
+            claims: VolumeLocks::default(),
             using: Mutex::new(HashMap::new()),
             publishing: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
@@ -1028,7 +1109,7 @@ impl Supervisor {
     /// The claim's lock, for its publish or unpublish: `ABORTED` while
     /// another call of the claim holds it.
     fn lock_claim(&self, handle: &str) -> Result<OwnedMutexGuard<()>, Error> {
-        lock_of(&self.claims, handle).try_lock_owned().map_err(|_| {
+        self.claims.try_hold(handle).ok_or_else(|| {
             Error::Aborted(format!(
                 "a publish or unpublish of claim {handle} is still running on this node; it is \
                  finished first"
@@ -1038,7 +1119,7 @@ impl Supervisor {
 
     /// The volume's start lock.
     async fn lock_start(&self, volume: &str) -> OwnedMutexGuard<()> {
-        lock_of(&self.starts, volume).lock_owned().await
+        self.cfg.starts.hold(volume).await
     }
 
     /// The volume's start lock, held for a create on its home
@@ -1494,8 +1575,15 @@ impl Supervisor {
             &params.settings(),
             RemoteIncludes::Without,
         )?;
-        let spec =
-            launcher::init_spec(layout, handle, params, &prepared.includes, &self.cfg.plugin);
+        let spec = launcher::init_spec(
+            layout,
+            handle,
+            None,
+            params.name(),
+            params.id(),
+            &prepared.includes,
+            &self.cfg.plugin,
+        );
         let (exit, recent_log) = self.run_child(spec).await?;
         match exit {
             Exit::Code(0) => {}
@@ -1511,7 +1599,7 @@ impl Supervisor {
                 )));
             }
         }
-        self.install(handle, &prepared)
+        install(handle, &layout.state(handle), &prepared)
     }
 
     /// `agentfs init --home` for a remote-backed volume: made, or adopted,
@@ -1802,27 +1890,6 @@ impl Supervisor {
         })
     }
 
-    /// A node-homed volume's includes and rules into its state area: only
-    /// while no process serves it, as rules are read at open.
-    fn install(&self, volume: &str, prepared: &Prepared) -> Result<(), Error> {
-        let state = self.layout().state(volume);
-        agentfs_engine::operator_settings::write_includes(&state, &prepared.includes)
-            .map_err(|e| Error::Internal(format!("volume {volume}: writing its includes: {e}")))?;
-        install_rules(
-            &state,
-            RuleFiles {
-                exclude: Some(&prepared.exclude),
-                attributes: Some(&prepared.attributes),
-            },
-        )
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::FailedPrecondition(format!(
-                "volume {volume}: installing its claim's rules: {e}"
-            )),
-            _ => Error::io(format!("volume {volume}: installing its claim's rules"), e),
-        })
-    }
-
     /// Stores a server-homed volume's login as NodePublish brings it, in
     /// `<node_state>/logins/<handle>` (directory 0700, file 0600): its host
     /// pushes with it, and a restarted host reads it there.
@@ -1913,8 +1980,20 @@ impl Supervisor {
     ) -> Result<Started, NotStarted> {
         let judged = self.namespaces_of(volume);
         let refreshed = self.refresh_remotes(volume, &judged).await;
-        let (spec, name, remote) = self.host_spec_of(volume, refreshed)?;
-        let hold = self.admit(Holder::Host(volume.to_owned()))?;
+        let ToStart {
+            spec,
+            name,
+            id,
+            remote,
+        } = self.host_spec_of(volume, refreshed).await?;
+        let disk = spec.disk.is_some();
+        let hold = match self.admit(Holder::Host(volume.to_owned())) {
+            Ok(hold) => hold,
+            Err(e) => {
+                self.note_opened(volume, None);
+                return Err(e.into());
+            }
+        };
         // A refused start, or a call cancelled before the keeper answered,
         // drops the hold.
         let kept = match self.port.start(spec).await {
@@ -1950,24 +2029,23 @@ impl Supervisor {
             }
             Err(StartError::Gone(HostGone)) => {
                 let exit = wait_exit(&mut exited).await;
+                self.ended(volume, exit);
                 let log = launcher::recent(&recent_log);
                 if exit == Exit::Code(75) {
                     return Err(NotStarted {
                         error: Error::Unavailable(format!(
                             "volume {volume} is busy: another process holds its {}",
-                            if remote.is_some() {
-                                "cache"
-                            } else {
-                                "state area"
-                            }
+                            if remote { "cache" } else { "state area" }
                         )),
-                        next: Next::Lease,
+                        // A wait on the lease of a volume's own disk would
+                        // itself keep the disk on this node.
+                        next: if disk { Next::Backoff } else { Next::Lease },
                     });
                 }
                 // A remote-backed host's log can name the home's URL, refs
                 // and the git server's words: it stays in this plugin's
                 // log, and the CO (the pod's events) gets only why.
-                let told = if remote.is_some() {
+                let told = if remote {
                     eprintln!("[host {volume}] exited before it served ({exit}):\n{log}");
                     "; the node plugin's log has the details".to_owned()
                 } else {
@@ -1987,16 +2065,15 @@ impl Supervisor {
         let mismatch = if hello.volume != name {
             Some(format!("agentfs volume {}, not {name}", hello.volume))
         } else {
-            remote
-                .filter(|id| *id != hello.id)
+            id.filter(|id| *id != hello.id)
                 .map(|id| format!("volume id {}, not {}", hello.id.0, id.0))
         };
         let served = match (mismatch, remote) {
             (Some(other), _) => Err(Error::Internal(format!(
                 "the host of volume {volume} serves {other}"
             ))),
-            (None, Some(_)) => Ok((0, 0)),
-            (None, None) => {
+            (None, true) => Ok((0, 0)),
+            (None, false) => {
                 self.serve(
                     volume,
                     &client,
@@ -2013,11 +2090,12 @@ impl Supervisor {
             Err(error) => {
                 let _ = client.stop().await;
                 client.close();
-                wait_exit(&mut exited).await;
+                let exit = wait_exit(&mut exited).await;
+                self.ended(volume, exit);
                 return Err(error.into());
             }
         };
-        if remote.is_some() {
+        if remote {
             let views = if replay {
                 self.records_of(volume)
             } else {
@@ -2153,17 +2231,184 @@ impl Supervisor {
         Ok(views)
     }
 
-    /// The host to start for `volume`, the volume name its hello must
-    /// carry and, for a remote-backed volume, the id it must carry, its
-    /// start prepared from its claim record ([`Self::prepare`]): a volume
-    /// of its own has its includes and rules installed; a remote-backed
-    /// volume's host is handed them, as the plugin never installs into a
-    /// cache.
-    fn host_spec_of(
+    /// Makes a volume's own disk ready for a host to start on: mounted here,
+    /// on a mount no process ended badly on (else a fresh one is asked for
+    /// and the start waits), the volume made on it when none ever was, and
+    /// its includes and rules installed. Answers the disk's directory. From
+    /// here on the mount counts as opened, until [`Self::ended`] says it was
+    /// left clean.
+    async fn ready_disk(
         &self,
         volume: &str,
-        refreshed: Refreshed,
-    ) -> Result<(HostSpec, VolumeName, Option<VolumeId>), Error> {
+        disk: DiskVolume<'_>,
+        prepared: Prepared,
+    ) -> Result<PathBuf, Error> {
+        let DiskHere { dir, mount, made } = self.cfg.disks.here(volume).await?;
+        if disk.opened == Some(&mount) {
+            self.cfg.disks.fresh_mount(volume, &mount).await?;
+            return Err(Error::Unavailable(format!(
+                "volume {volume}: its last host did not end cleanly, so its disk is mounted \
+                 afresh before the next one starts"
+            )));
+        }
+        let found = on_disk(volume, &dir, |disk| {
+            TreeStateArea::at(&disk.join("state"))
+                .inspect()
+                .map_err(|e| Error::Internal(e.to_string()))
+        })
+        .await;
+        let found = match found {
+            Ok(found) => found,
+            Err(OnDisk::Broken(e)) => {
+                self.record_opened(volume, Some(mount))?;
+                return Err(e);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let refuse =
+            |why: String| Err(Error::FailedPrecondition(format!("volume {volume}: {why}")));
+        let blank = match found {
+            Found::Volume(v) if v.name == *disk.name && v.id == disk.id => false,
+            Found::Volume(v) => {
+                return refuse(format!(
+                    "its disk holds agentfs volume {} ({})",
+                    v.name,
+                    v.id.0.hyphenated()
+                ));
+            }
+            Found::Other => return refuse("its disk holds no volume of this driver's".into()),
+            Found::Nothing if made => {
+                return refuse(
+                    "a volume was made on its disk once, and the disk is blank: nothing is made \
+                     in its place (docs/runbooks/disk-volumes.md)"
+                        .into(),
+                );
+            }
+            Found::Nothing => true,
+        };
+        self.record_opened(volume, Some(mount))?;
+        if blank {
+            self.init_on_disk(volume, &dir, &disk, &prepared).await?;
+        }
+        if !made && let Err(e) = self.cfg.disks.mark_made(volume).await {
+            self.note_opened(volume, None);
+            return Err(e);
+        }
+        let name = volume.to_owned();
+        on_disk(volume, &dir, move |disk| {
+            install(&name, &disk.join("state"), &prepared)
+        })
+        .await?;
+        Ok(dir)
+    }
+
+    /// `agentfs init` on the volume's own disk, mounted at `dir`.
+    async fn init_on_disk(
+        &self,
+        volume: &str,
+        dir: &Path,
+        disk: &DiskVolume<'_>,
+        prepared: &Prepared,
+    ) -> Result<(), Error> {
+        let spec = launcher::init_spec(
+            self.layout(),
+            volume,
+            Some(dir),
+            disk.name,
+            disk.id,
+            &prepared.includes,
+            &self.cfg.plugin,
+        );
+        let (exit, recent_log) = match self.run_child(spec).await {
+            Ok(ended) => ended,
+            Err(e) => {
+                self.note_opened(volume, None);
+                return Err(e);
+            }
+        };
+        if exit == Exit::Code(0) {
+            eprintln!(
+                "made volume {volume} on its disk (agentfs volume {})",
+                disk.name
+            );
+            return Ok(());
+        }
+        self.ended(volume, exit);
+        Err(Error::Unavailable(format!(
+            "agentfs init of volume {volume} on its disk failed ({exit}):\n{}",
+            launcher::recent(&recent_log)
+        )))
+    }
+
+    /// Writes down which mount of its own disk `volume` is opened on, or
+    /// that it was left clean; no work for a volume without one.
+    fn record_opened(&self, volume: &str, mount: Option<MountUse>) -> Result<(), Error> {
+        let mut record = records::load_claim(self.layout(), volume)?;
+        let Some(ClaimRecord {
+            claim: ClaimKind::Disk { opened, .. },
+            ..
+        }) = &mut record
+        else {
+            return match mount {
+                None => Ok(()),
+                // Its disk left this node meanwhile.
+                Some(_) => Err(Error::Unavailable(format!(
+                    "volume {volume}: this node holds no record of it to open its disk under"
+                ))),
+            };
+        };
+        if *opened == mount {
+            return Ok(());
+        }
+        *opened = mount;
+        match &record {
+            Some(record) => records::store_claim(self.layout(), volume, record),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::record_opened`] where a failure costs only a fresh mount.
+    fn note_opened(&self, volume: &str, mount: Option<MountUse>) {
+        if let Err(e) = self.record_opened(volume, mount) {
+            eprintln!("volume {volume}: {e}; its disk will be mounted afresh");
+        }
+    }
+
+    /// A process of the volume ended with `exit`. A clean end leaves the
+    /// mount of its own disk usable: 0, all of it written, or 75, the volume
+    /// never opened. After any other the kernel may have dropped writes and
+    /// told nobody, so the mount is not used again, and the volume's claim is
+    /// told: its pod may be leaving, and nothing else would say so.
+    fn ended(&self, volume: &str, exit: Exit) {
+        if matches!(exit, Exit::Code(0 | 75)) {
+            self.note_opened(volume, None);
+            return;
+        }
+        if !matches!(
+            records::load_claim(self.layout(), volume),
+            Ok(Some(ClaimRecord {
+                claim: ClaimKind::Disk { .. },
+                ..
+            }))
+        ) {
+            return;
+        }
+        let message = format!(
+            "volume {volume}: its process on node {} ended badly ({exit}). Every change an fsync \
+             confirmed is on its disk; what was written after the last one may be lost \
+             (docs/runbooks/disk-volumes.md)",
+            self.cfg.node_id
+        );
+        eprintln!("{message}");
+        let (disks, volume) = (Arc::clone(&self.cfg.disks), volume.to_owned());
+        tokio::spawn(async move { disks.tell(&volume, ENDED_BADLY_REASON, &message).await });
+    }
+
+    /// The host to start for `volume`, its start prepared from its claim
+    /// record ([`Self::prepare`]): a volume with a state area of its own has
+    /// its includes and rules installed; a remote-backed volume's host is
+    /// handed them, as the plugin never installs into a cache.
+    async fn host_spec_of(&self, volume: &str, refreshed: Refreshed) -> Result<ToStart, Error> {
         let layout = self.layout();
         if let Some(record) = records::load_claim(layout, volume)?
             && let ClaimKind::Remote {
@@ -2195,9 +2440,50 @@ impl Supervisor {
                 volume: volume.to_owned(),
                 name: name.clone(),
                 home: Some(host),
+                disk: None,
                 dropped: prepared.dropped,
             };
-            return Ok((spec, name, Some(id)));
+            return Ok(ToStart {
+                spec,
+                name,
+                id: Some(id),
+                remote: true,
+            });
+        }
+        if let Some(record) = records::load_claim(layout, volume)?
+            && let ClaimKind::Disk {
+                name,
+                settings,
+                id,
+                opened,
+            } = record.claim
+        {
+            let prepared = self.prepare(
+                volume,
+                HomeOf::NODE,
+                &settings,
+                RemoteIncludes::Copies(refreshed),
+            )?;
+            let dropped = prepared.dropped.clone();
+            let disk = DiskVolume {
+                name: &name,
+                id,
+                opened: opened.as_ref(),
+            };
+            let dir = self.ready_disk(volume, disk, prepared).await?;
+            let spec = HostSpec {
+                volume: volume.to_owned(),
+                name: name.clone(),
+                home: None,
+                disk: Some(dir),
+                dropped,
+            };
+            return Ok(ToStart {
+                spec,
+                name,
+                id: Some(id),
+                remote: false,
+            });
         }
         let Some((name, settings)) = records::load_volume_claim(layout, volume)? else {
             return Err(Error::NotFound(format!(
@@ -2211,14 +2497,20 @@ impl Supervisor {
             &settings,
             RemoteIncludes::Copies(refreshed),
         )?;
-        self.install(volume, &prepared)?;
+        install(volume, &layout.state(volume), &prepared)?;
         let spec = HostSpec {
             volume: volume.to_owned(),
             name: name.clone(),
             home: None,
+            disk: None,
             dropped: prepared.dropped,
         };
-        Ok((spec, name, None))
+        Ok(ToStart {
+            spec,
+            name,
+            id: None,
+            remote: false,
+        })
     }
 
     /// A new or adopted host's first calls: (`replay`) the recorded views
@@ -2461,6 +2753,7 @@ impl Supervisor {
                 hosts.remove(&volume)
             };
             let Some(host) = host else { return };
+            self.ended(&volume, exit);
             if self.shutting_down() {
                 return;
             }
@@ -2540,7 +2833,9 @@ impl Supervisor {
     /// Stops the volume's host. The caller holds the volume's start lock.
     async fn stop_host(&self, volume: &str) -> Option<(Exit, RecentLog)> {
         let host = self.hosts().remove(volume)?;
-        Some(Self::stop(host).await)
+        let (exit, log) = Self::stop(host).await;
+        self.ended(volume, exit);
+        Some((exit, log))
     }
 
     /// Stops the volume's host when the volume is idle: the decision and
@@ -2560,7 +2855,8 @@ impl Supervisor {
             self.hosts().remove(volume)
         };
         if let Some(host) = host {
-            Self::stop(host).await;
+            let (exit, _) = Self::stop(host).await;
+            self.ended(volume, exit);
         }
     }
 
@@ -2924,7 +3220,7 @@ impl Supervisor {
         loop {
             let tried = self.host_of(&volume);
             if let Some((client, _)) = &tried {
-                match client.call(Request::Close { at: target.into() }).await {
+                match self.close_view(client, &volume, target).await {
                     Ok(Reply::Closed) => {}
                     Ok(Reply::Refused(refusal)) => return Err(refused(refusal)),
                     Ok(other) => {
@@ -2951,6 +3247,50 @@ impl Supervisor {
             self.stop_if_idle(&volume).await;
             return Ok(());
         }
+    }
+
+    /// Asks `client` to close the view at `target`. It answers once the
+    /// kernel has let the view go, so another container's private copy of
+    /// the node's mounts holds the answer back: after [`VIEW_HELD_AFTER`] the
+    /// log says who has one, and so does the claim of a volume on a disk of
+    /// its own, whose disk waits too.
+    async fn close_view(
+        &self,
+        client: &HostClient,
+        volume: &str,
+        target: &Path,
+    ) -> Result<Reply, HostGone> {
+        let filesystem = self.mounter.filesystem(target);
+        let closed = client.call(Request::Close { at: target.into() });
+        tokio::pin!(closed);
+        tokio::select! {
+            answer = &mut closed => return answer,
+            () = tokio::time::sleep(VIEW_HELD_AFTER) => {}
+        }
+        let mounter = Arc::clone(&self.mounter);
+        let holders = tokio::task::spawn_blocking(move || {
+            filesystem.map_or_else(Vec::new, |f| mounter.holders(&f))
+        });
+        let holders: Vec<String> = holders
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let who = if holders.is_empty() {
+            "a process outside the pod has a file of it open".into()
+        } else {
+            holders.join("; ")
+        };
+        let message = format!(
+            "volume {volume}: its pod on node {} is gone, and its view at {} is still in use: \
+             {who} (docs/runbooks/csi-recovery.md)",
+            self.cfg.node_id,
+            target.display()
+        );
+        eprintln!("{message}");
+        self.cfg.disks.tell(volume, IN_USE_REASON, &message).await;
+        closed.await
     }
 
     /// A remote-backed claim's NodeUnpublish: its host asked `unpublish`,

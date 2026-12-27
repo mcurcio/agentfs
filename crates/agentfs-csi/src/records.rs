@@ -26,6 +26,7 @@ use agentfs_contracts::volume::VolumeId;
 use crate::claim::ClaimSettings;
 use crate::error::Error;
 use crate::layout::Layout;
+use crate::node_disk::MountUse;
 
 /// The claim records' version, in each `csi.json`'s `v`: 2 since claim
 /// settings replaced named profiles.
@@ -82,6 +83,18 @@ pub enum ClaimKind {
         /// `<install>/<id>.git`, holds the volume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         install: Option<String>,
+    },
+    /// A volume on a disk of its own, written by NodePublish before its
+    /// host starts and removed once the disk has left this node: the volume
+    /// itself is on the disk ([`crate::node_disk`]).
+    Disk {
+        name: VolumeName,
+        settings: VolumeSettings,
+        id: VolumeId,
+        /// The mount an `agentfs` process was last started on and has not
+        /// been seen to end cleanly on. No other is started on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<MountUse>,
     },
 }
 
@@ -272,9 +285,11 @@ pub fn load_volume_claim(
         }
     };
     Ok(match record.map(|r| r.claim) {
-        Some(ClaimKind::Volume { name, settings } | ClaimKind::Remote { name, settings, .. }) => {
-            Some((name, settings))
-        }
+        Some(
+            ClaimKind::Volume { name, settings }
+            | ClaimKind::Remote { name, settings, .. }
+            | ClaimKind::Disk { name, settings, .. },
+        ) => Some((name, settings)),
         Some(ClaimKind::Fork { .. }) | None => None,
     })
 }

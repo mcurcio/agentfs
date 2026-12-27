@@ -50,7 +50,8 @@ pub(super) enum Trigger<T> {
     /// A [`HomeHost`]'s own wake (`HomeNotify`), fed back to it.
     Home(HomeEvent),
     /// The service's take worker landed a take, or failed one
-    /// (`TakeEvent::Landed`, `TakeEvent::Failed`).
+    /// (`TakeEvent::Landed`, `TakeEvent::Failed`), or recording stopped
+    /// (`TakeEvent::Stopped`).
     Took,
     /// The volume's inbox may have changed (`super::inbox_watch`): the queue
     /// runs live, its inbox fetched first when `fetch`.
@@ -322,6 +323,9 @@ pub(super) struct Serving<T> {
     triggers: mpsc::Receiver<Trigger<T>>,
     /// [`Self::leave`] was asked: the loop ends with the views left mounted.
     left: bool,
+    /// Whether the end of recording ends the loop too
+    /// ([`Serving::leave_when_stopped`]).
+    leave_when_stopped: bool,
     /// [`Self::stop`] has run: the drain was asked for.
     stop_asked: bool,
     /// What a view host started later is given.
@@ -482,6 +486,7 @@ impl<T: Send + 'static> Serving<T> {
             views: BTreeMap::new(),
             triggers,
             left: false,
+            leave_when_stopped: false,
             stop_asked: false,
             sender,
             state: state.to_path_buf(),
@@ -626,7 +631,7 @@ impl<T: Send + 'static> Serving<T> {
         domains.observe_takes(Arc::new(move |event: TakeEvent<'_>| match event {
             TakeEvent::Changed(changed) => drop_pages(changed),
             // The receiver goes only once the loop has ended.
-            TakeEvent::Landed | TakeEvent::Failed => {
+            TakeEvent::Landed | TakeEvent::Failed | TakeEvent::Stopped => {
                 let _ = took.send(Trigger::Took);
             }
         }));
@@ -726,6 +731,9 @@ impl<T: Send + 'static> Serving<T> {
     /// host's failure ends the loop with it.
     pub(super) fn run(&mut self, driver: &mut impl Driver<T>) -> Result<()> {
         loop {
+            if self.leave_when_stopped && self.stopped() {
+                self.leave();
+            }
             let done = match &mut self.held {
                 Held::Volume(domains) => {
                     domains.released() || (self.views.is_empty() && domains.stopped())
@@ -978,6 +986,13 @@ impl<T> Serving<T> {
         self.left = true;
     }
 
+    /// The loop ends as [`Self::leave`] ends it once recording has stopped,
+    /// whatever views are open: whoever started the host starts another,
+    /// on a disk mounted afresh.
+    pub(super) fn leave_when_stopped(&mut self) {
+        self.leave_when_stopped = true;
+    }
+
     /// Whether a stop has asked for the drain already ([`Self::stop`]).
     pub(super) fn stop_asked(&self) -> bool {
         self.stop_asked
@@ -1036,7 +1051,8 @@ impl<T> Serving<T> {
     ///
     /// # Errors
     ///
-    /// A worker's failure, or the actor's stop.
+    /// A worker's failure, or a volume whose last writes may not be on its
+    /// disk ([`Domains::stop_report`]).
     pub(super) fn finish(self, push_grace: Duration) -> Result<()> {
         self.fetcher.end();
         let Serving { held, host, .. } = self;
@@ -1046,6 +1062,9 @@ impl<T> Serving<T> {
         };
         if let Held::Volume(mut domains) = held {
             domains.stop_mirrors(push_grace);
+            let report = domains.stop_report();
+            drop(domains);
+            return waited.and(report.outcome().map_err(Into::into));
         }
         waited
     }

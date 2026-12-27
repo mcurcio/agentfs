@@ -1,0 +1,12 @@
+# ci/kind/two-workers.yaml for ci/e2e-csi-disk.sh: every node also has the
+# directory of the test driver's disks (ci/disk-driver), so that a disk can be
+# attached to either worker. The directory must exist first.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts: [{ hostPath: /var/tmp/agentfs-test-disks, containerPath: /var/lib/test-disks }]
+  - role: worker
+    extraMounts: [{ hostPath: /var/tmp/agentfs-test-disks, containerPath: /var/lib/test-disks }]
+  - role: worker
+    extraMounts: [{ hostPath: /var/tmp/agentfs-test-disks, containerPath: /var/lib/test-disks }]

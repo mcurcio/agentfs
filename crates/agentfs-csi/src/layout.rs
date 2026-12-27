@@ -21,6 +21,8 @@
 //!   published/<handle>.json       the claim's published target
 //!   locks/<id>, caches/<id>/      a remote-backed volume's cache, its host's
 //!                                 `--cache` root (agentfs_engine::cache)
+//!   disks/<pod uid>.json          the device a helper's mount of a volume's own
+//!                                 disk is on (crate::node_disk)
 //!   run/                          0700: the node lock, the host keeper's lock
 //!                                 and socket, the hosts' control sockets
 //!                                 (docs/csi.md)
@@ -131,6 +133,12 @@ impl Layout {
     /// start.
     pub fn checking_dir(&self) -> PathBuf {
         self.node_state.join("checking")
+    }
+
+    /// `<node_state>/disks`: which device each helper's mount is on
+    /// ([`crate::node_disk`]).
+    pub fn disks_dir(&self) -> PathBuf {
+        self.node_state.join("disks")
     }
 
     /// The directory of the logins of volumes on the chart's git server

@@ -247,6 +247,8 @@ pub struct HomeReplay {
     shown: BTreeSet<String>,
     /// The last action stepped.
     last: Option<Action>,
+    /// How the last applied flight went, for a disagreement to name.
+    applied: String,
     patches: u32,
     writes: u32,
     /// What each write of the line the home can still lose moved.
@@ -414,6 +416,7 @@ impl HomeReplay {
             want: vec![0; usize::from(nodes)],
             shown: BTreeSet::new(),
             last: None,
+            applied: "none".to_owned(),
             patches: 0,
             writes: 0,
             before: Vec::new(),
@@ -458,7 +461,7 @@ impl HomeReplay {
         Disagreement {
             step: self.steps.saturating_sub(1),
             action: self.last.clone().unwrap_or(Action::HomeUp),
-            detail,
+            detail: format!("{detail}; the last flight applied: {}", self.applied),
         }
     }
 
@@ -845,6 +848,11 @@ impl HomeReplay {
         match flight {
             Flight::Held { mut push, lost } => {
                 push.apply().map_err(|e| format!("node {n}'s push: {e}"))?;
+                self.applied = format!(
+                    "node {n}'s push of {:?}, answered {:?}",
+                    push.updates(),
+                    push.answer()
+                );
                 if lost {
                     push.deliver().map_err(|e| e.to_string())?;
                 } else {
@@ -853,7 +861,10 @@ impl HomeReplay {
             }
             Flight::Refused {
                 answer: Some(answer),
-            } => self.nodes[n].answers.push(Reply::Refused(answer)),
+            } => {
+                self.applied = format!("node {n}'s, refused before the front: {answer:?}");
+                self.nodes[n].answers.push(Reply::Refused(answer));
+            }
             Flight::Refused { answer: None } => {}
         }
         Ok(())

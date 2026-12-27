@@ -49,6 +49,9 @@ pub struct VolumeIdentity {
 pub enum VolumeHome {
     /// The state area on the disk that created it: the node's.
     Node,
+    /// A disk of the volume's own, which follows its pod between nodes; it
+    /// needs no remote.
+    Disk,
     /// A remote-backed volume: its home is this remote of the volume's
     /// operator settings, and a node holds only a cache of it.
     Remote(RemoteName),
@@ -60,11 +63,11 @@ pub enum VolumeHome {
 
 impl VolumeHome {
     /// The remote of the volume's settings its history lives on: none for a
-    /// node-homed volume, [`crate::identity::SERVER_REMOTE`] on the chart's
+    /// volume on a node or on its own disk, [`crate::identity::SERVER_REMOTE`] on the chart's
     /// git server.
     pub fn remote(&self) -> Option<RemoteName> {
         match self {
-            Self::Node => None,
+            Self::Node | Self::Disk => None,
             Self::Remote(remote) => Some(remote.clone()),
             Self::Server(_) => RemoteName::parse(crate::identity::SERVER_REMOTE).ok(),
         }

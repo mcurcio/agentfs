@@ -68,6 +68,10 @@ Every multi-node access mode is refused.
 | `identity` | `IdentityService` and the topology key |
 | `controller` | `ControllerService`: CreateVolume and DeleteVolume on this node; the recording-format refusal; `ClaimReader` and `LiveClaims`, the claim's one read (`with_claims`) |
 | `attach` | `publish` and `unpublish`, the attach step that both Controller services answer with; `AttachService`, the controller Deployment's Controller service; `Held`, the volumes a node plugin sees |
+| `disk` | `attach_step` and `detach_step`: which node may hold a volume's base disk, from what the cluster shows |
+| `disk_objects`, `disk_holding` | `DiskHolding`: the attach step of a volume on a disk of its own, `open` and `let_go`, over the objects of `disk_objects` |
+| `node_disk` | `NodeDisks`: such a disk on the node plugin's side (`make`, `here`, `mark_made`, `fresh_mount`); `LiveNodeDisks`, whose `release_loop` lets ended helpers go, and `NoDisks` |
+| `helper` | `run`: `agentfs-csi helper`, the process that keeps a base disk mounted |
 | `node` | `NodeService`: validates a call, resolves the claim (adopting a static PV over a kept volume) and hands it to the supervisor |
 | `supervisor` | `Supervisor`: `agentfs init` per volume made, one `agentfs host` per volume in use through the `Hosts` port, views opened at the kubelet's targets, one pod per claim, restarts with backoff, the reconnect to running hosts and the reconcile at start, release, the node's switch admitting each start |
 | `host_client` | `HostClient`: the plugin's end of one connection to a host's control socket, an actor owning the stream |

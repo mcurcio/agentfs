@@ -538,6 +538,65 @@ async fn request_once(
 ) -> Result<(u16, Vec<u8>), Unreached> {
     use http_body_util::BodyExt as _;
 
+    let response = open_request(ca, method, url, headers, body).await?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| Unreached(format!("{url}: {}", chain(&e))))?
+        .to_bytes();
+    Ok((status, bytes.to_vec()))
+}
+
+/// A `GET` answered as soon as its first line is: its status, and the bytes
+/// up to the first newline, or the whole body when it has none. The request
+/// is dropped then, which ends it at the server.
+///
+/// # Errors
+///
+/// As [`https_request`].
+pub(crate) async fn https_first_line(
+    ca: &Path,
+    url: &str,
+    headers: &[(&str, String)],
+) -> Result<(u16, Vec<u8>), Unreached> {
+    use http_body_util::BodyExt as _;
+
+    let read = async {
+        let response = open_request(ca, "GET", url, headers, Vec::new()).await?;
+        let status = response.status().as_u16();
+        let mut body = response.into_body();
+        let mut line = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| Unreached(format!("{url}: {}", chain(&e))))?;
+            let Some(data) = frame.data_ref() else {
+                continue;
+            };
+            line.extend_from_slice(data);
+            if status == 200
+                && let Some(end) = line.iter().position(|b| *b == b'\n')
+            {
+                line.truncate(end);
+                break;
+            }
+        }
+        Ok((status, line))
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, read)
+        .await
+        .map_err(|_| Unreached(format!("{url}: no answer within {REQUEST_TIMEOUT:?}")))?
+}
+
+/// Sends one request over a connection of its own and reads the answer's
+/// head.
+async fn open_request(
+    ca: &Path,
+    method: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<hyper::Response<hyper::body::Incoming>, Unreached> {
     let failed = |e: &dyn std::error::Error| Unreached(format!("{url}: {}", chain(e)));
     let uri: hyper::Uri = url.parse().map_err(|e| failed(&e))?;
     if uri.scheme_str() != Some("https") {
@@ -576,15 +635,7 @@ async fn request_once(
     let request = request
         .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
         .map_err(|e| failed(&e))?;
-    let response = sender.send_request(request).await.map_err(|e| failed(&e))?;
-    let status = response.status().as_u16();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| failed(&e))?
-        .to_bytes();
-    Ok((status, bytes.to_vec()))
+    sender.send_request(request).await.map_err(|e| failed(&e))
 }
 
 /// `Authorization: Basic` for `login`.

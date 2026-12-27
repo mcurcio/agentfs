@@ -7,6 +7,7 @@
 //! or a tree.
 
 pub mod allocator;
+pub mod block_device;
 pub mod confined;
 pub mod durable;
 pub mod file_lock;
@@ -14,4 +15,5 @@ pub mod fsutil;
 pub mod inherited_lock;
 pub mod listening_socket;
 pub mod mountinfo;
+pub mod open_mark;
 pub mod shared_fs;

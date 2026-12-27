@@ -19,7 +19,8 @@ use agentfs_contracts::ports::{Found, QueueFacts, StateArea, StoreError, VolumeS
 use agentfs_contracts::replication::LineSnapshot;
 use agentfs_contracts::tree::TreeId;
 use agentfs_contracts::volume::{
-    Cache, EnsureOutcome, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity, VolumeState,
+    Cache, EnsureOutcome, IoKind, LaidOut, VolumeError, VolumeEvent, VolumeId, VolumeIdentity,
+    VolumeState,
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
@@ -136,7 +137,15 @@ impl StateArea for TreeStateArea {
         match Recording::create_with(&self.root, &identity, root_owner, at, self.upkeep.clone()) {
             Ok(recording) => {
                 // Every record durable before the call returns.
+                let stopped = recording.stop_report();
                 drop(recording);
+                stopped.outcome().map_err(|e| {
+                    eprintln!(
+                        "tree NotDurable: the state area {}: {e}",
+                        self.root.display()
+                    );
+                    VolumeError::NotDurable(IoKind::Other(libc::EIO))
+                })?;
                 Ok((identity, EnsureOutcome::Created))
             }
             Err(tree_actor::Error::Exists) => match self.inspect()? {

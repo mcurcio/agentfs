@@ -1,0 +1,19 @@
+# Volumes on disks of their own (docs/csi.md "Volumes on a disk of their
+# own"): the driver makes each claim's volume a disk of the class
+# `baseStorageClass` names, sized by the claim, and moves it with the pod. No
+# remote is needed. That class must be a CSI driver's that attaches a disk to
+# one node at a time, with a filesystem on a block device: iSCSI, a cloud's
+# block storage. Claims are ReadWriteOncePod only.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: agentfs-disk
+provisioner: agentfs.mcurcio.github.io
+parameters:
+  volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
+  baseStorageClass: iscsi
+# Only Delete (the admission policy in deploy/csi refuses anything else): a
+# deleted claim's disk is kept all the same.
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false

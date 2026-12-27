@@ -119,6 +119,14 @@ pub struct HostArgs {
     /// for the host's life: the host records without it.
     #[arg(long = "dropped-remote", value_name = "REMOTE=KIND")]
     pub dropped_remotes: Vec<DroppedRemote>,
+    /// The mark that says the state area's disk is mounted and may be
+    /// opened: held until the host ends, and refused (exit 75, nothing read
+    /// or written) where it is not there. A host given it ends by itself
+    /// once recording has stopped, its views left stale (exit 1), so that
+    /// its starter can mount the disk afresh. The CSI driver gives it for a
+    /// volume on a disk of its own.
+    #[arg(long, value_name = "FILE", conflicts_with = "home")]
+    pub open_mark: Option<PathBuf>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -252,6 +260,9 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     if args.home.is_some() {
         return super::home::host(&args, control, launcher, at, minter);
     }
+    if let Err(refused) = super::hold_open_mark(args.open_mark.as_deref()) {
+        return Ok(refused);
+    }
     let volume = match found(state)? {
         Ok(volume) => volume,
         Err(code) => return Ok(code),
@@ -281,15 +292,24 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(false, volume.name.clone(), volume.id);
     serve_connections(control, sender)?;
+    if args.open_mark.is_some() {
+        serving.leave_when_stopped();
+    }
     serving.run(&mut driver)?;
     if serving.left() {
+        let failed = serving.stopped();
         let open = serving.abandon();
+        let why = if failed { "recording has " } else { "" };
         eprintln!(
-            "stopped with {open} view(s) open: each mount is left stale (ENOTCONN) and its \
+            "{why}stopped with {open} view(s) open: each mount is left stale (ENOTCONN) and its \
              client attached, for the next host to rebind and stack over"
         );
         drop(otel);
-        return Ok(ExitCode::from(EXIT_LEFT_OPEN));
+        return Ok(if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::from(EXIT_LEFT_OPEN)
+        });
     }
     let finished = serving.finish(args.push_grace);
     drop(otel);

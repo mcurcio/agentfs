@@ -121,8 +121,13 @@ impl Volume {
     /// `agentfs host --launcher csi --volume t [EXTRA]`, its standard input
     /// a listening socket this test connects to.
     fn host(&self, extra: &[&str]) -> Host {
+        self.host_at(&self.state(), extra)
+    }
+
+    /// [`Volume::host`] on the volume whose state area is `state`.
+    fn host_at(&self, state: &Path, extra: &[&str]) -> Host {
         let (socket, listener) = self.control();
-        let mut cmd = self.command();
+        let mut cmd = self.command_at(state);
         cmd.args(["host", "--launcher", "csi", "--volume", "t"])
             .args(extra)
             .stdin(Stdio::from(listener))
@@ -155,7 +160,7 @@ impl Volume {
             log: Some(log),
             logged,
             next: 1,
-            lease: self.lease_path(),
+            lease: state.join("actor.lock"),
             ended: false,
         }
     }
@@ -1770,4 +1775,132 @@ fn a_node_homed_host_refuses_publish() {
     }
     let (status, log) = host.stop();
     assert_eq!(status.code(), Some(0), "{log}");
+}
+
+/// `--open-mark`: refused where the mark is not there, by `init` and by
+/// `host`, before anything is written; held for the host's life, so the
+/// mark's keeper withdraws it only once the host has ended.
+///
+/// Mutation: open the state area before the mark is held; drop the mark
+/// once the volume is staged.
+#[test]
+fn a_host_holds_its_disks_open_mark_until_it_ends() {
+    let v = Volume::new();
+    let mark = v.p("agentfs.open");
+    let flag = ["--open-mark", mark.to_str().unwrap()];
+
+    let other = v.p("other");
+    let init = v
+        .command_at(&other)
+        .args(["init", "--volume", "t"])
+        .args(flag)
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(BUSY), "{}", text(&init.stderr));
+    assert!(text(&init.stderr).contains("its disk is not mounted here"));
+    assert!(!other.exists(), "init wrote beneath a missing mount");
+    let before = v.snapshot();
+    let (status, log) = v.host(&flag).wait();
+    assert_eq!(status.code(), Some(BUSY), "{log}");
+    assert_eq!(v.snapshot(), before);
+
+    let kept = agentfs_os::open_mark::make(&mark).unwrap();
+    let mut host = v.host(&flag);
+    host.hello();
+    let withdrawn = std::thread::spawn(move || kept.withdraw());
+    // The withdrawal cannot end while the host lives: whichever way the
+    // threads run, the mark is there now.
+    assert!(matches!(
+        host.ask(&Request::Reconcile),
+        Reply::Reconciled { .. }
+    ));
+    assert!(mark.exists(), "the mark went with a host still open");
+    let (status, log) = host.stop();
+    assert_eq!(status.code(), Some(0), "{log}");
+    withdrawn.join().unwrap().unwrap();
+    assert!(!mark.exists());
+}
+
+/// A host given `--open-mark` ends by itself, exit 1, once its disk refuses
+/// a write, with a view open: the view is left stale, for the next host.
+/// The volume is on an ext4 disk of its own (a loop device) that the kernel
+/// turns read-only at an error, as it does when a disk stops answering; no
+/// request asks the host to end.
+///
+/// Mutation: tell the host's loop nothing at a stopped actor; wait for the
+/// views to close.
+#[test]
+#[ignore = "needs root, /dev/fuse and a loop device: ci/fuse-tests.sh"]
+fn a_host_on_a_disk_ends_once_recording_has_stopped() {
+    fn run(program: &str, args: &[&str]) -> String {
+        let out = Command::new(program).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{program} {args:?}: {}",
+            text(&out.stderr)
+        );
+        text(&out.stdout).trim().to_owned()
+    }
+    /// The disk, unmounted and detached however the test ends.
+    struct Disk {
+        device: String,
+        at: PathBuf,
+    }
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.at).status();
+            let _ = Command::new("losetup").args(["-d", &self.device]).status();
+        }
+    }
+
+    let Some(v) = Volume::mounted() else { return };
+    let (image, at) = (v.p("image"), mkdir(&v, "disk"));
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(128 << 20)
+        .unwrap();
+    run("mkfs.ext4", &["-q", image.to_str().unwrap()]);
+    let device = run("losetup", &["-f", "--show", image.to_str().unwrap()]);
+    let disk = Disk { device, at };
+    let on = disk.at.to_str().unwrap();
+    run("mount", &["-o", "errors=remount-ro", &disk.device, on]);
+
+    let mark = disk.at.join("agentfs.open");
+    let _kept = agentfs_os::open_mark::make(&mark).unwrap();
+    let flag = ["--open-mark", mark.to_str().unwrap()];
+    let state = disk.at.join("state");
+    let init = v
+        .command_at(&state)
+        .args(["init", "--volume", "t"])
+        .args(flag)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", text(&init.stderr));
+    let mut host = v.host_at(&state, &flag);
+    host.hello();
+    let a = mkdir(&v, "a");
+    assert!(matches!(
+        host.ask(&open(TreeRef::Root, &a, "a", pod("ns", "p1", "u1"))),
+        Reply::Opened { .. }
+    ));
+    std::fs::write(a.join("f"), "f\n").unwrap();
+
+    let name = Path::new(&disk.device).file_name().unwrap();
+    let error = Path::new("/sys/fs/ext4")
+        .join(name)
+        .join("trigger_fs_error");
+    std::fs::write(error, "a test's disk error").unwrap();
+    let wrote = std::fs::File::create(a.join("g")).and_then(|file| file.sync_all());
+    assert!(wrote.is_err(), "a write the disk refused was answered");
+    // The lease's file cannot be opened for writing on the disk any more:
+    // the end checks the lease of the volume beside it, which is free.
+    host.lease = v.lease_path();
+    let (status, log) = host.wait();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("recording has stopped with 1 view(s) open"),
+        "{log}"
+    );
+    assert!(matches!(mount_state(&a).unwrap(), MountState::Stale { .. }));
+    run("umount", &[a.to_str().unwrap()]);
 }

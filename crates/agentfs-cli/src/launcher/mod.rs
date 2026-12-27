@@ -258,6 +258,30 @@ pub(crate) fn busy() -> ExitCode {
     ExitCode::from(EXIT_BUSY)
 }
 
+/// Holds `mark` (`--open-mark`) until this process ends, before anything
+/// of the state area is touched: whoever unmounts its disk waits for that
+/// end. Where the mark is not there the disk is not mounted here, or is
+/// being let go: said, and exit 75, for the caller to try again. A mark that
+/// answers an error is on a disk that has failed: exit 1.
+fn hold_open_mark(mark: Option<&Path>) -> std::result::Result<(), ExitCode> {
+    let Some(mark) = mark else { return Ok(()) };
+    use agentfs_os::open_mark::HoldError;
+    match agentfs_os::open_mark::hold(mark) {
+        Ok(held) => {
+            // Let go by the process's end alone, after everything that writes.
+            std::mem::forget(held);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("error: --open-mark {e} (nothing was read or written)");
+            Err(match e {
+                HoldError::NotOpen { .. } => ExitCode::from(EXIT_BUSY),
+                HoldError::Io { .. } => ExitCode::FAILURE,
+            })
+        }
+    }
+}
+
 /// Says the state area holds another format, and answers exit 1.
 pub(crate) fn other_format(state: &Path) -> ExitCode {
     eprintln!(
@@ -308,6 +332,12 @@ pub struct InitArgs {
     /// id, its CSI handle, node-homed or remote-backed.
     #[arg(long, value_name = "UUID")]
     pub volume_id: Option<String>,
+    /// The mark that says the state area's disk is mounted and may be
+    /// opened: held until this ends, and refused (exit 75, nothing read or
+    /// written) where it is not there. The CSI driver gives it for a volume
+    /// on a disk of its own.
+    #[arg(long, value_name = "FILE", conflicts_with = "home")]
+    pub open_mark: Option<PathBuf>,
     #[command(flatten)]
     pub pod: PodArgs,
 }
@@ -505,6 +535,9 @@ struct ForkView {
 ///
 /// A failed recovery or write.
 pub fn init(state: &Path, args: InitArgs, minter: Minter) -> Result<ExitCode> {
+    if let Err(refused) = hold_open_mark(args.open_mark.as_deref()) {
+        return Ok(refused);
+    }
     let home = args
         .home
         .as_deref()

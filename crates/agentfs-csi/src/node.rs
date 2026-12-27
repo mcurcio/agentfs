@@ -3,8 +3,9 @@
 //! NodePublish opens the pod's view at the kubelet's target on the volume's
 //! host. NodeGetInfo reports this node's topology
 //! ([`crate::identity::TOPOLOGY_KEY`]) and the plugin's
-//! ([`crate::identity::PLUGIN_TOPOLOGY_KEY`]), which the kubelet puts on
-//! the node as labels and the PVs' node affinity matches.
+//! ([`crate::identity::PLUGIN_TOPOLOGY_KEY`]) and, where volumes may have
+//! disks of their own, theirs ([`crate::identity::DISK_TOPOLOGY_KEY`]), which
+//! the kubelet puts on the node as labels and the PVs' node affinity matches.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,58 @@ impl NodeClaim {
     }
 }
 
+/// Where a volume's data lives, as its claim record or its PV's context
+/// says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    /// This node, a fork claim's included.
+    Node,
+    Disk,
+    Remote,
+}
+
+impl Base {
+    fn of_record(claim: &ClaimKind) -> Self {
+        match claim {
+            ClaimKind::Volume { .. } | ClaimKind::Fork { .. } => Self::Node,
+            ClaimKind::Remote { .. } => Self::Remote,
+            ClaimKind::Disk { .. } => Self::Disk,
+        }
+    }
+
+    fn of_params(params: &VolumeParams) -> Self {
+        match params.home() {
+            VolumeHome::Node => Self::Node,
+            VolumeHome::Disk => Self::Disk,
+            VolumeHome::Remote(_) | VolumeHome::Server(_) => Self::Remote,
+        }
+    }
+
+    fn is(self) -> &'static str {
+        match self {
+            Self::Node => "not remote-backed",
+            Self::Disk => "on a disk of its own",
+            Self::Remote => "remote-backed",
+        }
+    }
+
+    fn named(self) -> &'static str {
+        match self {
+            Self::Node => "a node-homed volume or a fork claim",
+            Self::Disk => "its disk",
+            Self::Remote => "a home",
+        }
+    }
+
+    fn context_names(self) -> &'static str {
+        match self {
+            Self::Node => "names none",
+            Self::Disk => "names a disk of its own",
+            Self::Remote => "names a home",
+        }
+    }
+}
+
 /// The claim a volume context names. A context with `profile`, or whose
 /// keys do not read ([`VolumeContext::parse`]: a missing one, a bad rule,
 /// an identity whose volume id is not the handle), is `INVALID_ARGUMENT`.
@@ -184,33 +237,21 @@ impl NodeService {
         if found == Found::Other {
             return Err(recording_format(layout, handle));
         }
-        let remote_context = params.is_some_and(VolumeParams::is_remote);
         let state = records::load_claim_state(layout, handle)?;
         if let ClaimState::Current(record) = &state {
             // The claim record is this node's knowledge of the volume: a
-            // context never turns a node-homed volume or a fork claim into
-            // a remote-backed one, nor the reverse.
-            let remote_record = matches!(record.claim, ClaimKind::Remote { .. });
-            if params.is_some() && remote_context != remote_record {
+            // context never turns a volume of one base into one of another.
+            let recorded = Base::of_record(&record.claim);
+            if let Some(asked) = params.map(Base::of_params)
+                && asked != recorded
+            {
                 return Err(Error::FailedPrecondition(format!(
                     "volume {handle} is {} on node {}: its claim record names {}, and the PV's \
                      context {}",
-                    if remote_record {
-                        "remote-backed"
-                    } else {
-                        "not remote-backed"
-                    },
+                    recorded.is(),
                     config.node_id,
-                    if remote_record {
-                        "a home"
-                    } else {
-                        "a node-homed volume or a fork claim"
-                    },
-                    if remote_context {
-                        "names a home"
-                    } else {
-                        "names none"
-                    },
+                    recorded.named(),
+                    asked.context_names(),
                 )));
             }
             match (&record.claim, params) {
@@ -219,10 +260,15 @@ impl NodeService {
                     return Ok((source.clone(), TreeRef::Fork(key)));
                 }
                 (
-                    ClaimKind::Volume { settings, .. } | ClaimKind::Remote { settings, .. },
+                    ClaimKind::Volume { settings, .. }
+                    | ClaimKind::Remote { settings, .. }
+                    | ClaimKind::Disk { settings, .. },
                     Some(p),
                 ) if *settings != p.settings() => {}
-                (ClaimKind::Volume { .. } | ClaimKind::Remote { .. }, _) => {
+                (
+                    ClaimKind::Volume { .. } | ClaimKind::Remote { .. } | ClaimKind::Disk { .. },
+                    _,
+                ) => {
                     return Ok((handle.to_owned(), TreeRef::Root));
                 }
             }
@@ -243,6 +289,9 @@ impl NodeService {
                 ))),
             };
         };
+        if params.is_disk() {
+            return self.resolve_disk(handle, params, &found).await;
+        }
         if params.is_remote() {
             if matches!(found, Found::Volume(_)) {
                 // A node-homed volume's state (a kept volume): never served
@@ -350,6 +399,57 @@ impl NodeService {
         );
         Ok((handle.to_owned(), TreeRef::Root))
     }
+
+    /// The claim record of a volume on a disk of its own, written from its
+    /// PV's context: its host's start finds the disk, and makes the volume
+    /// on it when none was ever made there.
+    async fn resolve_disk(
+        &self,
+        handle: &str,
+        params: &VolumeParams,
+        found: &Found,
+    ) -> Result<(String, TreeRef), Error> {
+        let config = self.supervisor.config();
+        if matches!(found, Found::Volume(_)) {
+            return Err(Error::FailedPrecondition(format!(
+                "volume {handle} has a disk of its own, and node {} holds a node-homed volume of \
+                 that id",
+                config.node_id
+            )));
+        }
+        // Under the volume's start lock, so no host starts while its record
+        // is rewritten.
+        let _start = self.supervisor.hold_start(handle).await;
+        if self.supervisor.serves(handle) {
+            return Err(Error::Unavailable(format!(
+                "volume {handle} is served on this node: its settings change only while it is not"
+            )));
+        }
+        // What is known of the disk's mount outlives a change of settings.
+        let (capacity_bytes, opened) = match records::load_claim_state(&config.layout, handle)? {
+            ClaimState::Current(ClaimRecord {
+                capacity_bytes,
+                claim: ClaimKind::Disk { opened, .. },
+                ..
+            }) => (capacity_bytes, opened),
+            _ => (0, None),
+        };
+        records::store_claim(
+            &config.layout,
+            handle,
+            &ClaimRecord {
+                v: CLAIM_RECORD_VERSION,
+                capacity_bytes,
+                claim: ClaimKind::Disk {
+                    name: params.name().clone(),
+                    settings: params.settings(),
+                    id: params.id(),
+                    opened,
+                },
+            },
+        )?;
+        Ok((handle.to_owned(), TreeRef::Root))
+    }
 }
 
 #[tonic::async_trait]
@@ -433,9 +533,13 @@ impl Node for NodeService {
         &self,
         _request: Request<NodeGetInfoRequest>,
     ) -> Result<Response<NodeGetInfoResponse>, Status> {
-        let node_id = self.supervisor.config().node_id.clone();
+        let config = self.supervisor.config();
+        let node_id = config.node_id.clone();
         Ok(Response::new(NodeGetInfoResponse {
-            accessible_topology: Some(crate::controller::node_topology(&node_id)),
+            accessible_topology: Some(crate::controller::node_topology(
+                &node_id,
+                config.disks.offered(),
+            )),
             node_id,
             max_volumes_per_node: 0,
         }))

@@ -30,6 +30,12 @@ pub const TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/node";
 /// volume out from its home, but only a node running agentfs can serve it.
 pub const PLUGIN_TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/plugin";
 
+/// The topology key a node plugin that can use volumes' own disks
+/// reports as `"true"`. The PV of a volume on its own disk selects it: the
+/// disk goes to whichever of these nodes the pod does, and never to a node
+/// whose plugin does not know such volumes.
+pub const DISK_TOPOLOGY_KEY: &str = "topology.agentfs.mcurcio.github.io/disk";
+
 #[derive(Debug, Clone, Default)]
 pub struct IdentityService;
 

@@ -53,6 +53,9 @@ pub struct HostSpec {
     /// A remote-backed volume's home, cache settings and rule files; none
     /// for a node-homed volume.
     pub home: Option<HomeHost>,
+    /// Where the volume's own disk is mounted; none for one without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<PathBuf>,
     /// The mirrors the start leaves out, the host told of each
     /// (`--dropped-remote`); absent on the wire when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +265,7 @@ impl SpawnedHosts {
             None => launcher::host_spec(
                 &self.layout,
                 &spec.volume,
+                spec.disk.as_deref(),
                 &spec.name,
                 &self.identity,
                 &spec.dropped,
@@ -365,6 +369,7 @@ mod tests {
             volume: volume.into(),
             name: VolumeName::parse("v").unwrap(),
             home: None,
+            disk: None,
             dropped: Vec::new(),
         }
     }

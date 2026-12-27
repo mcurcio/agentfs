@@ -40,6 +40,8 @@ host_bin=$(cargo test --locked -p agentfs-cli --test launcher_host --no-run --me
   test_binary launcher_host)
 csi_bin=$(cargo test --locked -p agentfs-cli --test csi_trees --no-run --message-format=json 2>/dev/null |
   test_binary csi_trees)
+disk_bin=$(cargo test --locked -p agentfs-os --test block_device --no-run --message-format=json 2>/dev/null |
+  test_binary block_device)
 unit=$(cargo test --locked -p agentfs-fuse --lib --no-run --message-format=json 2>/dev/null |
   test_binary agentfs_fuse)
 
@@ -85,3 +87,7 @@ step "the CSI driver on tree volumes, as root (crates/agentfs-cli/tests/csi_tree
 as_root "$csi_bin" --ignored --test-threads=1 --nocapture || fail "csi_trees root tests failed"
 case "$OUT" in *"skipped: needs root"*) fail "the csi_trees tests did not run as root" ;; esac
 case "$OUT" in *"test result: ok. 1 passed"*) ;; *) fail "the csi_trees root test did not run" ;; esac
+
+step "whether a disk is still in use, on a loop device, as root (crates/agentfs-os/tests/block_device.rs)"
+as_root "$disk_bin" --ignored --test-threads=1 --nocapture || fail "block_device tests failed"
+case "$OUT" in *"test result: ok. 1 passed"*) ;; *) fail "the block_device test did not run" ;; esac
