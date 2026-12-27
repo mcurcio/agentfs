@@ -264,6 +264,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `program/tests/ssh.rs` | Tests only: tree remotes over OpenSSH against the test home's SSH server: the host key checked before any key is offered, a key's passphrase, a stall, no user configuration read |
 | `program/tests/stop.rs` | Tests only: the stop on `git` children: a call refused once cancelled, a path push run to its end, a network push killed with its group |
 | `program/tests/inbox.rs` | Tests only: the inbox fetch: only numbered inbox refs fetched, a failed fetch leaving the inbox as it was, a fetch past its timeout killed |
+| `program/tests/shallow.rs` | Tests only: a push reads the kept repository's shallow marks only when the history it sends or replaces is not all here |
 
 ### `agentfs-engine`
 
