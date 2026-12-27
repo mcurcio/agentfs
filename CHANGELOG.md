@@ -112,6 +112,12 @@ design was reviewed on 2026-10-12.
   in pushes within it. The key was logged as not built before
   (docs/remotes.md, "A remote's largest push").
 
+- **A pod starts or leaves soon after its home is back.** Each NodePublish and
+  NodeUnpublish of a remote-backed volume asks a home that failed again at
+  once. Before, it was asked when the retry schedule's wait ended, up to 15
+  minutes later
+  (docs/csi.md, "Remote-backed volumes").
+
 - **Breaking: a volume's producer login has a Secret of its own.** On the
   CSI chart's git server, CreateVolume writes the producer login into
   `agentfs-producer-<pv>` (`username`, `password`) and the writer login

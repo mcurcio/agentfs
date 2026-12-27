@@ -187,9 +187,8 @@ enum Wake {
     /// The journal built a new point (`all`: the one wait for every record
     /// appended before the views closed).
     Built { all: bool },
-    /// The failed `effect`, issued while the phase was of `epoch`, is due
-    /// again.
-    Retry { epoch: u64, effect: Effect },
+    /// The effect parked as this number is due again.
+    Retry(u64),
     /// The home's interval has passed since its last sync started.
     Rested,
 }
@@ -401,17 +400,6 @@ enum Staging {
     AsIs,
 }
 
-/// A restart's confirm of the last value its record says this hold landed:
-/// owed from the resume until its answer, whatever the phase's kind
-/// meanwhile, so it never holds the queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owed {
-    /// On the worker.
-    Asked,
-    /// Failed; its retry is due after the schedule's delay.
-    Parked,
-}
-
 /// Whether the effect queue goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -449,8 +437,10 @@ pub struct HomeHost {
     /// The last value this hold landed or read back as its own: at `open`,
     /// the record's, read back from the cache's objects.
     landed: Option<Landed>,
-    /// A restart's confirm not answered yet.
-    confirm: Option<Owed>,
+    /// A restart's confirm of the last value its record says this hold
+    /// landed: owed from the resume until its answer, whatever the phase's
+    /// kind meanwhile, so it never holds the queue.
+    confirm: bool,
     /// A fork's end seen while the confirm was owed.
     fork_ended: bool,
     /// The views were closed in this leaving: a confirm's `CloseView` asks
@@ -464,6 +454,12 @@ pub struct HomeHost {
     queue: VecDeque<Effect>,
     /// The effect whose answer or retry the queue waits for.
     busy: Option<Effect>,
+    /// The effects that wait for their retry (the queue's, and a restart's
+    /// confirm beside it), each with its number: a timer of any other number
+    /// is of a wait already ended.
+    parked: Vec<(u64, Effect)>,
+    /// The number the last parked effect got.
+    parkings: u64,
     /// The parked effect's retry is due: it runs without waiting again.
     retry_due: bool,
     /// Consecutive failed effects, for the retry's delay.
@@ -565,13 +561,15 @@ impl HomeHost {
             pod: None,
             seen: None,
             landed,
-            confirm: None,
+            confirm: false,
             fork_ended: false,
             closed: false,
             pending,
             epoch: 0,
             queue: VecDeque::new(),
             busy: None,
+            parked: Vec::new(),
+            parkings: 0,
             retry_due: false,
             failures: 0,
             sends: 0,
@@ -604,7 +602,9 @@ impl HomeHost {
     /// kubelet asks again): repeated with the uid it already took for, it
     /// answers what it answered first, `unavailable` while the lay-out runs
     /// and `ok` once the cache serves, nothing granted again and no lay-out
-    /// begun again.
+    /// begun again. A call on the home that waits for its retry is made at
+    /// once: a pod waits on it, and the kubelet, which asks again on a
+    /// schedule of its own, sets the pace.
     ///
     /// # Errors
     ///
@@ -656,13 +656,15 @@ impl HomeHost {
             record: self.record.clone(),
             answer: answer.unwrap_or(Answer::Unavailable(None)),
         });
+        self.ask_again(&mut turn)?;
         self.drive(&mut turn)?;
         Ok(turn)
     }
 
     /// The plugin's Unpublish: `PhaseEvent::Unpublished` stepped, its answer
     /// by the NodeUnpublish table. Safe to repeat: repeated after `ok`, it
-    /// answers `ok` again and asks for nothing.
+    /// answers `ok` again and asks for nothing. A call on the home that
+    /// waits for its retry is made at once, as at a Publish.
     ///
     /// # Errors
     ///
@@ -674,6 +676,7 @@ impl HomeHost {
             record: self.record.clone(),
             answer: answer.unwrap_or(Answer::Ok),
         });
+        self.ask_again(&mut turn)?;
         self.drive(&mut turn)?;
         Ok(turn)
     }
@@ -708,7 +711,7 @@ impl HomeHost {
                 self.apply(PhaseEvent::ViewOpened, &mut turn)?;
             }
             HomeEvent::ViewClosed => self.views_closed(&mut turn)?,
-            HomeEvent::ForkEnded if self.confirm.is_some() => self.fork_ended = true,
+            HomeEvent::ForkEnded if self.confirm => self.fork_ended = true,
             HomeEvent::ForkEnded => {
                 self.apply(PhaseEvent::ForkEnded, &mut turn)?;
             }
@@ -794,6 +797,8 @@ impl HomeHost {
             self.epoch += 1;
             self.queue.clear();
             self.busy = None;
+            // A restart's confirm is owed whatever the kind.
+            self.parked.retain(|(_, effect)| *effect == Effect::Confirm);
             self.retry_due = false;
             self.failures = 0;
             // A built point of the old kind: a serving cache's is not the
@@ -864,7 +869,7 @@ impl HomeHost {
                 self.apply(PhaseEvent::Built, turn)?;
                 continue;
             }
-            if self.fork_ended && self.confirm.is_none() {
+            if self.fork_ended && !self.confirm {
                 self.fork_ended = false;
                 self.apply(PhaseEvent::ForkEnded, turn)?;
                 continue;
@@ -894,7 +899,7 @@ impl HomeHost {
         });
         let waits = [
             self.busy.map(effect_name),
-            self.confirm.is_some().then_some("confirm"),
+            self.confirm.then_some("confirm"),
             asked,
             self.leaving.is_some().then_some("build_journal"),
         ];
@@ -934,7 +939,7 @@ impl HomeHost {
 
     /// Nothing queued, awaited or owed.
     fn settled_calls(&self) -> bool {
-        self.busy.is_none() && self.queue.is_empty() && self.confirm.is_none()
+        self.busy.is_none() && self.queue.is_empty() && !self.confirm
     }
 
     /// The watch on new built points runs while serving or fenced with the
@@ -1022,7 +1027,7 @@ impl HomeHost {
                     return self.refuse(effect);
                 };
                 // Owed until answered: it holds no effect behind it.
-                self.confirm = Some(Owed::Asked);
+                self.confirm = true;
                 self.worker.call(self.epoch, effect, Call::Confirm(line));
                 return Ok(Flow::Next);
             }
@@ -1195,17 +1200,37 @@ impl HomeHost {
     fn park(&mut self, effect: Effect, delay: Duration) {
         if effect == Effect::Confirm {
             // Owed, not awaited: nothing behind it waits for its retry.
-            self.confirm = Some(Owed::Parked);
+            self.confirm = true;
         } else {
             self.busy = Some(effect);
         }
-        self.wake_after(
-            delay,
-            Wake::Retry {
-                epoch: self.epoch,
-                effect,
-            },
-        );
+        self.parkings += 1;
+        self.parked.push((self.parkings, effect));
+        self.wake_after(delay, Wake::Retry(self.parkings));
+    }
+
+    /// Every call on the home that waits for its retry made now.
+    fn ask_again(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        for (number, _) in self.parked.clone() {
+            self.retry_now(number, turn)?;
+        }
+        Ok(())
+    }
+
+    /// The effect parked as `number` run again, if it still waits.
+    fn retry_now(&mut self, number: u64, turn: &mut HomeTurn) -> Result<(), ServiceError> {
+        let Some(at) = self.parked.iter().position(|(n, _)| *n == number) else {
+            return Ok(());
+        };
+        let (_, effect) = self.parked.remove(at);
+        if effect == Effect::Confirm {
+            self.run(effect, turn)?;
+        } else {
+            self.busy = None;
+            self.retry_due = true;
+            self.queue.push_front(effect);
+        }
+        Ok(())
     }
 
     /// One of the host's own wakes.
@@ -1216,34 +1241,18 @@ impl HomeHost {
                 self.resting = false;
                 Ok(())
             }
+            Wake::Retry(number) => self.retry_now(number, turn),
             // A restart's confirm, whatever the phase's kind now.
-            Wake::Retry {
-                effect: Effect::Confirm,
-                ..
-            } => {
-                if self.confirm == Some(Owed::Parked) {
-                    self.run(Effect::Confirm, turn)?;
-                }
-                Ok(())
-            }
             Wake::Done {
                 effect: Effect::Confirm,
                 answered,
                 ..
             } => {
-                if self.confirm != Some(Owed::Asked) {
+                if !self.confirm {
                     return Ok(());
                 }
-                self.confirm = None;
+                self.confirm = false;
                 self.answered(Effect::Confirm, *answered, turn)
-            }
-            Wake::Retry { epoch, effect } => {
-                if epoch == self.epoch && self.busy == Some(effect) {
-                    self.busy = None;
-                    self.retry_due = true;
-                    self.queue.push_front(effect);
-                }
-                Ok(())
             }
             Wake::Done {
                 epoch,
@@ -1272,7 +1281,7 @@ impl HomeHost {
                 }
             }
             // While a restart's confirm is owed, the release waits for it.
-            Some(Phase::Leaving { .. }) if all && self.confirm.is_some() => {
+            Some(Phase::Leaving { .. }) if all && self.confirm => {
                 self.leaving = None;
                 self.dirty = true;
             }
@@ -1295,7 +1304,7 @@ impl HomeHost {
         }
         self.closed = true;
         let Some(domains) = &mut self.domains else {
-            if self.confirm.is_some() {
+            if self.confirm {
                 // The release waits for a restart's confirm, as a built
                 // journal's does.
                 self.dirty = true;
@@ -1806,7 +1815,8 @@ impl HomeHost {
         self.worker.stop();
         self.queue.clear();
         self.busy = None;
-        self.confirm = None;
+        self.parked.clear();
+        self.confirm = false;
         self.asked = None;
         turn.ended = true;
     }
