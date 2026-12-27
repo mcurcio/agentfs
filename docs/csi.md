@@ -149,7 +149,10 @@ beside its own csi-provisioner in `--node-deployment` mode:
   connection at a time on `<nodeState>/run/keeper.sock`. On SIGTERM (its pod
   deleted) it starts nothing more, sends SIGTERM to every host and exits once
   every host has exited; each host also gets SIGTERM should the keeper die
-  first, so no host outlives its hosts pod.
+  first, so no host outlives its hosts pod. Each host leads a session of its
+  own, and its exit is reported only once every process of that session has
+  ended: the `git` programs of a host that was killed are killed too, so none
+  still writes the volume's state when its next host starts.
 - **The node lock.** The plugin takes `<nodeState>/run/supervisor.lock` before
   it reads a record or connects to the keeper, and holds it for its life. A
   second plugin pod on the node (a delete and its replacement overlapping)

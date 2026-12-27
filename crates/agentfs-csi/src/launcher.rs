@@ -9,6 +9,9 @@
 //! launcher, with `PR_SET_PDEATHSIG` set to SIGTERM: the signal comes when
 //! the thread that forked a child ends, so a child never outlives its
 //! launcher, and a tokio worker thread ending never takes a child with it.
+//! Each child leads a session of its own, and an exit is reported only once
+//! no process of that session is left: a host that was killed leaves its
+//! `git` children running, which still write the volume's state.
 //!
 //! A child per volume follows the FUSE CSI drivers' practice (one FUSE
 //! daemon per volume in its own process), so a crashed host never takes the
@@ -90,6 +93,10 @@ impl fmt::Display for Exit {
         }
     }
 }
+
+/// How long an exit waits for what its child left behind to end, once
+/// killed: only a stalled disk keeps a killed process longer.
+const LEFT_BEHIND: Duration = Duration::from_secs(10);
 
 /// The last lines a child printed.
 pub type RecentLog = Arc<Mutex<VecDeque<String>>>;
@@ -204,7 +211,7 @@ impl Launcher for AgentfsLauncher {
         }
         cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
         let parent = rustix::process::getpid();
-        // SAFETY: between fork and exec the closure makes two system calls
+        // SAFETY: between fork and exec the closure makes three system calls
         // and allocates nothing.
         unsafe {
             cmd.pre_exec(move || {
@@ -214,6 +221,7 @@ impl Launcher for AgentfsLauncher {
                 if rustix::process::getppid() != Some(parent) {
                     return Err(io::Error::from(rustix::io::Errno::SRCH));
                 }
+                rustix::process::setsid()?;
                 Ok(())
             });
         }
@@ -232,6 +240,8 @@ impl Launcher for AgentfsLauncher {
         }
         let (tx, rx) = watch::channel(None);
         tokio::spawn(async move {
+            // Before the child is reaped, while its id still names its session.
+            end_what_it_leaves(pid, &label).await;
             let exit = match child.wait().await {
                 Ok(status) => Exit::from(status),
                 Err(e) => {
@@ -259,6 +269,37 @@ impl Launcher for AgentfsLauncher {
             .and_then(Pid::from_raw)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad pid"))?;
         rustix::process::kill_process(pid, signal).map_err(io::Error::from)
+    }
+}
+
+/// Waits for the exit of the child `pid`, unreaped, then ends every process
+/// left in its session.
+async fn end_what_it_leaves(pid: u32, label: &str) {
+    let (done, ended) = tokio::sync::oneshot::channel();
+    // A thread of its own: the wait lasts as long as the child, and must not
+    // hold the runtime's end.
+    let waiting = std::thread::Builder::new()
+        .name("agentfs-exit".into())
+        .spawn(move || {
+            let left = agentfs_os::inherited_lock::exited(pid).and_then(|()| {
+                let leader = i32::try_from(pid).ok().and_then(Pid::from_raw);
+                leader.map_or(Ok(0), |leader| {
+                    agentfs_os::session::end(leader, LEFT_BEHIND)
+                })
+            });
+            let _ = done.send(left);
+        });
+    let left = match waiting {
+        Ok(_) => ended.await.unwrap_or(Ok(0)),
+        Err(e) => Err(e),
+    };
+    match left {
+        Ok(0) => {}
+        Ok(left) => eprintln!(
+            "[{label}] {left} process(es) it started have not ended {} s after SIGKILL",
+            LEFT_BEHIND.as_secs()
+        ),
+        Err(e) => eprintln!("[{label}] ending the processes it left: {e}"),
     }
 }
 
@@ -753,6 +794,40 @@ mod tests {
     /// The control socket is the child's standard input, listening: a
     /// connect made at once queues until the child accepts it, and what the
     /// child writes on the connection the parent reads.
+    /// A host killed while its git runs in a process group of its own, as
+    /// `PushStop::run` starts it: the exit is told once that git has ended.
+    #[tokio::test]
+    async fn a_killed_childs_own_children_end_before_its_exit_is_told() {
+        let launcher = AgentfsLauncher::new("sh");
+        let spawned = launcher
+            .spawn(ProcessSpec {
+                label: "killed".into(),
+                args: vec![
+                    os("-c"),
+                    os("set -m; sleep 600 >/dev/null 2>&1 & echo \"left $!\"; wait"),
+                ],
+                env: Vec::new(),
+                control: None,
+            })
+            .unwrap();
+        let left = loop {
+            let text = recent(&spawned.recent_log);
+            // The shell may first say that it has no terminal.
+            if let Some(pid) = text.lines().find_map(|line| line.strip_prefix("left ")) {
+                break pid.parse::<i32>().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(std::path::Path::new(&format!("/proc/{left}")).exists());
+        launcher.signal(spawned.pid, Signal::KILL).unwrap();
+        let mut exited = spawned.exited.clone();
+        let exit = *exited.wait_for(Option::is_some).await.unwrap();
+        assert_eq!(exit, Some(Exit::Signal(9)));
+        // Gone, or a zombie its new parent has not reaped yet.
+        let stat = std::fs::read_to_string(format!("/proc/{left}/stat")).unwrap_or_default();
+        assert!(stat.is_empty() || stat.contains(") Z "), "{stat}");
+    }
+
     #[tokio::test]
     async fn the_control_socket_is_the_childs_stdin() {
         let dir = tempfile::tempdir().unwrap();

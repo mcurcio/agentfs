@@ -135,7 +135,12 @@ A run goes in this order:
    the patches it lists are then fetched with no time limit, only
    the stall limits of every remote call (nothing moving for 5 minutes),
    so a large patch, a seed from a directory above all, is fetched whole
-   however long it takes, and the run waits for it. A failure logs
+   however long it takes, and the run waits for it. A CSI volume on a
+   [disk of its own](csi.md) waits at most 30 s in all, the transfer
+   included, since no remote may keep it from starting; it then serves and
+   fetches again beside its programs, and what comes lands at the next
+   start, or at once if it is a live patch. A stop cancels a running fetch.
+   A failure logs
    `tree PatchFetchFailed` and the run goes on with what the inbox already
    holds;
 3. land what is queued in the volume, so the root is the tree's state;
@@ -238,9 +243,9 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   `<state>/inbox.git` with inotify; any other watches its patch remote's
   [ref watch](remotes.md#ref-watch), which the CSI chart's git server
   offers, and fetches its inbox when it moves, off the serving loop. A
-  stop waits for a running fetch, at most `agentfs.patchFetchTimeout`
-  and 5 s, so no fetch writes the state area once the host has stopped;
-  one still running then logs `tree PatchFetchLeft`. A remote that offers no
+  stop cancels a running fetch and waits for its end, at most 10 s (a path
+  remote's copy runs to its end), so no fetch writes the state area once
+  the host has stopped; one still running then logs `tree PatchFetchLeft`. A remote that offers no
   watch (a forge, `ssh://`) leaves its live patches for the next start,
   and says so once (`tree PatchWatch`). A remote-backed volume's host runs
   the queue live only while its cache serves; while it is leaving or

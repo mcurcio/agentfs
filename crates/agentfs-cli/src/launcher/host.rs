@@ -275,12 +275,14 @@ pub fn host(state: &Path, args: HostArgs, minter: Minter) -> Result<ExitCode> {
     let by = IntegratorCap::mint(&minter);
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
-    let staged = match serving::stage::<Line>(state, launcher, &by, &boot.settings, |domains| {
-        super::observe_history(otel.meter(), domains);
-    })? {
-        Ok(staged) => staged,
-        Err(code) => return Ok(code),
-    };
+    let hold = serving::fetch_hold(args.open_mark.is_some());
+    let staged =
+        match serving::stage::<Line>(state, launcher, &by, &boot.settings, &hold, |domains| {
+            super::observe_history(otel.meter(), domains);
+        })? {
+            Ok(staged) => staged,
+            Err(code) => return Ok(code),
+        };
     let _gauges = super::observe_volume(otel.meter(), &staged.domains, staged.patches.clone())?;
     let (mut serving, sender) = Serving::start(staged, state, None)?;
     super::inbox_watch::start(

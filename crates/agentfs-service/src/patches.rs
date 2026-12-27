@@ -10,6 +10,8 @@
 //! never fails a boot.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::apply::Source;
@@ -40,6 +42,17 @@ use crate::integrate::{IntegrateError, Integrated};
 
 /// The label of the integrator's client that writes each patch's Apply.
 const WRITER: &str = "patches";
+
+/// How far a start's fetch may hold it, beyond the operator's settings.
+#[derive(Debug, Clone, Default)]
+pub struct FetchHold {
+    /// How long the fetch may take in all, the patches' transfer included;
+    /// `None`: a patch of any size is waited for. Set for a volume no remote
+    /// may keep from starting.
+    pub within: Option<Duration>,
+    /// Cancels the fetch at once.
+    pub stop: Arc<PushStop>,
+}
 
 /// What the run's fetch did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +125,8 @@ pub fn queue_status(
 /// patch remote by `settings` (docs/patches.md, "Live patches"), apart from
 /// any run: a served volume fetches on a thread of its own, so its loop is
 /// never held by the remote, then runs the queue live with no fetch. A
-/// failed fetch is logged (`tree PatchFetchFailed`) and answered.
+/// failed fetch is logged (`tree PatchFetchFailed`) and answered. The
+/// host's stop cancels it through `hold`, which kills it at once.
 ///
 /// # Errors
 ///
@@ -121,6 +135,7 @@ pub fn fetch_inbox(
     recording: &agentfs_engine::tree_actor::Recording,
     state: &Path,
     settings: &PatchSettings,
+    hold: &FetchHold,
 ) -> Result<Fetch, ServiceError> {
     let prefix = Prefix::of(
         &recording
@@ -130,7 +145,7 @@ pub fn fetch_inbox(
             .name,
     );
     let inbox = InboxRepo::ensure(state, &prefix)?;
-    Ok(fetch(recording, state, &inbox, settings))
+    Ok(fetch(recording, state, &inbox, settings, hold))
 }
 
 /// Which run of the queue: a start's, with nothing attached, or a live run
@@ -169,12 +184,18 @@ impl Domains {
         settings: &PatchSettings,
         fetch: bool,
     ) -> Result<QueueRun, ServiceError> {
-        self.run_queue(by, state, settings, Mode::Live { fetch })
+        self.run_queue(
+            by,
+            state,
+            settings,
+            Mode::Live { fetch },
+            &FetchHold::default(),
+        )
     }
 
     /// One run of the queue of the volume at `state` (the state area these
     /// domains opened: nothing ties the two) with `settings`, as the
-    /// integrator `by`: [`Domains::finish_integrations`], the fetch, the
+    /// integrator `by`: [`Domains::finish_integrations`], the fetch within `hold`, the
     /// root's queue taken until quiet when the run has patch work (a
     /// failing take stops the run, `failed`; a run with none takes nothing),
     /// then each action the Patches domain names, each verdict recorded
@@ -190,8 +211,9 @@ impl Domains {
         by: &IntegratorCap,
         state: &Path,
         settings: &PatchSettings,
+        hold: &FetchHold,
     ) -> Result<QueueRun, ServiceError> {
-        self.run_queue(by, state, settings, Mode::Start)
+        self.run_queue(by, state, settings, Mode::Start, hold)
     }
 
     fn run_queue(
@@ -200,6 +222,7 @@ impl Domains {
         state: &Path,
         settings: &PatchSettings,
         mode: Mode,
+        hold: &FetchHold,
     ) -> Result<QueueRun, ServiceError> {
         let start = mode == Mode::Start;
         // The forks a live patch's take ended in its own step (R19.4), as
@@ -227,7 +250,7 @@ impl Domains {
         let inbox = InboxRepo::ensure(state, &prefix)?;
         let fetch = match mode {
             Mode::Live { fetch: false } => Fetch::Skipped,
-            _ => fetch(&recording, state, &inbox, settings),
+            _ => fetch(&recording, state, &inbox, settings, hold),
         };
         let patches = inbox.patches()?;
         let mut run = Recorder {
@@ -808,7 +831,8 @@ fn report(event: &PatchesEvent) {
     }
 }
 
-/// The fetch of the inbox from the patch remote within its timeout:
+/// The fetch of the inbox from the patch remote within its timeout and
+/// `hold`:
 /// skipped with no patch remote or with the fetch off; a failure logged
 /// (`tree PatchFetchFailed`), and the run goes on with what the inbox holds.
 fn fetch(
@@ -816,6 +840,7 @@ fn fetch(
     state: &Path,
     inbox: &InboxRepo,
     settings: &PatchSettings,
+    hold: &FetchHold,
 ) -> Fetch {
     let (Some(spec), Some(timeout)) = (&settings.remote, settings.fetch_timeout) else {
         return Fetch::Skipped;
@@ -830,12 +855,12 @@ fn fetch(
         spec,
         &kept,
         &BuiltRefs::new(recording).store(),
-        std::sync::Arc::new(PushStop::default()),
+        Arc::clone(&hold.stop),
     )
     .map_err(|e| e.to_string())
     .and_then(|mut remote| {
         remote
-            .fetch_inbox(inbox.path(), inbox.prefix(), timeout)
+            .fetch_inbox(inbox.path(), inbox.prefix(), timeout, hold.within)
             .map_err(|e| e.to_string())
     });
     match fetched {

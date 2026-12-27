@@ -82,7 +82,7 @@ fn inbox(v: &Volume) -> std::path::PathBuf {
 fn run(v: &Volume, settings: &PatchSettings) -> QueueRun {
     let mut domains = v.open();
     domains
-        .run_patches(&integrator(), v.dir(), settings)
+        .run_patches(&integrator(), v.dir(), settings, &Default::default())
         .unwrap()
 }
 
@@ -200,7 +200,7 @@ fn a_run_with_an_empty_inbox_takes_nothing() {
     let (mut domains, fork) = fork_behind_a_root_save(&v);
 
     let run = domains
-        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
         .unwrap();
     assert!(run.verdicts.is_empty() && run.stopped.is_none(), "{run:?}");
     assert!(queued(&domains, fork), "the fork's sync is still queued");
@@ -219,7 +219,7 @@ fn a_run_with_a_queued_patch_takes_first_and_lands() {
     let (mut domains, fork) = fork_behind_a_root_save(&v);
 
     let run = domains
-        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
         .unwrap();
     assert!(landed(&run) && run.verdicts.len() == 1, "{run:?}");
     assert_eq!(read_on(&mut domains, fork, "a").unwrap(), AGENT);
@@ -534,7 +534,7 @@ fn a_moved_patch_ends_its_stale_fork_with_its_writer() {
         let mut domains = v.open();
         let guard = agentfs_failpoints::configure("service.integrate_attached=error").unwrap();
         let stopped = domains
-            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
             .unwrap();
         drop(guard);
         assert!(stopped.stopped.is_some(), "{stopped:?}");
@@ -546,7 +546,7 @@ fn a_moved_patch_ends_its_stale_fork_with_its_writer() {
     );
     let mut domains = v.stage();
     let run = domains
-        .run_patches(&integrator(), v.dir(), &no_fetch())
+        .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
         .unwrap();
     assert!(landed(&run), "{run:?}");
     // A fork's queue may still hold an entry the take worker lands after
@@ -593,7 +593,7 @@ fn a_run_interrupted_mid_patch_converges_on_one_change() {
         let mut domains = v.open();
         let guard = agentfs_failpoints::configure("service.integrate_applied=error").unwrap();
         let stopped = domains
-            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
             .unwrap();
         drop(guard);
         assert!(
@@ -639,7 +639,7 @@ fn a_kill_before_the_verdict_then_a_replace_lands_one_change() {
         let mut domains = v.open();
         let guard = agentfs_failpoints::configure("service.patch_integrated=error").unwrap();
         let stopped = domains
-            .run_patches(&integrator(), v.dir(), &no_fetch())
+            .run_patches(&integrator(), v.dir(), &no_fetch(), &Default::default())
             .unwrap();
         drop(guard);
         assert!(stopped.verdicts.is_empty(), "{stopped:?}");

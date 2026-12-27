@@ -111,7 +111,8 @@ pub(super) fn host(
     let cap = LaunchCap::mint(&minter, launcher, LaunchScope::Root);
     let launcher = super::launcher(minter, cap, at);
     let (sender, triggers) = std::sync::mpsc::channel::<Trigger<Line>>();
-    serving::stop_on_signals(sender.clone())?;
+    let hold = serving::fetch_hold(false);
+    serving::stop_on_signals(sender.clone(), Arc::clone(&hold.stop))?;
     let notify: HomeNotify = {
         let sender = sender.clone();
         Arc::new(move |event| {
@@ -156,7 +157,15 @@ pub(super) fn host(
         &watched,
         sender.clone(),
     )?;
-    let home = HomeServing::new(host, by, boot.settings, state, observe, observe_history);
+    let home = HomeServing::new(
+        host,
+        by,
+        boot.settings,
+        hold,
+        state,
+        observe,
+        observe_history,
+    );
     let mut serving = Serving::home(home, sender.clone(), triggers);
     let _files = super::observe_open_files(otel.meter(), serving.open_files());
     let mut driver = HostDriver::new(true, identity.name.clone(), id);

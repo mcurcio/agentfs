@@ -886,7 +886,9 @@ impl GitProgram {
     /// again beside it, each on a connection of its own, at most
     /// [`LISTINGS`] at once; the first answer wins ([`GitProgram::listing`]).
     /// The fetch of the patches listed has no time limit but the stall
-    /// limits every call has, so a patch of any size is fetched whole.
+    /// limits every call has, so a patch of any size is fetched whole,
+    /// unless `within` bounds the whole call: a start that no remote may
+    /// hold gives up the fetch there, and it is killed the same way.
     ///
     /// # Errors
     ///
@@ -898,8 +900,11 @@ impl GitProgram {
         inbox: &Path,
         prefix: &Prefix,
         timeout: Duration,
+        within: Option<Duration>,
     ) -> Result<FetchedInbox, RemoteFailure> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let timeout = within.map_or(timeout, |within| within.min(timeout));
+        let deadline = started + timeout;
         self.before_network()?;
         let under = prefix.inbox_refs();
         let url = self.url().to_owned();
@@ -936,7 +941,10 @@ impl GitProgram {
             args.push(url);
             args.extend(wanted.iter().map(|name| format!("+{name}:{name}")));
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.unbounded(inbox, &args)?;
+            match within {
+                None => self.unbounded(inbox, &args)?,
+                Some(within) => self.bounded(inbox, &args, started, within)?,
+            };
         }
         let after = self.inbox_refs(inbox, &under)?;
         Ok(FetchedInbox {
@@ -1081,6 +1089,38 @@ impl GitProgram {
     /// A network call in `dir` that only the stall limits and the stop end.
     fn unbounded(&self, dir: &Path, args: &[&str]) -> Result<Output, RemoteFailure> {
         let out = self.network(dir, args)?;
+        self.ended(&out)?;
+        Ok(out)
+    }
+
+    /// [`GitProgram::unbounded`], killed with its group once `within` has
+    /// passed since `started`.
+    fn bounded(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        started: Instant,
+        within: Duration,
+    ) -> Result<Output, RemoteFailure> {
+        let local = remote_url::transport(self.url()) == Transport::Local;
+        let left = within.saturating_sub(started.elapsed());
+        let out = match self
+            .stop
+            .run_within(self.command(dir, args, &[]), local, Some(left))
+        {
+            Ok(out) => out,
+            Err(ChildError::Cancelled) => return Err(RemoteFailure::Cancelled),
+            Err(ChildError::Io(e)) => return Err(self.not_sent(e.to_string().as_bytes())),
+        };
+        if out.status.code().is_none() && !self.stop.cancelled() && started.elapsed() >= within {
+            return Err(RemoteFailure::NotSent {
+                label: AlarmLabel::Unreachable,
+                message: format!(
+                    "{} did not send every patch within {within:?}",
+                    crate::failure::redact_url(self.url())
+                ),
+            });
+        }
         self.ended(&out)?;
         Ok(out)
     }

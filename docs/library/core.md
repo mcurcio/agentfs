@@ -389,6 +389,12 @@ other way still shares every open file of its parent, this lock's among
 them, from its fork to its exec: the lock is free at the holder's exit once
 no such start is in flight.
 
+`agentfs_os::session::end(leader, limit)` ends what a program leaves behind:
+SIGKILL to every process of the session `leader` led, whichever process group
+each is in, until none is left or the limit is over, and it answers how many
+are left. The leader is waited for with `exited` first and reaped after, so
+its id names no other session meanwhile.
+
 `agentfs_os::open_mark` says when a mounted disk may be let go. The process
 that keeps the mount makes the mark (`make`); every process that writes the
 disk holds it (`hold`), which never makes it. `Mark::withdraw` waits, with no
