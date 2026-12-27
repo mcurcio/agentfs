@@ -231,6 +231,7 @@ fn every_home() -> Vec<(&'static str, ClaimIdentity)> {
         ("remote", claim(origin(), None)),
         ("remote mirrored", claim(origin(), Some(repo(Role::Plain)))),
         ("server", claim(VolumeHome::Server(repo(Role::Home)), None)),
+        ("disk", claim(VolumeHome::Disk, None)),
     ]
 }
 
@@ -249,7 +250,7 @@ fn cel_patterns(text: &str, handle: &str) -> Vec<regex::Regex> {
 
 /// The admission rules read the identity by `matches` on its pinned JSON
 /// form: the handle's pattern, the remote-backed pattern (a remote or the
-/// server as home, its id the handle) and the server's (its home or its
+/// server as home, its id the handle), the disk's and the server's (its home or its
 /// mirror), each held against [`ClaimIdentity::to_context`] of every home.
 /// Mutation: change a pattern's home kind (`(remote|server)` to
 /// `(remote|node)`).
@@ -262,8 +263,8 @@ fn the_chart_reads_the_pinned_identity() {
         "deploy/csi/provisioner-admission.yaml",
     ] {
         let patterns = cel_patterns(&read(file), &handle);
-        let [uuid, remote_backed, on_server] = patterns.as_slice() else {
-            panic!("{file}: three matches patterns, found {}", patterns.len());
+        let [uuid, remote_backed, on_disk, on_server] = patterns.as_slice() else {
+            panic!("{file}: four matches patterns, found {}", patterns.len());
         };
         assert!(uuid.is_match(&handle), "{file}: the handle's pattern");
         assert!(!uuid.is_match("pvc-1"), "{file}: the handle's pattern");
@@ -274,8 +275,13 @@ fn the_chart_reads_the_pinned_identity() {
             assert_eq!(identity::parse(&handle, &context).unwrap(), claim);
             assert_eq!(
                 remote_backed.is_match(&text),
-                !matches!(claim.home, VolumeHome::Node),
+                !matches!(claim.home, VolumeHome::Node | VolumeHome::Disk),
                 "{file}: the remote-backed pattern on a {home} claim: {text}"
+            );
+            assert_eq!(
+                on_disk.is_match(&text),
+                matches!(claim.home, VolumeHome::Disk),
+                "{file}: the disk's pattern on a {home} claim: {text}"
             );
             assert_eq!(
                 on_server.is_match(&text),

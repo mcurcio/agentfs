@@ -38,7 +38,7 @@ use agentfs_csi::identity::IdentityService;
 use agentfs_csi::keeper::KeeperConfig;
 use agentfs_csi::keeper_client::{KeeperClient, KeeperClientError};
 use agentfs_csi::keeper_protocol::Release;
-use agentfs_csi::kube::{Kube, KubeError};
+use agentfs_csi::kube::{Api, Kube, KubeError};
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
 use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
@@ -66,7 +66,8 @@ struct Cli {
     /// Serve only the Identity service and the attach step
     /// (ControllerPublish, ControllerUnpublish), holding no volume: the
     /// controller Deployment, beside external-attacher. Every other flag
-    /// but `--endpoint` is unused.
+    /// but `--endpoint`, and `--disks-namespace` with `--pod` and
+    /// `--namespace`, is unused.
     #[arg(long)]
     controller_only: bool,
     /// Where this node's volumes live: a directory on the node's own disk
@@ -101,15 +102,9 @@ struct Cli {
     /// claims and their helpers. Empty: no volume gets one.
     #[arg(long, env = "AGENTFS_CSI_DISKS_NAMESPACE", default_value = "")]
     disks_namespace: String,
-    /// The image of the helpers the controller makes: this one's.
-    #[arg(long, default_value = "")]
-    helper_image: String,
-    /// The helpers' `imagePullPolicy`.
-    #[arg(long, default_value = "IfNotPresent")]
-    helper_pull_policy: String,
-    /// A pull secret of the helpers, in the disks' namespace; repeatable.
-    #[arg(long = "helper-pull-secret")]
-    helper_pull_secrets: Vec<String>,
+    /// The kubelet's directory, where it mounts every pod's volumes.
+    #[arg(long, default_value = "/var/lib/kubelet")]
+    kubelet_dir: PathBuf,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -298,7 +293,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             socket.display()
         );
         let attach = AttachService {
-            disks: disk_holding(&cli)?,
+            disks: disk_holding(&cli).await?,
         };
         let bound = server::bind(&socket).map_err(|e| e.to_string())?;
         return bound
@@ -496,34 +491,36 @@ fn node_disks(
         cli.disks_namespace.clone(),
         NodeName(node_id.to_owned()),
         layout.clone(),
-        KUBELET.into(),
+        cli.kubelet_dir.clone(),
         Arc::new(NodeKernel),
     )
     .map(Some)
     .map_err(|e| format!("reading this node's boot id: {e}"))
 }
 
-/// The kubelet's directory, where it mounts every pod's volumes.
-const KUBELET: &str = "/var/lib/kubelet";
-
 /// What the controller moves volumes' own disks with; none when it was not
-/// told where they are.
-fn disk_holding(cli: &Cli) -> Result<Option<DiskHolding>, String> {
+/// told where they are. The helpers it makes run the image of its own pod.
+async fn disk_holding(cli: &Cli) -> Result<Option<DiskHolding>, String> {
     if cli.disks_namespace.is_empty() {
         return Ok(None);
     }
-    if cli.helper_image.is_empty() {
-        return Err("--disks-namespace needs --helper-image".into());
+    if cli.pod.is_empty() || cli.namespace.is_empty() {
+        return Err("--disks-namespace needs --pod and --namespace".into());
     }
     let kube = Kube::in_cluster().map_err(|e| e.to_string())?;
+    let own = format!("/api/v1/namespaces/{}/pods/{}", cli.namespace, cli.pod);
+    let image = Api::get(&kube, &own)
+        .await
+        .map_err(|e| format!("reading this pod: {e}"))?
+        .as_ref()
+        .and_then(HelperImage::of_pod)
+        .ok_or_else(|| {
+            format!("{own} has no container agentfs-csi: which image do helpers run?")
+        })?;
     Ok(Some(DiskHolding::new(
         Arc::new(kube),
         cli.disks_namespace.clone(),
-        HelperImage {
-            image: cli.helper_image.clone(),
-            pull_policy: cli.helper_pull_policy.clone(),
-            pull_secrets: cli.helper_pull_secrets.clone(),
-        },
+        image,
     )))
 }
 

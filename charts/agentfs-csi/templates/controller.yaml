@@ -4,8 +4,9 @@
 # publishes it, one node at a time, and detaches it only once the old
 # node's kubelet has unpublished it: a remote-backed volume's new pod
 # starts after its old pod's leaving has pushed everything to the home.
-# ControllerPublish does no work; this pod holds no volume and runs
-# unprivileged.
+# ControllerPublish does no work for it. For a volume on a disk of its
+# own it moves the disk: it ends the old node's helper and makes the new
+# one's. This pod holds no volume and runs unprivileged.
 #
 # Two replicas on different nodes by default, with one attacher acting at
 # a time (leader election), and a disruption budget that lets a drain
@@ -37,8 +38,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: agentfs-csi-attacher
-      # Only csi-attacher talks to the API server: the token is mounted
-      # into it alone (the `api-token` volume), never into agentfs-csi.
+      # The token (the `api-token` volume) is mounted into csi-attacher and,
+      # where volumes may have disks of their own, into agentfs-csi, which
+      # makes and ends their helpers (disks.yaml).
       automountServiceAccountToken: false
       {{- with .Values.controller.priorityClassName }}
       priorityClassName: {{ . }}
@@ -71,6 +73,16 @@ spec:
           args:
             - --controller-only
             - --endpoint=unix:///csi/csi.sock
+            {{- if .Values.disks.enabled }}
+            - --disks-namespace={{ include "agentfs-csi.disksNamespace" . }}
+            {{- end }}
+          {{- if .Values.disks.enabled }}
+          env:
+            - name: AGENTFS_CSI_POD
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: AGENTFS_CSI_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          {{- end }}
           ports:
             - { name: healthz, containerPort: 9808 }
           # livenessprobe (below) answers it from the CSI Probe call.
@@ -90,6 +102,9 @@ spec:
           {{- end }}
           volumeMounts:
             - { name: socket-dir, mountPath: /csi }
+            {{- if .Values.disks.enabled }}
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            {{- end }}
         - name: csi-attacher
           {{- include "agentfs-csi.sidecarImage" .Values.sidecars.attacher | nindent 10 }}
           args:
@@ -97,6 +112,10 @@ spec:
             # One attacher acts at a time; a second replica, or a rollout,
             # waits for the lease.
             - --leader-election
+            # An attach waits for a volume's disk to leave its old node, at most
+            # 50 s a call, and is asked again soon.
+            - --timeout=60s
+            - --retry-interval-max=10s
             {{- with .Values.sidecars.attacher.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -127,7 +146,7 @@ spec:
       volumes:
         - name: socket-dir
           emptyDir: {}
-        # The token of csi-attacher (never mounted into agentfs-csi).
+        # The token of csi-attacher and agentfs-csi.
         {{- include "agentfs-csi.apiTokenVolume" . | nindent 8 }}
 ---
 # A drain evicts one controller pod at a time (the Deployment comment above).

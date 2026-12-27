@@ -21,6 +21,9 @@ resources:
   # The switch at an idle node: the node plugin's account deletes only its
   # own node's two agentfs pods (docs/csi.md "Security").
   - node-switch-admission.yaml
+  # Volumes on disks of their own: the namespace agentfs-disks and what the
+  # driver may do there (docs/csi.md "Volumes on a disk of their own").
+  - disks.yaml
   # The remote `origin`: its remote object and its grant (docs/csi.md
   # "Remotes and credentials").
   - remote-origin.yaml

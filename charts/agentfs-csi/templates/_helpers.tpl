@@ -95,3 +95,8 @@ securityContext:
   readOnlyRootFilesystem: true
   seccompProfile: { type: RuntimeDefault }
 {{- end }}
+
+{{/* The namespace of volumes' own disks; empty, no volume gets one. */}}
+{{- define "agentfs-csi.disksNamespace" -}}
+{{- if .Values.disks.enabled }}{{ .Values.disks.namespace }}{{ end }}
+{{- end }}

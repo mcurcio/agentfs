@@ -163,6 +163,18 @@ controller:
               matchLabels:
                 app.kubernetes.io/name: agentfs-csi-controller
 
+# Volumes on disks of their own (docs/csi.md "Volumes on a disk of their
+# own"): a class with `baseStorageClass: <another class>` gives each volume a
+# disk of that class, which follows its pod between nodes.
+disks:
+  # -- Give the driver what such volumes need: the namespace of the disks'
+  # claims and of the pods that keep them mounted, and its rights there. Off,
+  # a claim of such a class is refused.
+  enabled: false
+  # -- That namespace, made by the chart and kept when it is uninstalled.
+  # The disks are found by it: never change it once there are any.
+  namespace: agentfs-disks
+
 claimAdmission:
   # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`,
   # which refuses an edit, addition or removal of a claim's

@@ -1,7 +1,10 @@
 # What RBAC cannot scope (docs/csi.md): the node plugin's account, csi-provisioner on every node, may
 # create, change and delete only this driver's PVs pinned to its own node
 # (the node its pod-bound token names) or remote-backed volumes' PVs, which
-# no node holds, and update only this driver's claims; a PV on the chart's
+# no node holds, or the PVs of volumes on disks of their own, which move
+# between nodes, and update only this driver's claims; in the disks'
+# namespace it may make a disk's claim for its own node, mark it, and
+# delete one no volume was made on; a PV on the chart's
 # git server names its own login Secret, agentfs-home-<pv>, and no PV it
 # writes names any other Secret. Without it one compromised node could
 # delete any PV in the cluster, or have its kubelet fetch another volume's
@@ -22,7 +25,7 @@ spec:
         resources: ["persistentvolumes"]
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["UPDATE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["persistentvolumeclaims"]
   matchConditions:
     - name: the-node-plugins-account
@@ -58,14 +61,24 @@ spec:
         pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
         !has(t.matchFields) && has(t.matchExpressions) && t.matchExpressions.all(e,
         e.key == 'topology.agentfs.mcurcio.github.io/plugin' && e.operator == 'In' &&
-        e.values == ['true']))))
+        e.values == ['true']))) ||
+        has(pv.spec.csi.volumeAttributes) &&
+        'identity' in pv.spec.csi.volumeAttributes &&
+        pv.spec.csi.volumeAttributes['identity'].matches(r'^\{"version":1,"volume":\{"name":"[^"]+","id":"' + pv.spec.csi.volumeHandle + r'"\},"home":\{"kind":"disk"\}') &&
+        has(pv.spec.nodeAffinity) && has(pv.spec.nodeAffinity.required) &&
+        pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
+        !has(t.matchFields) && has(t.matchExpressions) && t.matchExpressions.all(e,
+        e.key == 'topology.agentfs.mcurcio.github.io/disk' && e.operator == 'In' &&
+        e.values == ['true'])))
       message: >-
         the node plugin's account may only create, change or delete PVs pinned
         to its own node (topology.agentfs.mcurcio.github.io/node), with a token
         bound to a pod on that node, or a remote-backed volume's PV: an
         identity whose home is a remote or the git server and whose id is the
         handle, and no node affinity but
-        topology.agentfs.mcurcio.github.io/plugin In [true]
+        topology.agentfs.mcurcio.github.io/plugin In [true]; or the PV of a
+        volume on a disk of its own: home kind disk, and node affinity
+        topology.agentfs.mcurcio.github.io/disk In [true]
     - expression: >-
         variables.pvs.all(pv, !has(pv.spec.csi.volumeAttributes) ||
         !('identity' in pv.spec.csi.volumeAttributes) ||
@@ -90,11 +103,33 @@ spec:
         the PV's identity says
     - expression: >-
         request.resource.resource != 'persistentvolumeclaims' ||
+        request.namespace == 'agentfs-disks' || request.operation == 'UPDATE' &&
         (has(oldObject.metadata.annotations) &&
         ['volume.kubernetes.io/storage-provisioner', 'volume.beta.kubernetes.io/storage-provisioner'].exists(k,
         k in oldObject.metadata.annotations &&
         oldObject.metadata.annotations[k] == 'agentfs.mcurcio.github.io'))
       message: the node plugin's account may only update claims the agentfs driver provisions
+    - expression: >-
+        request.resource.resource != 'persistentvolumeclaims' ||
+        request.namespace != 'agentfs-disks' ||
+        (request.operation == 'CREATE' ?
+        variables.node != '' && object.metadata.name.startsWith('agentfs-disk-') &&
+        has(object.metadata.annotations) &&
+        'volume.kubernetes.io/selected-node' in object.metadata.annotations &&
+        object.metadata.annotations['volume.kubernetes.io/selected-node'] == variables.node &&
+        !('agentfs.mcurcio.github.io/made' in object.metadata.annotations) :
+        request.operation == 'DELETE' ?
+        !has(oldObject.metadata.annotations) ||
+        !('agentfs.mcurcio.github.io/made' in oldObject.metadata.annotations) :
+        object.spec == oldObject.spec &&
+        (!has(oldObject.metadata.annotations) ||
+        !('agentfs.mcurcio.github.io/made' in oldObject.metadata.annotations) ||
+        has(object.metadata.annotations) &&
+        'agentfs.mcurcio.github.io/made' in object.metadata.annotations))
+      message: >-
+        in the disks' namespace the node plugin's account may only make a disk's
+        claim for its own node, annotate one, and delete one that no volume was
+        made on (no annotation agentfs.mcurcio.github.io/made)
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

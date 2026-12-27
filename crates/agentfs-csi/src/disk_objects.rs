@@ -61,6 +61,32 @@ pub struct HelperImage {
     pub pull_secrets: Vec<String>,
 }
 
+impl HelperImage {
+    /// The image, pull policy and pull secrets of `pod`'s `agentfs-csi`
+    /// container: a helper runs what the controller that makes it runs.
+    /// None for a pod without that container.
+    pub fn of_pod(pod: &Value) -> Option<Self> {
+        let spec = &pod["spec"];
+        let own = spec["containers"]
+            .as_array()?
+            .iter()
+            .find(|c| c["name"].as_str() == Some("agentfs-csi"))?;
+        Some(Self {
+            image: own["image"].as_str()?.to_owned(),
+            pull_policy: own["imagePullPolicy"]
+                .as_str()
+                .unwrap_or("IfNotPresent")
+                .to_owned(),
+            pull_secrets: spec["imagePullSecrets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|secret| Some(secret["name"].as_str()?.to_owned()))
+                .collect(),
+        })
+    }
+}
+
 /// The name of a volume's disk claim.
 pub fn claim_name(volume: &str) -> String {
     format!("agentfs-disk-{volume}")
@@ -466,6 +492,22 @@ pub fn event_again(found: &Value, message: &str, now: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_runs_the_controllers_own_image() {
+        let pod = json!({"spec": {
+            "imagePullSecrets": [{"name": "registry"}],
+            "containers": [
+                {"name": "csi-attacher", "image": "attacher:1"},
+                {"name": "agentfs-csi", "image": "agentfs:2", "imagePullPolicy": "Always"},
+            ],
+        }});
+        let image = HelperImage::of_pod(&pod).unwrap();
+        assert_eq!(image.image, "agentfs:2");
+        assert_eq!(image.pull_policy, "Always");
+        assert_eq!(image.pull_secrets, ["registry"]);
+        assert!(HelperImage::of_pod(&json!({"spec": {}})).is_none());
+    }
 
     const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 

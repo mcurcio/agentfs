@@ -246,6 +246,27 @@ template of its own again. What this costs: an install with several remotes
 runs several `helm install`s, and a remote and the driver are upgraded
 apart.
 
+### Disks of their own
+
+`disks.enabled: true` lets a class give each volume a disk of its own that
+moves with its pod, and needs no remote
+([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)):
+
+```yaml
+disks:
+  enabled: true
+storageClasses:
+  - name: agentfs-disk
+    parameters:
+      baseStorageClass: iscsi   # your storage's class
+```
+
+The chart makes the namespace `agentfs-disks` for the disks' claims and the
+pods that keep them mounted, and gives the driver its rights there. `helm
+uninstall` keeps that namespace, and every disk is kept even without it. With
+`imagePullSecrets`, put the same Secrets in `agentfs-disks`: those pods run
+the driver's image.
+
 ### The git server
 
 `server.enabled=true` runs the chart's minimal git server, a full remote:

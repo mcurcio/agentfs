@@ -1,7 +1,8 @@
 # A claim's agentfs.mcurcio.github.io/ annotations are read once, at
 # CreateVolume, and frozen into its PV (docs/csi.md "Who can change what"):
 # no edit, addition or removal after the claim is made, so the claim never
-# says what its volume does not do.
+# says what its volume does not do. The claims of the disks' namespace are
+# the driver's own, and it marks one once a volume was made on its disk.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -14,6 +15,9 @@ spec:
         apiVersions: ["v1"]
         operations: ["UPDATE"]
         resources: ["persistentvolumeclaims"]
+  matchConditions:
+    - name: a-workloads-claim
+      expression: request.namespace != 'agentfs-disks'
   validations:
     - expression: >-
         (!has(oldObject.metadata.annotations) ||

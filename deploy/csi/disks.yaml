@@ -1,0 +1,169 @@
+# Volumes on disks of their own (docs/csi.md "Volumes on a disk of their
+# own"): the namespace of the disks' claims and of the helpers that keep them
+# mounted, and what the driver may do for them.
+#
+# A helper is an ordinary pod: baseline, so that whoever may make pods here,
+# as the controller does, is not root on a node.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentfs-disks
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+# A drain never evicts a helper: it leaves once its volume's pod has, and the
+# drain asks again until then.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentfs-helpers
+  namespace: agentfs-disks
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      agentfs.mcurcio.github.io/helper: "true"
+---
+# The controller: makes and ends helpers, and takes the finalizer off one whose
+# node is confirmed off.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-disks-controller
+  namespace: agentfs-disks
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, update]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-disks-controller
+  namespace: agentfs-disks
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-csi-disks-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentfs-csi-disks-controller
+rules:
+  # Whether a node that has a disk is off.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get]
+  # A disk outlives its claim: its PV is set to Retain.
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, update]
+  # What a volume waits for, said on its claim.
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentfs-csi-disks-controller
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: agentfs-csi
+roleRef:
+  kind: ClusterRole
+  name: agentfs-csi-disks-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+# Its own pod, for the image the helpers run.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-disks-controller
+  namespace: agentfs-csi
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-disks-controller
+  namespace: agentfs-csi
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-attacher
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-csi-disks-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+# The node plugin: makes a disk's claim and marks it, and lets its own node's
+# helpers go. RBAC cannot scope either to a node: provisioner-admission.yaml
+# and node-switch-admission.yaml do.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentfs-csi-disks-node
+  namespace: agentfs-disks
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentfs-csi-disks-node
+  namespace: agentfs-disks
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: agentfs-csi
+roleRef:
+  kind: Role
+  name: agentfs-csi-disks-node
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentfs-csi-disks-node
+rules:
+  # Whether a base class's driver attaches its disks.
+  - apiGroups: [storage.k8s.io]
+    resources: [csidrivers]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentfs-csi-disks-node
+subjects:
+  - kind: ServiceAccount
+    name: agentfs-csi-node
+    namespace: agentfs-csi
+roleRef:
+  kind: ClusterRole
+  name: agentfs-csi-disks-node
+  apiGroup: rbac.authorization.k8s.io

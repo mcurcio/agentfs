@@ -53,6 +53,9 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --base-path=/var/lib/agentfs-csi/volumes
             - --node-state=/var/lib/agentfs-csi/node
+            - --kubelet-dir=/var/lib/kubelet
+            # Volumes on disks of their own (disks.yaml).
+            - --disks-namespace=agentfs-disks
           env:
             - name: NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
