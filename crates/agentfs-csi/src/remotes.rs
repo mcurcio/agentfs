@@ -375,14 +375,14 @@ impl RemoteObject {
     }
 
     /// The files branch it gives one claim, checked as git reads it, beside
-    /// the remote's config, in the file `scratch` (removed again); none when
-    /// it holds neither key.
+    /// the config of the remote's copy in `dir`, in the file `scratch`
+    /// (removed again); none when it holds neither key.
     ///
     /// # Errors
     ///
     /// Why it cannot be given: one key without the other, no claim's name,
     /// or a section that sets another key or binds no branch.
-    pub fn files_branch(&self, scratch: &Path) -> Result<Option<FilesBranch>, String> {
+    pub fn files_branch(&self, dir: &Path, scratch: &Path) -> Result<Option<FilesBranch>, String> {
         if self.branch.is_empty() {
             return Ok(None);
         }
@@ -399,7 +399,8 @@ impl RemoteObject {
             .map_err(|e| e.to_string())
             .and_then(|()| check_branch_keys(&self.remote, scratch))
             .and_then(|()| {
-                write(&format!("{}\n{}", self.config, branch.section)).map_err(|e| e.to_string())
+                write(&format!("{}{}", self.composed(dir), branch.section))
+                    .map_err(|e| e.to_string())
             })
             .and_then(|()| check_branch(scratch));
         let _ = fs::remove_file(scratch);
@@ -1053,10 +1054,11 @@ mod tests {
         let scratch = root.path().join("scratch");
         let judged = |extra: &[(&str, &str)]| {
             let object = RemoteObject::parse(&name("origin"), &origin(extra)).unwrap();
-            let config = lay_out(&object, &root.path().join("origin")).unwrap();
+            let dir = root.path().join("origin");
+            let config = lay_out(&object, &dir).unwrap();
             let copy = fs::read_to_string(config).unwrap();
             assert!(!copy.contains("Files"), "{copy}");
-            let branch = object.files_branch(&scratch);
+            let branch = object.files_branch(&dir, &scratch);
             assert!(!scratch.exists());
             branch
         };
@@ -1069,6 +1071,16 @@ mod tests {
         assert_eq!(given.section, BRANCH);
         assert_eq!(FilesBranch::read(&given.text()), Some(given));
         assert_eq!(FilesBranch::read(BRANCH), None);
+        // An SSH remote binds only with its keys, which the copy names.
+        let ssh = "[remote \"origin\"]\n\turl = ssh://git@h.example/r.git\n";
+        let ssh = judged(&[
+            claim,
+            (FILES_BRANCH_KEY, BRANCH),
+            (CONFIG_KEY, ssh),
+            ("agentfsSshKey", "k"),
+            ("agentfsKnownHosts", "h.example ssh-ed25519 AAAA\n"),
+        ]);
+        assert!(matches!(ssh, Ok(Some(_))), "{ssh:?}");
         let url = format!("{BRANCH}\turl = /elsewhere\n");
         let other = BRANCH.replace("origin", "other");
         let include = format!("{BRANCH}[include]\n\tpath = /none\n");

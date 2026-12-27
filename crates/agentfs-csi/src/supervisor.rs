@@ -1433,7 +1433,10 @@ impl Supervisor {
         let offered = match object {
             None => had.clone(),
             Some(object) => object
-                .files_branch(&self.layout().files_branch_scratch(volume))
+                .files_branch(
+                    &self.layout().remote_copy(remote.as_str()),
+                    &self.layout().files_branch_scratch(volume),
+                )
                 .unwrap_or_else(|why| {
                     say(format!("no claim is given it: {why}"));
                     None

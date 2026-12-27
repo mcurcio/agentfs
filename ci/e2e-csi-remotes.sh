@@ -331,6 +331,14 @@ any_root_holds() { # path
   done
   return 1
 }
+# Whether the node plugin said that the branch is the claim shown's, and a
+# volume's own claim is <claim>.
+not_given() { # claim
+  agentfs_node_log "$NODE" |
+    grep -F "it is claim $APPS/shown's, and this volume's is $APPS/$1" >/dev/null
+}
+# How many volumes on the node include a files branch.
+branches_given() { in_plugin sh -c 'ls /var/lib/agentfs-csi/volumes/*/files-branch/*.config 2>/dev/null | wc -l'; }
 pod_reads() { [ "$(in_pod "$1" "cat /data/$2")" = "$3" ]; } # pod path content
 pod_ready() { [ "$(ka get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 
@@ -564,6 +572,8 @@ for name in shown beside; do
 done
 ka wait --for=condition=Ready pod/shown pod/beside --timeout=300s >/dev/null ||
   fail "the pods shown and beside never became Ready"
+until_ok 30 "the plugin gives the claim beside no branch" not_given beside
+assert_eq 1 "$(branches_given)" "one volume on the node has the branch"
 in_pod beside 'printf beside >/data/beside.txt'
 in_pod shown 'printf "size = 1\n\n\n\ncolor = red\n" >/data/app.conf'
 until_ok 180 "the branch shows the claim's file" branch_shows app.conf $'size = 1\n\n\n\ncolor = red'
@@ -586,6 +596,7 @@ ka delete pod shown --wait=true --timeout=180s
 shown_remote --set filesBranch.claim=
 pod_on "$APPS" shown shown
 ka wait --for=condition=Ready pod/shown --timeout=300s >/dev/null || fail "the pod shown never became Ready again"
+assert_eq 0 "$(branches_given)" "no volume on the node has the branch"
 pod_reads shown app.conf $'size = 2\n\n\n\ncolor = red' || fail "the merged change is lost"
 in_pod shown 'printf unshown >/data/unshown.txt'
 until_ok 180 "the remote holds the claim's next save" any_root_holds unshown.txt
