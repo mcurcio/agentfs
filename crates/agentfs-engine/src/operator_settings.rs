@@ -50,8 +50,8 @@ const BUILT_PATCH_KEYS: &[&str] = &[
 const PATCH_ACCEPT_KEY: &str = "agentfs.patchAccept";
 
 /// The keys a mirrored remote's section is built for, lower-cased
-/// (`remote.<n>.` stripped), and `http.proxy`: [`OperatorSettings::remotes`]
-/// reads each, and [`classify`] answers `None` for it. A remote's `url` is
+/// (`remote.<n>.` stripped), `http.proxy` and `agentfs.loginDir`:
+/// [`OperatorSettings::remotes`] reads each, and [`classify`] answers `None` for it. A remote's `url` is
 /// not among them: [`OperatorSettings::not_built`] logs it as
 /// [`Capability::Alarms`] (docs/configuration.md, "Tree volumes: the
 /// operator settings file").
@@ -69,6 +69,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfsfilesfolder",
     "agentfsfilescheck",
     "http.proxy",
+    LOGIN_DIR_KEY,
 ];
 
 /// The remotes the operator settings name ([`OperatorSettings::remotes`]):
@@ -938,7 +939,6 @@ fn classify(key: &str) -> Option<Capability> {
         return Some(Capability::Other);
     }
     if key == OVERLAY_LIMIT_KEY
-        || key == LOGIN_DIR_KEY
         || BUILT_PATCH_KEYS.contains(&key.as_str())
         || key.starts_with("agentfspusher.")
     {
