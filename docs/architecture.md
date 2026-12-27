@@ -604,8 +604,12 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `mounter.rs` | The node plugin's mount operations: what is mounted at a target, lazy detaches |
 | `params.rs` | StorageClass and PersistentVolume parameters, with the refusals of what is not built; a view's pod context |
 | `volume.rs` | The supported access modes |
-| `disk.rs` | Which node may hold a volume's base disk, pure: from the helpers and nodes the cluster shows, the attach or detach step's next move; the driver does not use it yet |
-| `helper.rs` | The helper pod's process, `agentfs-csi helper`: keeps a base disk open for its volume's hosts and ends once the last let go; the driver makes no such pod yet |
+| `disk.rs` | Which node may hold a volume's base disk, pure: from the helpers and nodes the cluster shows, the attach or detach step's next move |
+| `disk_objects.rs` | The objects volumes' own disks are made of: the disk's claim, the helper's StatefulSet and its finalizer, the events; and what is read back from them |
+| `disk_holding.rs` | The controller's side of a volume's own disk: makes and ends helpers until one node has the disk, or none, and says on the claim what it waits for ([csi](csi.md#16-volumes-on-a-disk-of-their-own)) |
+| `node_disk.rs` | The node plugin's side (`NodeDisks`): claims the disk, finds its mount and the device behind it, asks for a fresh mount, and takes a helper's finalizer off once this node's kernel no longer uses the device |
+| `fake_cluster.rs` | Tests only: an in-memory Kubernetes API with the kubelet's and the StatefulSet controller's part |
+| `helper.rs` | The helper pod's process, `agentfs-csi helper`: keeps a base disk open for its volume's hosts and ends once the last let go |
 | `claim.rs` | A claim's settings: its three annotations checked (the Rules domain's checks, the SQLite switch, unknown keys, a fork claim's), the rule files they make, the context's 4096-byte limit ([csi](csi.md#4-install)) |
 | `remotes.rs` | The remote objects: each remote's Secret `agentfs-remote-<remote>` read by name through its grant (`LiveRemotes`) where a class names it, parsed and checked (the refusals, `claimNamespaces`), and laid out as the node's copy of it ([csi](csi.md#4-install)) |
 | `records.rs` | The driver's persisted records: the claim record (`csi.json`) and the published records |

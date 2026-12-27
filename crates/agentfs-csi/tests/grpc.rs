@@ -415,9 +415,13 @@ async fn the_controller_only_server_serves_the_attach_step() {
     let bound = server::bind(&socket).unwrap();
     let task = tokio::spawn(async move {
         bound
-            .serve_attach(IdentityService::new(), async {
-                let _ = stopped.await;
-            })
+            .serve_attach(
+                IdentityService::new(),
+                agentfs_csi::attach::AttachService::default(),
+                async {
+                    let _ = stopped.await;
+                },
+            )
             .await
             .unwrap();
     });
@@ -566,7 +570,7 @@ async fn create_volume_refuses_what_it_does_not_support() {
         create_req("v", &[("x", "y")]),
         Some(
             "unknown StorageClass parameter \"x\" (known: volumeName, onDelete, fork, \
-             homeRemote, mirrors, patchRemote, serverMirror)",
+             homeRemote, baseStorageClass, mirrors, patchRemote, serverMirror)",
         ),
     ));
     cases.push((
@@ -617,7 +621,7 @@ async fn a_fork_claims_source_must_be_a_tree_volume_on_this_node() {
         err.message(),
         "source volume src is not on node node-1: a fork claim is made on its source's node \
          (give its pod affinity to the source's pods), and forks of remote-backed volumes are \
-         not built"
+         not built, and forks of volumes on a disk of their own are not built"
     );
     d.recording_fixture("old");
     let err = c.create_volume(fork_req("f", "old")).await.unwrap_err();
@@ -1535,7 +1539,7 @@ async fn a_delete_without_a_claim_record_says_nothing_was_removed() {
     answered.unwrap_or_else(|e| panic!("{e:?}: {log}"));
     let line = format!(
         "volume {handle}: no claim record on this node; nothing removed (a remote-backed volume \
-         stays on its home, under its prefix)"
+         stays on its home, under its prefix, and one on a disk of its own on that disk)"
     );
     assert!(log.contains(&line), "{log}");
     assert!(

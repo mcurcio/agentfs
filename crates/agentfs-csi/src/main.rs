@@ -28,16 +28,22 @@ use clap::Parser;
 use agentfs_contracts::units::duration_arg;
 
 use agentfs_contracts::identity::{InstallId, ServerPath};
+use agentfs_csi::attach::AttachService;
 use agentfs_csi::controller::ControllerService;
+use agentfs_csi::disk::NodeName;
+use agentfs_csi::disk_holding::DiskHolding;
+use agentfs_csi::disk_objects::HelperImage;
 use agentfs_csi::hosts::take_run_lock;
 use agentfs_csi::identity::IdentityService;
 use agentfs_csi::keeper::KeeperConfig;
 use agentfs_csi::keeper_client::{KeeperClient, KeeperClientError};
 use agentfs_csi::keeper_protocol::Release;
+use agentfs_csi::kube::{Kube, KubeError};
 use agentfs_csi::launcher::{AgentfsLauncher, PluginIdentity};
 use agentfs_csi::layout::{Layout, validate_node};
 use agentfs_csi::mounter::KernelMounter;
 use agentfs_csi::node::NodeService;
+use agentfs_csi::node_disk::{LiveNodeDisks, NodeKernel};
 use agentfs_csi::node_switch::{NodeSwitch, RolloutState, SwitchEvent, SwitchState, SwitchStep};
 use agentfs_csi::rollout::NodeRollout;
 use agentfs_csi::server;
@@ -91,6 +97,19 @@ struct Cli {
     /// missing, server-homed calls are UNAVAILABLE.
     #[arg(long, default_value = "/etc/agentfs-csi/server-ca/ca.crt")]
     server_ca: PathBuf,
+    /// The namespace of volumes' own disks (`baseStorageClass`): their
+    /// claims and their helpers. Empty: no volume gets one.
+    #[arg(long, env = "AGENTFS_CSI_DISKS_NAMESPACE", default_value = "")]
+    disks_namespace: String,
+    /// The image of the helpers the controller makes: this one's.
+    #[arg(long, default_value = "")]
+    helper_image: String,
+    /// The helpers' `imagePullPolicy`.
+    #[arg(long, default_value = "IfNotPresent")]
+    helper_pull_policy: String,
+    /// A pull secret of the helpers, in the disks' namespace; repeatable.
+    #[arg(long = "helper-pull-secret")]
+    helper_pull_secrets: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -278,9 +297,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             env!("CARGO_PKG_VERSION"),
             socket.display()
         );
+        let attach = AttachService {
+            disks: disk_holding(&cli)?,
+        };
         let bound = server::bind(&socket).map_err(|e| e.to_string())?;
         return bound
-            .serve_attach(IdentityService::new(), shutdown_signal())
+            .serve_attach(IdentityService::new(), attach, shutdown_signal())
             .await
             .map_err(|e| e.to_string());
     }
@@ -326,7 +348,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     };
     // The remote objects, Secrets of the plugin's own namespace, read with
     // its token; outside a pod, none (only classes naming no remote serve).
-    match agentfs_csi::kube::Kube::in_cluster() {
+    let kube = Kube::in_cluster();
+    let disks = node_disks(&cli, &node_id, &layout, &kube)?;
+    if let Some(disks) = &disks {
+        cfg.disks = Arc::new(disks.clone());
+    }
+    match kube {
         Ok(kube) if !cli.namespace.is_empty() => {
             cfg.remotes = Arc::new(agentfs_csi::remotes::LiveRemotes {
                 kube,
@@ -354,6 +381,10 @@ async fn run(cli: Cli) -> Result<(), String> {
     let _node_lock = take_run_lock(&lock)
         .await
         .map_err(|e| format!("taking the node lock {}: {e}", lock.display()))?;
+    // This node's ended helpers wait for it, whatever becomes of the hosts.
+    if let Some(disks) = disks {
+        tokio::spawn(disks.release_loop());
+    }
     let release = Release::of_this_binary().map_err(|e| format!("reading this binary: {e}"))?;
     let (keeper, running) = match KeeperClient::connect(&layout, &release).await {
         Ok(connected) => connected,
@@ -444,6 +475,56 @@ async fn run(cli: Cli) -> Result<(), String> {
         return Err("the host keeper is gone".into());
     }
     Ok(())
+}
+
+/// This node's part of volumes' own disks; none when it was not told where
+/// they are.
+fn node_disks(
+    cli: &Cli,
+    node_id: &str,
+    layout: &Layout,
+    kube: &Result<Kube, KubeError>,
+) -> Result<Option<LiveNodeDisks>, String> {
+    if cli.disks_namespace.is_empty() {
+        return Ok(None);
+    }
+    let kube = kube
+        .as_ref()
+        .map_err(|e| format!("--disks-namespace: {e}"))?;
+    LiveNodeDisks::new(
+        Arc::new(kube.clone()),
+        cli.disks_namespace.clone(),
+        NodeName(node_id.to_owned()),
+        layout.clone(),
+        KUBELET.into(),
+        Arc::new(NodeKernel),
+    )
+    .map(Some)
+    .map_err(|e| format!("reading this node's boot id: {e}"))
+}
+
+/// The kubelet's directory, where it mounts every pod's volumes.
+const KUBELET: &str = "/var/lib/kubelet";
+
+/// What the controller moves volumes' own disks with; none when it was not
+/// told where they are.
+fn disk_holding(cli: &Cli) -> Result<Option<DiskHolding>, String> {
+    if cli.disks_namespace.is_empty() {
+        return Ok(None);
+    }
+    if cli.helper_image.is_empty() {
+        return Err("--disks-namespace needs --helper-image".into());
+    }
+    let kube = Kube::in_cluster().map_err(|e| e.to_string())?;
+    Ok(Some(DiskHolding::new(
+        Arc::new(kube),
+        cli.disks_namespace.clone(),
+        HelperImage {
+            image: cli.helper_image.clone(),
+            pull_policy: cli.helper_pull_policy.clone(),
+            pull_secrets: cli.helper_pull_secrets.clone(),
+        },
+    )))
 }
 
 /// `agentfs-csi hosts`: the host keeper of this node, until SIGTERM or

@@ -75,6 +75,7 @@ that point to it.
 | [The chart's git server as a home](runbooks/home-server.md) | A server-homed volume's repository and login: attaching or removing a kept volume, re-issuing or rotating a login, rotating the certificate, adding an install |
 | [Recovering CSI volumes](runbooks/csi-recovery.md) | Incidents under the CSI driver: a crashed host, a lost hosts pod, a pod that will not mount, a claim that will not delete |
 | [A remote object refused](runbooks/remote-objects.md) | A CSI remote's Secret or grant that a claim or a host start refuses, by kind: missing, not granted, a bad config, a path in the config, an unknown key, a claim namespace left out |
+| [A volume on a disk of its own](runbooks/disk-volumes.md) | A dead node, a disk that stays in use, a disk mounted again and again, disks of deleted claims (`DiskNotFree`, `DiskStillInUse`) |
 | [Upgrading the CSI driver](runbooks/upgrading-the-csi-driver.md) | Rolling a new release onto the nodes, a node that does not switch, a plugin that refuses its hosts pod, moving remotes to remote objects |
 | [Moving a CSI volume](runbooks/moving.md) | A recording-format CSI volume never served (`FAILED_PRECONDITION` naming it), or a volume's files wanted on another node |
 | [The start branch moved](runbooks/start-branch-moved.md) | `StartBranchMoved`: the old branch received commits after a move |

@@ -64,7 +64,10 @@ pub enum HelperPhase {
     /// The disk is mounted and hosts may open it.
     Open,
     /// Told to end; its process waits for the last host to let go.
-    Closing,
+    Closing {
+        /// The hold is still on it.
+        held: bool,
+    },
     /// Its processes ended; its object is left.
     Ended {
         /// The hold is still on it.
@@ -80,6 +83,22 @@ pub struct HelperSeen {
     pub uid: Uid,
     pub phase: HelperPhase,
     pub node_seen: NodeSeen,
+    /// Its pod was given to the node. One that never was has mounted
+    /// nothing, and no node plugin will lift its hold.
+    pub placed: bool,
+}
+
+impl HelperSeen {
+    /// Whether nothing of it can be running: its node is confirmed off, or
+    /// it never reached one.
+    fn off(&self) -> bool {
+        !self.placed || self.node_seen.confirmed_off()
+    }
+
+    /// Whether its node does not answer and nobody says it is off.
+    fn silent(&self) -> bool {
+        matches!(self.node_seen, NodeSeen::NotReady { .. }) && !self.off()
+    }
 }
 
 /// Why a call waits.
@@ -110,8 +129,8 @@ pub enum Step {
     Make(NodeName),
     /// Delete this helper, gracefully and by its uid.
     End(Uid),
-    /// Take the hold off this ended or silent helper: its node is confirmed
-    /// off.
+    /// Take the hold off this ending helper: its node is confirmed off, or it
+    /// never reached one.
     LiftHold(Uid),
     Wait {
         on: NodeName,
@@ -136,9 +155,13 @@ pub fn attach_step(seen: &[HelperSeen], to: &NodeName, at_start: &[Uid]) -> Step
             HelperPhase::Open => Step::Done,
             HelperPhase::Opening => Step::Wait {
                 on: to.clone(),
-                why: Waiting::Mounting,
+                why: if helper.silent() {
+                    Waiting::NodeNotAnswering
+                } else {
+                    Waiting::Mounting
+                },
             },
-            HelperPhase::Closing | HelperPhase::Ended { .. } => let_go(helper, at_start),
+            HelperPhase::Closing { .. } | HelperPhase::Ended { .. } => let_go(helper, at_start),
         },
     }
 }
@@ -156,8 +179,6 @@ fn let_go(helper: &HelperSeen, at_start: &[Uid]) -> Step {
         on: helper.node.clone(),
         why,
     };
-    let off = helper.node_seen.confirmed_off();
-    let silent = matches!(helper.node_seen, NodeSeen::NotReady { .. }) && !off;
     match helper.phase {
         HelperPhase::Opening | HelperPhase::Open => {
             if at_start.contains(&helper.uid) {
@@ -167,11 +188,12 @@ fn let_go(helper: &HelperSeen, at_start: &[Uid]) -> Step {
             }
         }
         // A node that is off never reports its processes ended.
-        HelperPhase::Closing | HelperPhase::Ended { held: true } if off => {
+        HelperPhase::Closing { held: true } | HelperPhase::Ended { held: true } if helper.off() => {
             Step::LiftHold(helper.uid.clone())
         }
-        _ if silent => wait(Waiting::NodeNotAnswering),
-        HelperPhase::Closing => wait(Waiting::HostStillWriting),
+        _ if helper.silent() => wait(Waiting::NodeNotAnswering),
+        HelperPhase::Closing { .. } if !helper.off() => wait(Waiting::HostStillWriting),
+        HelperPhase::Closing { .. } => wait(Waiting::Unmounting),
         HelperPhase::Ended { .. } => wait(Waiting::Unmounting),
     }
 }
@@ -186,10 +208,11 @@ mod tests {
     const TAINTED: NodeSeen = NodeSeen::NotReady {
         out_of_service: true,
     };
-    const PHASES: [HelperPhase; 5] = [
+    const PHASES: [HelperPhase; 6] = [
         HelperPhase::Opening,
         HelperPhase::Open,
-        HelperPhase::Closing,
+        HelperPhase::Closing { held: true },
+        HelperPhase::Closing { held: false },
         HelperPhase::Ended { held: true },
         HelperPhase::Ended { held: false },
     ];
@@ -204,6 +227,7 @@ mod tests {
             uid: Uid(format!("uid-{on}")),
             phase,
             node_seen,
+            placed: true,
         }
     }
 
@@ -266,7 +290,7 @@ mod tests {
                 let step = detach_step(&helpers, &node("a"), &all(&helpers));
                 let held = matches!(
                     phase,
-                    HelperPhase::Closing | HelperPhase::Ended { held: true }
+                    HelperPhase::Closing { held: true } | HelperPhase::Ended { held: true }
                 );
                 assert_eq!(
                     matches!(step, Step::LiftHold(_)),
@@ -283,11 +307,11 @@ mod tests {
         let step = |phase| detach_step(&at(phase), &node("a"), &all(&at(phase)));
         assert_eq!(step(HelperPhase::Open), Step::End(Uid("uid-a".into())));
         assert_eq!(step(HelperPhase::Opening), Step::End(Uid("uid-a".into())));
-        assert_eq!(
-            step(HelperPhase::Closing),
-            waits("a", Waiting::HostStillWriting)
-        );
         for held in [true, false] {
+            assert_eq!(
+                step(HelperPhase::Closing { held }),
+                waits("a", Waiting::HostStillWriting)
+            );
             assert_eq!(
                 step(HelperPhase::Ended { held }),
                 waits("a", Waiting::Unmounting)
@@ -298,13 +322,41 @@ mod tests {
 
     #[test]
     fn a_silent_node_is_answered_at_once_and_never_let_go() {
-        for phase in [HelperPhase::Closing, HelperPhase::Ended { held: true }] {
+        for phase in [
+            HelperPhase::Closing { held: true },
+            HelperPhase::Ended { held: true },
+        ] {
             let helpers = [helper("a", phase, SILENT)];
             let step = detach_step(&helpers, &node("a"), &all(&helpers));
             assert_eq!(step, waits("a", Waiting::NodeNotAnswering));
         }
         assert!(!Waiting::NodeNotAnswering.ends_soon());
         assert!(Waiting::HostStillWriting.ends_soon());
+    }
+
+    /// A node already confirmed off and let go is waited for, not let go
+    /// again and again.
+    #[test]
+    fn a_hold_already_lifted_is_waited_for() {
+        let helpers = [helper("a", HelperPhase::Closing { held: false }, TAINTED)];
+        assert_eq!(
+            detach_step(&helpers, &node("a"), &all(&helpers)),
+            waits("a", Waiting::Unmounting)
+        );
+    }
+
+    /// A pod no node ever got has no node plugin to lift its hold.
+    #[test]
+    fn a_helper_that_never_reached_its_node_is_let_go() {
+        for seen in [NodeSeen::Ready, SILENT] {
+            let mut waiting = helper("a", HelperPhase::Closing { held: true }, seen);
+            waiting.placed = false;
+            let helpers = [waiting];
+            assert_eq!(
+                detach_step(&helpers, &node("a"), &all(&helpers)),
+                Step::LiftHold(Uid("uid-a".into()))
+            );
+        }
     }
 
     /// The taint on a node that answers again is not a confirmation.

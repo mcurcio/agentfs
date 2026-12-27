@@ -1124,7 +1124,8 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   anything, naming the filesystem type.
 - **A node-homed volume never moves.** Moving it to another node is not
   built, and a claim on a class with `startFrom` is refused. A remote-backed
-  volume lives on its home and follows its pod (§15). Copying a volume's files
+  volume lives on its home and follows its pod (§15), and a volume on a disk
+  of its own moves with that disk (§16). Copying a volume's files
   into a new claim on another node is a manual procedure, and the history does
   not continue ([moving](runbooks/moving.md)).
 
@@ -1863,3 +1864,64 @@ provisioner that answers is tested). A node's death is tested on kind with
 the node's kubelet stopped and its containers running, not with a powered
 off node.
 
+## 16. Volumes on a disk of their own
+
+A class with `baseStorageClass: <class>` gives each volume a **disk of its
+own**, made by that other class: an iSCSI volume, a cloud's block storage. The
+volume lives on that disk and nowhere else, needs no remote, and follows its
+pod: Kubernetes attaches the disk to whichever node the pod lands on.
+`deploy/csi/example/disk-storageclass.yaml` is an example.
+
+```
+ namespace agentfs-disks             the pod's node
+ ┌───────────────────────┐           ┌─────────────────────────────────────┐
+ │ claim agentfs-disk-<id>│──disk────▶│ helper pod: keeps the disk mounted, │
+ │ (your storage class)  │           │ and its open mark there             │
+ └───────────────────────┘           │ host: holds the mark, serves the    │
+   the controller makes and          │ volume from the disk to the pod     │
+   ends the helper                   └─────────────────────────────────────┘
+```
+
+**What it asks of the storage class.** A CSI driver that makes disks and
+attaches each to one node at a time (`attachRequired`), a filesystem on a
+block device, and disks any node can use. Anything else is refused when the
+claim is made or at the first start ([configuration](configuration.md)).
+A network filesystem is one of those: nothing could tell when a node has let it
+go.
+
+**When a pod moves.** The old pod's host records what is left and exits. The
+controller ends the old node's helper, which waits for the last host, with no
+time limit. The kubelet unmounts the disk. The node plugin then asks its kernel
+whether anything still uses the device, and only when nothing does takes the
+helper's finalizer off, after which the disk may go to the next node. The new
+host opens the volume where the old one left it. No remote is asked
+anything. A drain takes as long as that does, and leaves the helper alone until
+the volume's pod is gone (a PodDisruptionBudget refuses its eviction, and the
+drain asks again).
+
+**When a node dies** the volume waits. Nothing in the cluster can tell a dead
+node from one that is cut off and still writing, so the disk moves only once
+someone says that the node is off, by the `out-of-service` taint or by
+deleting the Node. An event on the claim says so and names the command
+([disk volumes](runbooks/disk-volumes.md#a-node-stopped-answering)).
+
+**When a host dies** its disk is mounted afresh before the next one starts. A
+kernel that failed to write a page reports it once, and a host that was killed
+may never have heard. What an fsync confirmed is there; the rest is read from
+the disk again, never from the old mount's memory. A host whose recording
+fails, for example because the storage stopped answering, exits by itself, and
+the volume comes back when the storage does.
+
+**When the storage stops,** so does the pod's volume: the disk is the only
+copy a running pod works on. Compare a remote-backed volume (§15), which goes on
+from its cache and waits only to move.
+
+**A deleted claim's disk is always kept.** Its PersistentVolume is set to
+`Retain` before anything is written to it, and DeleteVolume removes nothing.
+Each deleted claim leaves one disk, for you to use again or delete
+([disk volumes](runbooks/disk-volumes.md#disks-of-deleted-claims)).
+
+**Not built:** remotes beside the disk (`mirrors`, `patchRemote`,
+`serverMirror`), fork claims of such a volume, disks that only some nodes can
+use (a zone's), growing the disk, and moving an existing volume onto one.
+Recording is not known to survive a power cut on btrfs; use ext4 or XFS.

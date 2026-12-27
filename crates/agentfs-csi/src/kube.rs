@@ -10,7 +10,9 @@
 //! CreateVolume reading the claim it provisions once, for its uid and
 //! annotations (`crate::controller::LiveClaims`), and the node plugin
 //! reading the remote objects its classes name, each by its name, and
-//! watching those its hosts use (`crate::remotes::LiveRemotes`). REST over
+//! watching those its hosts use (`crate::remotes::LiveRemotes`), and the
+//! controller and the node plugin on a volume's own disk (`crate::disk_holding`,
+//! `crate::node_disk`), through the port [`Api`]. REST over
 //! HTTPS with the pod's projected token and
 //! the cluster's CA, both read at each call (a projected token rotates).
 //! Every other call is csi-provisioner's. A watch is one request the API
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::server_home::{INSTALL_SECRET, Unreached, https_request};
+use crate::server_home::{INSTALL_SECRET, Unreached, https_first_line, https_request};
 
 /// Where an in-cluster pod finds its token and the cluster's CA.
 pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -80,6 +82,81 @@ pub enum Deleted {
     Gone,
 }
 
+/// The Kubernetes API as the parts that keep volumes' own disks use it: a
+/// port, so their rules run in tests against a cluster in memory.
+#[tonic::async_trait]
+pub trait Api: Send + Sync + std::fmt::Debug {
+    /// The object at `path`; none when it does not exist.
+    async fn get(&self, path: &str) -> Result<Option<Value>, KubeError>;
+    /// The collection's items, and the version a [`Api::changed`] starts at.
+    async fn list(&self, path: &str) -> Result<(Vec<Value>, String), KubeError>;
+    async fn create(&self, collection: &str, object: &Value) -> Result<Made, KubeError>;
+    /// Replaces the object; one changed since it was read is refused.
+    async fn replace(&self, path: &str, object: &Value) -> Result<(), KubeError>;
+    /// Deletes the object of this uid, gracefully. `after_dependents` keeps
+    /// the object until what it owns is gone (foreground propagation).
+    async fn delete(
+        &self,
+        path: &str,
+        uid: &str,
+        after_dependents: bool,
+    ) -> Result<Deleted, KubeError>;
+    /// Returns once something in the collection has changed since `from`, or
+    /// at the latest after [`WATCH_SECONDS`]. The caller lists again.
+    async fn changed(&self, path: &str, from: &str) -> Result<(), KubeError>;
+}
+
+#[tonic::async_trait]
+impl Api for Kube {
+    async fn get(&self, path: &str) -> Result<Option<Value>, KubeError> {
+        Kube::get(self, path).await
+    }
+
+    async fn list(&self, path: &str) -> Result<(Vec<Value>, String), KubeError> {
+        Kube::list(self, path).await
+    }
+
+    async fn create(&self, collection: &str, object: &Value) -> Result<Made, KubeError> {
+        Kube::create(self, collection, object, false).await
+    }
+
+    async fn replace(&self, path: &str, object: &Value) -> Result<(), KubeError> {
+        Kube::replace(self, path, object).await
+    }
+
+    async fn delete(
+        &self,
+        path: &str,
+        uid: &str,
+        after_dependents: bool,
+    ) -> Result<Deleted, KubeError> {
+        let mut options = delete_options(uid);
+        if after_dependents {
+            options["propagationPolicy"] = json!("Foreground");
+        }
+        self.delete_with(path, &options).await
+    }
+
+    async fn changed(&self, path: &str, from: &str) -> Result<(), KubeError> {
+        let query = watch_path(path, from);
+        let (status, line) = https_first_line(
+            &self.ca,
+            &format!("{}{query}", self.base),
+            &[self.authorization()?],
+        )
+        .await?;
+        match status {
+            // An event, the watch's end, or an ERROR event (the version is
+            // gone): each is answered by a new list.
+            200 | 410 => Ok(()),
+            _ => {
+                let body = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                Err(Self::refused(&format!("GET {query}"), status, &body))
+            }
+        }
+    }
+}
+
 /// The API server reached from inside the cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kube {
@@ -127,6 +204,17 @@ impl Kube {
         ))
     }
 
+    /// The header of the pod's token, read now.
+    fn authorization(&self) -> Result<(&'static str, String), KubeError> {
+        let token = std::fs::read_to_string(&self.token).map_err(|e| {
+            KubeError::Unreached(format!(
+                "the pod's token {}: {e} (is it mounted?)",
+                self.token.display()
+            ))
+        })?;
+        Ok(("authorization", format!("Bearer {}", token.trim())))
+    }
+
     /// One request with the pod's token: the answer's status and body.
     async fn send(
         &self,
@@ -134,13 +222,7 @@ impl Kube {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Vec<u8>), KubeError> {
-        let token = std::fs::read_to_string(&self.token).map_err(|e| {
-            KubeError::Unreached(format!(
-                "the pod's token {}: {e} (is it mounted?)",
-                self.token.display()
-            ))
-        })?;
-        let mut headers = vec![("authorization", format!("Bearer {}", token.trim()))];
+        let mut headers = vec![self.authorization()?];
         if body.is_some() {
             headers.push(("content-type", "application/json".to_owned()));
         }
@@ -259,9 +341,11 @@ impl Kube {
     ///
     /// [`KubeError`].
     pub async fn delete(&self, path: &str, uid: &str) -> Result<Deleted, KubeError> {
-        let (status, body) = self
-            .call("DELETE", path, Some(&delete_options(uid)))
-            .await?;
+        self.delete_with(path, &delete_options(uid)).await
+    }
+
+    async fn delete_with(&self, path: &str, options: &Value) -> Result<Deleted, KubeError> {
+        let (status, body) = self.call("DELETE", path, Some(options)).await?;
         match status {
             200 | 202 => Ok(Deleted::Deleted),
             404 | 409 => Ok(Deleted::Gone),

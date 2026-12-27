@@ -99,8 +99,9 @@ use crate::csi::v1::{
     CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse, Topology,
     ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse, Volume,
 };
+use crate::disk_objects::ClaimRef;
 use crate::error::Error;
-use crate::identity::{PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
+use crate::identity::{DISK_TOPOLOGY_KEY, PLUGIN_TOPOLOGY_KEY, TOPOLOGY_KEY};
 use crate::kube::{Kube, KubeError, Made};
 use crate::layout::{Layout, validate_handle};
 use crate::params::{
@@ -258,11 +259,23 @@ pub fn topology(node_id: &str) -> Topology {
 }
 
 /// What NodeGetInfo reports: this node's segment and the plugin's
-/// (`{TOPOLOGY_KEY: node_id, PLUGIN_TOPOLOGY_KEY: "true"}`).
-pub fn node_topology(node_id: &str) -> Topology {
+/// (`{TOPOLOGY_KEY: node_id, PLUGIN_TOPOLOGY_KEY: "true"}`), and with
+/// `disks` that of volumes' own disks (`{DISK_TOPOLOGY_KEY: "true"}`).
+pub fn node_topology(node_id: &str, disks: bool) -> Topology {
     let mut t = topology(node_id);
     t.segments.extend(plugin_topology().segments);
+    if disks {
+        t.segments.extend(disk_topology().segments);
+    }
     t
+}
+
+/// The topology of a volume on a disk of its own: any node whose plugin
+/// can use one (`{DISK_TOPOLOGY_KEY: "true"}`).
+pub fn disk_topology() -> Topology {
+    Topology {
+        segments: [(DISK_TOPOLOGY_KEY.to_owned(), "true".to_owned())].into(),
+    }
 }
 
 /// A remote-backed volume's topology: any node where the plugin runs
@@ -305,6 +318,10 @@ fn check_accessible(req: &CreateVolumeRequest, node_id: &str) -> Result<(), Erro
 /// source's planned stop.
 pub const FORK_OF_REMOTE: &str = "forks of remote-backed volumes are not built";
 
+/// What a fork claim of a source on a disk of its own is told, for the same
+/// reasons.
+pub const FORK_OF_DISK: &str = "forks of volumes on a disk of their own are not built";
+
 /// What a create or delete on the chart's git server without the install
 /// login is told.
 pub const NO_INSTALL_LOGIN: &str = "a volume on the chart's git server is made with the install \
@@ -314,7 +331,8 @@ pub const NO_INSTALL_LOGIN: &str = "a volume on the chart's git server is made w
 
 /// What DeleteVolume logs on a node with no claim record of the volume.
 pub const NO_CLAIM_RECORD: &str = "no claim record on this node; nothing removed (a \
-    remote-backed volume stays on its home, under its prefix)";
+    remote-backed volume stays on its home, under its prefix, and one on a disk of its own on \
+    that disk)";
 
 /// What CreateVolume and DeleteVolume do on the chart's git server, as
 /// ports: the volume's start lock, the admin's three requests, the volume's
@@ -366,7 +384,7 @@ pub trait ServerOps: Send + Sync {
 fn server_repos(identity: &ClaimIdentity) -> Vec<&ServerRepo> {
     let home = match &identity.home {
         VolumeHome::Server(repo) => Some(repo),
-        VolumeHome::Node | VolumeHome::Remote(_) => None,
+        VolumeHome::Node | VolumeHome::Disk | VolumeHome::Remote(_) => None,
     };
     home.into_iter()
         .chain(identity.server_mirror.as_ref())
@@ -1065,6 +1083,11 @@ impl ControllerService {
                 )
                 .await;
         }
+        if let Some(class) = &params.base_class {
+            return self
+                .create_on_disk(req, &params, class, capacity_bytes, claim.as_ref())
+                .await;
+        }
         check_accessible(req, node_id)?;
         let claim = ClaimKind::Volume {
             name: params.name().clone(),
@@ -1156,9 +1179,9 @@ impl ControllerService {
         }
         let handle = params.handle();
         match params.home() {
-            VolumeHome::Node => {
+            VolumeHome::Node | VolumeHome::Disk => {
                 return Err(Error::Internal(
-                    "create_on_home of a node-homed class".into(),
+                    "create_on_home of a class without a home remote".into(),
                 ));
             }
             VolumeHome::Remote(remote) => {
@@ -1212,6 +1235,57 @@ impl ControllerService {
         })
     }
 
+    /// CreateVolume of a class with `baseStorageClass`: the volume's own
+    /// disk is claimed from that class for this node, and waited for. The
+    /// volume itself is made on it at its first NodePublish, once a node has
+    /// the disk mounted. Nothing is written on this node: the disk's claim is
+    /// the create's record, so a repeated call finds it.
+    async fn create_on_disk(
+        &self,
+        req: &CreateVolumeRequest,
+        params: &VolumeParams,
+        class: &str,
+        capacity_bytes: i64,
+        claim: Option<&ClaimObject>,
+    ) -> Result<CreateVolumeResponse, Error> {
+        let handle = params.handle();
+        let bytes = u64::try_from(capacity_bytes)
+            .ok()
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| {
+                Error::InvalidArgument(
+                    "a volume on a disk of its own needs the size its claim requests".into(),
+                )
+            })?;
+        let served = claim.and_then(|claim| {
+            Some(ClaimRef {
+                namespace: req.parameters.get(PVC_NAMESPACE)?.clone(),
+                name: req.parameters.get(PVC_NAME)?.clone(),
+                uid: claim.uid.clone(),
+            })
+        });
+        self.supervisor
+            .config()
+            .disks
+            .make(&handle, class, bytes, served.as_ref())
+            .await?;
+        eprintln!(
+            "claimed a disk of StorageClass {class} for volume {handle} of claim {} (agentfs \
+             volume {})",
+            req.name,
+            params.name(),
+        );
+        Ok(CreateVolumeResponse {
+            volume: Some(Volume {
+                capacity_bytes,
+                volume_id: handle,
+                volume_context: params.to_context(),
+                content_source: None,
+                accessible_topology: vec![disk_topology()],
+            }),
+        })
+    }
+
     /// CreateVolume of a fork class with the source claim `source`: a keyed
     /// fork of the source's tree under the claim's handle, made on the
     /// source volume's host.
@@ -1237,7 +1311,8 @@ impl ControllerService {
         let Some(source_record) = records::load_claim(layout, source)? else {
             return Err(Error::FailedPrecondition(format!(
                 "source volume {source} is not on node {node_id}: a fork claim is made on its \
-                 source's node (give its pod affinity to the source's pods), and {FORK_OF_REMOTE}"
+                 source's node (give its pod affinity to the source's pods), and {FORK_OF_REMOTE}, \
+                 and {FORK_OF_DISK}"
             )));
         };
         // The source's tree: a volume's root, or a fork claim's fork (which
@@ -1247,6 +1322,9 @@ impl ControllerService {
             ClaimKind::Fork { source: dir } => (dir, TreeRef::Fork(fork_key(source)?)),
             ClaimKind::Remote { .. } => {
                 return Err(Error::InvalidArgument(FORK_OF_REMOTE.into()));
+            }
+            ClaimKind::Disk { .. } => {
+                return Err(Error::InvalidArgument(FORK_OF_DISK.into()));
             }
         };
         let key = fork_key(handle)?;
@@ -1392,6 +1470,16 @@ impl ControllerService {
                 Ok(())
             }
             ClaimKind::Remote { home, .. } => self.keep_on_home(handle, &home).await,
+            ClaimKind::Disk { .. } => {
+                if let Some(published) = self.supervisor.in_use(handle).await {
+                    return Err(in_use(handle, &published));
+                }
+                eprintln!(
+                    "kept volume {handle} on its disk: a deleted claim's disk stays, to be bound \
+                     again or deleted by hand (docs/runbooks/disk-volumes.md)"
+                );
+                Ok(())
+            }
             ClaimKind::Volume { .. } => {
                 if let Some(published) = self.supervisor.in_use(handle).await {
                     return Err(in_use(handle, &published));
@@ -1494,10 +1582,10 @@ pub(crate) fn validate(
     validate_handle(handle).map_err(|_| not_found())?;
     // A remote-backed volume is on its home, not on a node: the answer for
     // a context naming one is optimistic, since no node holds a record of
-    // it and the home is not asked.
-    let remote =
-        VolumeContext::parse(handle, &req.volume_context).is_ok_and(|context| context.is_remote());
-    if !remote && records::load_claim(layout, handle)?.is_none() {
+    // it and the home is not asked. So it is for one on a disk of its own.
+    let elsewhere = VolumeContext::parse(handle, &req.volume_context)
+        .is_ok_and(|context| context.is_remote() || context.is_disk());
+    if !elsewhere && records::load_claim(layout, handle)?.is_none() {
         return Err(not_found());
     }
     Ok(match volume::check_capabilities(&req.volume_capabilities) {
@@ -1527,8 +1615,14 @@ impl Controller for ControllerService {
         // A remote-backed create writes only its own scratch state area,
         // under its handle's start lock, and may wait on its home: it never
         // holds the other calls up.
+        // Nor does one that waits for a disk, which writes nothing here.
         if !is_fork_class(&req.parameters)
-            && req.parameters.contains_key(crate::params::HOME_REMOTE)
+            && [
+                crate::params::HOME_REMOTE,
+                crate::params::BASE_STORAGE_CLASS,
+            ]
+            .iter()
+            .any(|key| req.parameters.contains_key(*key))
         {
             return Ok(Response::new(self.create_volume(&req).await?));
         }

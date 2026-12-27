@@ -10,7 +10,9 @@
 //! answers only once the home holds every recorded change, so the new
 //! node's NodePublish lays out from a home that has it all.
 //!
-//! Neither call does any work: the order is Kubernetes'.
+//! For those neither call does any work: the order is Kubernetes'. A volume
+//! on a disk of its own is another matter: the controller Deployment opens
+//! the disk on the pod's node and lets it go again ([`DiskHolding`]).
 //!
 //! - A remote-backed volume is attached to any node: a context whose
 //!   identity record names a home, or this node's claim record of a
@@ -31,11 +33,13 @@
 //! - An id that is neither, with a context that names no agentfs volume,
 //!   is `NOT_FOUND`.
 //!
-//! ControllerUnpublish is always a success: nothing was done at attach.
+//! ControllerUnpublish answers once the node has no disk of the volume's,
+//! which is at once for a volume that has none.
 
 use std::collections::HashMap;
 use std::path::Path;
 
+use agentfs_contracts::volume::VolumeId;
 use tonic::{Request, Response, Status};
 
 use crate::csi::v1::controller_server::Controller;
@@ -47,6 +51,8 @@ use crate::csi::v1::{
     CreateVolumeResponse, DeleteVolumeRequest, DeleteVolumeResponse,
     ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse,
 };
+use crate::disk::NodeName;
+use crate::disk_holding::DiskHolding;
 use crate::error::Error;
 use crate::layout::{Layout, validate_handle};
 use crate::params::{ParamError, VolumeContext};
@@ -65,6 +71,8 @@ pub struct Held<'a> {
 enum Context {
     /// A remote-backed volume: any node.
     Remote,
+    /// A volume on a disk of its own: any node, once the disk is there.
+    Disk,
     /// A node-homed volume or a fork claim: one node.
     OnNode,
     /// No agentfs volume.
@@ -77,6 +85,7 @@ enum Context {
 fn context(handle: &str, attributes: &HashMap<String, String>) -> (Context, Option<ParamError>) {
     match VolumeContext::parse(handle, attributes) {
         Ok(context) if context.is_remote() => (Context::Remote, None),
+        Ok(context) if context.is_disk() => (Context::Disk, None),
         Ok(_) => (Context::OnNode, None),
         Err(e) => (Context::Unknown, Some(e)),
     }
@@ -116,6 +125,15 @@ pub fn publish(
         return Err(Error::NotFound(format!("volume {handle} does not exist")));
     }
     let (context, refused) = context(handle, &req.volume_context);
+    if context == Context::Disk {
+        // The controller Deployment has opened it there by now.
+        return match held {
+            None => attached,
+            Some(_) => Err(Error::FailedPrecondition(format!(
+                "volume {handle} is on a disk of its own: the controller Deployment attaches it"
+            ))),
+        };
+    }
     // A context whose identity names a home decides; else this node's
     // claim record names the volume's kind where it has one (only a node
     // plugin's own attach, `held`, reads it). The controller Deployment
@@ -133,8 +151,7 @@ pub fn publish(
     let remote = match (context, recorded) {
         (Context::Remote, _) => true,
         (_, Some(remote)) => remote,
-        (Context::OnNode, None) => false,
-        (Context::Unknown, None) => false,
+        (Context::OnNode | Context::Disk | Context::Unknown, None) => false,
     };
     if remote {
         // Any node lays a remote-backed volume out from its home.
@@ -171,7 +188,8 @@ pub fn publish(
     attached
 }
 
-/// ControllerUnpublishVolume: always done, since attaching did nothing.
+/// ControllerUnpublishVolume of a node plugin: always done, since attaching
+/// did nothing.
 pub fn unpublish(req: &ControllerUnpublishVolumeRequest) -> Result<(), Error> {
     required(&req.volume_id, "the volume id")
 }
@@ -202,7 +220,49 @@ pub fn capabilities(with: &[rpc::Type]) -> ControllerGetCapabilitiesResponse {
 /// attach step only, holding no volume. Every other call is
 /// `UNIMPLEMENTED`: each node plugin provisions its own node's volumes.
 #[derive(Debug, Clone, Default)]
-pub struct AttachService;
+pub struct AttachService {
+    /// Moves volumes' own disks; none outside a cluster, where such a
+    /// volume is refused.
+    pub disks: Option<DiskHolding>,
+}
+
+impl AttachService {
+    async fn attach(
+        &self,
+        req: &ControllerPublishVolumeRequest,
+    ) -> Result<ControllerPublishVolumeResponse, Error> {
+        let answer = publish(None, req)?;
+        if context(&req.volume_id, &req.volume_context).0 == Context::Disk {
+            let disks = self.disks.as_ref().ok_or_else(|| {
+                Error::FailedPrecondition(format!(
+                    "volume {} is on a disk of its own, and this controller was not told where \
+                     disks are kept (--disks-namespace)",
+                    req.volume_id
+                ))
+            })?;
+            disks
+                .open(&req.volume_id, &NodeName(req.node_id.clone()))
+                .await?;
+        }
+        Ok(answer)
+    }
+
+    /// The call carries no context, so every volume is asked about; one
+    /// whose handle is no volume id never had a disk.
+    async fn detach(&self, req: &ControllerUnpublishVolumeRequest) -> Result<(), Error> {
+        unpublish(req)?;
+        let Some(disks) = &self.disks else {
+            return Ok(());
+        };
+        if req.volume_id.parse::<VolumeId>().is_err() {
+            return Ok(());
+        }
+        required(&req.node_id, "the node id")?;
+        disks
+            .let_go(&req.volume_id, &NodeName(req.node_id.clone()))
+            .await
+    }
+}
 
 const NODE_PLUGINS_ONLY: &str = "the controller Deployment serves only ControllerPublish and \
                                  ControllerUnpublish; each node plugin serves the other calls";
@@ -227,14 +287,14 @@ impl Controller for AttachService {
         &self,
         request: Request<ControllerPublishVolumeRequest>,
     ) -> Result<Response<ControllerPublishVolumeResponse>, Status> {
-        Ok(Response::new(publish(None, &request.into_inner())?))
+        Ok(Response::new(self.attach(&request.into_inner()).await?))
     }
 
     async fn controller_unpublish_volume(
         &self,
         request: Request<ControllerUnpublishVolumeRequest>,
     ) -> Result<Response<ControllerUnpublishVolumeResponse>, Status> {
-        unpublish(&request.into_inner())?;
+        self.detach(&request.into_inner()).await?;
         Ok(Response::new(ControllerUnpublishVolumeResponse {}))
     }
 
@@ -394,6 +454,31 @@ mod tests {
             code(publish(None, &request("f", "a", &[("source", pv)]))),
             "ok"
         );
+    }
+
+    /// A volume on a disk is attached by a controller that moves disks, and
+    /// by nothing else.
+    #[tokio::test]
+    async fn a_volume_on_a_disk_is_attached_by_the_controller_alone() {
+        let parameters = HashMap::from([("baseStorageClass".to_owned(), "fast".to_owned())]);
+        let params =
+            VolumeParams::from_create("pvc-1", &parameters, None, Default::default()).unwrap();
+        let context: Vec<_> = params.to_context().into_iter().collect();
+        let request = request(&params.handle(), "a", &pairs(&context));
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path().into());
+        let plugin = Held {
+            layout: &layout,
+            node_id: "a",
+        };
+        assert!(matches!(
+            publish(Some(plugin), &request),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            AttachService::default().attach(&request).await,
+            Err(Error::FailedPrecondition(_))
+        ));
     }
 
     fn layout_at(base: &Path) -> Layout {

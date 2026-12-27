@@ -207,6 +207,7 @@ mod tests {
                     volume: "pvc-1".into(),
                     name: VolumeName::parse("apps.data.pvc-1").unwrap(),
                     home: None,
+                    disk: None,
                     dropped: Vec::new(),
                 }),
             },
@@ -219,6 +220,7 @@ mod tests {
                     volume: "pvc-1".into(),
                     name: VolumeName::parse("apps.data.pvc-1").unwrap(),
                     home: None,
+                    disk: None,
                     dropped: vec![
                         "backup=missing"
                             .parse::<agentfs_contracts::host::DroppedRemote>()

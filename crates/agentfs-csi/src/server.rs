@@ -116,9 +116,10 @@ impl BoundSocket {
     pub async fn serve_attach(
         self,
         identity: IdentityService,
+        attach: AttachService,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), ServerError> {
-        self.serve_services(identity, AttachService, None::<NodeService>, shutdown)
+        self.serve_services(identity, attach, None::<NodeService>, shutdown)
             .await
     }
 

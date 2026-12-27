@@ -59,7 +59,7 @@ pub struct ClaimIdentity {
 
 impl ClaimIdentity {
     /// The record's one text form, the value of [`IDENTITY_KEY`]: JSON with
-    /// `version`, `volume` (`name`, `id`), `home` (`kind` `node`, `remote`
+    /// `version`, `volume` (`name`, `id`), `home` (`kind` `node`, `disk`, `remote`
     /// with `remote`, or `server` with `install`, `path` and `role`) and
     /// `serverMirror`. [`parse`] reads exactly what this writes.
     pub fn to_context(&self) -> String {
@@ -71,6 +71,7 @@ impl ClaimIdentity {
             },
             home: match &self.home {
                 VolumeHome::Node => WireHome::Node,
+                VolumeHome::Disk => WireHome::Disk,
                 VolumeHome::Remote(remote) => WireHome::Remote {
                     remote: remote.as_str().to_owned(),
                 },
@@ -105,6 +106,7 @@ struct WireVolume {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum WireHome {
     Node,
+    Disk,
     Remote { remote: String },
     Server(WireRepo),
 }
@@ -244,6 +246,7 @@ pub fn parse(
     }
     let home = match wire.home {
         WireHome::Node => VolumeHome::Node,
+        WireHome::Disk => VolumeHome::Disk,
         WireHome::Remote { remote } => {
             if remote == SERVER_REMOTE {
                 return Err(malformed(format!(
@@ -549,6 +552,7 @@ mod tests {
         let remote = VolumeHome::Remote(RemoteName::parse("origin").unwrap());
         for record in [
             identity(VolumeHome::Node, None),
+            identity(VolumeHome::Disk, None),
             identity(remote.clone(), None),
             identity(VolumeHome::Server(repo(Role::Home)), None),
             identity(VolumeHome::Node, Some(repo(Role::Plain))),
