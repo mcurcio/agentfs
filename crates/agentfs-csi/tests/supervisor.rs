@@ -32,7 +32,7 @@ use agentfs_csi::launcher::{
     host_spec, push_line,
 };
 use agentfs_csi::layout::{Layout, target_key};
-use agentfs_csi::mounter::Mounter;
+use agentfs_csi::mounter::{MountHolder, Mounter};
 use agentfs_csi::node_disk::{DiskHere, MountUse, NodeDisks};
 use agentfs_csi::node_switch::{
     Holder, NodePod, PodUid, RolloutState, SwitchEvent, SwitchState, SwitchStep,
@@ -576,6 +576,15 @@ impl Mounter for Table {
             .get(path)
             .and_then(|s| s.last().cloned())
             .unwrap_or(MountState::NotMounted))
+    }
+    fn filesystem(&self, path: &Path) -> Option<String> {
+        Some(format!("fs of {}", path.display()))
+    }
+    fn holders(&self, filesystem: &str) -> Vec<MountHolder> {
+        vec![MountHolder {
+            process: "backup (pid 7)".into(),
+            mounted_at: Some(format!("/copy of {filesystem}").into()),
+        }]
     }
 }
 
@@ -3092,6 +3101,8 @@ struct DiskSeen {
     /// Classes asked for a disk.
     classes: Vec<String>,
     mark: Option<Mark>,
+    /// What the claim was told.
+    told: Vec<String>,
 }
 
 impl FakeDisk {
@@ -3140,6 +3151,9 @@ impl NodeDisks for FakeDisk {
         state.mounts += 1;
         Ok(())
     }
+    async fn tell_in_use(&self, _: &str, message: &str) {
+        self.state.lock().unwrap().told.push(message.into());
+    }
 }
 
 /// A node whose claim [`DISK_ID`] is on a disk of its own.
@@ -3183,6 +3197,36 @@ fn opened(n: &Node) -> Option<String> {
         panic!("{record:?}");
     };
     opened.map(|mount| mount.helper)
+}
+
+/// A closed view another container still has mounted keeps the disk: the claim
+/// is told who has it, once, and the unpublish ends when they let go.
+#[tokio::test(start_paused = true)]
+async fn a_claim_is_told_who_keeps_its_closed_view() {
+    let (n, disk, sup) = disk_node();
+    let a = n.target("a");
+    sup.publish(n.view(DISK_ID, DISK_ID, &a)).await.unwrap();
+    let close = format!("close {}", a.display());
+    n.fake.hold(&close);
+    let unpublish = {
+        let (sup, a) = (sup.clone(), a.clone());
+        tokio::spawn(async move { sup.unpublish(DISK_ID, &a).await })
+    };
+    n.fake.until(&close, 1).await;
+    assert!(disk.state.lock().unwrap().told.is_empty());
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let told = disk.state.lock().unwrap().told.clone();
+    let [told] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let copy = format!(
+        "backup (pid 7) has it mounted at /copy of fs of {}",
+        a.display()
+    );
+    assert!(told.contains(&copy), "{told}");
+    assert!(!unpublish.is_finished());
+    n.fake.release(&close);
+    unpublish.await.unwrap().unwrap();
 }
 
 /// The first publish makes the volume on its disk, once; a later one finds

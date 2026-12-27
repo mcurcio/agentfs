@@ -1293,7 +1293,16 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   each namespace's volume kept out of the other's repository, and the
   NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
-  while the first fork keeps landing in its source); `ci/e2e-csi-remotes.sh`
+  while the first fork keeps landing in its source); `ci/e2e-csi-disk.sh`
+  (a volume on a disk of its own and no remote, on two workers and the test
+  driver `ci/disk-driver`, which records any disk two filesystems use at
+  once: a pod that appends and fsyncs until it is killed loses no line over
+  two drains and its host's SIGKILL; a drain with the kubelet restarted
+  between its two unmounts leaves nothing mounted; the disk stays with its
+  node while another container has the pod's view, or a file of the disk,
+  open, and an event names it; the policies' refusals; a deleted claim's disk
+  kept. A dead node, a storage outage and a power cut under such a volume are
+  not tested); `ci/e2e-csi-remotes.sh`
   (remote objects, each a release of `charts/agentfs-remote`: one added
   after the install serving a new claim, its copy 0700 with 0600 files; a
   credential rotated by the chart's upgrade reaching the next push after a

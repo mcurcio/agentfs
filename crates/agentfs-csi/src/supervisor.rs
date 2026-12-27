@@ -185,6 +185,9 @@ pub fn next_backoff(prev: Option<Duration>, uptime: Duration, cfg: &Backoff) -> 
     }
 }
 
+/// How long a closed view may stay in use before the log says by whom.
+const VIEW_HELD_AFTER: Duration = Duration::from_secs(10);
+
 /// The node plugin's settings.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -3162,7 +3165,7 @@ impl Supervisor {
         loop {
             let tried = self.host_of(&volume);
             if let Some((client, _)) = &tried {
-                match client.call(Request::Close { at: target.into() }).await {
+                match self.close_view(client, &volume, target).await {
                     Ok(Reply::Closed) => {}
                     Ok(Reply::Refused(refusal)) => return Err(refused(refusal)),
                     Ok(other) => {
@@ -3189,6 +3192,50 @@ impl Supervisor {
             self.stop_if_idle(&volume).await;
             return Ok(());
         }
+    }
+
+    /// Asks `client` to close the view at `target`. It answers once the
+    /// kernel has let the view go, so another container's private copy of
+    /// the node's mounts holds the answer back: after [`VIEW_HELD_AFTER`] the
+    /// log says who has one, and so does the claim of a volume on a disk of
+    /// its own, whose disk waits too.
+    async fn close_view(
+        &self,
+        client: &HostClient,
+        volume: &str,
+        target: &Path,
+    ) -> Result<Reply, HostGone> {
+        let filesystem = self.mounter.filesystem(target);
+        let closed = client.call(Request::Close { at: target.into() });
+        tokio::pin!(closed);
+        tokio::select! {
+            answer = &mut closed => return answer,
+            () = tokio::time::sleep(VIEW_HELD_AFTER) => {}
+        }
+        let mounter = Arc::clone(&self.mounter);
+        let holders = tokio::task::spawn_blocking(move || {
+            filesystem.map_or_else(Vec::new, |f| mounter.holders(&f))
+        });
+        let holders: Vec<String> = holders
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let who = if holders.is_empty() {
+            "a process outside the pod has a file of it open".into()
+        } else {
+            holders.join("; ")
+        };
+        let message = format!(
+            "volume {volume}: its pod on node {} is gone, and its view at {} is still in use: \
+             {who} (docs/runbooks/csi-recovery.md)",
+            self.cfg.node_id,
+            target.display()
+        );
+        eprintln!("{message}");
+        self.cfg.disks.tell_in_use(volume, &message).await;
+        closed.await
     }
 
     /// A remote-backed claim's NodeUnpublish: its host asked `unpublish`,

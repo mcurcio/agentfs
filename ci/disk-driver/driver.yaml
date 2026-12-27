@@ -1,0 +1,102 @@
+# The test-only disk driver (driver.py) on ci/kind/two-workers-disks.yaml. The
+# sidecars' tags are the agentfs driver's own: ci/e2e-csi-disk.sh puts them in
+# place of `:pinned`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: disk-driver
+  labels: { pod-security.kubernetes.io/enforce: privileged }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: disk-driver, namespace: disk-driver }
+---
+# A throwaway cluster: the sidecars' own roles are not what is tested.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: disk-driver }
+subjects: [{ kind: ServiceAccount, name: disk-driver, namespace: disk-driver }]
+roleRef: { kind: ClusterRole, name: cluster-admin, apiGroup: rbac.authorization.k8s.io }
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata: { name: disk.test.agentfs }
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  volumeLifecycleModes: [Persistent]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: { name: test-disk }
+provisioner: disk.test.agentfs
+parameters: { csi.storage.k8s.io/fstype: ext4 }
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+---
+# On the control plane, which no step drains.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: controller, namespace: disk-driver }
+spec:
+  selector: { matchLabels: { app: disk-driver-controller } }
+  template:
+    metadata: { labels: { app: disk-driver-controller } }
+    spec:
+      serviceAccountName: disk-driver
+      nodeSelector: { node-role.kubernetes.io/control-plane: "" }
+      tolerations: [{ operator: Exists }]
+      containers:
+        - name: driver
+          image: disk-driver:ci
+          args: [controller, --node=controller]
+          volumeMounts:
+            - { name: socket, mountPath: /csi }
+            - { name: disks, mountPath: /disks }
+        - name: provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:pinned
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts: [{ name: socket, mountPath: /csi }]
+        - name: attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:pinned
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts: [{ name: socket, mountPath: /csi }]
+      volumes:
+        - { name: socket, emptyDir: {} }
+        - { name: disks, hostPath: { path: /var/lib/test-disks, type: Directory } }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: node, namespace: disk-driver }
+spec:
+  selector: { matchLabels: { app: disk-driver-node } }
+  template:
+    metadata: { labels: { app: disk-driver-node } }
+    spec:
+      serviceAccountName: disk-driver
+      containers:
+        - name: driver
+          image: disk-driver:ci
+          args: [node, --node=$(NODE)]
+          env:
+            - { name: NODE, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+          securityContext: { privileged: true }
+          volumeMounts:
+            - { name: socket, mountPath: /csi }
+            - { name: disks, mountPath: /disks }
+            - { name: dev, mountPath: /dev }
+            - { name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional }
+        - name: registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:pinned
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/disk.test.agentfs/csi.sock
+          volumeMounts:
+            - { name: socket, mountPath: /csi }
+            - { name: registration, mountPath: /registration }
+      volumes:
+        - { name: socket, hostPath: { path: /var/lib/kubelet/plugins/disk.test.agentfs, type: DirectoryOrCreate } }
+        - { name: registration, hostPath: { path: /var/lib/kubelet/plugins_registry, type: Directory } }
+        - { name: disks, hostPath: { path: /var/lib/test-disks, type: Directory } }
+        - { name: dev, hostPath: { path: /dev, type: Directory } }
+        - { name: kubelet, hostPath: { path: /var/lib/kubelet, type: Directory } }

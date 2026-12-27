@@ -56,7 +56,8 @@ move goes on by itself.
 
 **It shows as** a drain that does not end, or a pod waiting for its disk, and an
 event `DiskStillInUse` on the claim. The old node's kernel still has the disk's
-filesystem open. The event names the process whose mounts show it, and where.
+filesystem open, or the closed view the pod had of the volume. The event names
+the processes that have either mounted, and where, or a file of it open.
 
 Usually this is another privileged container with a private copy of the
 node's mounts, taken while the disk was mounted: a monitoring or backup agent

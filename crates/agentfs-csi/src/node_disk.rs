@@ -33,6 +33,7 @@ use crate::error::Error;
 use crate::helper;
 use crate::kube::{Api, KubeError};
 use crate::layout::Layout;
+use crate::mounter::{MountHolder, holders_of};
 
 /// How long CreateVolume waits for the disk; the provisioner asks again.
 const MAKE_LIMIT: Duration = Duration::from_secs(120);
@@ -90,6 +91,9 @@ pub trait NodeDisks: Send + Sync + std::fmt::Debug {
     /// Asks for a new mount in place of `spent`. No host of the volume may
     /// be running. The new one is found by a later [`NodeDisks::here`].
     async fn fresh_mount(&self, volume: &str, spent: &MountUse) -> Result<(), Error>;
+    /// Says on the claim `volume` serves what keeps this node from letting
+    /// its disk go. Nothing for a volume on no disk of its own.
+    async fn tell_in_use(&self, _volume: &str, _message: &str) {}
 }
 
 /// No disks: outside a cluster, or a driver installed without them.
@@ -121,13 +125,6 @@ impl NodeDisks for NoDisks {
     }
 }
 
-/// A process that has a disk mounted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Holder {
-    pub process: String,
-    pub mounted_at: PathBuf,
-}
-
 /// What is asked of this node's kernel.
 pub trait Kernel: Send + Sync + std::fmt::Debug {
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
@@ -136,7 +133,7 @@ pub trait Kernel: Send + Sync + std::fmt::Debug {
     /// An ordinary unmount: refused while something uses the mount.
     fn unmount(&self, path: &Path) -> io::Result<()>;
     /// The processes whose mount table has the device.
-    fn holders(&self, device: &BlockDevice) -> Vec<Holder>;
+    fn holders(&self, device: &BlockDevice) -> Vec<MountHolder>;
 }
 
 /// The real one. The plugin sees every process of the node (`hostPID`).
@@ -160,34 +157,10 @@ impl Kernel for NodeKernel {
         rustix::mount::unmount(path, rustix::mount::UnmountFlags::empty()).map_err(io::Error::from)
     }
 
-    fn holders(&self, device: &BlockDevice) -> Vec<Holder> {
-        let mut found: Vec<Holder> = Vec::new();
-        let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-        for process in processes {
-            let name = process.file_name();
-            let Some(pid) = name.to_str().filter(|n| n.parse::<u32>().is_ok()) else {
-                continue;
-            };
-            let Ok(table) = std::fs::read_to_string(process.path().join("mountinfo")) else {
-                continue;
-            };
-            let Some(mount) = mountinfo::parse(&table)
-                .into_iter()
-                .find(|m| BlockDevice::of(m).is_ok_and(|d| d == *device))
-            else {
-                continue;
-            };
-            let command = std::fs::read_to_string(process.path().join("comm")).unwrap_or_default();
-            let holder = Holder {
-                process: format!("{} (pid {pid})", command.trim()),
-                mounted_at: mount.mountpoint,
-            };
-            // The processes of one container show the same table.
-            if !found.iter().any(|h| h.mounted_at == holder.mounted_at) {
-                found.push(holder);
-            }
-        }
-        found
+    fn holders(&self, device: &BlockDevice) -> Vec<MountHolder> {
+        holders_of(&format!("{}:{}", device.major, device.minor), |m| {
+            BlockDevice::of(m).is_ok_and(|d| d == *device)
+        })
     }
 }
 
@@ -245,7 +218,7 @@ fn record_path(layout: &Layout, helper: &str) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
     Free,
-    InUse(Vec<Holder>),
+    InUse(Vec<MountHolder>),
 }
 
 /// How a round of the release loop ended.
@@ -640,16 +613,16 @@ impl LiveNodeDisks {
         gone(&record, std::fs::remove_file(&record))
     }
 
-    async fn tell_holders(&self, pod: &Value, holders: &[Holder]) {
+    async fn tell_holders(&self, pod: &Value, holders: &[MountHolder]) {
         let volume = pod["metadata"]["labels"][VOLUME_LABEL]
             .as_str()
             .unwrap_or_default();
         let who = if holders.is_empty() {
-            "no process shows it mounted, so the kernel itself still works on it".to_owned()
+            "no process shows it mounted or open, so the kernel itself still works on it".to_owned()
         } else {
             holders
                 .iter()
-                .map(|h| format!("{} has it mounted at {}", h.process, h.mounted_at.display()))
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("; ")
         };
@@ -659,14 +632,7 @@ impl LiveNodeDisks {
             self.node
         );
         eprintln!("{message}");
-        let claim = match self.claim(volume).await {
-            Ok(claim) => claim.as_ref().and_then(objects::claim_served),
-            Err(_) => None,
-        };
-        let Some(claim) = claim else { return };
-        if let Err(e) = tell(&*self.api, &claim, IN_USE_REASON, &self.node.0, &message).await {
-            eprintln!("volume {volume}: no event on its claim: {e}");
-        }
+        self.tell_in_use(volume, &message).await;
     }
 }
 
@@ -678,6 +644,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[tonic::async_trait]
 impl NodeDisks for LiveNodeDisks {
+    async fn tell_in_use(&self, volume: &str, message: &str) {
+        let claim = match self.claim(volume).await {
+            Ok(claim) => claim.as_ref().and_then(objects::claim_served),
+            Err(_) => None,
+        };
+        let Some(claim) = claim else { return };
+        if let Err(e) = tell(&*self.api, &claim, IN_USE_REASON, &self.node.0, message).await {
+            eprintln!("volume {volume}: no event on its claim: {e}");
+        }
+    }
+
     async fn make(
         &self,
         volume: &str,
@@ -840,10 +817,10 @@ mod tests {
             lock(&self.mounts).retain(|m| m.mountpoint != path);
             Ok(())
         }
-        fn holders(&self, _: &BlockDevice) -> Vec<Holder> {
-            vec![Holder {
+        fn holders(&self, _: &BlockDevice) -> Vec<MountHolder> {
+            vec![MountHolder {
                 process: "backup (pid 7)".into(),
-                mounted_at: "/copy".into(),
+                mounted_at: Some("/copy".into()),
             }]
         }
     }

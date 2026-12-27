@@ -190,11 +190,14 @@ event:
   and the next NodePublish of the same claim, answer `operation pending`
   (`ABORTED`): the host answers a `close` only once the closed view's files
   are released ([host protocol](../library/filesystem.md#the-view-host-command)).
-  A process on the node, outside the pod, still holds a file of that view.
-  Only requests about the same mount point, client or fork wait; other
-  claims of the volume publish and unpublish as usual. Find the holder with
-  `in_plugin sh -c 'ls -l /proc/[0-9]*/fd 2>/dev/null | grep <target>'`
-  and stop it; the call then completes.
+  A process on the node, outside the pod, still holds a file of that view,
+  or a container has a private copy of the node's mounts, taken while the
+  view was open. After ten seconds the plugin log names it: `its view at
+  <target> is still in use: <process> (pid <n>) has it mounted at <path>`.
+  Restart that container, and give its mount `mountPropagation:
+  HostToContainer`. Only requests about the same mount point, client or fork wait; other
+  claims of the volume publish and unpublish as usual. Once
+  the holder lets go, the call completes.
 
 ## A claim that will not delete
 
