@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use agentfs_contracts::name::{Label, RemoteName};
 use agentfs_contracts::ports::StateArea as _;
-use agentfs_contracts::replication::RemoteSpec;
+use agentfs_contracts::replication::{Prefix, RemoteSpec, StepWriter};
 use agentfs_contracts::volume::{VolumeError, VolumeId, VolumeIdentity, VolumeSpec};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -78,10 +78,11 @@ pub fn init_on_home(
         .map_err(|e| ServiceError::Volume(VolumeError::Unreadable(e.to_string())))?;
     let objects = state.join("history.git");
     let kept = state.join("remotes").join(format!("{home}.git"));
-    let program = GitProgram::bind(&home_spec, &kept, &objects, Arc::new(PushStop::default()))?;
     let hold = Label::parse(CREATE_HOLD).map_err(|e| {
         ServiceError::Volume(VolumeError::Unreadable(format!("the create's hold: {e}")))
     })?;
+    let program = GitProgram::bind(&home_spec, &kept, &objects, Arc::new(PushStop::default()))?
+        .with_steps(Prefix::of(&name).steps(StepWriter::Hold(&hold)));
     let identity = VolumeIdentity {
         name,
         id: ensured.id,

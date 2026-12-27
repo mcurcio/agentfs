@@ -22,7 +22,9 @@ name: ""
 # (`filesBranch` below), in any letter case. A remote pushed to on github.com adds
 # `agentfsMaxBlobSize = 100000000` unless given, since GitHub refuses files
 # over 100 MiB: a volume whose home it is records no larger file
-# (docs/remotes.md, "A remote's largest file").
+# (docs/remotes.md, "A remote's largest file"); and
+# `agentfsMaxPushSize = 1500000000` unless given, since GitHub refuses a push
+# over 2 GB: a larger one goes in steps ("A remote's largest push").
 config: {}
 
 # -- The namespaces whose claims may use the remote: names, or `["*"]`

@@ -20,6 +20,7 @@ fn spec(url: &str, credentials: Option<&Path>) -> RemoteSpec {
         branch: None,
         push_interval: None,
         max_blob: None,
+        max_push: None,
         files: CredentialFiles {
             credentials: credentials.map(Path::to_path_buf),
             ..CredentialFiles::default()
@@ -308,4 +309,5 @@ fn patterns_match_exactly_or_under() {
 mod inbox;
 mod shallow;
 mod ssh;
+mod steps;
 mod stop;

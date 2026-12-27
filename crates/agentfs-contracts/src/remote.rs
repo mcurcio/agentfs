@@ -159,13 +159,17 @@ pub enum Pushed {
 /// Why a call reached no result. `message` is scrubbed of any userinfo.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteFailure {
-    /// Nothing was sent: the remote cannot have changed.
+    /// None of the push's refs can have changed. Parts of it may have been
+    /// sent ahead to the writer's own step refs
+    /// ([`Prefix::steps`](crate::replication::Prefix::steps)), which hold no
+    /// history.
     #[error("{label}: {message}")]
     NotSent { label: AlarmLabel, message: String },
     /// Something may have been sent and no answer was read.
     #[error("{label}: {message}")]
     Unknown { label: AlarmLabel, message: String },
-    /// The stop cancelled the call before it started.
+    /// The stop cancelled the call before any of its refs could change;
+    /// parts sent ahead stay, as for [`RemoteFailure::NotSent`].
     #[error("cancelled by the stop")]
     Cancelled,
 }
@@ -205,12 +209,15 @@ pub trait Remote {
     fn fetch(&mut self, refs: &[RemoteRef], depth: Depth) -> Result<(), RemoteFailure>;
 
     /// One push of `updates`, as one transaction when `atomic` (a home's
-    /// always is). Only objects already durable are sent.
+    /// always is). Only objects already durable are sent. One larger than
+    /// the remote takes may have parts sent ahead of it, to the writer's own
+    /// step refs ([`Prefix::steps`](crate::replication::Prefix::steps)):
+    /// `updates`' refs still move in the one push.
     ///
     /// # Errors
     ///
     /// [`RemoteFailure`]: no answer was read, or the stop cancelled it
-    /// before it started.
+    /// before `updates`' push started.
     fn push(&mut self, updates: &[RefUpdate], atomic: bool) -> Result<Pushed, RemoteFailure>;
 }
 

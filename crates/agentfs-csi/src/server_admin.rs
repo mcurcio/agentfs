@@ -98,8 +98,10 @@ pub enum AdminError {
     #[error("the rotation is not finished yet: {why}")]
     RotationPending { why: String },
     /// `resolve` of a ref that is not one of the volume's `fenced/*` or
-    /// `diverged/*` saves.
-    #[error("{name} is not a fenced/ or diverged/ save of this repository's volume")]
+    /// `diverged/*` saves, or of its `steps/*`.
+    #[error(
+        "{name} is not a fenced/ or diverged/ save, nor under steps/, of this repository's volume"
+    )]
     NotResolvable { name: String },
 }
 
@@ -1051,8 +1053,9 @@ impl Admin {
 
     /// `resolve`: one `fenced/*` or `diverged/*` save of the volume's
     /// prefix deleted at the operator's request, once the operator has
-    /// kept what it holds (docs/runbooks/home-server.md); its value
-    /// returned. Any other ref is never deleted (principle 7).
+    /// kept what it holds (docs/runbooks/home-server.md), or one of its
+    /// `steps/*`, which hold no history of their own; its value returned.
+    /// Any other ref is never deleted (principle 7).
     ///
     /// # Errors
     ///
@@ -1069,7 +1072,7 @@ impl Admin {
             .or_else(|| name.strip_prefix(prefix.notes().as_str()))
             .ok_or_else(not)?;
         let save = match prefix.classify(name) {
-            Some(HomeName::Fenced) => true,
+            Some(HomeName::Fenced | HomeName::Step) => true,
             Some(HomeName::Other) => rest.starts_with("diverged/"),
             _ => false,
         };
@@ -2476,8 +2479,8 @@ mod tests {
     /// deleted, its value returned.
     /// Mutation: delete any ref named → red.
     #[test]
-    fn resolve_takes_only_saves() {
-        use agentfs_contracts::replication::CarriedRef;
+    fn resolve_takes_only_saves_and_steps() {
+        use agentfs_contracts::replication::{CarriedRef, StepWriter};
         let h = home();
         let admin = &h.f.admin;
         let value = h.commit("save");
@@ -2488,11 +2491,13 @@ mod tests {
         let root = prefix.carried(CarriedRef::Root);
         let other = Prefix::of(&VolumeName::parse("apps.other.pvc-2").unwrap())
             .fenced(&hold, CarriedRef::Root);
-        for name in [&fenced, &diverged, &root, &other] {
+        let step = prefix.steps(StepWriter::Hold(&hold)).history;
+        for name in [&fenced, &diverged, &step, &root, &other] {
             h.git("t", &["update-ref", name.as_str(), &value.to_string()]);
         }
         assert_eq!(admin.resolve(&h.path, fenced.as_str()).unwrap(), value);
         assert_eq!(admin.resolve(&h.path, diverged.as_str()).unwrap(), value);
+        assert_eq!(admin.resolve(&h.path, step.as_str()).unwrap(), value);
         for name in [&root, &other, &fenced] {
             assert!(
                 matches!(

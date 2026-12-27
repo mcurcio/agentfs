@@ -53,7 +53,7 @@ use agentfs_contracts::ports::{StateArea as _, StoreError};
 use agentfs_contracts::remote::{AlarmLabel, LocalFailure, RemoteFailure};
 use agentfs_contracts::replication::line::{LineKind, LineSeen, LineValue, PendingLine};
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CommitId, RemoteRef, RemoteSpec, RetrySchedule,
+    BuiltPoint, Carried, CommitId, Prefix, RemoteRef, RemoteSpec, RetrySchedule, StepWriter,
 };
 use agentfs_contracts::volume::{Cache as _, VolumeError, VolumeIdentity};
 use agentfs_engine::built_refs::BuiltRefs;
@@ -2288,7 +2288,8 @@ impl Bound {
                 &self.objects,
                 Arc::clone(&self.stop),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_steps(Prefix::of(&self.identity.name).steps(StepWriter::Hold(&hold)));
             self.lease = Some(HomeLease::new(program, self.identity.clone(), hold));
         }
         self.lease

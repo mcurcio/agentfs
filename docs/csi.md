@@ -1084,8 +1084,8 @@ volume, and every deletion (git's `receive.denyDeletes` guards only
 
 | Repository role, login | Admitted |
 |---|---|
-| home, writer | a changed tip only in a push that moves `line` to a value whose previous value is the old `line` and whose tips name it; collisions created only; `fenced/<hold>/*`, `diverged/*` and the published branch created or moved forward |
-| plain (a server mirror), writer | the prefix's refs and the published branch, created or moved forward |
+| home, writer | a changed tip only in a push that moves `line` to a value whose previous value is the old `line` and whose tips name it; collisions created only; `fenced/<hold>/*`, `diverged/*` and the published branch created or moved forward; `steps/<writer>/*` created or moved anywhere |
+| plain (a server mirror), writer | the prefix's refs and the published branch, created or moved forward; `steps/<writer>/*` anywhere |
 | either, producer | only `inbox/<n>`, judged by the patch queue's one judge (the one `serve-git` uses), with the verdicts read at the home's `line` |
 
 Pushed objects are checked by git's fsck with every message id ignored but

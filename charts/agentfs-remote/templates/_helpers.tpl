@@ -75,20 +75,25 @@ claims. Such a name must be a namespace's: a DNS label.
 {{- end }}
 
 {{/*
-The largest file the repository on github.com takes that the remote is
-pushed to (its `pushurl`, else its `url`), empty for any other host or where
-`config` says one in any letter case. GitHub refuses a push that holds a
-file over 100 MiB, for good once the file is in history (docs/remotes.md,
-"A remote's largest file").
+What a repository on github.com that the remote is pushed to (its `pushurl`,
+else its `url`) takes, as YAML: each limit's key and value, those `config`
+gives in any letter case left out; nothing for any other host. GitHub refuses
+a push that holds a file over 100 MiB, for good once the file is in history,
+and one over 2 GB (docs/remotes.md, "A remote's largest file" and "A remote's
+largest push").
 */}}
-{{- define "agentfs-remote.largestFile" -}}
+{{- define "agentfs-remote.limits" -}}
 {{- $config := dict }}
 {{- range $key, $value := .Values.config }}
 {{- $_ := set $config (lower $key) (toString $value) }}
 {{- end }}
 {{- $pushed := get $config "pushurl" | default (get $config "url") | lower }}
-{{- if and (not (hasKey $config "agentfsmaxblobsize")) (regexMatch "^([a-z+]+://)?([^/@]*@)?((www|ssh)\\.)?github\\.com[:/]" $pushed) }}
-{{- print "100000000" }}
+{{- if regexMatch "^([a-z+]+://)?([^/@]*@)?((www|ssh)\\.)?github\\.com[:/]" $pushed }}
+{{- range $key, $value := dict "agentfsMaxBlobSize" "100000000" "agentfsMaxPushSize" "1500000000" }}
+{{- if not (hasKey $config (lower $key)) }}
+{{ $key }}: {{ $value | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -103,8 +108,8 @@ own.
 {{- include "agentfs-remote.validate" . }}
 {{- $text := printf "[remote %q]\n" .Values.name }}
 {{- $config := deepCopy .Values.config }}
-{{- with include "agentfs-remote.largestFile" . }}
-{{- $_ := set $config "agentfsMaxBlobSize" . }}
+{{- range $key, $value := include "agentfs-remote.limits" . | fromYaml }}
+{{- $_ := set $config $key $value }}
 {{- end }}
 {{- range $key := keys $config | sortAlpha }}
 {{- $text = print $text (include "agentfs-remote.line" (dict "key" $key "value" (index $config $key))) }}

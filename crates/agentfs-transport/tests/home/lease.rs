@@ -14,7 +14,7 @@ use agentfs_contracts::phase::{
 use agentfs_contracts::remote::AlarmLabel;
 use agentfs_contracts::replication::line::PendingLine;
 use agentfs_contracts::replication::{
-    BuiltPoint, Carried, CarriedRef, CommitId, CredentialFiles, Prefix, RemoteSpec,
+    BuiltPoint, Carried, CarriedRef, CommitId, CredentialFiles, Prefix, RemoteSpec, StepWriter,
 };
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 use agentfs_replication::{CreateRefused, HomeLease, Judged, Landed, WriteResult};
@@ -121,6 +121,7 @@ impl Node {
             branch: None,
             push_interval: None,
             max_blob: None,
+            max_push: None,
             files: CredentialFiles::default(),
             proxy: None,
         };
@@ -521,4 +522,27 @@ fn create_needs_atomic() {
     assert_eq!(on_home(&home, &line_ref()), Some(made.value().to_string()));
     let mut again = Node::new(&home.url(), "pod-b");
     assert_eq!(again.lease.create(&tips(root)).unwrap(), made);
+}
+
+/// A create cut short after a step of its push leaves that step alone on the
+/// home: the next create goes on from it. A prefix that holds anything else
+/// and no line is refused. Mutation: count a step as another volume's → red.
+#[test]
+fn a_create_goes_on_past_its_steps() {
+    let home = TestHome::new().unwrap();
+    let mut a = Node::new(&home.url(), "pod-a");
+    let root = a.commit(&[], "r0");
+    let other = commit_in(home.path(), &[], "a step");
+    let step = prefix().steps(StepWriter::Hold(&label("create"))).history;
+    home.operator_write(step.as_str(), &other.to_string())
+        .unwrap();
+    home.operator_write(&root_ref(), &other.to_string())
+        .unwrap();
+    assert_eq!(
+        a.lease.create(&tips(root)).unwrap_err(),
+        CreateRefused::Unmarked
+    );
+    git(home.path(), &["update-ref", "-d", &root_ref()]).unwrap();
+    let made = a.lease.create(&tips(root)).unwrap();
+    assert_eq!(on_home(&home, &line_ref()), Some(made.value().to_string()));
 }

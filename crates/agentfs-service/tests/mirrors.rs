@@ -1037,6 +1037,32 @@ fn a_stop_sends_what_waits_for_the_interval() {
     assert_eq!(synced(&remote), [head, first[0].clone()]);
 }
 
+/// A sync larger than the remote takes in one push goes in steps, the
+/// mirror's own. Mutation: bind the mirror without steps → refused.
+#[test]
+fn a_sync_over_the_remotes_largest_push_goes_in_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, volume) = spaced(dir.path(), "1h\n\tagentfsMaxPushSize = 30000");
+    git(&remote, &["config", "receive.maxInputSize", "30000"]);
+    let mut staged = volume.stage(QUICK);
+    let deadline = Instant::now() + SETTLE;
+    while staged.domains.mirrors()[0].last.is_none() {
+        assert!(Instant::now() < deadline, "the first sync goes at once");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for n in 0..5_u8 {
+        staged.save(
+            &format!("{n}.bin"),
+            &agentfs_test_home::random(n.into(), 15_000),
+        );
+    }
+    let head = staged.head();
+    staged.domains.stop_mirrors(Duration::from_secs(10));
+    assert_eq!(synced(&remote).first(), Some(&head));
+    let step = prefixed("vol-a", "steps/mirror/history");
+    git(&remote, &["rev-parse", "--verify", &step]);
+}
+
 /// A volume that never stops saving is synced once an interval, each sync
 /// with every save made since the last.
 #[test]

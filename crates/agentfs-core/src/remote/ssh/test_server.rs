@@ -379,6 +379,7 @@ impl Fixture {
             branch: None,
             push_interval: None,
             max_blob: None,
+            max_push: None,
             files: CredentialFiles {
                 ssh_key: Some(key_path),
                 known_hosts: Some(kh),

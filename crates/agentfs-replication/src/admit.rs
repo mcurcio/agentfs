@@ -5,7 +5,8 @@
 //! and a fast-forward, `line` moves only to a commit whose `previous` is its old value, and
 //! `fenced/<hold>/*` and `diverged/*` are created or moved forward. A plain
 //! repository ([`plain`]) takes the volume's refs and its published branch,
-//! created or moved forward. Nothing is ever deleted, and nothing outside the
+//! created or moved forward. Either takes `steps/<writer>/*` anywhere: parts
+//! of a push sent ahead of it, no history. Nothing is ever deleted, and nothing outside the
 //! volume's prefix and `refs/heads/` is written. Producer logins are judged
 //! by the inbox's one judge, `agentfs_patches::admit::inbox`, never here.
 //!
@@ -113,6 +114,8 @@ enum Named {
     /// A save (`fenced/*`, `diverged/*`) or the published branch: created
     /// or moved forward.
     Forward,
+    /// A part of a push sent ahead of it: created or moved anywhere.
+    Step,
     /// Anything else.
     Outside,
 }
@@ -131,6 +134,7 @@ fn named(prefix: &Prefix, name: &str) -> Named {
         Some(HomeName::Carried) if rest.starts_with("collisions/") => Named::Collision,
         Some(HomeName::Carried) => Named::Tip,
         Some(HomeName::Fenced) => Named::Forward,
+        Some(HomeName::Step) => Named::Step,
         Some(HomeName::Other) if rest.starts_with("diverged/") => Named::Forward,
         Some(HomeName::Other) | None => Named::Outside,
     }
@@ -250,6 +254,7 @@ pub fn home(
                 forward(update, new, objects)?;
             }
             Named::Forward => forward(update, new, objects)?,
+            Named::Step => {}
             Named::Outside => return Err(Refusal::Outside { name: name() }),
         }
     }
@@ -281,7 +286,9 @@ pub fn plain(
                 name: update.name.clone(),
             });
         }
-        forward(update, new, objects)?;
+        if !matches!(named(&prefix, &update.name), Named::Step) {
+            forward(update, new, objects)?;
+        }
     }
     Ok(())
 }
@@ -586,6 +593,24 @@ mod tests {
                 judge(&[update(&name, None, Some(1))]),
                 Err(Refusal::Outside { name: name.clone() })
             );
+        }
+    }
+
+    /// A part of a push sent ahead of it moves anywhere, on a home and on a
+    /// plain repository, and is never deleted: it is no history, and may be a
+    /// tree, which reaches no commit. Mutation: ask for a fast-forward → red.
+    #[test]
+    fn a_step_moves_anywhere() {
+        let steps = prefix().steps(agentfs_contracts::replication::StepWriter::Mirror);
+        for name in [steps.history.as_str(), steps.files.as_str()] {
+            for judged in [
+                judge(&[update(name, Some(2), Some(1))]),
+                plain(&volume(), &[update(name, Some(2), Some(1))], &mut home()),
+            ] {
+                assert_eq!(judged, Ok(()), "{name}");
+            }
+            let deleted = judge(&[update(name, Some(2), None)]);
+            assert_eq!(deleted, Err(Refusal::Deletion { name: name.into() }));
         }
     }
 

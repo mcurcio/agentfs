@@ -21,7 +21,7 @@ use agentfs_contracts::phase::{Answer, Blocked, Phase};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::replication::Carried;
 use agentfs_contracts::replication::line::{LineCommit, LineKind, LineState, decode};
-use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RetrySchedule};
+use agentfs_contracts::replication::{CarriedRef, CommitId, Prefix, RetrySchedule, StepWriter};
 use agentfs_contracts::trees::{ForkSettings, Landing};
 use agentfs_contracts::volume::{StartPoint, VolumeId, VolumeIdentity, VolumeSpec};
 use agentfs_engine::built_refs::BuiltRefs;
@@ -1719,4 +1719,37 @@ fn a_served_volume_is_not_left_on_its_own_release() {
     node.until("staged", |n| {
         n.serving() && made.line().1.kind() == LineKind::Stage
     });
+}
+
+/// What gathered while the home was away is larger than it takes in one
+/// push: it lands in steps the home takes, this pod's own. Mutation: bind the
+/// program without steps → it never lands.
+#[test]
+fn more_than_the_home_takes_at_once_lands_in_steps() {
+    let made = made("\tagentfsMaxPushSize = 30000\n");
+    git(
+        made.home.path(),
+        &["config", "receive.maxInputSize", "30000"],
+    )
+    .unwrap();
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    let away = Node::home_away(&made);
+    for n in 0..5_u8 {
+        node.write(
+            &format!("{n}.bin"),
+            &agentfs_test_home::random(n.into(), 15_000),
+        );
+        node.handle_for(Duration::from_millis(100));
+    }
+    Node::home_back(&made, &away);
+    let root = prefix().carried(CarriedRef::Root);
+    let files = ["ls-tree", "-r", "--name-only", root.as_str(), "files/"];
+    node.until("every file landed", |_| {
+        git(made.home.path(), &files).is_ok_and(|named| named.lines().count() == 5)
+    });
+    git(made.home.path(), &["fsck", "--connectivity-only"]).unwrap();
+    let refs = made.refs();
+    let step = prefix().steps(StepWriter::Hold(&label("pod-a"))).history;
+    assert!(refs.contains_key(step.as_str()), "{refs:?}");
 }

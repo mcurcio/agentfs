@@ -668,6 +668,11 @@ tips; a *release* frees the line at a planned stop. What is built is in [remotes
 `OWNER-GUIDANCE.md`); the model of it is `crates/agentfs-model/src/home.rs`, on the real
 `git` program, its tests `crates/agentfs-model/tests/home.rs`.
 
+A push larger than the home takes sends parts of itself ahead, to refs under `steps/<hold>/`
+([remotes](../remotes.md#a-remotes-largest-push)). Those are storage, not a write to the home: no line names them,
+nobody reads them, and what only they hold is not on the home for H1 to H4. The write is the one atomic push after
+them. Test: `parts_sent_ahead_are_no_write_to_the_home`.
+
 - **H1** · owner · R1 of the rework: a planned move (a drain) waits until the home holds everything. A cache answers
   NodeUnpublish OK only once its release has landed with the cache's tips, or, overtaken by another hold, once its
   journal is built and the line reaches every cache tip; otherwise it is fenced and saves under `fenced/<hold>/`

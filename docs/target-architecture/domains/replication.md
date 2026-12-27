@@ -22,7 +22,7 @@ recorded collisions, retried on a schedule; another volume's prefix left alone; 
 | An operator's replace of a diverged ref | `replace_diverged(remote, at, lease, by)`: the one replace, with an Operator `ActorCap` and a `Lease` (replace only while the remote holds exactly the commit inspected), audited | a diverged ref is saved and reported; an operator repairs it with plain git under the runbooks' push rule ([divergence](../../runbooks/divergence.md#tree-volumes)) |
 | A volume started from a remote's line | `fetch_start(at, by)` for Volume's create, and `line_tip(remote, line)` | `startFrom` is refused; a tree volume starts empty |
 | Fork lines on remotes | `Carries::RootAndForks`: each fork's line too, kept on the remote after the fork drops | only the root; a fork's losing commits go as collision refs |
-| Limits | blob, LFS object and push size per remote; a backlog over the push size pushed in steps (`Stepped`) | none: one pack per push; the keys are logged as not built |
+| Limits | the largest LFS object per remote | not built, as LFS itself; the largest file and the largest push are ([remotes](../../remotes.md#a-remotes-largest-push)) |
 | LFS | uploads before the refs, as the recording engine's | not built for tree volumes |
 | Credentials changing | `CredentialChanged` from `SecretSource`, which wakes a remote in backoff | a changed file is read at the next attempt, which waits out the backoff |
 | Push now and status | `push(remote, by)` skipping spacing and backoff; `status()` with no secret and no credential path | `agentfs push` and `agentfs status` refuse a tree volume; the stderr lines say what each remote does |
@@ -44,7 +44,6 @@ pub trait Replication {
 }
 pub enum PushOutcome {
     UpToDate { holds: Vec<(RefName, CommitId)> },
-    Stepped { holds: Vec<(RefName, CommitId)>, left: u32 }, // the size limit cut it; the next attempt follows at once
     Removed,                                                // the remote left the configuration
 }
 pub enum FetchError { Unreachable(IoKind), CredentialRefused, UntrustedHost, UnknownRemote, NoSuchRef, OtherMajor(Version) }
@@ -80,7 +79,6 @@ Published: `PushSettled{remote, outcome}` (built: the stderr lines read it until
 | `replace_diverged` with a stale lease; without the Operator role | an unaudited or racing replace |
 | A start from a remote's line at another major | another major's history read as this one's |
 | One remote blackholed, one live, with `RootAndForks` and 1,000 forks: save and take rates unchanged | fork lines stalling the volume |
-| A backlog over the push size: stepped, every step a fast-forward | a push a host refuses forever |
 | A release that waits: one remote down, the release held until it settles or the limit passes | a release that loses the last records |
 
 ## 5. Costs

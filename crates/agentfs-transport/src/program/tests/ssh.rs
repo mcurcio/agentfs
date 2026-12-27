@@ -18,6 +18,7 @@ fn ssh_spec(dir: &Path, url: &str, client: &SshClient, known_hosts: &str) -> Rem
         branch: None,
         push_interval: None,
         max_blob: None,
+        max_push: None,
         files: CredentialFiles {
             ssh_key: Some(client.key_file().to_path_buf()),
             ssh_key_passphrase: client.passphrase_file().map(Path::to_path_buf),
