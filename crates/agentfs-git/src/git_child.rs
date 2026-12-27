@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitCommand {
     CatFile,
+    CommitGraphWrite,
     Diff,
     FastImport,
     Fetch,
@@ -26,11 +27,12 @@ pub enum GitCommand {
     Other,
 }
 
-const COMMANDS: usize = 12;
+const COMMANDS: usize = 13;
 
 impl GitCommand {
     const ALL: [Self; COMMANDS] = [
         Self::CatFile,
+        Self::CommitGraphWrite,
         Self::Diff,
         Self::FastImport,
         Self::Fetch,
@@ -48,6 +50,7 @@ impl GitCommand {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CatFile => "cat-file",
+            Self::CommitGraphWrite => "commit-graph write",
             Self::Diff => "diff",
             Self::FastImport => "fast-import",
             Self::Fetch => "fetch",
@@ -64,7 +67,7 @@ impl GitCommand {
 
     /// The command `cmd` runs: its first argument that is neither an option
     /// nor the value of a `-c`, `-C` or `--git-dir`, with the subcommand for
-    /// `multi-pack-index`.
+    /// `commit-graph` and `multi-pack-index`.
     pub fn of(cmd: &Command) -> Self {
         let mut args = cmd.get_args().filter_map(|arg| arg.to_str());
         let name = loop {
@@ -77,6 +80,12 @@ impl GitCommand {
                 None => return Self::Other,
             }
         };
+        if name == "commit-graph" {
+            return match args.find(|arg| !arg.starts_with('-')) {
+                Some("write") => Self::CommitGraphWrite,
+                _ => Self::Other,
+            };
+        }
         if name == "multi-pack-index" {
             return match args.find(|arg| !arg.starts_with('-')) {
                 Some("expire") => Self::MultiPackIndexExpire,

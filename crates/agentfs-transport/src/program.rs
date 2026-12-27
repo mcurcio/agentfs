@@ -25,6 +25,12 @@
 //! lent to it, so the kept repository's shallow cut never hides an
 //! ancestor.
 //!
+//! A push checks each ref's new value against its old one, walking history.
+//! The state area's commit-graph (the tree engine's repack writes it) keeps
+//! that walk short, but git reads no commit-graph from a shallow
+//! repository. So each push first drops the shallow marks the state area
+//! has made untrue ([`GitProgram::settle_shallow`]).
+//!
 //! The login: `agentfsCredentials` is read (re-read when its file changes)
 //! and written as one line of git's `credential-store` format, 0400, beside
 //! the kept repository; `credential.<url>.helper` (`useHttpPath`) is a
@@ -816,6 +822,7 @@ impl Remote for GitProgram {
         if updates.is_empty() {
             return Ok(Pushed::Landed);
         }
+        self.settle_shallow();
         let url = self.url().to_owned();
         let mut args: Vec<String> = vec!["push".into(), "--porcelain".into(), "--no-verify".into()];
         if atomic {
@@ -1212,6 +1219,55 @@ impl LineObjects for GitProgram {
 }
 
 impl GitProgram {
+    /// Drops each shallow mark of the kept repository whose commit's whole
+    /// history the state area holds: a depth-1 read marks the commit it
+    /// fetched as having no parents, and a full fetch into the state area,
+    /// or a cache that already held them, makes that untrue. The mark of a
+    /// commit with a missing ancestor stays, since a push could not walk it.
+    /// A failure keeps the marks: the push is right with them, only slower.
+    fn settle_shallow(&self) {
+        let path = self.kept.join("shallow");
+        let Ok(marks) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let left: String = marks
+            .lines()
+            .filter(|commit| !self.history_held(commit))
+            .map(|commit| format!("{commit}\n"))
+            .collect();
+        if left == marks {
+            return;
+        }
+        if left.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let new = self.kept.join("shallow.new");
+        let _ = std::fs::write(&new, left).and_then(|()| std::fs::rename(&new, &path));
+    }
+
+    /// Whether the state area holds every ancestor of `commit`, which the
+    /// kept repository holds: git's own connectivity check of a fetch, which
+    /// walks from its parents only to what the state area's refs reach.
+    fn history_held(&self, commit: &str) -> bool {
+        let Ok(out) = self.run(&self.kept, &["cat-file", "commit", commit]) else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut args = vec!["rev-list", "--quiet"];
+        args.extend(
+            text.lines()
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| line.strip_prefix("parent ")),
+        );
+        args.extend(["--not", "--all"]);
+        self.run(&self.state, &args)
+            .is_ok_and(|out| out.status.success())
+    }
+
     /// Whether the kept repository or the state area holds `commit`.
     fn holds(&self, commit: CommitId) -> bool {
         let hex = format!("{commit}^{{commit}}");

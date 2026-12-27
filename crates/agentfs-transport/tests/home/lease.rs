@@ -430,8 +430,10 @@ fn divergence_converges() {
 /// B, with an empty cache, reads A's staged line at depth 1, takes it from
 /// its shallow kept repository, and fetches the full history only after;
 /// A's stage, which B's next stage would stop reaching, is saved under
-/// `fenced/pod-a/line` by the take (F11). Mutation: give a take its tips as
-/// parents → red.
+/// `fenced/pod-a/line` by the take (F11). Its next push, the history held,
+/// runs in a repository that is no longer shallow, where git reads the state
+/// area's commit-graph. Mutations: give a take its tips as parents → red;
+/// push without settling the shallow marks → red.
 #[test]
 fn take_from_depth_one() {
     let home = TestHome::new().unwrap();
@@ -441,7 +443,10 @@ fn take_from_depth_one() {
     let staged = landed(a.lease.send(&stage));
     let mut b = Node::new(&home.url(), "pod-b");
     let b_took = b.take();
-    assert!(b.kept().join("shallow").exists());
+    assert!(
+        b.kept().join("shallow").exists(),
+        "the take's push keeps the mark of a line whose history it lacks"
+    );
     assert!(!b.holds(r1), "a take reads the line alone");
     let fenced_line = format!("{}fenced/pod-a/line", prefix().refs());
     assert_eq!(
@@ -454,6 +459,7 @@ fn take_from_depth_one() {
     let next = b.stage(&b_took, r2);
     landed(b.lease.send(&next));
     assert_eq!(on_home(&home, &root_ref()), Some(r2.to_string()));
+    assert!(!b.kept().join("shallow").exists());
 }
 
 /// A home that does not advertise `atomic` cannot be made a home, and

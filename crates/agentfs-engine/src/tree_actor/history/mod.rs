@@ -380,6 +380,7 @@ pub(in crate::tree_actor) fn remove_stale_locks(gitdir: &Path) -> io::Result<()>
         "packed-refs.lock",
         "index.lock",
         "objects/pack/multi-pack-index.lock",
+        "objects/info/commit-graphs/commit-graph-chain.lock",
     ] {
         let path = gitdir.join(name);
         if path.is_file() {

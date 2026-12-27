@@ -27,6 +27,15 @@
 //!    rolled up hold none the index finds, and step 1 of a later run
 //!    expires them. `objects/pack` is fsynced before any of them can go.
 //!
+//! After a roll-up the task also adds the commits built since the last one
+//! to the store's commit-graph (`git commit-graph write --reachable
+//! --split`), which git's own `gc` keeps too. Without one a walk that must
+//! show a commit is no ancestor visits every newer commit: `git push` makes
+//! it for each save, since a line commit names every tip as a parent
+//! (docs/library/transport.md), so a tip that has not moved for long would make a
+//! save's cost grow with the history. Its failure is said and its files
+//! dropped, and leaves the multi-pack index as it was.
+//!
 //! Which pack goes is git's judgement, from the index, not a list of names
 //! the task keeps. A roll-up whose pack has the name of one the store
 //! already holds (a pack's name hashes its content, and rolling up the same
@@ -139,6 +148,19 @@ const FSYNC: [&str; 4] = [
     "core.fsync=pack,pack-metadata",
     "-c",
     "core.fsyncMethod=fsync",
+];
+
+/// The commit-graph's write: the commits the refs reach that no layer
+/// holds yet go into a new layer, and git merges layers as they grow
+/// (`--split`'s own rule). Fsynced before it is renamed in.
+const COMMIT_GRAPH: [&str; 7] = [
+    "-c",
+    "core.fsync=commit-graph",
+    "commit-graph",
+    "write",
+    "--reachable",
+    "--split",
+    "--no-progress",
 ];
 
 /// The roll-up's pack write; the names of the packs it rolls up go on its
@@ -412,13 +434,46 @@ fn run_once(
     from: usize,
     memory: &mut Memory,
 ) -> Result<Ran<()>, TaskError> {
+    let before = memory.rolled.clone();
     let ran = steps(git, git_dir, slot, lease, from, memory);
     if let Err(error) = &ran
         && !matches!(error, TaskError::NoRoom { .. })
     {
         memory.midx = in_doubt(git_dir);
     }
-    ran
+    if ran? == Ran::Stopped {
+        return Ok(Ran::Stopped);
+    }
+    if memory.rolled == before {
+        return Ok(Ran::Done(()));
+    }
+    add_to_graph(git, git_dir, slot, lease)
+}
+
+/// Adds the commits built since the last roll-up to the commit-graph. A
+/// failure drops the graph: every reader does without it, and the next
+/// roll-up writes it whole.
+fn add_to_graph(
+    git: &Path,
+    git_dir: &Path,
+    slot: &Mutex<Slot>,
+    lease: &InheritedLock,
+) -> Result<Ran<()>, TaskError> {
+    let ran = command(git, git_dir, slot, lease, &COMMIT_GRAPH, None, false);
+    match ran {
+        Ok(Ran::Done(_)) => Ok(Ran::Done(())),
+        Ok(Ran::Stopped) => Ok(Ran::Stopped),
+        Err(error) => {
+            let graphs = git_dir.join("objects/info/commit-graphs");
+            match std::fs::remove_dir_all(&graphs) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    eprintln!("tree RepackFailed: removing {}: {e}", graphs.display());
+                }
+                _ => {}
+            }
+            Err(error)
+        }
+    }
 }
 
 /// [`run_once`]'s steps, each moving `memory` on as it ends.
@@ -1232,6 +1287,57 @@ exec git "$@""#;
         assert!(ran(&git_dir, "pack-objects") >= 1, "no roll-up by bytes");
         git_reads_everything(&git_dir, "after the roll-up");
         fsck(&git_dir, "after the stop");
+    }
+
+    /// A roll-up adds the store's commits to its commit-graph, one layer or
+    /// more that git finds whole; a graph write that fails leaves none, and
+    /// the roll-up's index trusted. Mutations: skip the graph write → red;
+    /// put the index in doubt on its failure → red.
+    #[test]
+    fn a_roll_up_keeps_the_commit_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        let chain = git_dir.join("objects/info/commit-graphs/commit-graph-chain");
+        let _ = std::fs::remove_dir_all(chain.parent().unwrap());
+        let slot = Mutex::new(Slot::default());
+        let lease = lease();
+        let mut memory = Memory::default();
+        let broken = git_dir.join(WRAPPER);
+        script(
+            &broken,
+            r#"case " $* " in *" commit-graph "*) exit 1;; esac
+exec git "$@""#,
+        );
+        let failed = run_once(&broken, &git_dir, &slot, &lease, EAGER, &mut memory);
+        assert!(
+            matches!(failed, Err(TaskError::Failed { .. })),
+            "{failed:?}"
+        );
+        assert_eq!(memory.midx, Midx::Trusted { pending: true });
+        assert!(!chain.exists());
+        std::fs::remove_file(&broken).unwrap();
+        drop(tmp);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 8);
+        let chain = git_dir.join("objects/info/commit-graphs/commit-graph-chain");
+        let _ = std::fs::remove_dir_all(chain.parent().unwrap());
+        let mut memory = Memory::default();
+        let done = run_once(
+            Path::new("git"),
+            &git_dir,
+            &slot,
+            &lease,
+            EAGER,
+            &mut memory,
+        );
+        assert_eq!(done.unwrap(), Ran::Done(()));
+        assert!(chain.exists(), "no commit-graph");
+        let verified = agentfs_git::git_cli::command(Path::new("git"), &git_dir)
+            .args(["commit-graph", "verify", "--no-progress"])
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "{verified:?}");
     }
 
     /// A run rolls up only once a roll-up would take `from` packs: with one

@@ -84,6 +84,19 @@ and every push runs there. Its objects borrow the state area's. A fetch of
 full history lands in the state area, so a later fetch sends only the
 difference.
 
+git checks each pushed ref's new value against its old one, by walking
+history. A line commit names every tip as a parent, so with one tip that has
+not moved for long that walk visits every commit made since. The state
+area's commit-graph, which the tree engine's repack keeps
+([trees](../trees.md)), cuts it to the commits no graph layer holds yet. git
+reads no commit-graph from a shallow repository, and a depth-1 read makes the
+kept repository shallow. So a push first drops the shallow mark of each
+commit whose whole history the state area holds, by git's own connectivity
+check (`git rev-list <parents> --not --all`). The mark of a commit with a
+missing ancestor stays, and pushes from that repository walk the history
+until a full fetch brings it. A take, for example, is pushed before the
+history it takes is fetched.
+
 ## What a push does
 
 `Remote::push(&updates, atomic)` is one `git push --porcelain --no-verify`
