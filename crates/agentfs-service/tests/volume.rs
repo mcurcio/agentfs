@@ -780,9 +780,11 @@ fn a_recording_failure_is_told_to_the_observer() {
             gid: 1000,
         },
     };
-    // A sync of the actor's own may meet the failure first: the write is then
-    // refused, and the stop is told all the same.
-    let _ = root.lock().unwrap().write_open("f", Some(file));
+    // A sync of the actor's own may meet the failure first: the session, or
+    // the write, is then refused, and the stop is told all the same.
+    if let Ok(mut root) = root.lock() {
+        let _ = root.write_open("f", Some(file));
+    }
     recording.durable_all().unwrap_err();
     // The bound only fails a test whose observer never hears.
     stopped
@@ -823,9 +825,12 @@ fn a_stop_that_could_not_write_says_so() {
             gid: 1000,
         },
     };
-    root.lock().unwrap().write_open("f", Some(file)).unwrap();
     let report = domains.stop_report();
+    // Before the write: the actor may sync it by itself, before the stop.
     let _fails = agentfs_failpoints::configure("tree.wal_before_fsync=error@*").unwrap();
+    if let Ok(mut root) = root.lock() {
+        let _ = root.write_open("f", Some(file));
+    }
     drop((root, domains));
     let failed = report.outcome().unwrap_err().to_string();
     assert!(
