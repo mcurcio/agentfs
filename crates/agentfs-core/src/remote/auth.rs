@@ -491,6 +491,7 @@ mod tests {
             name: RemoteName::parse("origin").unwrap(),
             push_url: url.into(),
             published: None,
+            branch: None,
             files: CredentialFiles::default(),
             proxy: None,
         }

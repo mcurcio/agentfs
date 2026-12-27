@@ -364,6 +364,16 @@ design was reviewed on 2026-10-12.
   ([csi](docs/csi.md#16-volumes-on-a-disk-of-their-own),
   [runbook](docs/runbooks/disk-volumes.md)).
 
+- **A files branch: a tree volume's live files as plain files on an ordinary
+  branch, changed by pull request.** `agentfsFilesBranch` and
+  `agentfsFilesFolder` on a remote keep one folder of that branch equal to the
+  live files, and a commit anyone else puts there lands in them while the
+  workload runs, by the rules that land a fork: whole, beside live edits of
+  other lines, or not at all. A refused change is told on the branch and kept on
+  `agentfs-retry/<commit>` to try again (docs/branches.md). Not on remote-backed
+  volumes yet, so not on CSI volumes. A volume that used one cannot be opened by
+  an older release.
+
 - **What git costs, how long requests take and how big the store is.** Tree
   volumes export each `git` command's runs, time, processor time and bytes
   written (`agentfs.git.runs`, `.time`, `.cpu_time`, `.written`), the

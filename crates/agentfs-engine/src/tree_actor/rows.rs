@@ -22,17 +22,20 @@ pub enum RowDomain {
     Trees,
     Clients,
     Patches,
+    Branch,
 }
 
 /// One commit chain of rows: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>`
-/// (kept after the fork's drop), `refs/agentfs/clients/<tree>` or
-/// `refs/agentfs/patches` (the patch queue's verdicts).
+/// (kept after the fork's drop), `refs/agentfs/clients/<tree>`,
+/// `refs/agentfs/patches` (the patch queue's verdicts) or
+/// `refs/agentfs/branch` (the files branch's record).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Chain {
     Volume,
     Trees(ForkId),
     Clients(TreeId),
     Patches,
+    Branch,
 }
 
 impl Chain {
@@ -43,14 +46,15 @@ impl Chain {
             Self::Trees(_) => RowDomain::Trees,
             Self::Clients(_) => RowDomain::Clients,
             Self::Patches => RowDomain::Patches,
+            Self::Branch => RowDomain::Branch,
         }
     }
 
     /// The tree an event on this chain concerns, its `Agentfs-Tree`: none for
-    /// the volume's chain and the patch queue's.
+    /// the volume's chain, the patch queue's and the files branch's.
     pub(in crate::tree_actor) fn tree(self) -> Option<TreeId> {
         match self {
-            Self::Volume | Self::Patches => None,
+            Self::Volume | Self::Patches | Self::Branch => None,
             Self::Trees(fork) => Some(fork.into()),
             Self::Clients(tree) => Some(tree),
         }

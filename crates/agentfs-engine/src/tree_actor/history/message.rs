@@ -27,6 +27,7 @@ const COLLISIONS: &str = "Agentfs-Collisions: ";
 /// An integrator's change: who it is for and what it does (a restore's
 /// commit and scope, a revert's commit, a patch's number and tip).
 const SOURCE: &str = "Agentfs-Source: ";
+const UNSUPPORTED: &str = "Agentfs-Unsupported: ";
 /// A direct save history could not check (`super::verify`): its layout's
 /// and the builder's replay's fingerprints, and the builder.
 const UNVERIFIED: &str = "Agentfs-Unverified: ";
@@ -104,6 +105,9 @@ pub(in crate::tree_actor) enum Message<'a> {
         source: &'a str,
         /// A live patch's: `Agentfs-Land: live` after the source.
         live: bool,
+        /// `Agentfs-Unsupported` after the source: the paths that keep the
+        /// change from landing, if any.
+        unsupported: &'a [String],
     },
     /// "Landing by {writer}": `landed` is the queued commit's writer and pod context, read by
     /// [`writer_at`] (git-model §3). `Agentfs-Collisions` when any.
@@ -234,8 +238,17 @@ impl Message<'_> {
             Self::Direct {
                 open: Some(open), ..
             } => message.push_str(&format!("{OPEN}{open}\n")),
-            Self::Apply { source, live, .. } => {
+            Self::Apply {
+                source,
+                live,
+                unsupported,
+                ..
+            } => {
                 message.push_str(&format!("{SOURCE}{source}\n"));
+                if !unsupported.is_empty() {
+                    let paths = serde_json::to_string(unsupported)?;
+                    message.push_str(&format!("{UNSUPPORTED}{paths}\n"));
+                }
                 if *live {
                     message.push_str(&format!(
                         "{}: {}\n",
@@ -348,6 +361,23 @@ pub(in crate::tree_actor) fn live_patch(
         }
         _ => None,
     }
+}
+
+/// The paths that keep a commit's change from landing (its
+/// `Agentfs-Unsupported`); empty for any other commit.
+///
+/// # Errors
+///
+/// A value that is no JSON list of strings.
+pub(in crate::tree_actor) fn unsupported(message: &[u8]) -> Result<Vec<String>> {
+    lines(message)
+        .and_then(|mut all| all.find_map(|line| line.strip_prefix(UNSUPPORTED)))
+        .map_or(Ok(Vec::new()), |json| Ok(serde_json::from_str(json)?))
+}
+
+/// The commit's `Agentfs-Source`; none where it has none.
+pub(in crate::tree_actor) fn source_of(message: &[u8]) -> Option<&str> {
+    lines(message)?.find_map(|line| line.strip_prefix(SOURCE))
 }
 
 /// A row commit's event: its `Agentfs-Kind` and pod trailers; `None` for a

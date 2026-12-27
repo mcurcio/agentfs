@@ -386,6 +386,7 @@ the tree it concerns.
 |---|---|
 | `refs/agentfs/trees/fork/<n>` | fork `n`'s row (`ForkCreated`, `ForkEnded`, `ForkDropped`); kept after the fork is dropped |
 | `refs/agentfs/clients/<tree>` | the clients attached to a tree and a fork's writer claim (`Attached`, `Rebound`, `AttachmentEnded`, `LastDetached`, `ClaimReleased`) |
+| `refs/agentfs/branch` | the [files branch](branches.md)'s last settled commit, the publish being sent and the verdicts to tell (`BranchPlaced`, `BranchSending`, `BranchConfirmed`, `BranchDropped`, `BranchSettled`, `BranchStartedOver`) |
 | `refs/agentfs/volume` | the volume's lifecycle (`VolumeStaged`, `VolumeDraining Stop`, `VolumeReleased Keep`) |
 
 Each event commit's tree is one file, `row.json`: the row's value after the event
@@ -535,6 +536,35 @@ whole, as any change of a group: it lands while the root's group is the one
 the reverted commit left, and loses whole, kept under its collision ref, once
 a later point changed it. A patch writes no group: a patch that changes a
 member is held (`unsupported`).
+
+### A change made outside
+
+A commit someone else made to a volume's files, taken from a [files
+branch](branches.md), is a fork's change with no fork to open: one step,
+`Change::Outside`, one journal record holding every entry with its bytes (as
+an Apply step's) and the commit of history it was made on, its base. It makes
+one commit on that base, with the tree a fork made there would have after an
+Apply step of the same entries, and queues it for the root. No branch is
+made, no untracked area is copied and the root keeps serving. The base may be
+a commit of the root's line, or an earlier such change, landed or lost. Its
+take is any fork's ([takes](#takes), [R20](target-architecture/rules-ledger.md#13-patches-reverts-and-live-patches)).
+
+Its commit is by `agentfs`, with cause `Direct`, and `Agentfs-Source: branch
+<remote> <commit> [<also>...]` naming the branch's commit it is, and those
+judged with it as one. When part of the change cannot be recorded, the rest
+is, and `Agentfs-Unsupported: <json>` lists the paths (at most twenty): a take
+of a commit with that trailer refuses it whole, before any rule could land
+it.
+
+A file made a link, or a link a file, replaces the one that was there, as a
+rename over it does.
+
+The take's step also moves the files branch's row, `refs/agentfs/branch`: the
+branch's last settled commit, the version it stands for (the change's own
+commit, so that a later change on top of it is judged against it), and its
+verdict, kept there until a publish tells it. The row holds the publish being
+sent as well, recorded before its push. A release that does not know this
+record cannot open a journal that holds one.
 
 ## Volume lifecycle
 

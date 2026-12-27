@@ -191,6 +191,7 @@ impl Folded {
             | Change::Take { .. }
             | Change::Replace { .. }
             | Change::Apply { .. }
+            | Change::Outside { .. }
             | Change::Rows
             | Change::Mkdir { .. }
             | Change::Rmdir { .. }
@@ -461,6 +462,10 @@ impl Replay {
                         .insert(member.object, FileMap::as_before(member.len));
                 }
             }
+            // No tree of the actor's: its bytes are its build's alone.
+            Change::Outside { chunks, .. } => {
+                take_chunks(&mut self.bytes, seq, *chunks)?;
+            }
             Change::Rows => {}
             Change::Drop { fork } => {
                 let fork = fork.parse::<TreeId>()?;
@@ -713,6 +718,7 @@ pub(in crate::tree_actor) fn fold(frames: &[Frame]) -> Result<Folded> {
                     Change::Take { .. }
                         | Change::Replace { .. }
                         | Change::Apply { .. }
+                        | Change::Outside { .. }
                         | Change::Fork { start: Some(_), .. }
                         | Change::Save {
                             outcome: SaveOutcome::Saved { .. },

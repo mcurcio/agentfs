@@ -175,6 +175,9 @@ delaying a save, and gets one last push within `--push-grace` at a stop
 | `remote.<name>.url` | URL or path | none: a section without one is no remote | A remote the volume mirrors: a path, `file://`, `http://`, `https://` or SSH URL, each reached through the `git` program, SSH by OpenSSH; no build feature is needed ([remotes](remotes.md#which-remotes-a-tree-volume-mirrors)). Its pushes run; a failed, diverged or refused push is logged on stderr (`tree PushFailed`, `tree PushDiverged`, `tree PushRefused`, `tree PushHeldBy`, then `tree PushSettled` once it clears), never alarmed: logged `not built: remote.<name>.url (alarms)`. A URL with a password, or an `http(s)` URL with a user, leaves the remote out |
 | `remote.<name>.pushurl` | URL or path | `url` | Where pushes go; wins over `url`, as in git |
 | `remote.<name>.agentfsRootBranch` | branch name | unset: the volume's refs only | Also push the volume's root to `refs/heads/<value>` on this remote, created or fast-forwarded, never forced. A short branch name by git's rules; `HEAD`, a leading `-`, `refs/...`, `agentfs` and `agentfs/...` leave the remote out. A new value never deletes or moves the branch under the old one ([the published branch](remotes.md#the-published-branch)) |
+| `remote.<name>.agentfsFilesBranch` | branch name | unset: no files branch | Keep one folder of `refs/heads/<value>` on this remote equal to the volume's live files, as plain files, and land every commit someone else puts there ([files branches](branches.md)). Needs `agentfsFilesFolder`. A name `agentfsRootBranch` refuses, that key's own branch, `agentfs-retry/...`, or a second remote naming a files branch leaves the remote out |
+| `remote.<name>.agentfsFilesFolder` | relative path | none: required with `agentfsFilesBranch` | The folder of the files branch agentfs keeps, such as `config`. Not a path git accepts, or set without `agentfsFilesBranch`: the remote is left out |
+| `remote.<name>.agentfsFilesCheck` | duration, at least `1s` | `30s` | How often the files branch is read for others' commits. Another value, or set without `agentfsFilesBranch`: the remote is left out |
 | `remote.<name>.agentfsCredentials` | absolute path | none | HTTP and HTTPS only: a token or `username=`/`password=` lines, as for the recording engine ([HTTPS](#https-and-http-remotes)) |
 | `remote.<name>.agentfsCAInfo` | absolute path | none: the system's CAs | HTTPS only: a PEM file of the CAs the remote's certificate is checked against (a home, a mirror or the patch remote alike), given to its `git` as `http.<url>.sslCAInfo` through the environment and read at each call ([remotes](remotes.md#http-and-https)) |
 | `remote.<name>.agentfsSshKey` | absolute path | none | SSH only: the private key ([SSH](#ssh-remotes)); exactly one of this and `agentfsSshAgent` |
@@ -1376,8 +1379,8 @@ each host start, naming its kind and the
 that no Secret can carry, an object missing or not granted, a `config`
 that is not one section of its own (an include, a key outside it, a
 section that binds no remote of its name or leaves it out), sets a file key
-as a path or `agentfsRootBranch` (a remote is shared by every volume of
-every class naming it), a data key not in the table (`agentfsSshAgent`
+as a path, `agentfsRootBranch` or `agentfsFilesBranch` (a remote is shared by
+every volume of every class naming it), a data key not in the table (`agentfsSshAgent`
 among them: no socket comes from a Secret), or no `claimNamespaces`. Before
 a host starts, the node plugin writes the node's copy of each remote the
 volume uses, `<nodeState>/remotes/<remote>/` (0700; `config` and each file

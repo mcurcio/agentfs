@@ -887,6 +887,7 @@ fn refused_verdict(refused: PlanRefusal) -> Verdict {
         | PlanRefusal::GroupMember(path)
         | PlanRefusal::NestedObjects(path)
         | PlanRefusal::NotADirectory(path)
+        | PlanRefusal::TooLong(path)
         | PlanRefusal::NothingAt(path) => held(HoldReason::Unsupported, vec![path]),
         PlanRefusal::RootCommit | PlanRefusal::RevertsNothing => {
             held(HoldReason::Unsupported, Vec::new())

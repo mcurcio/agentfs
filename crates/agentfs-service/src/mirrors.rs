@@ -843,10 +843,11 @@ impl Domains {
     /// within `grace` (none for zero), then every attempt is cancelled; a
     /// local update past its negotiation is waited for at most
     /// `LOCAL_UPDATE_CAP` more and a network attempt is left on its thread.
-    /// Prints `final push:` lines. The take worker is stopped first, so no
-    /// take appends a record after the stop's build. Idempotent: a second
+    /// Prints `final push:` lines. The files branch and the take worker are
+    /// stopped first, so neither appends a record after the stop's build. Idempotent: a second
     /// call answers `mirrors()`.
     pub fn stop_mirrors(&mut self, grace: Duration) -> Vec<MirrorStatus> {
+        self.leave_branches();
         self.takes.stop(true);
         self.mirrors.stop(grace, true)
     }

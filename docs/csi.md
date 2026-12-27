@@ -357,8 +357,8 @@ its name is `agentfs-server` (reserved for the chart's git server) or
 `none` (`patchRemote`'s value for no patch remote), no Secret can carry
 it, its object is missing, its grant is missing, its
 config is not one section of its own, sets a file key as a path or
-`agentfsRootBranch` (a remote is shared by every volume that names it, so
-it publishes no branch), it holds an unknown data key, or the claim's
+`agentfsRootBranch` or `agentfsFilesBranch` (a remote is shared by every
+volume that names it, so it publishes no branch), it holds an unknown data key, or the claim's
 namespace is not in its `claimNamespaces` (`PERMISSION_DENIED`; the
 namespace comes from the provisioner's `--extra-create-metadata`, without
 which such a claim is refused). Each refusal names its kind and the

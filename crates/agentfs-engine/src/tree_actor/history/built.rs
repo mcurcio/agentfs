@@ -1256,6 +1256,35 @@ impl History {
         }
     }
 
+    /// [`History::wait_built_past`] for `at_most`: whether the built point
+    /// moved past `after`.
+    ///
+    /// # Errors
+    ///
+    /// As [`History::wait_built_past`].
+    pub(crate) fn wait_built_past_within(
+        &self,
+        after: u64,
+        at_most: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, WaitError> {
+        let deadline = Instant::now() + at_most;
+        let mut state = self.state();
+        loop {
+            if cancelled.load(Ordering::SeqCst) || state.stopping || state.stopped {
+                return Err(WaitError::Stopped);
+            }
+            if state.built.get() > after {
+                return Ok(true);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            state = state.wait_for(&self.inner.changed, left);
+        }
+    }
+
     /// Returns after `at_most`.
     ///
     /// # Errors

@@ -8,6 +8,7 @@
 - [Guarantees and limits](guarantees.md)
 - [How agentfs records changes](recording.md)
 - [Remotes and pushing](remotes.md)
+- [Files branches](branches.md)
 - [Operator guide](operator-guide.md)
 - [Patches](patches.md)
 - [Forked volumes](forks.md)

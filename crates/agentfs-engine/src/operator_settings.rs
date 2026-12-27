@@ -11,9 +11,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use agentfs_contracts::branch::{DEFAULT_CHECK, FilesBranch, RETRY};
 use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::patches::PatchAccept;
+use agentfs_contracts::paths::{RepoPath, TreeName};
 use agentfs_contracts::replication::{CredentialFiles, RemoteSpec};
 use agentfs_contracts::settings;
 use agentfs_os::fsutil::sync_dir;
@@ -58,6 +61,9 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfscainfo",
     "proxy",
     "agentfsrootbranch",
+    "agentfsfilesbranch",
+    "agentfsfilesfolder",
+    "agentfsfilescheck",
     "http.proxy",
 ];
 
@@ -401,7 +407,9 @@ impl OperatorSettings {
     }
 
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
-    /// `url`), `agentfsRootBranch`, the five credential paths (absolute),
+    /// `url`), `agentfsRootBranch`, the files branch (`agentfsFilesBranch`,
+    /// `agentfsFilesFolder`, `agentfsFilesCheck`; one remote's at most), the
+    /// five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
     /// then `agentfs_transport::program::check`. `agentfsForkRemote =
@@ -437,6 +445,18 @@ impl OperatorSettings {
             };
             let Some(url) = last("url") else { continue };
             match remote_spec(&name, &url, &last, http_proxy.as_deref()) {
+                // One branch shows a volume's files: its record is one row.
+                Ok(spec)
+                    if spec.branch.is_some()
+                        && remotes.mirrored.iter().any(|other| other.branch.is_some()) =>
+                {
+                    remotes.left_out.push(LeftOut {
+                        remote: name.clone(),
+                        key: format!("remote.{name}.agentfsFilesBranch"),
+                        value: last("agentfsFilesBranch").unwrap_or_default(),
+                        why: "another remote names a files branch: a volume has one".to_owned(),
+                    });
+                }
                 Ok(spec) => remotes.mirrored.push(spec),
                 Err(left_out) => remotes.left_out.push(left_out),
             }
@@ -506,6 +526,73 @@ impl OperatorSettings {
     }
 }
 
+/// The variable refused, its value and why.
+type Refused = (&'static str, String, String);
+
+/// A remote's files branch from its section's values, none where it names
+/// none (docs/branches.md).
+fn files_branch(
+    last: &dyn Fn(&str) -> Option<String>,
+    published: Option<&PublishedName>,
+) -> Result<Option<FilesBranch>, Refused> {
+    let (branch, folder, check) = (
+        last("agentfsFilesBranch"),
+        last("agentfsFilesFolder"),
+        last("agentfsFilesCheck"),
+    );
+    let Some(name) = branch else {
+        for (key, value) in [("agentfsFilesFolder", folder), ("agentfsFilesCheck", check)] {
+            if let Some(value) = value {
+                return Err((key, value, "agentfsFilesBranch is not set".to_owned()));
+            }
+        }
+        return Ok(None);
+    };
+    let refused = |why: String| ("agentfsFilesBranch", name.clone(), why);
+    let branch = PublishedName::parse(&name).map_err(|e| refused(e.to_string()))?;
+    if published == Some(&branch) {
+        return Err(refused(
+            "agentfsRootBranch names this branch, which holds the volume's history".to_owned(),
+        ));
+    }
+    if name.starts_with(RETRY) {
+        return Err(refused(format!("{RETRY} holds the refused changes")));
+    }
+    let Some(folder) = folder else {
+        return Err(refused(
+            "agentfsFilesFolder is not set: the folder of the branch that shows the files"
+                .to_owned(),
+        ));
+    };
+    let folder = RepoPath::new(folder.trim_end_matches('/'))
+        .ok()
+        .and_then(|path| TreeName::new(path.as_str()).ok())
+        .ok_or_else(|| {
+            (
+                "agentfsFilesFolder",
+                folder.clone(),
+                "not a folder of a git tree: a relative path such as config".to_owned(),
+            )
+        })?;
+    let check = match check {
+        None => DEFAULT_CHECK,
+        Some(value) => agentfs_contracts::units::parse_duration(&value)
+            .filter(|check| *check >= Duration::from_secs(1))
+            .ok_or_else(|| {
+                (
+                    "agentfsFilesCheck",
+                    value,
+                    "not a duration of a second or more, such as 30s".to_owned(),
+                )
+            })?,
+    };
+    Ok(Some(FilesBranch {
+        branch,
+        folder,
+        check,
+    }))
+}
+
 /// One remote's spec from its section's values (`last` answers a
 /// variable's last value), or why it is left out.
 fn remote_spec(
@@ -553,6 +640,8 @@ fn remote_spec(
                 .map_err(|e| left_out("agentfsRootBranch", &value, e.to_string()))?,
         ),
     };
+    let branch = files_branch(last, published.as_ref())
+        .map_err(|(variable, value, why)| left_out(variable, &value, why))?;
     let mut paths: [Option<PathBuf>; 6] = Default::default();
     for (slot, key) in paths.iter_mut().zip(CREDENTIAL_KEYS) {
         if let Some(value) = last(key) {
@@ -582,6 +671,7 @@ fn remote_spec(
         name: remote,
         push_url,
         published,
+        branch,
         files: CredentialFiles {
             credentials,
             ssh_key,
@@ -1613,5 +1703,70 @@ mod tests {
             matches!(&bad, Err(SettingsError::BadValue { key, .. }) if key == "agentfs.livePatches"),
             "{bad:?}"
         );
+    }
+
+    /// The files branch is read whole or its remote is left out, naming the
+    /// key to fix; one remote's at most.
+    #[test]
+    fn a_files_branch_is_read_or_its_remote_left_out() {
+        let read = |keys: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let url = dir.path().display();
+            fs::write(
+                dir.path().join(FILE),
+                format!("[remote \"a\"]\n\turl = {url}\n\t{keys}\n"),
+            )
+            .unwrap();
+            OperatorSettings::read(dir.path()).unwrap().remotes()
+        };
+        let remotes = read("agentfsFilesBranch = main\n\tagentfsFilesFolder = a/b/");
+        let branch = remotes.mirrored[0].branch.clone().unwrap();
+        assert_eq!(branch.branch.as_str(), "main");
+        assert_eq!(branch.folder.as_str(), "a/b");
+        assert_eq!(branch.check, DEFAULT_CHECK);
+        let set =
+            read("agentfsFilesBranch = main\n\tagentfsFilesFolder = c\n\tagentfsFilesCheck = 5m");
+        let check = set.mirrored[0].branch.as_ref().unwrap().check;
+        assert_eq!(check, Duration::from_secs(300));
+        assert_eq!(read("").mirrored[0].branch, None);
+        for (keys, named) in [
+            ("agentfsFilesBranch = main", "agentfsFilesBranch"),
+            ("agentfsFilesFolder = c", "agentfsFilesFolder"),
+            ("agentfsFilesCheck = 5m", "agentfsFilesCheck"),
+            (
+                "agentfsFilesBranch = refs/x\n\tagentfsFilesFolder = c",
+                "agentfsFilesBranch",
+            ),
+            (
+                "agentfsFilesBranch = agentfs-retry/x\n\tagentfsFilesFolder = c",
+                "agentfsFilesBranch",
+            ),
+            (
+                "agentfsRootBranch = m\n\tagentfsFilesBranch = m\n\tagentfsFilesFolder = c",
+                "agentfsFilesBranch",
+            ),
+            (
+                "agentfsFilesBranch = m\n\tagentfsFilesFolder = /c",
+                "agentfsFilesFolder",
+            ),
+            (
+                "agentfsFilesBranch = m\n\tagentfsFilesFolder = c/.git",
+                "agentfsFilesFolder",
+            ),
+            (
+                "agentfsFilesBranch = m\n\tagentfsFilesFolder = c\n\tagentfsFilesCheck = 0",
+                "agentfsFilesCheck",
+            ),
+        ] {
+            let remotes = read(keys);
+            assert_eq!(remotes.mirrored, [], "{keys}");
+            assert_eq!(remotes.left_out[0].key, format!("remote.a.{named}"));
+        }
+        let two = read(
+            "agentfsFilesBranch = m\n\tagentfsFilesFolder = c\n[remote \"b\"]\n\turl = /b\n\t\
+             agentfsFilesBranch = m\n\tagentfsFilesFolder = c",
+        );
+        assert_eq!(two.mirrored.len(), 1);
+        assert_eq!(two.left_out[0].remote, "b");
     }
 }

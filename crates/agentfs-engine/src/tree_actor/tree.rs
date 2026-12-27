@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use git2::Oid;
 
-use super::history::format::keyed;
+use super::history::format::{self, keyed};
 use super::history::message::Envelope;
 use super::history::retired::Retired;
 use super::journal::{
@@ -19,6 +19,7 @@ use super::journal::{
 use super::meta::Times;
 use super::recording::FileMap;
 use super::{Error, Result};
+use crate::tree_git::TreeGit;
 use agentfs_contracts::forms::{Form, GroupKind};
 use agentfs_contracts::meta::{Attrs, Kind, Meta, Perm};
 use agentfs_contracts::paths::parent_of;
@@ -1137,7 +1138,8 @@ impl Shape {
             | Change::Rows
             | Change::Drop { .. }
             | Change::Take { .. }
-            | Change::Apply { .. } => Ok(()),
+            | Change::Apply { .. }
+            | Change::Outside { .. } => Ok(()),
         }
     }
 
@@ -1479,7 +1481,11 @@ impl Shape {
                 self.apply_entries(entries, (step, at_ns), &mut keys)?;
                 self.point(groups, (step, at_ns), &mut keys);
             }
-            Change::Save { .. } | Change::Fork { .. } | Change::Rows | Change::Drop { .. } => {}
+            Change::Save { .. }
+            | Change::Fork { .. }
+            | Change::Outside { .. }
+            | Change::Rows
+            | Change::Drop { .. } => {}
         }
         Ok(keys)
     }
@@ -2409,6 +2415,33 @@ impl Tree {
         at_ns: u64,
     ) -> Result<BTreeSet<queue::Key>> {
         self.moving(|shape| shape.apply_take(take, step, at_ns))
+    }
+
+    /// The tree `commit` holds, for one change made on it off the volume's
+    /// trees: every file's value, none of its bytes.
+    pub(super) fn of_commit(repo: &TreeGit, commit: Oid) -> Result<Self> {
+        let (snapshot, kept) = format::read_commit_kept(repo, commit)?;
+        let mut tree = Self::default();
+        tree.install(
+            snapshot,
+            |id, _| kept.get(&id).cloned(),
+            |_, _, _| Ok(FileMap::empty().into()),
+        )?;
+        Ok(tree)
+    }
+
+    /// As [`Tree::apply`], an Apply step's entries alone.
+    pub(super) fn apply_entries(
+        &mut self,
+        entries: &[ApplyRecord],
+        step: EventNumber,
+        at_ns: u64,
+    ) -> Result<BTreeSet<queue::Key>> {
+        self.moving(|shape| {
+            let mut keys = BTreeSet::new();
+            shape.apply_entries(entries, (step, at_ns), &mut keys)?;
+            Ok(keys)
+        })
     }
 
     fn moving(

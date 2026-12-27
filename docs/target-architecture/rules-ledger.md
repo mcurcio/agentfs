@@ -636,6 +636,28 @@ land now, and for nothing else (`OWNER-GUIDANCE.md`). The same day he approved t
   Tests: `r19_a_crash_after_a_live_landing_leaves_it_landed_once`,
   `r19_a_crash_after_a_moved_hold_leaves_one_verdict_no_fork_no_entry`
 
+The owner, 2026-12-26, on the design of files branches ([branches](../branches.md)), asked as an absolute requirement,
+answered yes. It covers the folder agentfs keeps on such a branch. It takes the place of R19's "only as a
+fast-forward" for a change that reaches a running volume from a branch; R19 stays for live patches while they exist.
+
+- **R20** · owner · A commit someone else puts on a files branch is a fork's change, made at the version its base
+  shows. It lands while the workload runs, whole or not at all, by rules 3 and 3e: beside live edits of other lines,
+  and with nothing of it landed where a line or an entry changed on both sides. Owner, 2026-12-26, asked as an
+  absolute requirement: "A commit someone else puts on the branch is a fork's change. It lands while the app runs,
+  whole or not at all. If a line changed on both sides, nothing of it lands.": yes.
+  Tests: `r20_it_lands_beside_a_live_edit_and_leaves_no_fork`, `r20_it_stays_queued_across_a_restart`
+- **R20.1** · approved · A commit made on top of a refused one is judged on the refused change, as a fork made of a
+  refused fork (R3e): it lands where its own lines are free, and the refused change stays refused. Owner, 2026-12-26,
+  of the recommended option on the module design's page: "yes and yes".
+  Tests: `r20_a_clash_lands_nothing_and_the_next_is_judged_on_it`
+- **R20.2** · approved · A commit holding a path agentfs cannot record is refused whole, on a root that never moved
+  too: what can be recorded is kept in history, and nothing of it lands. The rule applies R20's "whole or not at all"
+  to such a path; it stood in the module design's table, on the page the owner answered on 2026-12-26 ("yes and yes",
+  to its two questions, neither about this row).
+  Tests: `r20_a_path_it_cannot_record_refuses_the_whole_change`,
+  `r20_a_name_the_volume_could_not_write_refuses_the_whole_change`,
+  `r20_a_directory_with_hidden_files_is_never_replaced`
+
 ## 14. Homes
 
 A remote-backed volume's history lives on a git remote, its *home*, and a node holds only a cache of it. Its one

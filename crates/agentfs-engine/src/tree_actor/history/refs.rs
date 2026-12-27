@@ -24,6 +24,7 @@ const VOLUME_ROW: &str = "refs/agentfs/volume";
 const TREES_ROWS: &str = "refs/agentfs/trees/";
 const CLIENTS_ROWS: &str = "refs/agentfs/clients/";
 const PATCHES_ROW: &str = "refs/agentfs/patches";
+const BRANCH_ROW: &str = "refs/agentfs/branch";
 
 /// A tree's branch: `refs/heads/<tree>`.
 pub(in crate::tree_actor) fn branch(tree: TreeId) -> String {
@@ -96,11 +97,13 @@ pub(in crate::tree_actor) fn collision_of(name: &str) -> Option<(TreeId, Oid)> {
 }
 
 /// A row chain's ref: `refs/agentfs/volume`, `refs/agentfs/trees/fork/<n>`,
-/// `refs/agentfs/clients/<tree>` or `refs/agentfs/patches`.
+/// `refs/agentfs/clients/<tree>`, `refs/agentfs/patches` or
+/// `refs/agentfs/branch`.
 pub(in crate::tree_actor) fn row_chain(chain: Chain) -> String {
     match chain {
         Chain::Volume => VOLUME_ROW.to_owned(),
         Chain::Patches => PATCHES_ROW.to_owned(),
+        Chain::Branch => BRANCH_ROW.to_owned(),
         Chain::Trees(fork) => format!("{TREES_ROWS}{}", TreeId::from(fork)),
         Chain::Clients(tree) => format!("{CLIENTS_ROWS}{tree}"),
     }
@@ -113,6 +116,9 @@ pub(in crate::tree_actor) fn chain_of_row(name: &str) -> Option<Chain> {
     }
     if name == PATCHES_ROW {
         return Some(Chain::Patches);
+    }
+    if name == BRANCH_ROW {
+        return Some(Chain::Branch);
     }
     if let Some(tree) = name.strip_prefix(TREES_ROWS) {
         let fork: ForkId = tree.parse::<TreeId>().ok()?.fork()?;
@@ -216,6 +222,7 @@ mod tests {
             Chain::Clients(TreeId::Root),
             Chain::Clients(FORK_70),
             Chain::Patches,
+            Chain::Branch,
         ] {
             assert_eq!(chain_of_row(&row_chain(chain)), Some(chain));
         }
