@@ -4783,6 +4783,43 @@ fn r16_a_wal_commit_is_one_point_at_its_fsync() {
     drain(&mut w);
 }
 
+/// Rule 16 with R8.2: calls that leave a group as its last point holds it make no
+/// point at any trigger, and that point keeps its writer: the same bytes written and
+/// synced, a WAL made and unlinked by a reader, another writer's change after them.
+/// A byte that differs is a point, naming the one who wrote it.
+#[test]
+fn r16_a_group_as_its_last_point_holds_it_makes_none() {
+    let mut w = world();
+    let m2 = Client::Root("m2".into());
+    let db = w.open_member(&m1(), DB);
+    w.member_write(db, 0, b"page");
+    w.member_fsync(db);
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1);
+    w.member_write(db, 0, b"page");
+    w.member_fsync(db);
+    ok(&mut w);
+    let wal = w.open_member(&m1(), WAL);
+    w.close_member(wal);
+    w.unlink_member(&m1(), WAL);
+    w.close_member(db);
+    ok(&mut w);
+    let other = w.open_member(&m2, DB);
+    w.member_write(other, 0, b"pa");
+    ok(&mut w);
+    let first = w.open_member(&m1(), DB);
+    w.member_write(first, 0, b"p");
+    ok(&mut w);
+    assert_eq!(points_of(&w, TreeId::ROOT).len(), 1, "nothing changed");
+    w.member_write(first, 0, b"P");
+    w.close_member(first);
+    w.close_member(other);
+    ok(&mut w);
+    assert_eq!(writers_of_points(&w, TreeId::ROOT).len(), 2);
+    assert_eq!(held(&w, TreeId::ROOT, DB), pairs(&[(DB, "Page")]));
+    drain(&mut w);
+}
+
 /// Rule 16: a point names one writer. Another writer's change makes a point of the
 /// group as the last writer left it, before the new bytes (`writing`'s moment).
 #[test]

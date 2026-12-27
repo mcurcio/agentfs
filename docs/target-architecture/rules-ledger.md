@@ -511,14 +511,15 @@ and `agentfs.group` in `info/attributes`. Which calls make a point is MODEL.md's
   none open it is in use when it is not empty and its first byte is not zero; it enters use at a write to it, and
   leaves use at its unlink, its cut to nothing, or a write that makes its first byte zero, which is the commit, one
   point after the call. While it is in use no point of any kind is made, except before another writer's change and
-  at a rename across two groups. *Design choice:* a trigger with nothing changed since the group's last point makes
-  none (that point holds the instant, as R8.2's save of nothing).
+  at a rename across two groups. *Design choice:* a trigger whose group is as its last point holds it, its members
+  and their bytes, makes none, whatever calls were made since (that point holds the instant, as R8.2's save of
+  nothing).
   Tests: `r16_a_rollback_transaction_makes_one_point_at_the_journals_unlink`,
   `r16_a_truncate_mode_transaction_makes_one_point_at_the_journals_cut`,
   `r16_a_crash_mid_transaction_restores_the_hot_journal_beside_its_database`,
   `r16_a_wal_commit_is_one_point_at_its_fsync`,
   `r16_a_write_by_another_writer_makes_a_point_first`, `r16_the_last_close_and_enough_bytes_make_points`,
-  `r16_a_crash_makes_a_recovery_point`, `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`,
+  `r16_a_crash_makes_a_recovery_point`, `r16_a_group_as_its_last_point_holds_it_makes_none`, `r16_1_no_point_of_any_kind_while_the_journal_is_in_use`,
   `r16_1_a_full_transaction_is_in_use_from_its_zeroed_header`,
   `r16_1_a_persist_transaction_makes_one_point_at_its_header_zeroed`,
   `r16_1_exclusive_locking_makes_one_point_per_transaction`, `r16_1_a_hot_rollback_at_open_makes_one_point`,

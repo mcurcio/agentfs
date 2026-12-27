@@ -12,6 +12,16 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A database file cut short and grown back was recorded with the bytes it
+  held before the cut.** The mount read it right, with zeros past the cut; its
+  history, and so a restore, a fork or a mirror, did not. A cut now counts as
+  written from its new length on.
+
+- **Opening a WAL-mode SQLite database to read it made a commit.** Its last
+  close makes and unlinks a log, which counted as a change; so did writing the
+  bytes already there. A database is now compared with its last point first,
+  and one that is the same records nothing.
+
 - **A power cut on the chart's git server could lose saves it had
   confirmed, and shut the volume out of its own home.** git synced a push's
   objects but not the names it gave them, so after a cut the home could show an

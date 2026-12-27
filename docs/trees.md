@@ -1073,8 +1073,8 @@ tree's shape says, and a point that finds no member leaves the group
 unadopted until its next first file.
 
 A call that makes a point holds its group's gate, outside the actor's lock,
-from before it reports to after its point: the point begins under the lock
-(its first record), its members are read from the area in batches of at most
+from before it reports to after its point: the group is compared with its last
+point, the point begins under the lock (its first record), its members are read from the area in batches of at most
 1 MiB, each appended to the journal in its own short hold, then the `Point`
 step. Only the group's calls wait meanwhile; other files' calls and other
 groups' go on. The copy holds the pieces each member's calls wrote since the
@@ -1096,8 +1096,10 @@ recovery point before any call: each group the tree holds a member of, and
 each adopted by its record with no point yet, so a kill before a group's
 first point leaves it recorded at the next open. A group whose files are
 those of its last point, as built in history (the same names, and each
-file's mode, owner, length and bytes), makes no recovery point: a save of
-nothing commits nothing. A member made and unlinked
+file's mode, owner, length and bytes), makes no point at any trigger, a
+recovery's among them: a save of nothing commits nothing, so opening a
+database to read it adds no commit
+([forms](library/forms.md#the-triggers)). A member made and unlinked
 before the kill is not in it. One group's failed recovery point is said
 (`tree PointFailed`) and left to the group's next point; the open goes on.
 One database per transaction is safe after a kill. A transaction across

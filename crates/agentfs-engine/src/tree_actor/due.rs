@@ -558,9 +558,15 @@ impl TreeActor {
         }
     }
 
-    /// A due point was not recorded: its batches are never read, and the
-    /// group's next point copies every member whole.
-    pub(in crate::tree_actor) fn point_lost(&mut self, tree: TreeId, group: &GroupKey, point: u64) {
+    /// A due point was not recorded: its batches, if it was opened as
+    /// `point`, are never read, and the group's next point copies every
+    /// member whole.
+    pub(in crate::tree_actor) fn point_lost(
+        &mut self,
+        tree: TreeId,
+        group: &GroupKey,
+        point: Option<u64>,
+    ) {
         let Asking {
             triggers,
             groups,
@@ -570,7 +576,7 @@ impl TreeActor {
         if let Some(state) = groups.get_mut(&(tree, group.clone())) {
             triggers.point_lost(state);
         }
-        lost.push(point);
+        lost.extend(point);
     }
 
     /// The group `path` is a member of in `tree`: its key, its group, its

@@ -405,26 +405,29 @@ impl Store for Pieces {
     }
 
     /// Piece by piece, each read once: the record's length first, then
-    /// each piece against `file`'s bytes at its offset.
+    /// each piece `within` touches against `file`'s bytes at its offset.
     fn holds(
         &self,
         value: &FileValue,
         name: &str,
         at: &dyn Commit,
         file: &dyn Image,
+        within: Option<&Ranges>,
     ) -> Result<bool, StoreError> {
         let (_, record) = record_of(value)?;
         if record.length != file.len() {
             return Ok(false);
         }
-        for index in 0..count(record.length) {
-            let within = index_name(index)?;
-            let piece = at
-                .blob(place(name, Some(&within)))?
-                .ok_or(StoreError::Format)?;
-            let want = PIECE.min(record.length - index * PIECE);
-            if piece.len() != want || !super::same(&*piece, 0, file, index * PIECE, want)? {
-                return Ok(false);
+        let touched = within.map(|within| self.extent(within));
+        for range in super::compared(touched.as_ref(), record.length) {
+            for index in range.start / PIECE..count(range.end) {
+                let piece = at
+                    .blob(place(name, Some(&index_name(index)?)))?
+                    .ok_or(StoreError::Format)?;
+                let want = PIECE.min(record.length - index * PIECE);
+                if piece.len() != want || !super::same(&*piece, 0, file, index * PIECE, want)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -763,11 +766,27 @@ mod tests {
         let db = bytes(3 * PIECE as usize + 7, 8);
         m.step(&db, None);
         let value = m.value.clone().unwrap();
-        let holds = |file: &[u8]| Pieces.holds(&value, "s.db", &Read(&m.tree), &file).unwrap();
+        let within = |file: &[u8], within: Option<&[Range<u64>]>| {
+            let within = within.map(|ranges| {
+                let mut out = Ranges::new();
+                ranges.iter().for_each(|r| out.insert(r.clone()));
+                out
+            });
+            Pieces
+                .holds(&value, "s.db", &Read(&m.tree), &file, within.as_ref())
+                .unwrap()
+        };
+        let holds = |file: &[u8]| within(file, None);
         assert!(holds(&db));
         let mut changed = db.clone();
         changed[2 * PIECE as usize + 1] ^= 1;
         assert!(!holds(&changed));
+        // Only the pieces a range touches are compared, and the length.
+        let at = 2 * PIECE + 1;
+        assert!(!within(&changed, Some(&[at..at + 1])));
+        assert!(!within(&changed, Some(&[2 * PIECE + 9..u64::MAX])));
+        assert!(within(&changed, Some(&[0..2 * PIECE])));
+        assert!(!within(&db[..db.len() - 1], Some(&[])));
         assert!(!holds(&db[..db.len() - 1]));
         assert!(!holds(&[db.as_slice(), &[0]].concat()));
         // An empty member holds no bytes, and no piece is read.
@@ -775,7 +794,7 @@ mod tests {
         let empty = m.value.clone().unwrap();
         assert!(
             Pieces
-                .holds(&empty, "s.db", &Read(&m.tree), &&[][..])
+                .holds(&empty, "s.db", &Read(&m.tree), &&[][..], None)
                 .unwrap()
         );
     }

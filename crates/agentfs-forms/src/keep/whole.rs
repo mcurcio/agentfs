@@ -335,12 +335,12 @@ mod tests {
         assert_eq!(back, b"two\n");
         assert!(
             Whole
-                .holds(&two, "d/a.bin", &Read(&tree), &&b"two\n"[..])
+                .holds(&two, "d/a.bin", &Read(&tree), &&b"two\n"[..], None)
                 .unwrap()
         );
         assert!(
             !Whole
-                .holds(&two, "d/a.bin", &Read(&tree), &&b"two!"[..])
+                .holds(&two, "d/a.bin", &Read(&tree), &&b"two!"[..], None)
                 .unwrap()
         );
         Whole.remove("d/a.bin", &two, &mut *tree.borrow_mut());

@@ -88,8 +88,9 @@ pub struct PointPlan {
     pub group: GroupKey,
     /// Each member's written bytes since the last point, by object; `None`
     /// copies every member whole (the group's first point after an open, a
-    /// recovery, a point after a failed copy). A member truncated but not
-    /// written is listed with no ranges: its length is what changed.
+    /// recovery, a point after a failed copy). A cut or an
+    /// extension to a length is a range from there on, past the end too: a
+    /// member cut and grown back reads as zeros no call wrote.
     pub written: Option<Vec<(u64, Ranges)>>,
     /// Why it is due.
     pub reason: PointReason,

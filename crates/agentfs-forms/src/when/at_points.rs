@@ -185,12 +185,14 @@ impl Trigger for AtPoints {
         } else {
             Due::Nothing
         };
+        // A cut then a growth back leaves zeros where no call wrote, so
+        // everything past the cut may read otherwise.
         let range = match &w.what {
-            Written::Range(r) => Some(r.clone()),
-            Written::Truncate { .. } => None,
+            Written::Range(r) => r.clone(),
+            Written::Truncate { to } => *to..u64::MAX,
         };
         s.bytes = s.bytes.saturating_add(len);
-        s.changed(w.object, w.by, range);
+        s.changed(w.object, w.by, Some(range));
         due
     }
 

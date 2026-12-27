@@ -533,6 +533,29 @@ replace = '''
 # fix pass.
 
 [[bug]]
+id = "point_of_an_unchanged_group"
+rule = "R16.1"
+seeds = 64
+find = '''
+            self.groups.members(t, due.group) == held.unwrap_or_default()
+        }) {'''
+replace = '''
+            false && self.groups.members(t, due.group) == held.unwrap_or_default()
+        }) {'''
+
+[[bug]]
+id = "unchanged_group_by_length"
+rule = "R16.1"
+seeds = 64
+find = '''
+            self.groups.members(t, due.group) == held.unwrap_or_default()'''
+replace = '''
+            let sizes = |m: &BTreeMap<String, Vec<u8>>| {
+                m.iter().map(|(n, b)| (n.clone(), b.len())).collect::<Vec<_>>()
+            };
+            sizes(&self.groups.members(t, due.group)) == sizes(&held.unwrap_or_default())'''
+
+[[bug]]
 id = "point_misses_the_wal"
 rule = "R16.1"
 seeds = 64
@@ -764,28 +787,39 @@ id = "recover_only_dirty"
 rule = "R16.1"
 seeds = 64
 find = '''
-            if self.groups.members(t, g) != held {'''
+        for g in groups::GROUPS {
+            self.point_if(Some(Due {'''
 replace = '''
-            if self.groups.members(t, g) != held && self.groups.dirty(t).contains(&g) {'''
+        for g in groups::GROUPS {
+            if !self.groups.dirty(t).contains(&g) {
+                continue;
+            }
+            self.point_if(Some(Due {'''
 
 [[bug]]
 id = "no_fork_recovery"
 rule = "R16.1"
 seeds = 64
 find = '''
-            if self.groups.members(t, g) != held {'''
+        for g in groups::GROUPS {
+            self.point_if(Some(Due {'''
 replace = '''
-            if t == TreeId::ROOT && self.groups.members(t, g) != held {'''
+        for g in groups::GROUPS {
+            if t != TreeId::ROOT {
+                continue;
+            }
+            self.point_if(Some(Due {'''
 
 [[bug]]
 id = "forget_fork_recovery"
 rule = "R16.1"
 seeds = 64
 find = '''
-            if self.groups.members(t, g) != held {
-                self.point_if(Some(Due {'''
+        for g in groups::GROUPS {
+            self.point_if(Some(Due {'''
 replace = '''
-            if t != TreeId::ROOT && self.groups.members(t, g) != held {
+        for g in groups::GROUPS {
+            if t != TreeId::ROOT {
                 let due = Due {
                     tree: t,
                     group: g,
@@ -793,8 +827,9 @@ replace = '''
                 };
                 let p = self.groups.point(&due);
                 self.groups.recorded(t, g, &p);
-            } else if self.groups.members(t, g) != held {
-                self.point_if(Some(Due {'''
+                continue;
+            }
+            self.point_if(Some(Due {'''
 
 [[bug]]
 id = "no_last_close"

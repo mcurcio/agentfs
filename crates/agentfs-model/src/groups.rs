@@ -662,6 +662,14 @@ impl Groups {
         s.written = 0;
     }
 
+    /// A point due of `g` found it as its last point holds it: that point covers
+    /// the calls since, and keeps its version (R8.2).
+    pub(crate) fn unchanged(&mut self, t: TreeId, g: &'static str) {
+        let s = self.state(t, g);
+        s.dirty = None;
+        s.written = 0;
+    }
+
     /// `group`'s recorded members in `t` now, by name.
     pub(crate) fn members(&self, t: TreeId, g: &str) -> BTreeMap<String, Vec<u8>> {
         Role::RECORDED

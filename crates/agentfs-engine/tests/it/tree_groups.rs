@@ -491,6 +491,77 @@ fn an_open_after_a_stop_that_was_not_clean_makes_a_recovery_point() {
     assert!(subject.starts_with("Point by agentfs"), "{subject}");
 }
 
+/// Calls that leave a group as history holds it commit nothing at any
+/// trigger, as a file's save of nothing (R8.2): the same bytes written
+/// again, a log made and unlinked, a cut and its regrowth. One byte that
+/// differs after them is a point, and it holds the group whole.
+#[test]
+fn a_point_of_an_unchanged_group_commits_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    let held = [page(1), page(2), b"tail".to_vec()].concat();
+    run.write("s.db", db, 0, &held);
+    run.sync("s.db", db);
+    run.close("s.db", db);
+    let first = run.points(tmp.path());
+    assert_eq!(first.len(), 1);
+
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &page(1)[..100]);
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()), first, "the same bytes, synced");
+    run.write("s.db", db, PIECE as u64, &page(2));
+    run.close("s.db", db);
+    assert_eq!(run.points(tmp.path()), first, "the same bytes, closed");
+
+    // A reader of a database in WAL mode: its last close unlinks the log.
+    let db = run.open_member("s.db");
+    let wal = run.open_member("s.db-wal");
+    run.close("s.db-wal", wal);
+    run.unlink("s.db-wal");
+    run.close("s.db", db);
+    assert_eq!(run.points(tmp.path()), first, "a log made and unlinked");
+
+    let db = run.open_member("s.db");
+    run.truncate("s.db", db, PIECE as u64);
+    run.write("s.db", db, PIECE as u64, &held[PIECE..]);
+    run.sync("s.db", db);
+    assert_eq!(run.points(tmp.path()), first, "cut and written back");
+
+    run.write("s.db", db, 7, b"x");
+    run.sync("s.db", db);
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 2, "a byte changed");
+    let mut changed = held;
+    changed[7] = b'x';
+    assert_eq!(member_at(tmp.path(), &made[0], "s.db").unwrap(), changed);
+}
+
+/// A member cut and grown back to its length between two points reads as
+/// zeros where no call wrote: the point holds them, not the bytes the cut
+/// removed.
+#[test]
+fn a_member_cut_and_grown_back_is_recorded_as_it_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let run = open(tmp.path());
+    let db = run.open_member("s.db");
+    run.write("s.db", db, 0, &[page(1), page(2), page(3)].concat());
+    run.sync("s.db", db);
+    run.truncate("s.db", db, PIECE as u64);
+    run.truncate("s.db", db, 3 * PIECE as u64);
+    run.sync("s.db", db);
+    let made = run.points(tmp.path());
+    assert_eq!(made.len(), 2);
+    let recorded = member_at(tmp.path(), &made[0], "s.db").unwrap();
+    assert!(
+        recorded == [page(1), vec![0; 2 * PIECE]].concat(),
+        "the member is recorded as it reads, zeros past the cut"
+    );
+}
+
 /// A stop that was not clean, with every group as its last point holds
 /// it: the recovery commits nothing (a save of nothing, R8.2), and the
 /// group's next point copies every member whole. A member's mode, length
