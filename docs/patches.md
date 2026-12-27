@@ -135,9 +135,16 @@ A run goes in this order:
    the patches it lists are then fetched with no time limit, only
    the stall limits of every remote call (nothing moving for 5 minutes),
    so a large patch, a seed from a directory above all, is fetched whole
-   however long it takes, and the run waits for it. A failure logs
-   `tree PatchFetchFailed` and the run goes on with what the inbox already
-   holds;
+   however long it takes. `agentfs patch apply` and the start of a
+   remote-backed volume wait for it. Any other volume's start waits at most
+   30 s in all, the transfer included, since no remote may keep it from
+   serving; it then serves and fetches beside its programs, and what comes
+   lands at the next start, or at once if it is a live patch. A stop
+   cancels a running fetch. A failure logs `tree PatchFetchFailed` and the
+   run goes on with what the inbox already holds. A volume that serves then
+   fetches again, 5 s after a failure and up to 10 minutes apart, until the
+   remote answers; until then the queue counts as blocked
+   (`agentfs.patch.blocked`), as patches may wait there unseen;
 3. land what is queued in the volume, so the root is the tree's state;
 4. finish each patch fork a crash left open (below);
 5. judge the inbox in number order from 1, recording each verdict on
@@ -238,9 +245,9 @@ agentfs patch submit --volume demo --live --put config/app.yaml=./app.yaml
   `<state>/inbox.git` with inotify; any other watches its patch remote's
   [ref watch](remotes.md#ref-watch), which the CSI chart's git server
   offers, and fetches its inbox when it moves, off the serving loop. A
-  stop waits for a running fetch, at most `agentfs.patchFetchTimeout`
-  and 5 s, so no fetch writes the state area once the host has stopped;
-  one still running then logs `tree PatchFetchLeft`. A remote that offers no
+  stop cancels a running fetch and waits for its end, at most 10 s (a path
+  remote's copy runs to its end), so no fetch writes the state area once
+  the host has stopped; one still running then logs `tree PatchFetchLeft`. A remote that offers no
   watch (a forge, `ssh://`) leaves its live patches for the next start,
   and says so once (`tree PatchWatch`). A remote-backed volume's host runs
   the queue live only while its cache serves; while it is leaving or
@@ -399,7 +406,9 @@ ones, and finds patch `N` for `--replace N` and `--skip N`.
 
 On a tree volume the gauges `agentfs.patch.queue_depth`,
 `agentfs.patch.held` and `agentfs.patch.blocked` (0 or 1) read the last
-run's counts, the boot's or a live run's; `agentfs.patch.live_waiting`
+run's counts, the boot's or a live run's, and `agentfs.patch.blocked` is
+also 1 while the served volume's last fetch from its patch remote failed;
+`agentfs.patch.live_waiting`
 (0 or 1) is 1 while a live patch waits behind an at-start patch, and the
 counter `agentfs.patch.live_verdicts` counts live verdicts by `verdict`
 (`landed`, `moved`, `not_fast_forward`). Each held patch logs `tree PatchHeld: patch=<n>

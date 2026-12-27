@@ -43,7 +43,7 @@ secret's bytes.
 | `program::check(&spec)` | Whether `spec` can be bound: `BindError::Userinfo` for a password in any URL or a user in an `http(s)` URL (a token belongs in `agentfsCredentials`), then `connection::check_rules` as `BindError::Connection`, then the URL as the `git` program serves it: a path or `file://`, `https`, `ssh`, and `http` only without a login (`BindError::LoginOverHttp`); any other protocol is `BindError::Protocol`. The tree engine's `OperatorSettings::remotes` calls it on every remote, so every spec a mirror is given binds |
 | `program::check_keyed(&spec, url_key)` | The same, naming `url_key` (`remote.<name>.pushurl` or `.url`) in its messages; `BindError::key` and `reason` split it as `ConnectionError`'s do |
 | `connection::check_rules(&spec, url_key)` | The transport's rules for one remote, their one home, for both engines: an SSH remote needs `agentfsKnownHosts` and exactly one of `agentfsSshKey` and `agentfsSshAgent`, a passphrase only with a key, and no `agentfsCredentials`; any other remote takes no SSH key. `ConnectionError` names the key to change (`key()`) and why (`reason()`), and displays as `<key>: <reason>`. The recording engine's `config` adds its build's features |
-| `GitProgram::bind(&spec, kept, state, stop)` | `check`, then the kept repository at `kept` made if absent (bare, its objects borrowing `state`'s), the login, CA and SSH files read, `git` (and for SSH `ssh`) found. `stop` is the `PushStop` a shutdown cancels its calls through. A file that cannot be read is `BindError::Credentials` or `SshFiles`; the service retries a failed bind on the mirror's schedule |
+| `GitProgram::bind(&spec, kept, state, stop)` | `check`, then the kept repository at `kept` made if absent (bare, its objects borrowing `state`'s), the login, CA and SSH files read, `git` (and for SSH `ssh`) found. The copies `git` and `ssh` read of the login and the key are written in `kept`, or under `CredentialFiles::copies` when it is set. `stop` is the `PushStop` a shutdown cancels its calls through. A file that cannot be read is `BindError::Credentials` or `SshFiles`; the service retries a failed bind on the mirror's schedule |
 
 ## How git runs
 
@@ -61,7 +61,8 @@ SSH is OpenSSH through `GIT_SSH_COMMAND`: `-F /dev/null` (no user or system
 configuration), `agentfsKnownHosts` as the only known hosts with
 `StrictHostKeyChecking=yes` (the host is checked before any key is offered;
 host certificates by the file's own `@cert-authority` lines), the key as the
-only identity (`IdentitiesOnly`, a 0600 copy beside the kept repository, as
+only identity (`IdentitiesOnly`, a 0600 copy beside the kept repository, or
+under `agentfs.loginDir` where that is set, as
 OpenSSH refuses a key others can read) or `agentfsSshAgent` as the only
 agent, no password or keyboard prompt, `ConnectTimeout` and
 `ServerAliveInterval`, and `User=git` when the URL names no user. A key's
@@ -108,7 +109,7 @@ kept repository's objects lent to it.
 
 ## The inbox fetch
 
-`GitProgram::fetch_inbox(inbox, &prefix, timeout)` fetches a tree volume's
+`GitProgram::fetch_inbox(inbox, &prefix, timeout, within)` fetches a tree volume's
 patch queue from its patch remote into the volume's inbox repository
 (`agentfs_engine::inbox::InboxRepo`), with the remote's login, CA, proxy and
 SSH files as a push has them. It lists the remote's refs first and fetches
@@ -124,7 +125,10 @@ refusal is the failure at once, as asking again would get the same.
 Past `timeout` each listing still running is killed with its group and
 the call fails (`unreachable`); a listing still running when another
 answered runs on, unread, until it ends or `timeout` kills it. The
-patches listed are then fetched with no time limit but the stall limits.
+patches listed are then fetched with no time limit but the stall limits, or,
+with `within`, killed the same way once the whole call has taken that long.
+A killed fetch may leave ref locks and partial packs in the inbox: its owner
+removes them before the next (`InboxRepo::clear_cut_fetch`).
 A failed fetch leaves every local ref as it was. The
 remote's stop cancels it (`RemoteFailure::Cancelled`). The answer,
 `FetchedInbox`, names each patch whose ref was created or moved, with its new

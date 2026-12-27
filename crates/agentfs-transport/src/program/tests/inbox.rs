@@ -53,7 +53,7 @@ fn fetches_inbox_refs_into_the_inbox_only() {
     }
     let mut program = node.open(&home.url());
     let fetched = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None)
         .unwrap();
     let id = |hex: &str| hex.parse::<CommitId>().unwrap();
     assert_eq!(fetched.updated, [(n1, id(&one)), (n2, id(&two))]);
@@ -68,14 +68,14 @@ fn fetches_inbox_refs_into_the_inbox_only() {
     );
     assert!(refs(&node.dir.path().join("state")).is_empty());
     let again = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None)
         .unwrap();
     assert_eq!(again, FetchedInbox::default());
     let three = commit(home.path(), Some(&one), "replaced");
     home.operator_write(prefix().inbox(n2).as_str(), &three)
         .unwrap();
     let moved = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None)
         .unwrap();
     assert_eq!(moved.updated, [(n2, id(&three))]);
 }
@@ -92,7 +92,7 @@ fn a_failed_fetch_leaves_the_inbox_as_it_was() {
     agentfs_test_home::git(&inbox, &["update-ref", name.as_str(), &tip]).unwrap();
     let missing = format!("file://{}", node.dir.path().join("missing.git").display());
     let mut program = node.open(&missing);
-    let failed = program.fetch_inbox(&inbox, &prefix(), Duration::from_secs(30));
+    let failed = program.fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None);
     assert!(
         matches!(failed, Err(RemoteFailure::NotSent { .. })),
         "{failed:?}"
@@ -123,7 +123,7 @@ fn a_fetch_past_its_timeout_fails() {
     .unwrap();
     let started = Instant::now();
     let failed = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(500))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(500), None)
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(
@@ -154,10 +154,77 @@ fn a_slow_transfer_after_an_answer_is_fetched_whole() {
     let mut program = node.open(front.url());
     let started = Instant::now();
     let fetched = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(1500))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_millis(1500), None)
         .unwrap();
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(fetched.updated, [(n1, tip.parse::<CommitId>().unwrap())]);
+}
+
+/// A home that lists its inbox at once, then sends the patches only after
+/// 30 s: its front, the node, its program with `stop`, and its inbox.
+fn slow_home(stop: Arc<PushStop>) -> (TestHome, HttpHome, Node, GitProgram, PathBuf) {
+    let home = TestHome::new().unwrap();
+    let front = home.http(None).unwrap();
+    home.slow_packs(Duration::from_secs(30)).unwrap();
+    let node = Node::new();
+    let inbox = node.dir.path().join("inbox.git");
+    agentfs_test_home::git(node.dir.path(), &["init", "--quiet", "--bare", "inbox.git"]).unwrap();
+    let tip = commit(home.path(), None, "one");
+    home.operator_write(prefix().inbox(PatchNumber::FIRST).as_str(), &tip)
+        .unwrap();
+    let program = GitProgram::open(
+        &spec(front.url(), None),
+        &node.dir.path().join("remotes/home.git"),
+        &node.dir.path().join("state"),
+        stop,
+    )
+    .unwrap();
+    (home, front, node, program, inbox)
+}
+
+/// A start no remote may hold bounds the transfer too: given up at the
+/// limit, no ref written. Mutation: the limit left off the transfer → the
+/// slow pack is waited for, red on the elapsed time.
+#[test]
+fn a_fetch_held_to_a_limit_is_given_up_in_the_transfer() {
+    let (_home, _front, _node, mut program, inbox) = slow_home(Arc::default());
+    let started = Instant::now();
+    let failed = program
+        .fetch_inbox(
+            &inbox,
+            &prefix(),
+            Duration::from_secs(30),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(
+        matches!(
+            &failed,
+            RemoteFailure::NotSent { label: AlarmLabel::Unreachable, message }
+                if message.contains("did not send every patch within 2s")
+        ),
+        "{failed:?}"
+    );
+    assert!(refs(&inbox).is_empty());
+}
+
+/// The stop ends a transfer at once.
+#[test]
+fn a_cancel_ends_a_running_transfer() {
+    let stop = Arc::new(PushStop::default());
+    let (_home, _front, _node, mut program, inbox) = slow_home(Arc::clone(&stop));
+    let started = Instant::now();
+    let cancel = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        stop.cancel();
+    });
+    let failed = program
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None)
+        .unwrap_err();
+    cancel.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(matches!(failed, RemoteFailure::Cancelled), "{failed:?}");
 }
 
 /// A front on a loopback port that holds its first connection open and
@@ -217,7 +284,7 @@ fn a_lost_listing_is_asked_again_within_the_timeout() {
         .unwrap();
     let mut program = node.open(&losing_first_connection(back.url()));
     let fetched = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(6))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(6), None)
         .unwrap();
     assert_eq!(fetched.updated, [(n1, tip.parse::<CommitId>().unwrap())]);
 }
@@ -236,7 +303,7 @@ fn a_refused_listing_is_not_asked_again() {
     let mut program = node.open(front.url());
     let started = Instant::now();
     let failed = program
-        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30))
+        .fetch_inbox(&inbox, &prefix(), Duration::from_secs(30), None)
         .unwrap_err();
     assert!(
         started.elapsed() < Duration::from_secs(10),

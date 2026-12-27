@@ -349,15 +349,20 @@ reconcile ends the client).
 
 ## The patch queue
 
-`run_patches(by, state, settings)` is one run of the volume's patch queue
+`run_patches(by, state, settings, hold)` is one run of the volume's patch queue
 ([patches](../patches.md)), on a volume no view serves, as the integrator
 `by`. `settings` is `OperatorSettings::patches()`, or that with
-`fetch_timeout: None` to skip the fetch. In order:
+`fetch_timeout: None` to skip the fetch. `hold`, a `FetchHold`, says how far
+that fetch may hold the caller: `within`, how long it may take in all, the
+patches' transfer included (`None`, the default: a patch of any size is waited
+for), and `stop`, whose cancel kills it at once. In order:
 
 1. `finish_integrations(by)`, then `<state>/inbox.git` made if missing
    (`InboxRepo::ensure`).
-2. The fetch of `inbox/*` from `settings.remote` within
-   `settings.fetch_timeout`: `Fetch::Skipped` with no patch remote or the
+2. What an earlier fetch left when it was killed (ref locks, partial packs)
+   removed from the inbox (`InboxRepo::clear_cut_fetch`), then the fetch of
+   `inbox/*` from `settings.remote` within `settings.fetch_timeout` and
+   `hold`: `Fetch::Skipped` with no patch remote or the
    fetch off, `Fetch::Fetched` with the refs it moved, or `Fetch::Failed`
    with the line `tree PatchFetchFailed: remote=<r>: <why>`; the run goes
    on with what the inbox holds.

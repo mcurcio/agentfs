@@ -153,6 +153,32 @@ fn redirect_is_a_failure() {
     assert!(redirect.logins_seen().is_empty());
 }
 
+/// With a directory for the copies, the login is written there, apart for
+/// each repository of the remote, and nothing of it beside the repository.
+#[test]
+fn the_logins_copy_goes_where_it_is_told() {
+    let home = TestHome::new().unwrap();
+    let front = home.http(Some(("agent", "s3cret"))).unwrap();
+    let node = Node::new();
+    let copies = node.dir.path().join("node/logins");
+    let mut spec = spec(front.url(), Some(&node.login()));
+    spec.files.copies = Some(copies.clone());
+    for kept in ["remotes/home.git", "inbox/home.git"] {
+        let mut program = GitProgram::open(
+            &spec,
+            &node.dir.path().join(kept),
+            &node.dir.path().join("state"),
+            Arc::new(PushStop::default()),
+        )
+        .unwrap();
+        program.list(&["refs/*"]).unwrap();
+        assert!(!node.dir.path().join(kept).join(LOGIN_FILE).exists());
+    }
+    for dir in ["remotes-home.git", "inbox-home.git"] {
+        assert!(copies.join(dir).join(LOGIN_FILE).is_file(), "{dir}");
+    }
+}
+
 /// The login goes to the remote's own URL, and git never offers it to
 /// another repository on the same host and port (F8, D7). Mutation: an
 /// unscoped credential helper (`credential.helper`, matching by host) →

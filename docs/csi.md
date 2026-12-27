@@ -149,7 +149,12 @@ beside its own csi-provisioner in `--node-deployment` mode:
   connection at a time on `<nodeState>/run/keeper.sock`. On SIGTERM (its pod
   deleted) it starts nothing more, sends SIGTERM to every host and exits once
   every host has exited; each host also gets SIGTERM should the keeper die
-  first, so no host outlives its hosts pod.
+  first, so no host outlives its hosts pod. Each host leads a session of its
+  own, and its exit is reported only once every process of that session has
+  ended: the `git` programs of a host that was killed are killed too, so none
+  still writes the volume's state when its next host starts. The keeper waits
+  for them at most 10 seconds, then logs what is left and reports the exit: a
+  killed process stays longer only in a call its disk does not answer.
 - **The node lock.** The plugin takes `<nodeState>/run/supervisor.lock` before
   it reads a record or connects to the keeper, and holds it for its life. A
   second plugin pod on the node (a delete and its replacement overlapping)
@@ -1314,14 +1319,17 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   NetworkPolicy); `ci/e2e-csi-fork-of-fork.sh`
   (a fork claim of a fork claim refused with `forks of forks are not built`,
   while the first fork keeps landing in its source); `ci/e2e-csi-disk.sh`
-  (a volume on a disk of its own and no remote, on two workers and the test
+  (a volume on a disk of its own, once with no remote and once with two that
+  accept every connection and never answer, on two workers and the test
   driver `ci/disk-driver`, which records any disk two filesystems use at
   once: a pod that appends and fsyncs until it is killed loses no line over
   two drains and its host's SIGKILL; a drain with the kubelet restarted
   between its two unmounts leaves nothing mounted; the disk stays with its
   node while another container has the pod's view, or a file of the disk,
-  open, and an event names it; the policies' refusals; a deleted claim's disk
-  kept. A dead node, a storage outage and a power cut under such a volume are
+  open, and an event names it; with the silent remotes, a host killed while it
+  waits for one leaves no call behind, the drain after it takes at most two
+  minutes, and no login is on the disk or stays on the node it left; the
+  policies' refusals; a deleted claim's disk kept. A dead node, a storage outage and a power cut under such a volume are
   not tested); `ci/e2e-csi-remotes.sh`
   (remote objects, each a release of `charts/agentfs-remote`: one added
   after the install serving a new claim, its copy 0700 with 0600 files; a
@@ -1912,8 +1920,7 @@ off node.
 
 A class with `baseStorageClass: <class>` gives each volume a **disk of its
 own**, made by that other class: an iSCSI volume, a cloud's block storage. The
-volume lives on that disk and nowhere else, needs no remote, and follows its
-pod: Kubernetes attaches the disk to whichever node the pod lands on.
+volume lives on that disk, needs no remote, and follows its pod: Kubernetes attaches the disk to whichever node the pod lands on.
 `deploy/csi/example/disk-storageclass.yaml` is an example.
 
 ```
@@ -1962,6 +1969,17 @@ the volume comes back when the storage does.
 copy a running pod works on. Compare a remote-backed volume (§15), which goes on
 from its cache and waits only to move.
 
+**Remotes** are copies. The class's `mirrors` get the volume's history as any
+volume's do (§6), and one of them may be its `patchRemote`. None of them holds
+the volume: a start waits at most 30 seconds for the patch remote, then runs
+the patches it has and fetches again while it serves
+([patches](patches.md)), a stop gives the last push 5
+seconds and ends what a remote has not answered, and a move asks no remote.
+What a remote missed goes to it from the next node. The remotes' logins stay on
+the node that has the disk, in `<base>/<id>/logins`
+([`agentfs.loginDir`](configuration.md)), and are removed when the disk leaves
+it: a disk handed on, copied or kept holds no login.
+
 **A deleted claim's disk is always kept.** Its PersistentVolume is set to
 `Retain` before anything is written to it, and DeleteVolume removes nothing.
 Each deleted claim leaves one disk, for you to use again or delete. It counts
@@ -1969,7 +1987,7 @@ against the disks' namespace and the storage, not against the namespace of the
 claim, whose quota no longer sees it
 ([disk volumes](runbooks/disk-volumes.md#disks-of-deleted-claims)).
 
-**Not built:** remotes beside the disk (`mirrors`, `patchRemote`,
-`serverMirror`), fork claims of such a volume, disks that only some nodes can
+**Not built:** the chart's git server as such a volume's remote
+(`serverMirror`), a last push when its claim is deleted, fork claims of such a volume, disks that only some nodes can
 use (a zone's), growing the disk, and moving an existing volume onto one.
 Recording is not known to survive a power cut on btrfs; use ext4 or XFS.

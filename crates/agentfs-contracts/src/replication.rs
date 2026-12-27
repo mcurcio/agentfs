@@ -527,6 +527,10 @@ pub struct CredentialFiles {
     /// certificate is checked against, in place of the system's. Read only
     /// by a home (the `git` program, docs/remotes.md "Homes").
     pub ca_info: Option<PathBuf>,
+    /// `agentfs.loginDir`: where the `git` program's own copies of the login
+    /// and the SSH key are written; `None`: beside its repository, in the
+    /// state area.
+    pub copies: Option<PathBuf>,
 }
 
 impl CredentialFiles {

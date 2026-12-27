@@ -264,9 +264,10 @@ impl GitProgram {
         let git = agentfs_git::git_cli::find_git().ok_or(BindError::NoGit)?;
         let remote = spec.name.as_str().to_owned();
         let url = spec.push_url.as_str();
+        let copies = copies_dir(spec, kept);
         let login = spec.files.credentials.as_ref().map(|path| Login {
             file: CredentialFile::new(path, url),
-            store: kept.join(LOGIN_FILE),
+            store: copies.join(LOGIN_FILE),
         });
         let ssh = if remote_url::transport(url) == Transport::Ssh {
             Some(Ssh {
@@ -281,7 +282,7 @@ impl GitProgram {
                     .ssh_key_passphrase
                     .as_ref()
                     .map(|path| PassphraseFile::new(path, url)),
-                dir: kept.join(SSH_DIR),
+                dir: copies.join(SSH_DIR),
             })
         } else {
             None
@@ -357,6 +358,9 @@ impl GitProgram {
         );
         if std::fs::read_to_string(&login.store).ok().as_deref() == Some(line.as_str()) {
             return Ok(());
+        }
+        if let Some(dir) = login.store.parent() {
+            std::fs::create_dir_all(dir)?;
         }
         write_secret(&login.store, line.as_bytes(), 0o400)
     }
@@ -715,6 +719,24 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
+/// Where the copies of `spec`'s login and SSH key for the repository `kept`
+/// go: `kept` itself, or, with [`CredentialFiles::copies`], a directory there
+/// named after its last two parts (`remotes-origin.git`), since a volume may
+/// keep several repositories of one remote.
+///
+/// [`CredentialFiles::copies`]: agentfs_contracts::replication::CredentialFiles::copies
+fn copies_dir(spec: &RemoteSpec, kept: &Path) -> PathBuf {
+    let Some(dir) = &spec.files.copies else {
+        return kept.to_path_buf();
+    };
+    let part = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    dir.join(format!("{}-{}", part(kept.parent()), part(Some(kept))))
+}
+
 /// `path` single-quoted for the shell.
 fn shell_quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
@@ -886,7 +908,9 @@ impl GitProgram {
     /// again beside it, each on a connection of its own, at most
     /// [`LISTINGS`] at once; the first answer wins ([`GitProgram::listing`]).
     /// The fetch of the patches listed has no time limit but the stall
-    /// limits every call has, so a patch of any size is fetched whole.
+    /// limits every call has, so a patch of any size is fetched whole,
+    /// unless `within` bounds the whole call: a start that no remote may
+    /// hold gives up the fetch there, and it is killed the same way.
     ///
     /// # Errors
     ///
@@ -898,8 +922,11 @@ impl GitProgram {
         inbox: &Path,
         prefix: &Prefix,
         timeout: Duration,
+        within: Option<Duration>,
     ) -> Result<FetchedInbox, RemoteFailure> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let timeout = within.map_or(timeout, |within| within.min(timeout));
+        let deadline = started + timeout;
         self.before_network()?;
         let under = prefix.inbox_refs();
         let url = self.url().to_owned();
@@ -936,7 +963,10 @@ impl GitProgram {
             args.push(url);
             args.extend(wanted.iter().map(|name| format!("+{name}:{name}")));
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.unbounded(inbox, &args)?;
+            match within {
+                None => self.unbounded(inbox, &args)?,
+                Some(within) => self.bounded(inbox, &args, started, within)?,
+            };
         }
         let after = self.inbox_refs(inbox, &under)?;
         Ok(FetchedInbox {
@@ -1081,6 +1111,38 @@ impl GitProgram {
     /// A network call in `dir` that only the stall limits and the stop end.
     fn unbounded(&self, dir: &Path, args: &[&str]) -> Result<Output, RemoteFailure> {
         let out = self.network(dir, args)?;
+        self.ended(&out)?;
+        Ok(out)
+    }
+
+    /// [`GitProgram::unbounded`], killed with its group once `within` has
+    /// passed since `started`.
+    fn bounded(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        started: Instant,
+        within: Duration,
+    ) -> Result<Output, RemoteFailure> {
+        let local = remote_url::transport(self.url()) == Transport::Local;
+        let left = within.saturating_sub(started.elapsed());
+        let out = match self
+            .stop
+            .run_within(self.command(dir, args, &[]), local, Some(left))
+        {
+            Ok(out) => out,
+            Err(ChildError::Cancelled) => return Err(RemoteFailure::Cancelled),
+            Err(ChildError::Io(e)) => return Err(self.not_sent(e.to_string().as_bytes())),
+        };
+        if out.status.code().is_none() && !self.stop.cancelled() && started.elapsed() >= within {
+            return Err(RemoteFailure::NotSent {
+                label: AlarmLabel::Unreachable,
+                message: format!(
+                    "{} did not send every patch within {within:?}",
+                    crate::failure::redact_url(self.url())
+                ),
+            });
+        }
         self.ended(&out)?;
         Ok(out)
     }

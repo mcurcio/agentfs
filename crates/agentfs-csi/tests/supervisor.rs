@@ -3158,6 +3158,10 @@ impl NodeDisks for FakeDisk {
 
 /// A node whose claim [`DISK_ID`] is on a disk of its own.
 fn disk_node() -> (Node, Arc<FakeDisk>, Arc<Supervisor>) {
+    disk_node_with(settings())
+}
+
+fn disk_node_with(settings: VolumeSettings) -> (Node, Arc<FakeDisk>, Arc<Supervisor>) {
     let n = Node::new();
     let disk = FakeDisk::new(n.dir.path().join("disk"));
     let sup = disk_supervisor(&n, &disk);
@@ -3169,7 +3173,7 @@ fn disk_node() -> (Node, Arc<FakeDisk>, Arc<Supervisor>) {
             capacity_bytes: 0,
             claim: ClaimKind::Disk {
                 name: VolumeName::parse("n-v").unwrap(),
-                settings: settings(),
+                settings,
                 id: DISK_ID.parse().unwrap(),
                 opened: None,
             },
@@ -3182,6 +3186,7 @@ fn disk_node() -> (Node, Arc<FakeDisk>, Arc<Supervisor>) {
 fn disk_supervisor(n: &Node, disk: &Arc<FakeDisk>) -> Arc<Supervisor> {
     let mut config = NodeConfig::new("node-1", n.layout.clone());
     config.disks = disk.clone();
+    config.remotes = n.remotes.clone();
     Supervisor::new(
         config,
         Arc::new(n.fake.clone()),
@@ -3261,6 +3266,53 @@ async fn a_volume_is_made_on_its_disk_once_and_served_from_it() {
         .filter(|e| e.starts_with("init"))
         .count();
     assert_eq!((inits, disk.mounts()), (1, 1));
+}
+
+/// A volume on a disk of its own takes mirrors, one of them its patch remote.
+/// Its host is told to keep their logins on the node, and the disk holds the
+/// paths of the settings, never a login.
+///
+/// Mutation: prepare it as a node's volume, with no `agentfs.loginDir`.
+#[tokio::test(start_paused = true)]
+async fn a_disks_mirrors_leave_no_login_on_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mirror = RemoteName::parse("server").unwrap();
+    let (n, disk, sup) = disk_node_with(VolumeSettings {
+        mirrors: vec![mirror.clone()],
+        patch_remote: Some(mirror),
+        ..settings()
+    });
+    n.remotes.set(
+        "server",
+        &[
+            ("config", SERVER_CONFIG),
+            ("claimNamespaces", "apps"),
+            ("agentfsCredentials", "username=u\npassword=one\n"),
+        ],
+    );
+    sup.publish(n.view(DISK_ID, DISK_ID, &n.target("a")))
+        .await
+        .unwrap();
+    let logins = n.layout.disk_logins(DISK_ID);
+    let mode = fs::metadata(&logins).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let remotes =
+        agentfs_engine::operator_settings::OperatorSettings::read(&disk.dir.join("state"))
+            .unwrap()
+            .remotes();
+    assert!(remotes.left_out.is_empty(), "{:?}", remotes.left_out);
+    let [spec] = remotes.mirrored.as_slice() else {
+        panic!("{:?}", remotes.mirrored);
+    };
+    assert_eq!(spec.files.copies, Some(logins));
+    let credentials = spec.files.credentials.clone().unwrap();
+    assert!(!credentials.starts_with(&disk.dir), "{credentials:?}");
+    let on_disk = std::process::Command::new("grep")
+        .args(["-r", "password"])
+        .arg(&disk.dir)
+        .output()
+        .unwrap();
+    assert_eq!(on_disk.status.code(), Some(1), "{on_disk:?}");
 }
 
 /// A killed host's mount is not used again: the disk is mounted afresh,

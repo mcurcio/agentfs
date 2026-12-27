@@ -157,6 +157,16 @@ design was reviewed on 2026-10-12.
   to list its inbox; the patches listed are then fetched whole, with only
   the stall limits of every remote call. A patch of several GB was cut off
   at 30 seconds and, its fetch being atomic, started over at every boot.
+  The start of a volume with no home remote waits at most 30 seconds in all:
+  a bigger patch is fetched whole while the volume serves, and lands at its
+  next start.
+
+- **A patch remote that is down is asked again while the volume serves, and
+  raises the alarm** (tree volumes). A start's failed fetch was the last until
+  the next start, and nothing but its log line said so. The volume now fetches
+  again until the remote answers, with `agentfs.patch.blocked` at 1 until then,
+  and a fetch that was killed no longer leaves a ref lock that every later one
+  is refused by.
 
 - **A CSI claim sets what its volume records; named profiles are gone**
   (the owner, 2026-12-11). Three claim annotations,
@@ -354,12 +364,15 @@ design was reviewed on 2026-10-12.
 
 ### Added
 
-- **Volumes on a disk of their own, with no remote at all.** A class with
+- **Volumes on a disk of their own, with no remote or with remotes that may be
+  down.** A class with
   `baseStorageClass: <class>` has the CSI driver make each volume a disk of that
   class (iSCSI, a cloud's block storage), which follows the pod between nodes
   and asks no remote anything. A disk moves only once the old node's kernel has
   let it go; after a node's death the volume waits until someone says that the
-  node is off. Such a volume mirrors nowhere yet. The chart installs what it
+  node is off. Its class may name `mirrors`, one of them the `patchRemote`: none
+  holds a start, a stop or a move, and their logins stay off the disk
+  (`agentfs.loginDir`). The chart installs what it
   needs with `disks.enabled: true`
   ([csi](docs/csi.md#16-volumes-on-a-disk-of-their-own),
   [runbook](docs/runbooks/disk-volumes.md)).

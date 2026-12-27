@@ -898,10 +898,17 @@ impl Mount {
         }
         let by = IntegratorCap::mint(&minter);
         let launcher = root_launcher(minter, self.at.clone())?;
-        let staged =
-            serving::stage::<MountTrigger>(state, launcher, &by, &self.settings, |domains| {
+        let hold = serving::start_hold();
+        let staged = serving::stage::<MountTrigger>(
+            state,
+            launcher,
+            &by,
+            &self.settings,
+            &hold,
+            |domains| {
                 observe_history(&self.meter, domains);
-            })?;
+            },
+        )?;
         let mut staged = match staged {
             Ok(staged) => staged,
             Err(code) => return Ok(code),
