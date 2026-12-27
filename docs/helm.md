@@ -519,7 +519,7 @@ plus `agentfs-sidecar.configMap`, `.secret` and `.claim` for the objects
 they mount. The workload uses `/agentfs/workspace`. The sidecar runs the
 tree engine ([trees](trees.md)): `config.settings` is the operator
 settings include: its remotes are pushed to, and its keys not built yet
-(push alarms and intervals, patches, LFS) are logged and alarmed, and `config.exclude` and `config.attributes` are
+(push alarms, LFS) are logged and alarmed, and `config.exclude` and `config.attributes` are
 mounted as `history.git/info/exclude` and `info/attributes`. `owner`
 (`UID:GID`) records a new volume's root as a non-root workload's. What the
 pod itself must do (one pod at a time on the claim, a grace period long

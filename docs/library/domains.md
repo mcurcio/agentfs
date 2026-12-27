@@ -137,13 +137,24 @@ decision is the mirror's. What it does on a remote is in
 
 | Call | What it does |
 |---|---|
-| `Mirror::new(remote, published, volume, retry, port)` | A mirror of the volume (`VolumeIdentity`: its name and UUID) on `remote`, its root also published as `published` (`agentfsRootBranch`), failures retried on `retry` (`RetrySchedule::DEFAULT`: 60 s doubling to 15 min) |
+| `Mirror::new(remote, published, volume, pace, retry, port)` | A mirror of the volume (`VolumeIdentity`: its name and UUID) on `remote`, its root also published as `published` (`agentfsRootBranch`), its attempts spaced at `pace` (`Pace`, below), failures retried on `retry` (`RetrySchedule::DEFAULT`: 60 s doubling to 15 min), never sooner than the interval |
+| `rest(since)` | How long the driver waits after a built event before it reads what is built and offers it, the last attempt having started `since` ago |
 | `wait()` | What the driver waits for next: `Wait::Built { after }`, a built point past the last offered, or `Wait::Retry { at_most }` after a failure |
 | `offer(&carried, woke)` | The refs built at one point (`Carried`: the root, collision refs, row tips, notes tips), offered because a built event came or a retry wait ended (`Woke`). One attempt if due, else none; due at the first offer, after a failure only at the wait's end, after a cancel always, else when the root, the collision refs or the volume row changed. Answers `Offered { settled, changed }`: the attempt's `PushSettled`, and whether its outcome differs from the last in what an operator sees |
 | `finish(&carried)` | The stop's last attempt, never retried; none when the last attempt carried the same values and either pushed with nothing diverged or refused, or found the prefix held by another volume |
 | `settle(&carried)` | A settling stop's attempt: one attempt unless `stop_may_end(carried.at)`. Unlike `finish`, a last `HeldBy` is attempted again, because it does not settle |
 | `stop_may_end(through)` | Whether the last attempt carried a built point at or past `through` and its outcome `settles`: pushed, nothing refused, every divergence saved |
 | `last()`, `seen()`, `remote()` | The last `PushSettled`, the last built point offered, the remote's name |
+
+`agentfs_replication::Pace` is one remote's pace
+([how often a remote is synced](../remotes.md#how-often-a-remote-is-synced)):
+`of_mirror(interval)` and `of_home(interval)` hold what an unset
+interval means for each, `rest(since, why)` answers how long a sync wanted for
+`why` (`Changes`, or a files branch's `Answer`) still waits, and
+`again(delay)` a mirror's wait after a failure: the retry schedule's, never
+under the interval. A home's calls and a files branch's are retried on the
+schedule alone, because a stop, a move or a merge may wait for them.
+Whoever syncs keeps the time of its own last start: the crate reads no clock.
 
 `agentfs_replication::branch` decides for a [files branch](../branches.md):
 `next(row, place, queued, tip, shown)` answers the one next `Step` from the

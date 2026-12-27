@@ -119,6 +119,7 @@ impl Node {
             push_url: url.to_owned(),
             published: None,
             branch: None,
+            push_interval: None,
             files: CredentialFiles::default(),
             proxy: None,
         };

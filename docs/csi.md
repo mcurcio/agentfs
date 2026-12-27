@@ -469,7 +469,7 @@ meanwhile, and no longer exports the gauge. A volume being created
 Each named remote is
 mirrored: the volume's host pushes its history there under
 `refs/agentfs/<volume>/v0/` ([remotes](remotes.md#tree-volumes)). A
-setting that tree volumes do not build yet (push intervals and limits,
+setting that tree volumes do not build yet (push limits,
 patch approvals, LFS) is logged as not built at each start, and the volume
 serves anyway. Each start runs the volume's patch queue from its patch
 remote (`patchRemote`, §5) before it serves ([patches](patches.md)).
@@ -1217,7 +1217,7 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - Not built, and refused: deleting a volume (`onDelete: delete`), `startFrom`,
   `workloadMounts`, unlinked forks, landing approvals and forks of forks.
 - Not built, logged and gauged as not built at each host start: alarms for
-  pushes (failures are stderr lines), push intervals and limits, patch
+  pushes (failures are stderr lines), push limits, patch
   approvals (`agentfs.patchAccept` other than `cleanMerge`) and LFS.
 - Kept volumes use disk until an operator removes them by hand.
 - Draining a node leaves the pods of its node-homed volumes `Pending` until

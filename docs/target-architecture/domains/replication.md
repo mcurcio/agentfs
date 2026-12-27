@@ -22,7 +22,6 @@ recorded collisions, retried on a schedule; another volume's prefix left alone; 
 | An operator's replace of a diverged ref | `replace_diverged(remote, at, lease, by)`: the one replace, with an Operator `ActorCap` and a `Lease` (replace only while the remote holds exactly the commit inspected), audited | a diverged ref is saved and reported; an operator repairs it with plain git under the runbooks' push rule ([divergence](../../runbooks/divergence.md#tree-volumes)) |
 | A volume started from a remote's line | `fetch_start(at, by)` for Volume's create, and `line_tip(remote, line)` | `startFrom` is refused; a tree volume starts empty |
 | Fork lines on remotes | `Carries::RootAndForks`: each fork's line too, kept on the remote after the fork drops | only the root; a fork's losing commits go as collision refs |
-| Spacing | the operator's minimum time between two attempts on one remote (`agentfs.pushInterval`) | none: one connection at a time, back to back on a busy volume |
 | Limits | blob, LFS object and push size per remote; a backlog over the push size pushed in steps (`Stepped`) | none: one pack per push; the keys are logged as not built |
 | LFS | uploads before the refs, as the recording engine's | not built for tree volumes |
 | Credentials changing | `CredentialChanged` from `SecretSource`, which wakes a remote in backoff | a changed file is read at the next attempt, which waits out the backoff |

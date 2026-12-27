@@ -561,7 +561,9 @@ person add README.md
 person commit -qm 'Start the repository'
 person push -q "$SHOWN" main
 shown_remote() { # [helm args...]
-  helm_remote shown "$URL/shown.git" --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" "$@"
+  # Synced after every save: the waits below are for the remote's branch.
+  helm_remote shown "$URL/shown.git" --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" \
+    --set-string config.agentfsPushInterval=0 "$@"
 }
 shown_remote --set "filesBranch.claim=$APPS/shown" --set filesBranch.branch=main \
   --set filesBranch.folder=config --set filesBranch.check=5s

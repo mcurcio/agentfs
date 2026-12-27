@@ -95,9 +95,10 @@ fn notes(volume: &str, path: &str) -> String {
     format!("refs/notes/agentfs/{volume}/v{MAJOR}/{path}")
 }
 
-/// `[remote "origin"]` at `url`, published as `branch` where given.
+/// `[remote "origin"]` at `url`, published as `branch` where given, synced
+/// after every change.
 fn origin(url: &str, branch: Option<&str>) -> String {
-    let mut text = format!("[remote \"origin\"]\n\turl = {url}\n");
+    let mut text = format!("[remote \"origin\"]\n\turl = {url}\n\tagentfsPushInterval = 0\n");
     if let Some(branch) = branch {
         text.push_str(&format!("\tagentfsRootBranch = {branch}\n"));
     }
@@ -976,6 +977,93 @@ fn the_stop_pushes_the_last_records() {
     assert!(released.contains("VolumeReleased"), "{released}");
 }
 
+/// A volume whose remote, a bare repository that logs each value its refs
+/// take, is synced every `interval`.
+fn spaced(dir: &Path, interval: &str) -> (PathBuf, Volume) {
+    let remote = bare(&dir.join("remote.git"));
+    git(&remote, &["config", "core.logAllRefUpdates", "always"]);
+    let settings = format!(
+        "[remote \"origin\"]\n\turl = {}\n\tagentfsPushInterval = {interval}\n",
+        remote.display()
+    );
+    let volume = Volume::create(dir, "v", "vol-a", &settings);
+    (remote, volume)
+}
+
+/// The values `vol-a`'s root took on `remote`, newest first.
+fn synced(remote: &Path) -> Vec<String> {
+    git(
+        remote,
+        &[
+            "reflog",
+            "show",
+            "--format=%H",
+            &prefixed("vol-a", "root"),
+            "--",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// A change after the first sync waits out the interval, saved and built
+/// meanwhile; the stop sends it without waiting.
+#[test]
+fn a_stop_sends_what_waits_for_the_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, volume) = spaced(dir.path(), "1h");
+    let mut staged = volume.stage(QUICK);
+    let deadline = Instant::now() + SETTLE;
+    while staged.domains.mirrors()[0].last.is_none() {
+        assert!(Instant::now() < deadline, "the first sync goes at once");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let first = synced(&remote);
+    assert_eq!(first.len(), 1);
+    for n in 0..5 {
+        staged.save("a.txt", format!("{n}\n").as_bytes());
+    }
+    let head = staged.head();
+    let _ = staged.domains.settle_mirrors(Duration::from_millis(500));
+    assert_eq!(synced(&remote), first, "nothing before the interval's end");
+    let began = Instant::now();
+    staged.domains.stop_mirrors(Duration::from_secs(10));
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(synced(&remote), [head, first[0].clone()]);
+}
+
+/// A volume that never stops saving is synced once an interval, each sync
+/// with every save made since the last.
+#[test]
+fn a_busy_volume_syncs_once_an_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, volume) = spaced(dir.path(), "1s");
+    let began = Instant::now();
+    let mut staged = volume.stage(QUICK);
+    let mut saves = 0;
+    while began.elapsed() < Duration::from_millis(3500) {
+        staged.save("a.txt", format!("{saves}\n").as_bytes());
+        saves += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(staged.outcome(), clean());
+    let most = began.elapsed().as_secs() + 1;
+    let syncs = synced(&remote);
+    assert_eq!(syncs[0], staged.head(), "the last save arrives");
+    assert!(syncs.len() >= 3, "{} syncs", syncs.len());
+    assert!(
+        syncs.len() as u64 <= most,
+        "{} syncs of {saves} saves in {:?}",
+        syncs.len(),
+        began.elapsed()
+    );
+}
+
 #[test]
 fn only_a_moved_root_or_collision_makes_an_attempt_due() {
     let dir = tempfile::tempdir().unwrap();
@@ -1288,7 +1376,7 @@ fn a_mirror_over_ssh_lands() {
     let known_hosts = dir.path().join("known_hosts");
     std::fs::write(&known_hosts, format!("{}\n", front.known_hosts_line())).unwrap();
     let config = format!(
-        "[remote \"origin\"]\n\turl = {}\n\tagentfsSshKey = {}\n\tagentfsKnownHosts = {}\n",
+        "[remote \"origin\"]\n\turl = {}\n\tagentfsPushInterval = 0\n\tagentfsSshKey = {}\n\tagentfsKnownHosts = {}\n",
         front.url(),
         client.key_file().display(),
         known_hosts.display()

@@ -14,9 +14,13 @@ pub mod admit;
 pub mod branch;
 mod lease;
 mod mirror;
+mod pace;
 
 pub use lease::{CreateRefused, HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};
+pub use pace::{Pace, Why};
+
+use core::time::Duration;
 
 use agentfs_contracts::name::RemoteName;
 use agentfs_contracts::remote::{LineObjects, Remote};
@@ -27,6 +31,9 @@ use agentfs_contracts::replication::{BuiltPoint, Carried, PushSettled};
 pub trait Replica {
     /// What the driver waits for next.
     fn wait(&self) -> Wait;
+    /// How long a built event waits before it is offered, the last attempt
+    /// having started `since` ago.
+    fn rest(&self, since: Option<Duration>) -> Duration;
     /// `carried` offered: one attempt if due.
     fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered>;
     /// The stop's last attempt.
@@ -48,6 +55,9 @@ macro_rules! replica {
         impl<R: $($port +)+> Replica for $mirror<R> {
             fn wait(&self) -> Wait {
                 $mirror::wait(self)
+            }
+            fn rest(&self, since: Option<Duration>) -> Duration {
+                $mirror::rest(self, since)
             }
             fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
                 $mirror::offer(self, carried, woke)

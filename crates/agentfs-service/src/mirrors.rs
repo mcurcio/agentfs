@@ -32,7 +32,7 @@ use agentfs_contracts::replication::{
 use agentfs_contracts::volume::VolumeIdentity;
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::tree_actor::Recording;
-use agentfs_replication::{Mirror, Offered, Replica, Wait, Woke};
+use agentfs_replication::{Mirror, Offered, Pace, Replica, Wait, Woke};
 use agentfs_transport::program::GitProgram;
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
@@ -286,10 +286,12 @@ impl Mirrors {
                         shared.update(|state| state.done = true);
                         return;
                     };
+                    let pace = Pace::of_mirror(spec.push_interval);
                     let mirror = Mirror::new(
                         spec.name.clone(),
                         spec.published.clone(),
                         identity,
+                        pace,
                         retry,
                         remote,
                     );
@@ -301,6 +303,7 @@ impl Mirrors {
                         prefix,
                         retry,
                         gate,
+                        started: None,
                     }
                     .run(first);
                 }
@@ -632,6 +635,8 @@ struct Driver<M> {
     /// A remote-backed volume's gate: the mirror offers only what its home
     /// lets through.
     gate: Option<Arc<HomeGate>>,
+    /// When the last attempt started; none before the first.
+    started: Option<Instant>,
 }
 
 impl<M: Replica> Driver<M> {
@@ -649,7 +654,8 @@ impl<M: Replica> Driver<M> {
                 // schedule: it never ends the mirror.
                 Err(e) => {
                     read_failures = read_failures.saturating_add(1);
-                    let delay = self.retry.delay(read_failures);
+                    let since = self.started.map(|at| at.elapsed());
+                    let delay = self.retry.delay(read_failures).max(self.mirror.rest(since));
                     let why = format!("the built values not read: {e}");
                     eprintln!(
                         "tree PushFailed: {}: {}: {why}; retry in {delay:?}",
@@ -676,10 +682,14 @@ impl<M: Replica> Driver<M> {
             if !self.begin() {
                 break;
             }
+            let start = Instant::now();
             let offered = self.mirror.offer(&carried, woke);
+            if offered.is_some() {
+                self.started = Some(start);
+            }
             self.end(offered.as_ref());
             next = match self.mirror.wait() {
-                Wait::Built { after } => self.source.next(after).map(|c| (c, Woke::Built)),
+                Wait::Built { after } => self.built(after).map(|c| (c, Woke::Built)),
                 Wait::Retry { at_most } => self
                     .source
                     .rest(at_most)
@@ -689,6 +699,18 @@ impl<M: Replica> Driver<M> {
         }
         self.last_attempt();
         self.shared.update(|state| state.done = true);
+    }
+
+    /// What is built once the point has moved past `after` and the mirror
+    /// has rested: changes that come during the rest go in one attempt.
+    fn built(&self, after: BuiltPoint) -> Result<Carried, StoreError> {
+        let carried = self.source.next(after)?;
+        let rest = self.mirror.rest(self.started.map(|at| at.elapsed()));
+        if rest.is_zero() {
+            return Ok(carried);
+        }
+        self.source.rest(rest)?;
+        self.source.carried()
     }
 
     /// Whether this mirror may offer the values built at `at`: always, but
@@ -832,7 +854,7 @@ impl Domains {
     /// (with zero remotes too; a save still pending is not waited for:
     /// `Recording::settle` waits for those), then until each mirror has been offered that point, or failed
     /// to read it ([`MirrorStatus::unread`]), and is not mid-attempt, or
-    /// `at_most` passes; answers `mirrors()`. `at_most` bounds the wait for
+    /// `at_most` passes, which a remote's interval can outlast; answers `mirrors()`. `at_most` bounds the wait for
     /// the mirrors, not the build's.
     pub fn settle_mirrors(&self, at_most: Duration) -> Vec<MirrorStatus> {
         self.mirrors.settle(self.sessions().recording(), at_most)

@@ -295,8 +295,8 @@ impl Live {
     }
 }
 
-const FILES: &str =
-    "agentfsFilesBranch = main\n\tagentfsFilesFolder = config\n\tagentfsFilesCheck = 1s";
+const FILES: &str = "agentfsFilesBranch = main\n\tagentfsFilesFolder = config\n\tagentfsFilesCheck = 1s\n\t\
+     agentfsPushInterval = 0";
 const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
 
 fn with_line(text: &str, from: &str, to: &str) -> String {
@@ -379,6 +379,61 @@ fn after_a_restart_a_second_merge_lands_over_the_firsts_line() {
         live.read("app.conf").as_deref() == Some(&second)
     });
     live.until_shown(&site, "app.conf", &second);
+}
+
+/// A save after a publish waits out the remote's interval; a merge is
+/// answered at once, the save with it.
+#[test]
+fn a_publish_waits_out_the_interval_unless_it_answers_a_merge() {
+    let site = Site::new();
+    site.settings(&FILES.replace("agentfsPushInterval = 0", "agentfsPushInterval = 1h"));
+    let live = site.stage();
+    live.until("the first publish", || {
+        live.state() == FilesBranchState::UpToDate
+    });
+    live.save("app.conf", LINES);
+    live.until("the save waits", || {
+        live.state() == FilesBranchState::Resting
+    });
+    // Past a check of the branch, which publishes nothing.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(live.state(), FilesBranchState::Resting);
+    assert_eq!(site.shown("config/app.conf"), None);
+
+    let merged = site.merge(|repo| {
+        std::fs::create_dir_all(repo.join("config")).unwrap();
+        std::fs::write(repo.join("config/other.conf"), "theirs\n").unwrap();
+    });
+    live.until_shown(&site, "app.conf", LINES);
+    assert_eq!(live.read("other.conf").as_deref(), Some("theirs\n"));
+    assert!(
+        site.log()
+            .contains(&format!("Agentfs-Verdict: {merged} landed"))
+    );
+}
+
+/// A check that finds the remote away is made again on the retry schedule,
+/// so a merge made after it waits for no interval.
+#[test]
+fn a_failed_check_holds_no_merge_for_the_interval() {
+    let site = Site::new();
+    site.settings(&FILES.replace("agentfsPushInterval = 0", "agentfsPushInterval = 1h"));
+    let live = site.stage();
+    live.until("the first publish", || {
+        live.state() == FilesBranchState::UpToDate
+    });
+    let away = site.root.path().join("away.git");
+    std::fs::rename(site.remote(), &away).unwrap();
+    live.until("a check fails", || {
+        matches!(live.state(), FilesBranchState::Failed(_))
+    });
+    std::fs::rename(&away, site.remote()).unwrap();
+    let merged = site.merge(|repo| {
+        std::fs::create_dir_all(repo.join("config")).unwrap();
+        std::fs::write(repo.join("config/other.conf"), "theirs\n").unwrap();
+    });
+    let verdict = format!("Agentfs-Verdict: {merged} landed");
+    live.until("its verdict", || site.log().contains(&verdict));
 }
 
 /// The cache of the branch is one: a start without it goes on from the row.

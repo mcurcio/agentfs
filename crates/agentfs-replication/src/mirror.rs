@@ -22,12 +22,15 @@ use agentfs_contracts::replication::{
 };
 use agentfs_contracts::volume::{VolumeId, VolumeIdentity};
 
+use crate::pace::{Pace, Why};
+
 /// What a mirror's driver waits for before its next offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
-    /// A built event past `after`.
+    /// A built event past `after`, then the mirror's [`Mirror::rest`], after
+    /// which what is built by then is read.
     Built { after: BuiltPoint },
-    /// The retry schedule's wait after a failed attempt. Built events that
+    /// The pace's wait after a failed attempt. Built events that
     /// come meanwhile are read after it, not before.
     Retry { at_most: Duration },
 }
@@ -108,12 +111,14 @@ pub struct Mirror<R> {
 
 impl<R: Remote + LineObjects> Mirror<R> {
     /// A mirror of `volume` on `remote_name`, reached through `remote`, its
-    /// root also published as `published` there, failing attempts retried
-    /// on `retry`.
+    /// root also published as `published` there, its attempts spaced at
+    /// `pace` and failing ones retried on `retry`, never sooner than `pace`
+    /// lets them.
     pub fn new(
         remote_name: RemoteName,
         published: Option<PublishedName>,
         volume: VolumeIdentity,
+        pace: Pace,
         retry: RetrySchedule,
         remote: R,
     ) -> Self {
@@ -123,7 +128,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
             volume,
             prefix,
             remote,
-            book: Book::new(remote_name.clone(), retry),
+            book: Book::new(remote_name.clone(), pace, retry),
             owners: BTreeMap::new(),
         }
     }
@@ -131,6 +136,13 @@ impl<R: Remote + LineObjects> Mirror<R> {
     /// What the driver waits for next ([`Book::wait`]).
     pub fn wait(&self) -> Wait {
         self.book.wait()
+    }
+
+    /// How long a built event waits before it is offered, so that attempts
+    /// start at least the remote's interval apart: the last one started
+    /// `since` ago, none before the first.
+    pub fn rest(&self, since: Option<Duration>) -> Duration {
+        self.book.pace.rest(since, Why::Changes)
     }
 
     /// `carried` offered: one attempt if due, else none (the point is seen
@@ -160,7 +172,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
     /// value landed; one another writer moved meanwhile ends the attempt as
     /// `Failed` (`NonFastForward`), retried on the schedule; any other is
     /// refused, with what the push said. A call that reaches no result is
-    /// `Failed`, its `retry_in` from `retry` and the consecutive failures;
+    /// `Failed`, its `retry_in` from `retry` and the pace, and the consecutive failures;
     /// any result resets them. A cancel by the stop is `Cancelled`.
     pub fn offer(&mut self, carried: &Carried, woke: Woke) -> Option<Offered> {
         self.book.due(carried, woke).then(|| self.attempt(carried))
@@ -420,6 +432,7 @@ impl<R: Remote + LineObjects> Mirror<R> {
 /// an operator sees.
 pub(crate) struct Book {
     pub(crate) remote: RemoteName,
+    pace: Pace,
     retry: RetrySchedule,
     /// Consecutive attempts that reached no result.
     failures: u32,
@@ -431,9 +444,10 @@ pub(crate) struct Book {
 }
 
 impl Book {
-    pub(crate) fn new(remote: RemoteName, retry: RetrySchedule) -> Self {
+    pub(crate) fn new(remote: RemoteName, pace: Pace, retry: RetrySchedule) -> Self {
         Self {
             remote,
+            pace,
             retry,
             failures: 0,
             seen: None,
@@ -442,14 +456,19 @@ impl Book {
         }
     }
 
+    /// The wait after `failures` failed attempts in a row.
+    fn again(&self, failures: u32) -> Duration {
+        self.pace.again(self.retry.delay(failures))
+    }
+
     /// What the driver waits for next: [`Wait::Retry`] with
-    /// `retry.delay(failures)` after a failed attempt or a moved line, else
+    /// `again(failures)` after a failed attempt or a moved line, else
     /// a built event past the last point offered (`BuiltPoint(0)` before
     /// the first).
     pub(crate) fn wait(&self) -> Wait {
         match self.last.as_ref().map(|last| &last.outcome) {
             Some(Outcome::Failed { .. }) => Wait::Retry {
-                at_most: self.retry.delay(self.failures.max(1)),
+                at_most: self.again(self.failures.max(1)),
             },
             _ => Wait::Built {
                 after: self.seen.unwrap_or(BuiltPoint(0)),
@@ -500,7 +519,7 @@ impl Book {
     }
 
     /// One attempt at `carried` that `judged`, recorded as the last: a call
-    /// that reached no result is `Failed`, its `retry_in` from the schedule
+    /// that reached no result is `Failed`, its `retry_in` from the pace
     /// and the consecutive failures; any result resets them. A cancel is
     /// `Cancelled`.
     pub(crate) fn record(
@@ -519,7 +538,7 @@ impl Book {
                 Outcome::Failed {
                     label,
                     message,
-                    retry_in: self.retry.delay(self.failures),
+                    retry_in: self.again(self.failures),
                 }
             }
         };

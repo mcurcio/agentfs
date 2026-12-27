@@ -38,7 +38,7 @@ on_exit cleanup
 
 step "a tree volume mirrored to a bare file:// remote"
 git init -q --bare "$remote"
-printf '[remote "origin"]\n\turl = file://%s\n' "$remote" >"$work/settings"
+printf '[remote "origin"]\n\turl = file://%s\n\tagentfsPushInterval = 0\n' "$remote" >"$work/settings"
 "$bin" --state "$work/state" init --volume "$VOLUME" --include "$work/settings" >/dev/null
 mkdir "$view"
 "$bin" --state "$work/state" mount "$view" --no-allow-other >>"$work/mount.log" 2>&1 &

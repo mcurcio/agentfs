@@ -60,7 +60,9 @@ use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::cache::{self, CacheDir, CacheError, CacheLock};
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_engine::state_area::TreeStateArea;
-use agentfs_replication::{HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
+use agentfs_replication::{
+    HomeLease, Judged, Landed, LeaseError, Pace, TakeRefused, Why, WriteResult,
+};
 use agentfs_transport::program::{BindError, GitProgram};
 use agentfs_transport::stop::PushStop;
 use agentfs_volume::phase::{Effect, PhaseEvent, Refused, step};
@@ -151,7 +153,8 @@ pub enum HomeEvent {
     /// serving or leaving host did not land is read again once it is idle: the home lost
     /// writes, or another pod took the volume.
     HomeLine(CommitId),
-    /// The host's own: a worker's result, a new built point, a retry due.
+    /// The host's own: a worker's result, a new built point, a retry due, the
+    /// home's interval passed.
     /// Made only by the host, handed to the caller through the
     /// [`HomeNotify`] given at [`HomeHost::open`].
     Woke(HomeWoke),
@@ -187,6 +190,8 @@ enum Wake {
     /// The failed `effect`, issued while the phase was of `epoch`, is due
     /// again.
     Retry { epoch: u64, effect: Effect },
+    /// The home's interval has passed since its last sync started.
+    Rested,
 }
 
 /// The worker's answer to one call.
@@ -425,6 +430,12 @@ pub struct HomeHost {
     /// Until the domains are staged.
     launcher: Option<Launcher>,
     retry: RetrySchedule,
+    /// The home's: how far apart a serving cache's stages start.
+    pace: Pace,
+    /// When the last stage or send started; none before the first.
+    synced: Option<Instant>,
+    /// A [`Wake::Rested`] is on its way.
+    resting: bool,
     publish: PublishCap,
     notify: HomeNotify,
     record: Option<PhaseRecord>,
@@ -459,8 +470,8 @@ pub struct HomeHost {
     failures: u32,
     /// Consecutive sends judged not landed, for the next send's delay.
     sends: u32,
-    /// A new built point was seen while a write was unresolved or a confirm
-    /// owed (in a leaving cache, the one wait for every record built).
+    /// A new built point was seen while a write was unresolved, a confirm
+    /// owed or the home rested (in a leaving cache, the one wait for every record built).
     dirty: bool,
     /// The line the home's watch last read, not yet compared with the last
     /// landed one.
@@ -520,6 +531,8 @@ impl HomeHost {
             .transpose()
             .map_err(|e| CacheError::from(agentfs_contracts::phase::StoreError::from(e)))?;
         drop(program);
+        let retry = launcher.retry();
+        let pace = Pace::of_home(spec.push_interval);
         let worker = Worker::start(
             Bound {
                 spec,
@@ -532,7 +545,6 @@ impl HomeHost {
             },
             Arc::clone(&notify),
         )?;
-        let retry = launcher.retry();
         let stats = HomeWatch::new(volume.home.clone());
         let mut host = Self {
             cache,
@@ -541,6 +553,9 @@ impl HomeHost {
             settings,
             launcher: Some(launcher),
             retry,
+            pace,
+            synced: None,
+            resting: false,
             publish,
             notify,
             record,
@@ -814,7 +829,7 @@ impl HomeHost {
 
     /// The effects queued, in order, until one waits for the worker, the
     /// cache is removed, or none is left; then a built point seen while a
-    /// write was unresolved is stepped, and the watch on built points kept.
+    /// write was unresolved, or the home rested, is stepped, and the watch on built points kept.
     fn drive(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
         loop {
             while self.busy.is_none() && !turn.ended {
@@ -844,7 +859,7 @@ impl HomeHost {
                 self.queue.push_back(Effect::Confirm);
                 continue;
             }
-            if self.dirty && (self.idle() || self.leaving_idle()) {
+            if self.dirty && (self.idle() || self.leaving_idle()) && !self.rests() {
                 self.dirty = false;
                 self.apply(PhaseEvent::Built, turn)?;
                 continue;
@@ -993,6 +1008,7 @@ impl HomeHost {
                     self.park(effect, self.retry.delay(self.sends));
                     return Ok(Flow::Wait);
                 }
+                self.synced = Some(Instant::now());
                 Call::Send(pending)
             }
             Effect::Judge => {
@@ -1053,6 +1069,7 @@ impl HomeHost {
                     }
                     return Ok(Flow::Next);
                 }
+                self.synced = Some(Instant::now());
                 Call::Stage(landed, tips)
             }
             Effect::OpenView => {
@@ -1139,7 +1156,41 @@ impl HomeHost {
         })))
     }
 
-    /// `effect` parked until its retry is due, after `delay`: the one timer
+    /// Whether a serving cache's next stage still waits out the home's
+    /// interval; [`Wake::Rested`] then comes at its end. The pod's leaving
+    /// ends the rest: a leaving cache releases at once.
+    fn rests(&mut self) -> bool {
+        if !matches!(self.phase(), Some(Phase::Serving { .. })) {
+            return false;
+        }
+        let since = self.synced.map(|at| at.elapsed());
+        let rest = self.pace.rest(since, Why::Changes);
+        if rest.is_zero() {
+            return false;
+        }
+        if !self.resting {
+            // With no timer the stage goes now rather than never.
+            self.resting = self.wake_after(rest, Wake::Rested);
+        }
+        self.resting
+    }
+
+    /// `wake` sent to the host after `delay`; whether it will be.
+    fn wake_after(&self, delay: Duration, wake: Wake) -> bool {
+        let notify = Arc::clone(&self.notify);
+        let spawned = std::thread::Builder::new()
+            .name("tree-home-timer".to_owned())
+            .spawn(move || {
+                std::thread::sleep(delay);
+                notify(HomeEvent::Woke(HomeWoke(wake)));
+            });
+        if let Err(e) = &spawned {
+            eprintln!("tree HomeTimerFailed: {e}");
+        }
+        spawned.is_ok()
+    }
+
+    /// `effect` parked until its retry is due, after `delay`
     /// (only a failing home backs off).
     fn park(&mut self, effect: Effect, delay: Duration) {
         if effect == Effect::Confirm {
@@ -1148,22 +1199,23 @@ impl HomeHost {
         } else {
             self.busy = Some(effect);
         }
-        let (epoch, notify) = (self.epoch, Arc::clone(&self.notify));
-        let spawned = std::thread::Builder::new()
-            .name("tree-home-retry".to_owned())
-            .spawn(move || {
-                std::thread::sleep(delay);
-                notify(HomeEvent::Woke(HomeWoke(Wake::Retry { epoch, effect })));
-            });
-        if let Err(e) = spawned {
-            eprintln!("tree HomeRetryFailed: the retry's timer: {e}");
-        }
+        self.wake_after(
+            delay,
+            Wake::Retry {
+                epoch: self.epoch,
+                effect,
+            },
+        );
     }
 
     /// One of the host's own wakes.
     fn woke(&mut self, wake: Wake, turn: &mut HomeTurn) -> Result<(), ServiceError> {
         match wake {
             Wake::Built { all } => self.built(all, turn),
+            Wake::Rested => {
+                self.resting = false;
+                Ok(())
+            }
             // A restart's confirm, whatever the phase's kind now.
             Wake::Retry {
                 effect: Effect::Confirm,
@@ -1208,12 +1260,12 @@ impl HomeHost {
         }
     }
 
-    /// A new built point: stepped, unless a write is unresolved (then once
-    /// it is). In a leaving cache only the wait for every record counts.
+    /// A new built point: stepped, unless a write is unresolved or the home
+    /// rests (then once it is, or has). In a leaving cache only the wait for every record counts.
     fn built(&mut self, all: bool, turn: &mut HomeTurn) -> Result<(), ServiceError> {
         match self.phase() {
             Some(Phase::Serving { .. } | Phase::Fenced { .. }) => {
-                if self.idle() {
+                if self.idle() && !self.rests() {
                     self.apply(PhaseEvent::Built, turn)?;
                 } else {
                     self.dirty = true;

@@ -504,7 +504,10 @@ fn mirrored_volume() -> tempfile::TempDir {
     let include = dir.path().join("settings.conf");
     std::fs::write(
         &include,
-        format!("[remote \"origin\"]\n\turl = {}\n", remote.display()),
+        format!(
+            "[remote \"origin\"]\n\turl = {}\n\tagentfsPushInterval = 0\n",
+            remote.display()
+        ),
     )
     .unwrap();
     let state = dir.path().join("state");

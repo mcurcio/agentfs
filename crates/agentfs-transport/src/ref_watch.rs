@@ -355,6 +355,7 @@ mod tests {
             push_url: url.to_owned(),
             published: None,
             branch: None,
+            push_interval: None,
             files: agentfs_contracts::replication::CredentialFiles::default(),
             proxy: None,
         }

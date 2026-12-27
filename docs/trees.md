@@ -2097,7 +2097,7 @@ What the tree views do not support:
 - **Patches in part, and pushes in part**: a tree volume lands its patch
   queue at each start, and live patches while it serves ([patches](patches.md)), without landing approvals,
   merge drivers or notices, and serves no patch source over git; its pushes raise no alarm (failures are stderr lines), have no
-  spacing, size or blob limits and no LFS, push no fork's line, and never replace
+  size or blob limits and no LFS, push no fork's line, and never replace
   a diverged ref ([remotes](remotes.md#what-tree-volumes-pushes-do-not-do)). A
   patch or push setting not built is said at every boot and
   counted by `agentfs.not_built` ([operator settings](#operator-settings)). The

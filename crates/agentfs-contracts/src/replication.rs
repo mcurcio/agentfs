@@ -504,6 +504,10 @@ pub struct RemoteSpec {
     pub published: Option<PublishedName>,
     /// The branch that shows the volume's files as plain files, if any.
     pub branch: Option<FilesBranch>,
+    /// `agentfsPushInterval`: the least time between the starts of two syncs
+    /// to this remote; none where it is not set, zero for one after every
+    /// change. What none means is the sync's (`agentfs_replication::Pace`).
+    pub push_interval: Option<Duration>,
     pub files: CredentialFiles,
     /// `remote.<name>.proxy`, else `http.proxy`; none for an empty
     /// `remote.<name>.proxy`.
