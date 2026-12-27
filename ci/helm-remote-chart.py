@@ -26,6 +26,7 @@ so it outlives the Secret (docs/helm.md "Remotes").
 Usage: helm-remote-chart.py OUT
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -87,6 +88,9 @@ def render(out, mode, values, chart=CHART, release=f"agentfs-remote-{NAME}", onl
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     docs = [d for d in yaml.safe_load_all(text) if d]
+    for d in docs:
+        if d["kind"] == "Secret" and "data" in d:
+            d["data"] = {k: base64.b64decode(v).decode() for k, v in d["data"].items()}
     return {(d["kind"], d["metadata"]["name"]): d for d in docs}
 
 
@@ -139,7 +143,7 @@ def main():
     check("plain: the remote object and its grant, nothing else", sorted(objs),
           sorted([("Secret", OBJECT), ("Role", OBJECT), ("RoleBinding", OBJECT)]))
     plain = objs[("Secret", OBJECT)]
-    check("plain: the Secret's data is config, claimNamespaces and the files", plain.get("stringData"), {
+    check("plain: the Secret's data is config, claimNamespaces and the files", plain.get("data"), {
         "config": CONFIG, "claimNamespaces": "team-a,team-b", "agentfsCAInfo": CA, "agentfsCredentials": CREDENTIALS,
     })
     check("plain: the Secret is Opaque", plain.get("type"), "Opaque")
@@ -147,13 +151,13 @@ def main():
 
     objs = render(out, "namespace", merged(name="team-a", claimNamespaces=[], files=plain_files))
     check("namespace: a remote named after a namespace admits that namespace alone",
-          objs.get(("Secret", "agentfs-remote-team-a"), {}).get("stringData", {}).get("claimNamespaces"), "team-a")
+          objs.get(("Secret", "agentfs-remote-team-a"), {}).get("data", {}).get("claimNamespaces"), "team-a")
 
     branch = {"claim": "team-a/data", "branch": "main", "folder": 'a "b"', "check": "5m"}
     objs = render(out, "branch", merged(files=plain_files, filesBranch=branch))
-    data = objs.get(("Secret", OBJECT), {}).get("stringData", {})
+    data = objs.get(("Secret", OBJECT), {}).get("data", {})
     check("branch: the files branch and its claim, in keys of their own", data, {
-        **plain["stringData"], "filesBranchClaim": "team-a/data",
+        **plain["data"], "filesBranchClaim": "team-a/data",
         "filesBranch": (f'[remote "{NAME}"]\n\tagentfsFilesBranch = "main"\n'
                         '\tagentfsFilesFolder = "a \\"b\\""\n\tagentfsFilesCheck = "5m"\n'),
     })
@@ -196,7 +200,7 @@ def main():
           data.pop("agentfsCredentials", None), "username=x-access-token\npassword={{ .token }}\n")
     check(f"{mode}: the rest of the template is the plain Secret's data, its {{{{ escaped",
           {k: unescape(v) for k, v in data.items()},
-          {k: v for k, v in plain["stringData"].items() if k != "agentfsCredentials"})
+          {k: v for k, v in plain["data"].items() if k != "agentfsCredentials"})
     check(f"{mode}: a {{{{ of the remote's own text is no template", "{{x}}" in data.get("agentfsCAInfo", ""), False)
     check_grant(mode, objs)
 

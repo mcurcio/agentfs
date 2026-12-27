@@ -153,12 +153,30 @@ empty or names something other than `*` or namespaces, or a `config` that
 sets `agentfsRootBranch` or `agentfsFilesBranch`: a branch belongs to one volume, and a
 remote is shared by every volume of every class that names it. A files
 branch goes under `filesBranch`, with its claim under `filesBranchClaim`
-([csi](../csi.md#4-install), "A claim's files branch"). An object with one of
-those keys and not the other, a claim not written `<namespace>/<claim>`, or a
-`filesBranch` that sets another key or lacks its branch or folder is refused
-too. The event
+([csi](../csi.md#4-install), "A claim's files branch"). The event
 says which. Fix the Secret's data; the next CreateVolume and host start
 read it afresh.
+
+## A files branch that does not start
+
+A remote's object gives one claim a files branch, and that costs nothing else
+when it is wrong: the volume records and mirrors. The node plugin's log says
+why at each start, `volume <v>: the files branch on remote <remote>: ...`:
+
+| It says | What to do |
+|---|---|
+| `no claim is given it: <why>` | Fix `filesBranch` or `filesBranchClaim`: both keys or neither, a claim written `<namespace>/<claim>`, a section with a branch and a folder and no other key |
+| `it is claim <c>'s, and this volume's is <d>` | Nothing, where `<d>` is another volume on the remote. Otherwise name the claim right |
+| `this volume's claim was not read, so it goes without` | The API was not reached and the claim did not have the branch at this node's last start: restart the workload's pod once the API answers |
+
+Then restart the workload's pod. No such line, and still no branch: the claim's
+class does not mirror the remote, or its volume's host said why it stopped
+([when it stops](../branches.md#when-it-stops)).
+
+**Moving it to another claim:** stop the first claim's pod, change
+`filesBranchClaim`, empty the folder on the branch, then start the second's
+pod. While the first still follows the branch, emptying the folder deletes its
+live files.
 
 ## path-in-config
 

@@ -142,7 +142,7 @@ It reads the branch at every check and goes on by itself once it can:
 | `tree BranchStopped: <remote> <branch>: …` | What to do |
 |---|---|
 | the branch does not exist | Create it with one commit |
-| the folder already holds files this volume did not publish | Move them, or name another folder |
+| the folder already holds files this volume did not publish | If another volume follows this branch, stop it first: a file taken off the branch is taken from its live files. Then move them, or name another folder |
 | the branch was rewritten and no longer holds the last commit this volume settled | Restore the branch; or remove the folder from it, and agentfs starts over with a first publish |
 | a remote-backed volume's files branch is not built | See [Limits](#limits); the volume records and mirrors as before |
 

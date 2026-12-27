@@ -118,6 +118,12 @@ impl Layout {
             .join(format!("{remote}.config"))
     }
 
+    /// `<base>/<handle>/files-branch.checking`: a files branch while it is
+    /// checked.
+    pub fn files_branch_scratch(&self, handle: &str) -> PathBuf {
+        self.volume_dir(handle).join("files-branch.checking")
+    }
+
     /// `<base>/<handle>/logins` (mode 0700): where the host of a volume on a
     /// disk of its own keeps its copies of its remotes' logins
     /// (`agentfs.loginDir`), so none is ever on that disk. Removed with the

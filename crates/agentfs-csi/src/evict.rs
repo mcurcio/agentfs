@@ -14,9 +14,8 @@ use agentfs_contracts::volume::VolumeId;
 use serde_json::Value;
 use tokio_stream::StreamExt as _;
 
-use crate::bound_claim::{PVS, handle_of};
 use crate::error::Error;
-use crate::kube::{Kube, WatchEvent};
+use crate::kube::{Kube, PVS, WatchEvent, handle_of};
 use crate::layout::Layout;
 
 /// `agentfs evict`'s exit status while a host holds the cache.

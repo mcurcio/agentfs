@@ -1372,7 +1372,7 @@ to `agentfs-csi-node`) lets it. Its data keys:
 | `config` | yes | the remote's own `[remote "<remote>"]` section with the keys of this page (`url`, `pushurl`, `proxy`, `agentfsPush`, ...), and no file key |
 | `claimNamespaces` | yes | the namespaces whose claims may use the remote, comma-separated, or `*` for any; judged at CreateVolume against the claim's namespace from the provisioner's `--extra-create-metadata` |
 | `filesBranchClaim` | with `filesBranch` | the one claim that has a files branch on the remote, `<namespace>/<claim>` ([csi](csi.md#4-install), "A claim's files branch") |
-| `filesBranch` | with `filesBranchClaim` | that files branch: a `[remote "<remote>"]` section of `agentfsFilesBranch`, `agentfsFilesFolder` and `agentfsFilesCheck` alone; read at the claim's volume's next host start |
+| `filesBranch` | with `filesBranchClaim` | that files branch: a `[remote "<remote>"]` section of `agentfsFilesBranch`, `agentfsFilesFolder` and `agentfsFilesCheck` alone; read at the claim's volume's next host start, and left out alone when it is wrong |
 | `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials` | no | the file's contents; the node's copy holds it as a file and its `config` names it under that key |
 
 An object is refused at CreateVolume (`FAILED_PRECONDITION`, retried once
@@ -1383,7 +1383,7 @@ that no Secret can carry, an object missing or not granted, a `config`
 that is not one section of its own (an include, a key outside it, a
 section that binds no remote of its name or leaves it out), sets a file key
 as a path, `agentfsRootBranch` or `agentfsFilesBranch` (a remote is shared by
-every volume of every class naming it), a files branch that is not whole, a data key not in the table (`agentfsSshAgent`
+every volume of every class naming it), a data key not in the table (`agentfsSshAgent`
 among them: no socket comes from a Secret), or no `claimNamespaces`. Before
 a host starts, the node plugin writes the node's copy of each remote the
 volume uses, `<nodeState>/remotes/<remote>/` (0700; `config` and each file

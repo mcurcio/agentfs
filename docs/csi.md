@@ -95,7 +95,8 @@ beside its own csi-provisioner in `--node-deployment` mode:
 - **csi-provisioner** provisions the claims whose pods the scheduler put on its
   node (`WaitForFirstConsumer`), and deletes the PVs of its node's volumes. It
   and `agentfs-csi` hold the node plugin's API token; `agentfs-csi` uses it to
-  list and watch PVs (its eviction watch of settled caches).
+  list and watch PVs (its eviction watch of settled caches, and the claim of a
+  volume whose remote gives a claim a [files branch](branches.md)).
 - **CreateVolume** runs `agentfs init` for the claim's volume under this
   node's base path, and answers this node's topology
   (`topology.agentfs.mcurcio.github.io/node`): the PV's node affinity keeps
@@ -287,6 +288,7 @@ test keeps `latest` out of `deploy/csi` and the chart.
 |---|---|
 | `config` | the remote's one `[remote "<remote>"]` section: `url` and the other remote keys of [configuration](configuration.md), with no file key |
 | `claimNamespaces` | required: the namespaces whose claims may use the remote, comma-separated, or `*` for any |
+| `filesBranchClaim`, `filesBranch` | optional, both or neither: one claim's files branch (below) |
 | `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials` | optional: each file's contents; the driver names the file in the remote's section itself |
 
 ```yaml
@@ -302,6 +304,9 @@ stringData:
     username=agentfs
     password=<token>
 ```
+
+To take a key out of an object made this way, delete it from the Secret's
+`data`: applying the manifest without it leaves what `stringData` wrote.
 
 A remote object on its own makes no volume push anywhere: a class names
 the remote, as its home (`homeRemote`) or one of its mirrors (`mirrors`,
@@ -363,8 +368,8 @@ its name is `agentfs-server` (reserved for the chart's git server) or
 it, its object is missing, its grant is missing, its
 config is not one section of its own, sets a file key as a path or
 `agentfsRootBranch` or `agentfsFilesBranch` (a remote is shared by every
-volume that names it: a files branch has keys of its own, below), its files
-branch is not whole, it holds an unknown data key, or the claim's
+volume that names it: a files branch has keys of its own, below), it holds
+an unknown data key, or the claim's
 namespace is not in its `claimNamespaces` (`PERMISSION_DENIED`; the
 namespace comes from the provisioner's `--extra-create-metadata`, without
 which such a claim is refused). Each refusal names its kind and the
@@ -412,13 +417,24 @@ node's copy of the remote, which every volume reads, does not hold it.
 
 - It is given, changed or taken away at the volume's next host start: restart
   the workload's pod. An existing claim can be given one.
+- **To give the branch to another claim, stop the first claim's pod before the
+  second's starts.** A running host follows the branch until it stops. The
+  second volume finds the folder taken and waits
+  ([when it stops](branches.md#when-it-stops)); emptying the folder while the
+  first still follows it deletes the first's live files.
 - The remote must be one of the volume's mirrors. A volume with a `homeRemote`
-  does not serve one yet ([limits](branches.md#limits)).
+  does not serve one yet ([limits](branches.md#limits)), nor does a fork claim:
+  its views are served by its source's host.
 - A volume has one: when a second of its remotes gives its claim one, the
-  first is kept, the home before the mirrors in the class's order, and the
-  plugin's log says so. The second remote is mirrored all the same.
-- When the object or the claim cannot be read (the API is not reached), the
-  start keeps what the volume's last start on this node had.
+  first is kept, in the class's order, and the plugin's log says so. The second
+  remote is mirrored all the same. A start without the first remote has no
+  files branch.
+- A mistake in it costs the branch alone: the remote still serves every volume,
+  this one included, and the plugin's log says what is wrong, or that the
+  branch is another claim's ([runbook](runbooks/remote-objects.md#a-files-branch-that-does-not-start)).
+- When the object is refused or not read, what it last gave on this node holds;
+  when the volume's claim is not read (the API is not reached), the claim that
+  had the branch at this node's last start keeps it, and no other gets it.
 
 A host start is refused only when the volume could not record: its home
 has no usable copy. A mirror, or the patch remote, never stops a volume

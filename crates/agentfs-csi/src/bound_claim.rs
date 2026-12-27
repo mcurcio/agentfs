@@ -5,13 +5,8 @@
 
 use serde_json::Value;
 
-use crate::DRIVER_NAME;
 use crate::error::Error;
-use crate::kube::Kube;
-use crate::remotes::is_object_name;
-
-/// The PersistentVolumes, cluster-wide.
-pub const PVS: &str = "/api/v1/persistentvolumes";
+use crate::kube::{Kube, PVS, handle_of, is_object_name};
 
 /// A claim, `<namespace>/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +39,6 @@ impl std::fmt::Display for ClaimName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.namespace, self.name)
     }
-}
-
-/// The handle of a PersistentVolume of this driver; none for another's.
-pub fn handle_of(pv: &Value) -> Option<&str> {
-    let csi = &pv["spec"]["csi"];
-    (csi["driver"].as_str() == Some(DRIVER_NAME))
-        .then(|| csi["volumeHandle"].as_str())
-        .flatten()
 }
 
 /// The claim the PersistentVolume of `handle` among `pvs` is bound to. One
@@ -142,6 +129,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::DRIVER_NAME;
 
     fn pv(driver: &str, handle: &str, phase: &str, claim: &str) -> Value {
         json!({

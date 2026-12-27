@@ -3288,26 +3288,32 @@ async fn a_volume_is_made_on_its_disk_once_and_served_from_it() {
 
 /// A remote's object gives one claim's volume a files branch at its next
 /// start, and no other's: judged by the claim its PersistentVolume is bound
-/// to. While the claim is not read, the volume starts as it last did.
+/// to. While the claim is not read, the claim that had it keeps it and no
+/// other gets it; while the object is not read, what it last gave holds, for
+/// that claim alone. One that cannot be given costs no mirror.
 ///
-/// Mutations: give it to every claim; drop it when the claim is not read.
+/// Mutations: give it to every claim; drop it when the claim is not read;
+/// keep it then whoever had it; keep it unasked when the object is not read.
 #[tokio::test(start_paused = true)]
 async fn a_files_branch_goes_to_the_claim_it_names() {
     const BRANCH: &str = "[remote \"server\"]\n\tagentfsFilesBranch = main\n\t\
                           agentfsFilesFolder = config\n";
     let n = Node::new();
     mirrored_volume(&n, "v");
-    let named = |claim: &str| {
+    let gives = |claim: &str, branch: &str| {
         n.remotes.set(
             "server",
             &[
                 ("config", SERVER_CONFIG),
                 ("claimNamespaces", "*"),
-                ("filesBranch", BRANCH),
+                ("filesBranch", branch),
                 ("filesBranchClaim", claim),
             ],
         );
     };
+    let named = |claim: &str| gives(claim, BRANCH);
+    let unread = || Err(Error::Unavailable("no API".into()));
+    let bound = |claim: &str| Ok(Some(ClaimName::parse(claim).unwrap()));
     let start = async || {
         let target = n.target("a");
         n.sup.publish(n.view("v", "v", &target)).await.unwrap();
@@ -3326,18 +3332,39 @@ async fn a_files_branch_goes_to_the_claim_it_names() {
     assert_eq!(start().await, None);
     named("apps/data");
     assert_eq!(start().await.as_deref(), Some("main"));
-    n.claims.set(Err(Error::Unavailable("no API".into())));
+    n.claims.set(unread());
     assert_eq!(start().await.as_deref(), Some("main"));
+    named("apps/new");
+    assert_eq!(start().await, None, "it is another claim's now");
+    named("apps/data");
+    assert_eq!(start().await, None, "this volume had none");
+
+    n.claims.set(bound("apps/data"));
+    assert_eq!(start().await.as_deref(), Some("main"));
+    n.remotes
+        .fail("server", SourceError::Unreached("no API".into()));
+    assert_eq!(start().await.as_deref(), Some("main"));
+    n.claims.set(unread());
+    assert_eq!(start().await.as_deref(), Some("main"));
+    n.claims.set(bound("apps/rebound"));
+    assert_eq!(start().await, None, "the volume is another claim's now");
+
+    n.claims.set(bound("apps/data"));
+    gives("apps/data", &BRANCH.replace("= config", "= /config"));
+    assert_eq!(start().await, None, "and its mirror is there");
     n.claims.set(Ok(None));
-    assert_eq!(start().await, None);
-    n.claims.set(Err(Error::Unavailable("no API".into())));
+    named("apps/data");
     assert_eq!(start().await, None);
 }
 
 /// Two remotes that each give the claim a files branch: the first has it,
 /// and the second goes on as the history's mirror.
 ///
-/// Mutation: include both → the engine leaves the second mirror out.
+/// The first left out of a start, the volume has none then: it would else
+/// follow another's branch, and find the first's folder taken later.
+///
+/// Mutations: include both → the engine leaves the second mirror out;
+/// choose among the remotes the start keeps.
 #[tokio::test(start_paused = true)]
 async fn a_second_files_branch_costs_no_mirror() {
     let n = Node::new();
@@ -3377,12 +3404,25 @@ async fn a_second_files_branch_costs_no_mirror() {
             .unwrap()
             .remotes();
     assert!(remotes.left_out.is_empty(), "{:?}", remotes.left_out);
-    let branches: Vec<bool> = remotes
-        .mirrored
-        .iter()
-        .map(|spec| spec.branch.is_some())
-        .collect();
-    assert_eq!(branches, [true, false]);
+    let branches = |remotes: agentfs_engine::operator_settings::Remotes| {
+        remotes
+            .mirrored
+            .iter()
+            .map(|spec| spec.branch.is_some())
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(branches(remotes), [true, false]);
+
+    sup.unpublish(DISK_ID, &n.target("a")).await.unwrap();
+    n.remotes.delete("alpha");
+    sup.publish(n.view(DISK_ID, DISK_ID, &n.target("a")))
+        .await
+        .unwrap();
+    let remotes =
+        agentfs_engine::operator_settings::OperatorSettings::read(&disk.dir.join("state"))
+            .unwrap()
+            .remotes();
+    assert_eq!(branches(remotes), [false], "beta mirrors, alone");
 }
 
 /// A volume on a disk of its own takes mirrors, one of them its patch remote.

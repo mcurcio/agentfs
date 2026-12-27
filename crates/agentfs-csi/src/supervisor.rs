@@ -152,7 +152,9 @@ use crate::params::{NO_PATCH_REMOTE, VolumeParams};
 use crate::records::{
     self, ClaimKind, ClaimRecord, PUBLISHED_RECORD_VERSION, PublishedRecord, VolumeSettings,
 };
-use crate::remotes::{self, Change, RemoteObject, RemoteSource, SourceError, object_name};
+use crate::remotes::{
+    self, Change, FilesBranch, RemoteObject, RemoteSource, SourceError, object_name,
+};
 use crate::server_admin::write_atomic;
 use crate::server_home::{Login, ServerConfig, home_settings, repo_url};
 use crate::volume_locks::VolumeLocks;
@@ -1395,42 +1397,76 @@ impl Supervisor {
     async fn refresh_remotes(&self, volume: &str, namespaces: &BTreeSet<Label>) -> Refreshed {
         let mut unread = BTreeMap::new();
         for remote in self.remotes_of(volume).all() {
-            match self.refresh_remote(remote, namespaces).await {
-                Ok(object) => self.give_files_branch(volume, &object).await,
-                Err(e) => {
-                    unread.insert(remote.clone(), e);
-                }
+            let read = self.refresh_remote(remote, namespaces).await;
+            self.settle_files_branch(volume, remote, read.as_ref().ok())
+                .await;
+            if let Err(e) = read {
+                unread.insert(remote.clone(), e);
             }
         }
         Refreshed { unread }
     }
 
-    /// The files branch `object` gives `volume`'s claim, written for its
-    /// start to include ([`Layout::files_branch`]), or removed when it gives
-    /// this claim none. What cannot be told now (the API is not reached)
-    /// changes nothing, as with a remote's copy: the volume records with
-    /// what its last start on this node had.
-    async fn give_files_branch(&self, volume: &str, object: &RemoteObject) {
-        let remote = object.remote.as_str();
-        let at = self.layout().files_branch(volume, remote);
-        let given = match &object.files_branch {
+    /// The files branch `remote` gives `volume`'s claim at this start,
+    /// written for it to include ([`Layout::files_branch`]) or removed:
+    /// `object`'s, or, where it was not read, the one it last gave. It is
+    /// given to the claim it names and to no other: the one the volume is
+    /// bound to now, or, where that is not read, the one it was given to at
+    /// this node's last start. Whatever is wrong costs the branch alone.
+    async fn settle_files_branch(
+        &self,
+        volume: &str,
+        remote: &RemoteName,
+        object: Option<&RemoteObject>,
+    ) {
+        let at = self.layout().files_branch(volume, remote.as_str());
+        let had = fs::read_to_string(&at)
+            .ok()
+            .and_then(|text| FilesBranch::read(&text));
+        let say = |what: String| {
+            eprintln!(
+                "volume {volume}: the files branch on remote {}: {what} \
+                 (docs/runbooks/remote-objects.md)",
+                remote.as_str()
+            );
+        };
+        let offered = match object {
+            None => had.clone(),
+            Some(object) => object
+                .files_branch(&self.layout().files_branch_scratch(volume))
+                .unwrap_or_else(|why| {
+                    say(format!("no claim is given it: {why}"));
+                    None
+                }),
+        };
+        let given = match offered {
             None => None,
-            Some(branch) => match self.cfg.claims.claim_of(volume).await {
-                Ok(claim) => (claim.as_ref() == Some(&branch.claim)).then_some(&branch.section),
-                Err(e) => {
-                    eprintln!(
-                        "volume {volume}: remote {remote} gives claim {} a files branch, and \
-                         whether that is this volume's was not read: {e}; it starts as it last \
-                         did on this node, {} that branch",
-                        branch.claim,
-                        if at.is_file() { "with" } else { "without" }
-                    );
-                    return;
-                }
-            },
+            Some(offered) => {
+                let claim = &offered.claim;
+                let theirs = match self.cfg.claims.claim_of(volume).await {
+                    Ok(Some(bound)) if bound == *claim => true,
+                    Ok(bound) => {
+                        let bound = bound.map_or("none".to_owned(), |b| b.to_string());
+                        say(format!(
+                            "it is claim {claim}'s, and this volume's is {bound}"
+                        ));
+                        false
+                    }
+                    Err(e) => {
+                        let kept = had.as_ref().is_some_and(|had| had.claim == *claim);
+                        say(format!(
+                            "it is claim {claim}'s; this volume's claim was not read, so it {}: \
+                             {e}",
+                            if kept { "keeps it" } else { "goes without" }
+                        ));
+                        kept
+                    }
+                };
+                theirs.then_some(offered)
+            }
         };
         let done = match given {
-            Some(section) => write_whole(&at, section),
+            Some(branch) => write_whole(&at, &branch.text()),
             None => match fs::remove_file(&at) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     Err(Error::io(format!("removing {}", at.display()), e))
@@ -1439,7 +1475,7 @@ impl Supervisor {
             },
         };
         if let Err(e) = done {
-            eprintln!("volume {volume}: its files branch on remote {remote}: {e}");
+            say(e.to_string());
         }
     }
 
@@ -1841,23 +1877,25 @@ impl Supervisor {
             at.is_file().then_some(at)
         };
         let mut copies = start_copies(home, mirrors, refreshed, copy, &self.cfg.node_id)?;
-        let branches: Vec<_> = home
+        // The engine leaves out a second remote that names a files branch,
+        // its mirror with it: the history's mirror is worth more than the
+        // branch. The first is chosen before any is dropped: a start
+        // without it would else move the volume to another's branch.
+        let mut branches = home
             .into_iter()
             .chain(mirrors)
-            .filter(|remote| !copies.dropped.iter().any(|d| d.remote == **remote))
             .map(|remote| (remote, layout.files_branch(volume, remote.as_str())))
-            .filter(|(_, at)| at.is_file())
-            .collect();
-        // The engine leaves out a second remote that names one, its mirror
-        // with it: the history's mirror is worth more than the branch.
-        for (index, (remote, at)) in branches.into_iter().enumerate() {
-            if index == 0 {
+            .filter(|(_, at)| at.is_file());
+        if let Some((first, at)) = branches.next() {
+            if !copies.dropped.iter().any(|d| d.remote == *first) {
                 copies.includes.push(at);
-            } else {
+            }
+            for (remote, _) in branches {
                 eprintln!(
                     "volume {volume}: remote {} gives its claim a second files branch: a \
-                     volume has one, so this one is not kept",
-                    remote.as_str()
+                     volume has one, {}'s, so this one is not kept",
+                    remote.as_str(),
+                    first.as_str()
                 );
             }
         }
