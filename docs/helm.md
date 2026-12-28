@@ -105,7 +105,19 @@ replica to take the lease. Give that path a disk of its own on
 each node: sizes are not enforced, and a full disk makes the kubelet
 evict every pod on the node.
 
-**Upgrades.** A release before the attach step had `attachRequired: false`
+**Upgrades.** `helm upgrade` never needs an object deleted by hand first: CI
+upgrades each commit's charts from the commit before on a real cluster
+([`ci/e2e-helm-upgrade.sh`](../ci/e2e-helm-upgrade.sh)). Kubernetes locks a
+StorageClass's parameters, and with your own classes three rules keep it so:
+
+- A class whose parameters change gets a new name, in the chart as in your
+  values.
+- The old class stays while a claim, or anything that makes claims, names it.
+- An existing claim is never moved to the new class. A claim's class cannot
+  change, so a tool told to change it makes the claim again, with a new,
+  empty volume.
+
+Two old releases need more. A release before the attach step had `attachRequired: false`
 on its CSIDriver, which is immutable: run
 `kubectl delete csidriver agentfs.mcurcio.github.io` before `helm upgrade`
 to such a release's successor. Deleting the CSIDriver unmounts nothing. A
@@ -450,8 +462,9 @@ reads the patch queue from the home (the default), from that remote
 `storageClasses`. A claim from a namespace with no remote of its own is
 refused at CreateVolume, and nothing is made. A class's parameters cannot
 change: an upgrade that changes `remoteClass.patchRemote` or
-`remoteClass.volumeName` fails (`updates to parameters are forbidden`);
-delete the class and upgrade, as the runbook's
+`remoteClass.volumeName` fails (`updates to parameters are forbidden`).
+Give the class a new name in the same upgrade and keep the old one, as the
+runbook's
 [Changing the shared class](runbooks/remote-objects.md#changing-the-shared-class)
 says.
 
@@ -617,6 +630,14 @@ on every push and pull request:
   refused, crashes and recovery, refusals, teardown keeping the
   volume). The sidecar example then passes
   server-side validation (`kubectl apply --dry-run=server`).
+- **e2e (chart upgrade):**
+  [`ci/e2e-helm-upgrade.sh`](../ci/e2e-helm-upgrade.sh) installs the CSI and
+  remote charts of the commit before on a kind cluster, with a class of every
+  kind ([`ci/helm/upgrade-csi-values.yaml`](../ci/helm/upgrade-csi-values.yaml)),
+  and upgrades them to this one's: nothing is refused, and every
+  StorageClass, CSIDriver, StatefulSet and claim is still the same object. A
+  changed class parameter is refused, and the runbook's way to change one
+  works. No agentfs pod runs in it.
 - **e2e (the remote chart)**, in the f8 workflow:
   [`ci/e2e-csi-remotes.sh`](../ci/e2e-csi-remotes.sh) installs each remote
   it adds as a release of `charts/agentfs-remote` and proves a volume
@@ -680,7 +701,9 @@ on every push and pull request:
   it does not.
 
 Not tested: the forks e2e (`ci/e2e-csi-forks.sh`) against the chart,
-`helm upgrade` between chart versions, the `PrometheusRule` against a
+volumes in use across a `helm upgrade` between chart versions (the chart
+upgrade's objects are, and `ci/e2e-csi-upgrade.sh` switches a node with
+`deploy/csi`), an upgrade that skips releases, the `PrometheusRule` against a
 cluster with its CRD (kind has none; only its equivalence and the alerts
 workflow's checks of the rules), the sidecar chart on a cluster
 (only its equivalence with `deploy/sidecar`, which image.yml's e2e-kind

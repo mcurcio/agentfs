@@ -347,20 +347,34 @@ object another release made.
 
 A StorageClass's parameters cannot change, so a `helm upgrade` of the CSI
 chart that changes `remoteClass.patchRemote` or `remoteClass.volumeName`
-fails (`updates to parameters are forbidden`). Delete the class, then
-upgrade: Helm makes it again with the new parameters.
+fails (`updates to parameters are forbidden`). Give the class a new name in
+the same upgrade, and keep the old class as an entry of `storageClasses`,
+its parameters as they were. Here the shared class changes to
+`patchRemote: mirror`:
 
-```sh
-kubectl delete storageclass agentfs-remote
-helm upgrade agentfs-csi oci://ghcr.io/mcurcio/charts/agentfs-csi \
-  --namespace agentfs-csi --version <version> -f values.yaml
+<!-- ci: change-shared-class -->
+```yaml
+remoteClass:
+  enabled: true
+  name: agentfs-remote-mirror
+  patchRemote: mirror
+storageClasses:
+  # The class as it was, beside any others of yours.
+  - name: agentfs-remote
+    parameters:
+      homeRemote: agentfs-server
+      mirrors: "{pvcNamespace}"
 ```
 
-Volumes made before keep the settings they were made with, their remote's
-name among them; a claim made while the class is gone stays `Pending`
-until it is back. A remote is renamed by installing it as a release of
-its own under the new name and uninstalling the old one
-([above](#uninstalling-a-remote)).
+New claims name `agentfs-remote-mirror`. An existing claim keeps
+`agentfs-remote`: a claim's class cannot change, and a tool that makes the
+claim again under the new name makes a new, empty volume. Its volume keeps
+the settings it was made with, its remote's name among them. Remove the old
+entry once no claim, and nothing that makes claims, names it: a claim made
+of a class that is gone stays `Pending`.
+
+A remote is renamed by installing it as a release of its own under the new
+name and uninstalling the old one ([above](#uninstalling-a-remote)).
 
 ## Related
 
