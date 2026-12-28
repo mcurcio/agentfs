@@ -1503,42 +1503,52 @@ enum Marks {
     PassedOver,
     /// All of them.
     Read,
-    /// The ones in this file: those whose history is not all here.
+    /// The ones in this file: those git needs to walk what is here. Empty
+    /// text when it needs none.
     Fewer(String),
 }
 
 impl GitProgram {
     /// The shallow marks a push of `updates` reads: none when it needs none
-    /// ([`GitProgram::history_held`]). Else, when the history of all it
-    /// sends is here and only a replaced value's is not, only the marks on
-    /// commits whose own history is not here. A home refuses what it is sent
-    /// under a mark none of its refs reaches (`shallow update not allowed`),
-    /// at every retry, and a mark outlives its use: a line read at depth 1,
-    /// lost by the home, then written again within its second is the same
-    /// commit, still marked. A failure reads them all.
+    /// ([`GitProgram::history_held`]), else only the needed ones: a mark is
+    /// left out when its commit's history can be walked under the others.
+    /// A home refuses what it is sent under a mark none of its refs reaches
+    /// (`shallow update not allowed`), at every retry, and a mark outlives
+    /// its use: a take or a release that was read back, lost by the home,
+    /// then written again within its second is the same commit, still
+    /// marked. A failure reads them all.
     fn marks_for(&self, updates: &[RefUpdate]) -> Marks {
         if self.history_held(updates) {
             return Marks::PassedOver;
         }
-        let sent: Vec<String> = updates.iter().map(|u| u.to().to_string()).collect();
-        let Ok(marks) = std::fs::read_to_string(self.kept.join("shallow")) else {
-            return Marks::Read;
+        self.marks_needed().map_or(Marks::Read, Marks::Fewer)
+    }
+
+    /// The file of the marks needed ([`MARKS_LEFT`]), empty text when none
+    /// is; `None` when all are, or on a failure.
+    fn marks_needed(&self) -> Option<String> {
+        let marks = std::fs::read_to_string(self.kept.join("shallow")).ok()?;
+        let all: Vec<&str> = marks.lines().collect();
+        let path = self.kept.join(MARKS_LEFT);
+        let file = |left: &[&str]| -> Option<String> {
+            // git refuses a file with no mark in it.
+            if left.is_empty() {
+                return Some(String::new());
+            }
+            std::fs::write(&path, left.join("\n") + "\n").ok()?;
+            path.to_str().map(str::to_owned)
         };
-        if !self.whole(&sent) {
-            return Marks::Read;
+        let mut left = all.clone();
+        for mark in &all {
+            let others: Vec<&str> = left.iter().copied().filter(|m| m != mark).collect();
+            if self.whole(&[(*mark).to_owned()], &file(&others)?) {
+                left = others;
+            }
         }
-        let left: Vec<&str> = marks
-            .lines()
-            .filter(|mark| !self.whole(&[(*mark).to_owned()]))
-            .collect();
-        if left.len() == marks.lines().count() {
-            return Marks::Read;
+        if left.len() == all.len() {
+            return None;
         }
-        let file = self.kept.join(MARKS_LEFT);
-        match (std::fs::write(&file, left.join("\n") + "\n"), file.to_str()) {
-            (Ok(()), Some(file)) => Marks::Fewer(file.to_owned()),
-            _ => Marks::Read,
-        }
+        file(&left)
     }
 
     /// Whether the kept repository's shallow marks can be passed over for a
@@ -1569,20 +1579,24 @@ impl GitProgram {
                 }
             }
         }
-        self.whole(&walked)
+        self.whole(&walked, NO_SHALLOW.1)
     }
 
     /// Whether this side holds the whole history of each of `commits` that
     /// it has (`--ignore-missing`). One walk to what the state area's refs
     /// reach, as git checks what a fetch brought. It runs in the state area,
     /// which is never shallow, with the kept repository's objects lent to
-    /// it, since a take's parent is a line only that one holds.
-    fn whole(&self, commits: &[String]) -> bool {
+    /// it, since a take's parent is a line only that one holds. A commit in
+    /// the file `marks` counts as having no parents.
+    fn whole(&self, commits: &[String], marks: &str) -> bool {
         let mut args = vec!["rev-list", "--quiet", "--ignore-missing"];
         args.extend(commits.iter().map(String::as_str));
         args.extend(["--not", "--all"]);
         let kept_objects = self.kept.join("objects").display().to_string();
-        let lent = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", kept_objects.as_str())];
+        let lent = [
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", kept_objects.as_str()),
+            (NO_SHALLOW.0, marks),
+        ];
         self.run_with(&self.state, &args, &lent, true)
             .is_ok_and(|out| out.status.success())
     }

@@ -149,3 +149,39 @@ fn a_line_the_home_lost_goes_again_without_its_own_mark() {
     let marks = std::fs::read_to_string(b.kept.join("shallow")).unwrap();
     assert_eq!(marks.lines().count(), 2, "no push edits a mark");
 }
+
+/// B takes the line A released and reads its own take back, so it is marked;
+/// the home loses the take, and B takes again within the second: the same
+/// commit, whose history was never here. Its mark is left out, since the
+/// release's own mark ends the walk, and that one is read. Mutation: leave
+/// out only marks on commits whose whole history is here → red.
+#[test]
+fn a_take_the_home_lost_goes_again_without_its_own_mark() {
+    let home = TestHome::new().unwrap();
+    let (a_node, b_node) = (Node::new(), Node::new());
+    let mut a = a_node.open(&home.url());
+    let root = a_commit(&a, "root");
+    let made = a
+        .write_line(&LineCommit::create(volume(), tips(root)))
+        .unwrap();
+    let release = LineCommit::release(volume(), hold("pod-a"), made, tips(root));
+    let released = a.write_line(&release).unwrap();
+    for (line, was) in [(made, None), (released, Some(made))] {
+        let sent = a.push(&[RefUpdate::line(&prefix(), &line, was.as_ref())], true);
+        assert_eq!(sent, Ok(Pushed::Landed));
+    }
+
+    let mut b = b_node.open(&home.url());
+    b.fetch(&[prefix().line()], Depth::One).unwrap();
+    let take = LineCommit::take(volume(), hold("pod-b"), released, None, tips(root));
+    let take = b.write_line(&take).unwrap();
+    let update = [RefUpdate::line(&prefix(), &take, Some(&released))];
+    assert_eq!(b.push(&update, true), Ok(Pushed::Landed));
+    b.fetch(&[prefix().line()], Depth::One).unwrap();
+    let marks = std::fs::read_to_string(b.kept.join("shallow")).unwrap();
+    assert!(marks.contains(&take.to_string()), "it was read back");
+    home.operator_write(prefix().line().as_str(), &released.to_string())
+        .unwrap();
+    b.fetch(&[prefix().line()], Depth::One).unwrap();
+    assert_eq!(b.push(&update, true), Ok(Pushed::Landed));
+}

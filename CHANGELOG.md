@@ -12,10 +12,10 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
-- **A pod that stopped before its volume was laid out could never release
-  it, when its home had just lost that very write.** The host sent the same
-  line commit again under a shallow mark, and the home refused it every time
-  (`shallow update not allowed`). It now reads only the marks the push needs.
+- **A pod could never take or release its volume when its home had just lost
+  that very write.** Written again within the same second it was the same
+  commit, sent under a shallow mark, and the home refused it every time
+  (`shallow update not allowed`). A push now reads only the marks it needs.
 
 - **A kill or a power cut could stop a volume's syncs to one remote until
   someone deleted files by hand.** The small repository a volume keeps for

@@ -100,11 +100,11 @@ this side holds: that of every commit it sends and of every value it
 replaces. One walk decides it, to what the state area's refs reach (`git
 rev-list <commits> --not --all`, over the state area's objects and the kept
 repository's). Any other push reads the marks and walks the history: a take,
-for example, is pushed before the history it takes is fetched. A push
-whose own history is here, and only that of the value it replaces is not,
-reads only the marks on commits whose history is not here
-(`agentfs-marks` in the kept repository): a line read at depth 1, lost by its
-home and sent again is itself marked, and the home would refuse it. The marks
+for example, is pushed before the history it takes is fetched. Such a push
+reads only the marks it needs (`agentfs-marks` in the kept repository),
+leaving out each one whose commit can be walked under the others: a take or a
+release that was read back, lost by its home and sent again is itself marked,
+and the home would refuse it. The marks
 stay, since a later push may need one this push does not.
 
 A kill or a power cut can leave the kept repository with a lock no git
