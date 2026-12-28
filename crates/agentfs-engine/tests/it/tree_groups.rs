@@ -1323,6 +1323,59 @@ fn a_group_is_adopted_whole() {
     );
 }
 
+/// A database already in history that `-agentfs` now marks leaves it whole
+/// at the next open, its files as they were, after a clean stop and after a
+/// kill; it is an ordinary untracked database from there, across opens. A
+/// mark on one member alone changes nothing: a group is judged by its main
+/// path.
+///
+/// Mutations: place a member as any tracked file is (its bytes become
+/// zeros); judge each member by its own path.
+#[test]
+fn a_database_marked_never_recorded_leaves_history_with_its_files_as_they_were() {
+    for clean in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        volume(tmp.path());
+        let info = tmp.path().join("history.git/info/attributes");
+        let run = open(tmp.path());
+        for (name, n) in [("s.db", 1), ("s.db-wal", 2), ("kept.db", 3)] {
+            let file = run.open_member(name);
+            run.write(name, file, 0, &page(n));
+            run.sync(name, file);
+            run.close(name, file);
+        }
+        drop(run);
+
+        let holds = |run: &Run, at: &str| {
+            for (name, n) in [("s.db", 1), ("s.db-wal", 2), ("kept.db", 3)] {
+                let held = fs::read(run.area().join(name)).unwrap();
+                assert!(held == page(n), "{name} {at}, clean stop: {clean}");
+            }
+        };
+        fs::write(&info, format!("{RULES}s.db-wal -agentfs\n")).unwrap();
+        let run = open(tmp.path());
+        holds(&run, "with its -wal alone marked");
+        assert!(run.session.lock().unwrap().is_member("s.db-wal"));
+        drop(run);
+
+        fs::write(&info, format!("{RULES}s.db* -agentfs\n")).unwrap();
+        for at in ["left out", "opened again"] {
+            if !clean {
+                fs::remove_file(tmp.path().join("clean-stop")).ok();
+            }
+            let run = open(tmp.path());
+            holds(&run, at);
+            let made = run.points(tmp.path());
+            assert_eq!(member_at(tmp.path(), &made[0], "s.db"), None);
+            assert_eq!(member_at(tmp.path(), &made[0], "s.db-wal"), None);
+            assert_eq!(member_at(tmp.path(), &made[0], "kept.db"), Some(page(3)));
+            let guard = run.session.lock().unwrap();
+            assert!(!guard.is_member("s.db") && !guard.is_member("s.db-wal"));
+            assert!(guard.is_member("kept.db"));
+        }
+    }
+}
+
 /// (15) A database renamed onto a free name adopts that name's group by
 /// its record first: with both points failed and the volume killed, the
 /// open after recovers it.

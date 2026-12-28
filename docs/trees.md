@@ -1068,7 +1068,8 @@ open says them as `tree Unadopted`. Moving every file of the group out of
 the mount and back in adopts it whole
 ([runbook](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption)).
 The record carries the form, so a later change of the rules does not move
-an adopted group. A point of the group ends its record: from there the
+an adopted group, but for `-agentfs` on its main path, which ends it at the
+next open ([rules](#rules-and-the-untracked-area)). A point of the group ends its record: from there the
 tree's shape says, and a point that finds no member leaves the group
 unadopted until its next first file.
 
@@ -1860,7 +1861,10 @@ the two steps leaves the path tracked with a copy in the area; the next open
 places it again and records the unlink. Its earlier commits stay in history:
 rewriting them is a manual procedure
 ([runbooks/history-rewrite.md](runbooks/history-rewrite.md)). Directories stay
-tracked.
+tracked. A database group leaves whole, when `-agentfs` marks its main path
+(`x.db`; a mark on `x.db-wal` alone changes nothing): one step, a point of
+the group with no member, and its files, which already are the untracked
+area's, are not touched.
 
 **What untracked means.** An untracked file is an ordinary Linux file: a write
 is seen at once by every reader, shared mappings stay coherent, `fsync` makes it

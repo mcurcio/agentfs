@@ -126,7 +126,8 @@ pub enum PointReason {
     Renamed,
     /// The volume's stop.
     Stop,
-    /// The open after a stop that was not clean.
+    /// The open after a stop that was not clean, and an open whose rules now
+    /// leave the group out: its point with no member.
     Recovery,
 }
 

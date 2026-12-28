@@ -10,6 +10,11 @@
 //! again, replacing that copy, and records the unlink. Directories stay
 //! tracked: they are the containers of what is under them.
 //!
+//! A database group is left out whole, by its main path's mark, in one
+//! step: a point with no member. Its files already are the untracked
+//! area's, and what the tree holds of a member is its length alone, so they
+//! are never placed over.
+//!
 //! The other way is not taken: an untracked file the rules would record if
 //! it were new stays untracked (rules decide only for new names). The open
 //! names each such path on stderr ([`TreeActor::unadopted`]), so a looser
@@ -19,6 +24,7 @@ use super::untracked::UntrackedArea;
 use super::{Error, Result, TreeActor};
 use agentfs_contracts::TreeId;
 use agentfs_contracts::meta::Kind;
+use agentfs_forms::when::{GroupKey, PointReason};
 use rustix::fs::FileType;
 
 impl TreeActor {
@@ -29,8 +35,13 @@ impl TreeActor {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] for a failed placement, and a failed unlink.
+    /// [`Error::Io`] for a failed placement, and a failed unlink or point.
     pub(super) fn untrack_never_recorded(&mut self) -> Result<()> {
+        for (tree, group, _) in self.held_groups() {
+            if self.rules.never_records(&group.0) {
+                self.leave_out(tree, group)?;
+            }
+        }
         let by = self.agentfs();
         let trees: Vec<TreeId> = self.trees.keys().copied().collect();
         for tree in trees {
@@ -38,7 +49,9 @@ impl TreeActor {
                 .tree(tree)?
                 .names
                 .iter()
-                .filter(|(path, _)| self.rules.never_records(path))
+                .filter(|(path, object)| {
+                    !self.is_member_object(tree, **object) && self.rules.never_records(path)
+                })
                 .map(|(path, object)| (path.to_string(), *object))
                 .collect();
             if marked.is_empty() {
@@ -63,6 +76,19 @@ impl TreeActor {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Group `group` leaves `tree`'s history, its files where they are.
+    fn leave_out(&mut self, tree: TreeId, group: GroupKey) -> Result<()> {
+        let path = group.0.clone();
+        let start = self.point_begin(tree, group, None, PointReason::Recovery, None)?;
+        let point = self.point_open()?;
+        self.point_finish(vec![(start, point, Vec::new())])?;
+        eprintln!(
+            "tree Untracked: tree={tree} path={path}: its group: {}",
+            agentfs_rules::Untracked::NeverRecord
+        );
         Ok(())
     }
 
