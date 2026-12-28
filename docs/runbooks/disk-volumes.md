@@ -24,6 +24,25 @@ Never delete a helper or take its finalizer off to hurry a move. The
 finalizer is what keeps two nodes from writing one disk, and a filesystem
 written by two nodes at once is destroyed.
 
+## A new claim's pod stays Pending
+
+**It shows as** a pod that stays `Pending` with its claim, and a
+`FailedScheduling` event on the pod. The class allows only nodes with the label
+`topology.agentfs.mcurcio.github.io/disk`:
+
+```sh
+kubectl get nodes -L topology.agentfs.mcurcio.github.io/disk
+```
+
+- **No node has it:** no node's plugin can keep such volumes yet. Either every
+  node is still on an older release, and a node switches once no pod on it uses
+  an agentfs volume, or `disks.enabled` is off.
+- **Some have it, and the pod may not run there:** its node selector, affinity,
+  taints or resources keep it off those nodes. The event counts the nodes each
+  reason rules out.
+
+The pod starts by itself once a node fits.
+
 ## A node stopped answering
 
 **It shows as** a pod that stays in `ContainerCreating` on its new node, and an

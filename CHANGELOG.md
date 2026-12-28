@@ -17,8 +17,8 @@ design was reviewed on 2026-10-12.
   node still on an older release, which refused the claim for as long as that
   node had another volume in use. The chart's classes with `baseStorageClass`
   now allow only nodes whose plugin can keep such volumes; an upgrade adds the
-  rule to a class in place, with nothing to delete. A class written by
-  hand needs the same `allowedTopologies`
+  rule to a class in place, with nothing to delete. The chart now refuses such a
+  class while `disks.enabled` is off. A class written by hand needs the same `allowedTopologies`
   (deploy/csi/example/disk-storageclass.yaml).
 
 - **A volume waited up to 15 minutes to send its saves once its home was
