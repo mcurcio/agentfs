@@ -109,7 +109,7 @@ and either fails later commands there. So a bind, before anything else runs in
 a kept repository, removes the locks, makes a damaged `HEAD` or `config` anew,
 and makes damaged shallow marks again: a mark for each commit the kept
 repository itself holds with a parent that neither it nor the state area
-holds. The marks can't just be dropped, since the walk of a push or a fetch
+holds with its whole history. The marks can't just be dropped, since the walk of a push or a fetch
 then stops at the missing parent, every time. Every object and ref stays: a
 line commit recorded and not yet sent is only there. A repair is logged as
 `tree KeptRepaired: <path>: ...`, and an operator has nothing to do. One

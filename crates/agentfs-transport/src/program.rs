@@ -401,7 +401,7 @@ impl GitProgram {
     /// fails, every time.
     ///
     /// The marks are what they were for: every commit of this repository's
-    /// own with a parent that neither it nor the state area holds. Its own
+    /// own with a parent it lacks and the state area does not hold whole. Its own
     /// objects are the ones git lists without the alternates, which
     /// [`GitProgram::make_kept`] writes next. The damaged file stays until
     /// the new one is whole on disk, so a kill in between starts over.
@@ -432,20 +432,15 @@ impl GitProgram {
             let show = ["rev-list", "--no-walk", "--parents", "--stdin"];
             self.asked(&self.kept, &show, &ids)?
         };
-        let away: String = shown
+        let away: HashSet<&str> = shown
             .lines()
             .flat_map(|line| line.split(' ').skip(1))
             .filter(|parent| !own.contains(parent))
-            .flat_map(|parent| [parent, "\n"])
             .collect();
-        let in_state = self.asked(&self.state, &["cat-file", "--batch-check"], &away)?;
-        let missing: HashSet<&str> = in_state
-            .lines()
-            .filter_map(|line| line.strip_suffix(" missing"))
-            .collect();
+        let cut = self.cut_in_state(&away)?;
         let marks: String = shown
             .lines()
-            .filter(|line| line.split(' ').skip(1).any(|p| missing.contains(p)))
+            .filter(|line| line.split(' ').skip(1).any(|p| cut.contains(p)))
             .filter_map(|line| line.split(' ').next())
             .flat_map(|id| [id, "\n"])
             .collect();
@@ -464,14 +459,42 @@ impl GitProgram {
         std::fs::rename(&tmp, &path)
     }
 
+    /// The `commits` the state area does not hold with their whole history:
+    /// absent, or there with an ancestor missing, as a full fetch killed
+    /// while it unpacked leaves them. One walk asks about all it has, to
+    /// what its refs reach; each is asked alone only when that one fails.
+    fn cut_in_state<'a>(&self, commits: &HashSet<&'a str>) -> io::Result<HashSet<&'a str>> {
+        let asked: String = commits.iter().flat_map(|id| [*id, "\n"]).collect();
+        let listed = self.asked(&self.state, &["cat-file", "--batch-check"], &asked)?;
+        let absent: HashSet<&str> = listed
+            .lines()
+            .filter_map(|line| line.strip_suffix(" missing"))
+            .collect();
+        let (cut, there): (Vec<&str>, Vec<&str>) =
+            commits.iter().copied().partition(|id| absent.contains(id));
+        let mut cut: HashSet<&str> = cut.into_iter().collect();
+        // `--not` turns back for the ids, which come after it.
+        let walk = ["rev-list", "--quiet", "--not", "--all", "--not", "--stdin"];
+        let whole = |ids: &[&str]| -> io::Result<bool> {
+            let ids: String = ids.iter().flat_map(|id| [*id, "\n"]).collect();
+            let out = self.answer(&self.state, &walk, &ids)?;
+            Ok(out.status.success())
+        };
+        if there.is_empty() || whole(&there)? {
+            return Ok(cut);
+        }
+        for id in there {
+            if !whole(&[id])? {
+                cut.insert(id);
+            }
+        }
+        Ok(cut)
+    }
+
     /// What git says in `dir` to `input`, its shallow marks unread; an
     /// error when it fails.
     fn asked(&self, dir: &Path, args: &[&str], input: &str) -> io::Result<String> {
-        let path = self.kept.join(steps::INPUT);
-        std::fs::write(&path, input)?;
-        let mut command = self.command(dir, args, &[NO_SHALLOW]);
-        command.stdin(std::fs::File::open(&path)?);
-        let out = self.stop.run(command, true).map_err(child_io)?;
+        let out = self.answer(dir, args, input)?;
         if !out.status.success() {
             return Err(io::Error::other(format!(
                 "git {}: {}",
@@ -480,6 +503,15 @@ impl GitProgram {
             )));
         }
         String::from_utf8(out.stdout).map_err(io::Error::other)
+    }
+
+    /// git run in `dir` with `input`, its shallow marks unread.
+    fn answer(&self, dir: &Path, args: &[&str], input: &str) -> io::Result<Output> {
+        let path = self.kept.join(steps::INPUT);
+        std::fs::write(&path, input)?;
+        let mut command = self.command(dir, args, &[NO_SHALLOW]);
+        command.stdin(std::fs::File::open(&path)?);
+        self.stop.run(command, true).map_err(child_io)
     }
 
     /// The credential-store line of the login, written to its 0400 file

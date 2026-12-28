@@ -606,6 +606,50 @@ fn a_line_whose_marks_a_cut_damaged_is_read_after_it_moved() {
     }
 }
 
+/// A full fetch killed while it unpacked leaves the state area a commit
+/// without that commit's parent. With the marks damaged by the same cut,
+/// that commit is not held whole, so its child keeps a mark and the line is
+/// still read. Mutation: ask only whether the state area has the parent →
+/// red.
+#[test]
+fn a_half_fetched_history_does_not_unmark_the_line() {
+    let home = TestHome::new().unwrap();
+    let (mut a, took, r0) = taken(&home);
+    let r1 = a.commit(&[r0], "r1");
+    let stage = a.stage(&took, r1);
+    let first = landed(a.lease.send(&stage));
+    let mut b = Node::new(&home.url(), "pod-b");
+    b.lease.read().unwrap().unwrap();
+    let kept = b.kept();
+    let before = marks(&kept);
+    let parents = |commit: &str| {
+        let line = git(home.path(), &["rev-list", "--no-walk", "--parents", commit]).unwrap();
+        let ids = line.split_whitespace().skip(1).map(str::to_owned);
+        ids.collect::<Vec<_>>()
+    };
+    let half = parents(&before[0]);
+    assert!(half.iter().any(|id| !parents(id).is_empty()));
+    for id in &half {
+        let object = format!("objects/{}/{}", &id[..2], &id[2..]);
+        let text = git(home.path(), &["cat-file", "commit", id]).unwrap();
+        let file = b.dir.path().join("half");
+        std::fs::write(&file, format!("{}\n", text.trim_end())).unwrap();
+        let args = ["hash-object", "-t", "commit", "-w", "--literally"];
+        let args = [&args[..], &[file.to_str().unwrap()]].concat();
+        git(&b.state(), &args).unwrap();
+        assert!(b.state().join(object).is_file(), "the same commit");
+    }
+    std::fs::write(kept.join("shallow"), b"").unwrap();
+    let r2 = a.commit(&[r1], "r2");
+    let stage = a.stage(&first, r2);
+    let second = landed(a.lease.send(&stage));
+
+    let mut b = b.restarted(&home.url());
+    assert_eq!(marks(&kept), before);
+    let read = b.lease.read().unwrap().unwrap();
+    assert_eq!(read.value, *second.value());
+}
+
 /// A home that does not advertise `atomic` cannot be made a home, and
 /// nothing is written to it; one that does gets every tip and the line,
 /// and a retried create adopts it. Mutation: push the create without
