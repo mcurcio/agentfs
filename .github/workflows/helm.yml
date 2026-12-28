@@ -147,6 +147,9 @@ jobs:
     name: e2e (chart upgrade)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -161,9 +164,17 @@ jobs:
         run: ci/kind-cluster.sh agentfs-upgrade ci/kind/cluster.yaml 120s
       - name: upgrade the charts from the commit before
         env:
-          # What main was before this push; else the merge base with main.
-          UPGRADE_FROM: ${{ github.ref == 'refs/heads/main' && github.event.before || 'origin/main' }}
-        run: ci/e2e-helm-upgrade.sh
+          GH_TOKEN: ${{ github.token }}
+        # Main, a tag and a run by hand upgrade from the last commit of main
+        # this workflow passed at, never from a red or cancelled one.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] &&
+            { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF_TYPE" = tag ]; }; then
+            UPGRADE_FROM=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/helm.yml/runs?branch=main&event=push&status=success&per_page=50" \
+              --jq '.workflow_runs[].head_sha')
+            export UPGRADE_FROM
+          fi
+          ci/e2e-helm-upgrade.sh
       - name: clean up
         if: always()
         run: kind delete cluster --name agentfs-upgrade || true

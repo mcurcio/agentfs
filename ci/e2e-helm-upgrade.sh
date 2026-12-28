@@ -3,9 +3,9 @@
 # API (docs/helm.md "Upgrades"): no release may need an object deleted by
 # hand first. Kubernetes refuses a change of an immutable field (a
 # StorageClass's parameters, a CSIDriver's attachRequired, a StatefulSet's
-# volumeClaimTemplates), and only its API server knows them all. Each commit
-# on main passes against the one before it, so any release upgrades to any
-# later one.
+# volumeClaimTemplates), and only its API server knows them all. Main's chain
+# has no gap: a push is checked against the last commit main passed this
+# workflow at, so a commit after a red one cannot hide its break.
 #
 # It passes when
 #
@@ -20,11 +20,13 @@
 #       one kept, the same object.
 #
 # The values are the older commit's (ci/helm/upgrade-csi-values.yaml,
-# remote-origin-values.yaml), as an operator's are; this tree's when that
-# commit has none, or when this tree's chart no longer renders them.
+# remote-origin-values.yaml), as an operator's are, unchanged across the
+# upgrade. This tree's stand in where that commit has none, and for the upgrade alone when
+# this tree's chart refuses the older ones. They set nothing that feeds an
+# immutable field unless the chart needs it, so a changed default shows.
 #
-# The commit before is the merge base with $UPGRADE_FROM (default
-# origin/main). On a push to main, set it to what main was before the push.
+# The commit before is the merge base with the first of $UPGRADE_FROM
+# (commits, default origin/main) that is not HEAD itself, else HEAD's parent.
 #
 # Needs helm, kubectl, git with that commit fetched, and an empty kind
 # cluster. No pod has to run, so it needs no image.
@@ -44,31 +46,46 @@ kept() {
 }
 claim_made() { [ -n "$(kubectl -n "$NS" get persistentvolumeclaim -o name)" ]; }
 
-# The values file <file> of the older commit, else this tree's: see above.
-values() { # chart file
-  if [ -f "$WORK/old/ci/helm/$2" ] &&
-    helm template check "charts/$1" -n "$NS" -f "$WORK/old/ci/helm/$2" >/dev/null 2>"$WORK/render.log"; then
-    echo "$WORK/old/ci/helm/$2"
+# The values file <file> for the older chart: that commit's, else this tree's.
+old_values() { # file
+  if [ -f "$WORK/old/ci/helm/$1" ]; then echo "$WORK/old/ci/helm/$1"; else echo "ci/helm/$1"; fi
+}
+# The one for this tree's chart: the older one, unless the chart refuses it.
+new_values() { # chart file
+  local old
+  old=$(old_values "$2")
+  if helm template check "charts/$1" -n "$NS" -f "$old" >/dev/null 2>"$WORK/render.log"; then
+    echo "$old"
   else
-    echo "$1: this tree's $2, the older commit's is missing or refused: $(cat "$WORK/render.log" 2>/dev/null)" >&2
+    echo "$1 refuses the older $2, so the upgrade takes this tree's: $(cat "$WORK/render.log")" >&2
     echo "ci/helm/$2"
   fi
 }
+commit_before() {
+  local head commit base
+  head=$(git rev-parse HEAD)
+  for commit in ${UPGRADE_FROM:-origin/main}; do
+    base=$(git merge-base HEAD "$commit") || continue
+    [ "$base" = "$head" ] || { echo "$base"; return; }
+  done
+  git rev-parse --verify --quiet 'HEAD^1'
+}
 
 step "the commit before"
-FROM=$(git merge-base HEAD "${UPGRADE_FROM:-origin/main}") ||
-  fail "no merge base with ${UPGRADE_FROM:-origin/main}: fetch the full history"
+FROM=$(commit_before) || fail "no commit before HEAD: fetch the full history"
 echo "from $(git log -1 --format='%h %s' "$FROM")"
 echo "to   $(git log -1 --format='%h %s' HEAD)"
 mkdir "$WORK/old"
 git archive "$FROM" charts deploy ci/helm | tar -x -C "$WORK/old"
-CSI_VALUES=$(values agentfs-csi upgrade-csi-values.yaml)
-REMOTE_VALUES=$(values agentfs-remote remote-origin-values.yaml)
+CSI_VALUES=$(new_values agentfs-csi upgrade-csi-values.yaml)
+REMOTE_VALUES=$(new_values agentfs-remote remote-origin-values.yaml)
 
 step "(1) install the older charts, then upgrade them to this tree's"
 kubectl apply -f "$WORK/old/deploy/csi/namespace.yaml"
-helm install agentfs-csi "$WORK/old/charts/agentfs-csi" -n "$NS" -f "$CSI_VALUES" >/dev/null
-helm install agentfs-remote-origin "$WORK/old/charts/agentfs-remote" -n "$NS" -f "$REMOTE_VALUES" >/dev/null
+helm install agentfs-csi "$WORK/old/charts/agentfs-csi" -n "$NS" \
+  -f "$(old_values upgrade-csi-values.yaml)" >/dev/null
+helm install agentfs-remote-origin "$WORK/old/charts/agentfs-remote" -n "$NS" \
+  -f "$(old_values remote-origin-values.yaml)" >/dev/null
 wait_for 60 claim_made || fail "the git server's StatefulSet made no claim"
 kept | sort >"$WORK/before"
 cat "$WORK/before"
@@ -95,7 +112,7 @@ step "(3) a changed class parameter is refused"
 if upgrade agentfs-csi agentfs-csi "$CSI_VALUES" --set remoteClass.patchRemote=mirror; then
   fail "a changed StorageClass parameter upgraded: this check would miss one"
 fi
-assert_contains "$(cat "$WORK/upgrade.log")" "updates to parameters are forbidden" "the API server's refusal"
+assert_contains "$(cat "$WORK/upgrade.log")" '"agentfs-remote" is invalid: parameters' "the API server's refusal"
 pass "(3) the API server refuses it"
 
 step "(4) the setting changed under a new class name, the old class kept"

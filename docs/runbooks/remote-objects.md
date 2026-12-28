@@ -104,8 +104,8 @@ the claim in another namespace, or on a class that names its remotes.
 `agentfs-remote-<remote>` is not a Kubernetes object name: a remote name
 of uppercase letters or `_`, for example, or longer than 238 characters.
 Rename the remote to lowercase letters, digits, `-` and `.`, and name it
-so in its class (a class's parameters are immutable: delete the class and
-create it again).
+so in a class of a new name, since a class's parameters cannot change
+([below](#changing-the-shared-class)).
 
 ## missing
 
@@ -347,7 +347,7 @@ object another release made.
 
 A StorageClass's parameters cannot change, so a `helm upgrade` of the CSI
 chart that changes `remoteClass.patchRemote` or `remoteClass.volumeName`
-fails (`updates to parameters are forbidden`). Give the class a new name in
+fails, naming the class and its `parameters`. Give the class a new name in
 the same upgrade, and keep the old class as an entry of `storageClasses`,
 its parameters as they were. Here the shared class changes to
 `patchRemote: mirror`:
@@ -359,7 +359,8 @@ remoteClass:
   name: agentfs-remote-mirror
   patchRemote: mirror
 storageClasses:
-  # The class as it was, beside any others of yours.
+  # The class as it was. Add it to the list you have: Helm takes the last
+  # list it is given whole.
   - name: agentfs-remote
     parameters:
       homeRemote: agentfs-server
