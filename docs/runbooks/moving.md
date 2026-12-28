@@ -234,7 +234,8 @@ This procedure is not tested on kind.
    ```
 
    All six keys are required, even empty; a rule text of several lines
-   goes as a `|` block. The handle must be the
+   goes as a `|` block. An `exclude`, `attributes` or `sqlite` annotation on
+   the new claim wins over the PV's value. The handle must be the
    identity's id, and the identity the record's one fixed form, fields in
    this order
    ([configuration](../configuration.md#the-csi-driver-agentfs-csi)).

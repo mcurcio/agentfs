@@ -19,7 +19,8 @@ use tower::service_fn;
 
 use agentfs_contracts::identity::{InstallId, LoginKind, LoginUser, claim_id};
 use agentfs_contracts::name::VolumeName;
-use agentfs_csi::claim::ClaimSettings;
+use agentfs_csi::bound_claim::FixedBoundClaim;
+use agentfs_csi::claim::{self, ClaimSettings};
 use agentfs_csi::controller::ControllerService;
 use agentfs_csi::controller::{ClaimObject, ClaimReader};
 use agentfs_csi::csi::v1::controller_client::ControllerClient;
@@ -52,6 +53,8 @@ struct Driver {
     /// The remote objects its node plugin reads: `server` and `origin`,
     /// each admitting the namespace `apps`.
     remotes: Arc<FixedRemotes>,
+    /// The claim each volume is bound to, with its annotations.
+    bound: Arc<FixedBoundClaim>,
 }
 
 impl Driver {
@@ -95,6 +98,8 @@ impl Driver {
             SpawnedHosts::new(launcher.clone(), layout.clone(), Default::default()).unwrap();
         let mut config = NodeConfig::new("node-1", layout.clone());
         config.remotes = remotes.clone();
+        let bound_claim = Arc::new(FixedBoundClaim::new(Ok(None)));
+        config.claims = bound_claim.clone();
         let supervisor =
             Supervisor::new(config, launcher, Arc::new(hosts), Arc::new(KernelMounter));
         let bound = server::bind(&socket).unwrap();
@@ -122,6 +127,7 @@ impl Driver {
             stop: Some(stop),
             task: Some(task),
             remotes,
+            bound: bound_claim,
         }
     }
 
@@ -131,6 +137,14 @@ impl Driver {
 
     fn node(&self) -> NodeClient<Channel> {
         NodeClient::new(self.channel.clone())
+    }
+
+    /// The annotations every volume's claim carries from now on.
+    fn annotate(&self, annotations: &[(&str, &str)]) {
+        self.bound.annotate(Ok(annotations
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()));
     }
 
     /// A claim record for `handle`, as CreateVolume writes it.
@@ -1757,11 +1771,11 @@ fn with_claim(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'st
     params
 }
 
-/// CreateVolume reads the claim once and freezes its annotations into the
+/// CreateVolume reads the claim and writes its annotations into the
 /// context; without the metadata it never
 /// reads a claim and takes the defaults.
 #[tokio::test]
-async fn create_volume_freezes_the_claims_settings() {
+async fn create_volume_writes_the_claims_settings() {
     let claims = FakeClaims::with(
         CLAIM_UID,
         &[
@@ -1978,5 +1992,185 @@ async fn a_remote_backed_cache_is_never_rehomed_by_a_pv() {
         matches!(&held.claim, ClaimKind::Remote { home, .. } if home.as_str() == "server"),
         "{held:?}"
     );
+    d.stop().await;
+}
+
+/// The rule files `handle`'s next host is given, as its claim record says.
+fn rules_of(d: &Driver, handle: &str) -> ClaimSettings {
+    let record = records::load_claim(&d.layout, handle).unwrap().unwrap();
+    record.claim.settings().unwrap().claim.clone()
+}
+
+/// A claim's edited rules are the volume's from its pod's next start, on
+/// a node that served it before and on one that never did: an annotation
+/// wins over the PV's value, and one the claim does not carry leaves it.
+///
+/// Mutation: publish by the PV's context alone.
+#[tokio::test]
+async fn a_claims_edited_rules_hold_from_the_next_publish() {
+    let d = Driver::start().await;
+    let (handle, mut context) = claim_of("v", &[("homeRemote", "server")]);
+    context.insert("exclude".into(), "*.log\n".into());
+    context.insert("attributes".into(), "a -agentfs\n".into());
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let publish = || {
+        let mut req = node_publish_req(&handle, target.to_str().unwrap());
+        req.volume_context = context.clone();
+        let mut node = d.node();
+        async move { node.node_publish_volume(req).await.unwrap_err() }
+    };
+    // Each publish goes on to a host (`/bin/false` here) that never serves:
+    // its claim record is written first.
+    publish().await;
+    let made = rules_of(&d, &handle);
+    assert_eq!((&*made.exclude, made.sqlite), ("*.log\n", true));
+
+    d.annotate(&[
+        (claim::EXCLUDE_ANNOTATION, "*.tmp\n"),
+        ("example.com/x", "y"),
+    ]);
+    publish().await;
+    let edited = rules_of(&d, &handle);
+    assert_eq!(edited.exclude, "*.tmp\n");
+    assert_eq!(
+        edited.attributes, "a -agentfs\n",
+        "not in the claim: the PV's"
+    );
+    let exclude = d.layout.rules_dir(&handle).join("exclude");
+    assert_eq!(fs::read_to_string(exclude).unwrap(), "*.tmp\n");
+
+    // An empty text is an answer, not an absence.
+    d.annotate(&[
+        (claim::EXCLUDE_ANNOTATION, ""),
+        (claim::SQLITE_ANNOTATION, "false"),
+    ]);
+    publish().await;
+    let emptied = rules_of(&d, &handle);
+    assert_eq!((&*emptied.exclude, emptied.sqlite), ("", false));
+    d.stop().await;
+}
+
+/// A start never records by rules other than its claim's: a claim that
+/// cannot be read is `UNAVAILABLE` and one with a bad rule
+/// `INVALID_ARGUMENT` naming it, each leaving the claim record as it was.
+///
+/// Mutations: take the PV's context when the claim is not read; take the
+/// record's rules when the claim's are bad.
+#[tokio::test]
+async fn a_start_waits_for_rules_it_can_read() {
+    let d = Driver::start().await;
+    let (handle, context) = claim_of("v", &[("homeRemote", "server")]);
+    let target = d.layout.base.parent().unwrap().join("pods/t/mount");
+    let publish = || {
+        let mut req = node_publish_req(&handle, target.to_str().unwrap());
+        req.volume_context = context.clone();
+        let mut node = d.node();
+        async move { node.node_publish_volume(req).await.unwrap_err() }
+    };
+    d.bound.annotate(Err(agentfs_csi::Error::Unavailable(
+        "the API is down".into(),
+    )));
+    let err = publish().await;
+    assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+    assert!(err.message().contains("the API is down"), "{err:?}");
+    assert!(records::load_claim(&d.layout, &handle).unwrap().is_none());
+
+    d.annotate(&[]);
+    publish().await;
+    let long = "x".repeat(claim::CONTEXT_LIMIT);
+    for (key, value, why) in [
+        (
+            claim::ATTRIBUTES_ANNOTATION,
+            "a -agentfs\nb agentfs.lfs=1\n",
+            "line 2",
+        ),
+        (
+            claim::SQLITE_ANNOTATION,
+            "no",
+            "expected \"true\" or \"false\"",
+        ),
+        (
+            "agentfs.mcurcio.github.io/remote",
+            "x",
+            "unknown claim annotation",
+        ),
+        (claim::EXCLUDE_ANNOTATION, &long, "4096"),
+    ] {
+        d.annotate(&[(key, value)]);
+        let err = publish().await;
+        assert_eq!(err.code(), Code::InvalidArgument, "{key}: {err:?}");
+        assert!(err.message().contains(why), "{key}: {err:?}");
+        assert_eq!(rules_of(&d, &handle), ClaimSettings::default(), "{key}");
+    }
+    d.stop().await;
+}
+
+/// A volume in use on the node keeps the rules it is served with, good or
+/// bad as its claim's new ones are: a publish of it is not refused for
+/// them, and its claim record stays.
+///
+/// Mutation: drop the in-use branch.
+#[tokio::test]
+async fn a_volume_in_use_keeps_its_rules() {
+    let d = Driver::start().await;
+    let (handle, context) = claim_of("v", &[]);
+    d.claim(&handle);
+    publish_record(&d.layout, &handle);
+    for (key, value) in [
+        (claim::EXCLUDE_ANNOTATION, "*.tmp\n"),
+        (claim::SQLITE_ANNOTATION, "no"),
+    ] {
+        d.annotate(&[(key, value)]);
+        let mut req = node_publish_req(&handle, "/t");
+        req.volume_context = context.clone();
+        let err = d.node().node_publish_volume(req).await.unwrap_err();
+        // Another target: the one refusal left is the second pod's.
+        assert!(
+            err.message().contains("several pods on one volume"),
+            "{err:?}"
+        );
+        assert_eq!(rules_of(&d, &handle), ClaimSettings::default());
+    }
+    d.stop().await;
+}
+
+/// CreateVolume asked again after its claim's rules were edited answers
+/// the volume it made, with the claim's rules of now.
+///
+/// Mutation: compare the claims whole.
+#[tokio::test]
+async fn create_volume_again_takes_edited_rules() {
+    use agentfs_contracts::ports::StateArea as _;
+    let exclude = |text: &'static str| [(claim::EXCLUDE_ANNOTATION, text)];
+    let claims = FakeClaims::with(CLAIM_UID, &exclude("*.log\n"));
+    let d = Driver::start_full(Some(FAKE_INIT), Some(claims.clone())).await;
+    let mut c = d.controller();
+    let req = create_req(&format!("pvc-{CLAIM_UID}"), &with_claim(&[]));
+    let first = c.create_volume(req.clone()).await.unwrap().into_inner();
+    // The volume a real `agentfs init` would have made.
+    let id = claim_id(&req.name);
+    let state = d.layout.state(&id.0.hyphenated().to_string());
+    fs::remove_dir_all(&state).unwrap();
+    agentfs_engine::state_area::TreeStateArea::at(&state)
+        .create(
+            &VolumeName::parse(&format!("apps.data.{}", req.name)).unwrap(),
+            Some(id),
+            None,
+            &agentfs_contracts::pod::PodContext::default(),
+        )
+        .unwrap();
+    claims
+        .claims
+        .lock()
+        .unwrap()
+        .get_mut("apps/data")
+        .unwrap()
+        .annotations
+        .insert(claim::EXCLUDE_ANNOTATION.into(), "*.tmp\n".into());
+    let again = c.create_volume(req).await.unwrap().into_inner();
+    let (first, again) = (first.volume.unwrap(), again.volume.unwrap());
+    assert_eq!(first.volume_id, again.volume_id);
+    assert_eq!(first.volume_context["exclude"], "*.log\n");
+    assert_eq!(again.volume_context["exclude"], "*.tmp\n");
     d.stop().await;
 }

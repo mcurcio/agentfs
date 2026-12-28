@@ -816,8 +816,10 @@ line's whole history (no `shallow` file), each carried tip its built
 pointer, the root's files read whole, a journal whose first record is
 `line.floors.next_record()`, every directory it writes synced, then
 opened; it answers a `LaidOut`, the identity and the forks whose rows on
-the line were not dropped and were left out (`forks_left`). `with_rules(exclude, attributes)` names the operator's rule files a
-lay-out installs before it reads each file's form.
+the line were not dropped and were left out (`forks_left`). `with_rules(exclude, attributes)`
+names the operator's rule files: a lay-out installs them before it reads each
+file's form, and every `open` before it recovers the volume, saying `tree
+RulesChanged` when they differ from those installed there.
 
 `StoreError` from a tree actor failure: `Stopped` and an unknown fsync
 outcome are `Stopped` (the reopen decides whether the step survived); a failed

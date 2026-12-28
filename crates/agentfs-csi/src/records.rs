@@ -98,6 +98,38 @@ pub enum ClaimKind {
     },
 }
 
+impl ClaimKind {
+    /// The volume's settings; a fork's are its source's.
+    pub fn settings(&self) -> Option<&VolumeSettings> {
+        match self {
+            Self::Volume { settings, .. }
+            | Self::Remote { settings, .. }
+            | Self::Disk { settings, .. } => Some(settings),
+            Self::Fork { .. } => None,
+        }
+    }
+
+    /// [`Self::settings`], to change.
+    pub fn settings_mut(&mut self) -> Option<&mut VolumeSettings> {
+        match self {
+            Self::Volume { settings, .. }
+            | Self::Remote { settings, .. }
+            | Self::Disk { settings, .. } => Some(settings),
+            Self::Fork { .. } => None,
+        }
+    }
+
+    /// This claim with nothing said of what it records: what CreateVolume
+    /// compares, as the claim's rules may have changed since.
+    #[must_use]
+    pub fn but_rules(mut self) -> Self {
+        if let Some(settings) = self.settings_mut() {
+            settings.claim = ClaimSettings::default();
+        }
+        self
+    }
+}
+
 /// `<base>/<id>/csi.json` (a fork claim's `<base>/<pv>/csi.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

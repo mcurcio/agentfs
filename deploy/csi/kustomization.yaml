@@ -35,9 +35,9 @@ resources:
   - controller.yaml
   # Every class of the driver must have reclaim policy Delete (docs/csi.md).
   - class-admission.yaml
-  # A claim's agentfs.mcurcio.github.io/ annotations are read once, at
-  # CreateVolume: no edit, addition or removal after the claim is made
-  # (docs/csi.md "Who can change what").
+  # What a claim's agentfs.mcurcio.github.io/ annotations let change after
+  # it is made: what its volume records, from its pod's next start
+  # (docs/csi.md "Claim settings").
   - claim-admission.yaml
 
 images:

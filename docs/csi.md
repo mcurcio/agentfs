@@ -34,7 +34,7 @@ There are two ways to run agentfs on Kubernetes:
 | Workload pods | privileged (`Bidirectional` propagation); their namespace must allow `privileged` | unprivileged; their namespace can enforce `restricted` |
 | Pods per volume | one | one per claim; a fork claim gives a second pod its own fork of the volume (§14) |
 | Where the files live | the pod's volume | a tree volume on the disk of the node that created the claim, for good; a remote-backed volume on its home, a git remote, and a cache on the pod's node (§15) |
-| Settings | a ConfigMap in the workload's namespace | where history goes on the StorageClass, from the remote objects (§4); what is recorded on the claim, in three annotations read once (§4, §5) |
+| Settings | a ConfigMap in the workload's namespace | where history goes on the StorageClass, from the remote objects (§4); what is recorded on the claim, in three annotations read at each pod's start (§4, §5) |
 | Crash recovery | the sidecar's restart | automatic: the plugin starts a crashed volume host again; a restart of the node plugin keeps every open file (§8) |
 | Moving a pod | not built | a remote-backed volume's pod moves under a plain drain: Kubernetes attaches the volume to the new node only once the old node has unpublished it, which waits until the home holds every recorded change (§15) |
 
@@ -482,12 +482,9 @@ service account token), the driver reads no remote object, and a class
 naming a remote is refused.
 
 **Claim settings.** What a volume records is its claim's, in three
-annotations read once, when CreateVolume makes the volume, checked there
-and frozen into its PV's volume context. The driver reads them only when
-the external-provisioner runs with `--extra-create-metadata`, as the
-shipped manifests and chart set it; without it, CreateVolume ignores the
-annotations, logs a line, and the volume records everything, with SQLite
-files as database groups:
+annotations. CreateVolume checks them and writes them into the PV's volume
+context, and each pod's start reads the claim again, so an edit takes
+effect at the pod's next start ("Changing what a volume records", below):
 
 | Annotation | Meaning | Default |
 |---|---|---|
@@ -504,8 +501,8 @@ refuses a live patch from a volume without it, and into the volume's
 context (`livePatches`), from which the node writes
 `agentfs.livePatches = true` into the volume's `volume.config`: the host
 lands a live patch only then, and holds one `not_live` otherwise. A class
-without the chart's git server refuses the annotation. Like the other three, it
-cannot be added, changed or removed once the claim exists.
+without the chart's git server refuses the annotation. Unlike the other three, it
+is read once, and cannot be added, changed or removed once the claim exists.
 
 ```yaml
 apiVersion: v1
@@ -533,16 +530,67 @@ is `InvalidArgument`, with a `ProvisioningFailed` event naming the
 annotation and the line. The six keys of the volume context hold at most
 4096 bytes, the CSI spec's limit, so longer rule texts are refused. A fork
 claim records with its source's rules: one with any of these annotations
-is refused. Every host start of the volume (a publish, a crash restart, a
-DeleteVolume's drain) installs the rules from the context or the claim
-record, never from the claim.
+is refused.
+
+CreateVolume reads a claim only when the external-provisioner runs with
+`--extra-create-metadata`, as the shipped manifests and chart set it;
+without it, it logs a line and writes the defaults into the context. The
+pod's start reads the claim either way.
+
+**Changing what a volume records.** Edit or add the claim's `exclude`,
+`attributes` or `sqlite` annotation, then restart its pod:
+
+```sh
+kubectl -n <namespace> edit pvc <claim>
+kubectl -n <namespace> delete pod <pod>
+```
+
+NodePublish reads the claim before it starts the volume's host, and each
+annotation there wins over the PV's value of the same name; the PV itself
+is never rewritten. The plugin logs `volume <handle>: its claim's rules
+changed; this start takes them`, and a remote-backed volume's host `tree
+RulesChanged` where the cache kept on its node opens by other rules than
+before. Until then the running pod's volume goes
+on by the rules it started with, a restart of its host after a crash
+included: the node keeps them in the volume's claim record. What the new
+rules do to files that exist ([trees](trees.md#rules-and-the-untracked-area)):
+
+| The edit | Files already in history | Files already left out |
+|---|---|---|
+| a new `exclude` line | stay recorded: `exclude` judges new names only | |
+| a new `-agentfs` line, or `sqlite: "false"` | leave history at that start and stay in place, readable as before; their earlier saves stay in history | |
+| a line removed, or `sqlite: "true"` again | | stay left out, each said as `tree Unadopted` at every start: move one out of the mount and back in to record it |
+
+A file that leaves history is from then on kept as any untracked file is:
+on its node only (below).
+
+- **A bad edit stops the next start, never the running pod.** A rule text
+  that does not read is refused as at CreateVolume, with a `FailedMount`
+  event naming the annotation and its line: the pod waits until the claim is
+  corrected. So does a claim the node plugin cannot read
+  (`UNAVAILABLE`). Neither falls back to the old rules, which could record
+  what the edit meant to keep out.
+- **A volume another claim holds in use keeps its rules.** A fork claim's pod
+  uses its source's volume: while one runs, the source's restarted pod gets
+  the volume by the rules it is served with, and the plugin logs that. Stop
+  the forks' pods too; then whichever pod starts first, a fork's or the
+  source's, the volume opens by the source claim's rules.
+- **An edit while a pod waits for its volume** (a remote-backed one's first
+  lay-out, or its home out of reach) does not reach that start: it goes on by
+  the rules it began with, and the plugin logs that. Restart the pod once
+  more.
+- **A static PV** ([moving](runbooks/moving.md#a-remote-backed-volume-under-a-new-claim))
+  works the same way: its attributes hold wherever its claim has no
+  annotation.
 
 The `agentfs-claim-settings` admission policy
 (`deploy/csi/claim-admission.yaml`, chart value `claimAdmission.enabled`)
-refuses an edit, addition or removal of a claim's
-`agentfs.mcurcio.github.io/` annotations once the claim exists; other
-annotations stay free. To change a volume's rules, rebind it
-([moving](runbooks/moving.md#a-remote-backed-volume-under-a-new-claim)).
+admits those edits and refuses the rest once the claim exists: a removal of
+any `agentfs.mcurcio.github.io/` annotation, since the PV would then speak
+again with what the claim said at its creation (an empty text, or `sqlite:
+"true"`, says the default); an edit or addition of `live-patches` or of a
+key the driver does not know; a `sqlite` that is no switch; and any of them
+added to a claim with a `dataSource`. Other annotations stay free.
 
 **Untracked files are on the node only.** A path the claim excludes, marks
 `-agentfs`, or a database with `sqlite: "false"`, is kept in the volume's
@@ -1170,11 +1218,11 @@ reachable through the mount.
   and its grant chooses where namespace `<ns>`'s history goes. Keep the
   driver's namespace with the operator; an admission policy on the
   `agentfs-remote-*` Secrets there is an option, not shipped.
-- Claim authors choose a class and, once, when they make the claim, what
-  its volume records: the three `agentfs.mcurcio.github.io/` annotations
-  (§4). They cannot change them after (the `agentfs-claim-settings`
-  policy), and nothing in a claim names a remote, a credential or a
-  setting of git's: an annotation is a rule text or a switch, never parsed
+- Claim authors choose a class and what its volume records: the three
+  `agentfs.mcurcio.github.io/` annotations (§4), which they may change
+  later, from the pod's next start. An edit can stop a file being recorded
+  from then on; it never changes the history already made. Nothing in a claim names a remote, a
+  credential or a setting of git's: an annotation is a rule text or a switch, never parsed
   for includes.
 - Pod authors choose only a claim and their pods' names: they see no state
   area, no credentials and no settings, and cannot read or rewrite history.
@@ -1279,7 +1327,7 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - **The real binary** (`crates/agentfs-cli/tests/csi_trees.rs`): the Controller and
   Node services over a gRPC socket with real `agentfs init` and `agentfs host`
   children. Without root: CreateVolume makes a tree volume with the templated
-  name, its claim's settings frozen into its context and its rules
+  name, its claim's settings in its context and its rules
   installed (the SQLite lines first); a static PV of a release with named
   profiles rebinds its volume (with FUSE); DeleteVolume drains it
   through a host and keeps it; a recording-format volume is refused. With root

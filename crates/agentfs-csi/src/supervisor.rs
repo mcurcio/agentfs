@@ -3561,6 +3561,28 @@ impl Supervisor {
         self.records_of(volume).into_iter().next()
     }
 
+    /// What this node serves `volume` for: a claim's view, or the pod a
+    /// remote-backed volume's cache is laid out for and which waits for it.
+    /// `None` for one no host serves, or whose host is on its way out
+    /// (leaving, fenced): the next start waits for its end.
+    pub async fn served_for(&self, volume: &str) -> Option<String> {
+        if let Some(user) = self.in_use(volume).await {
+            return Some(format!("volume {}", user.handle));
+        }
+        let id = self.remote_id(volume).ok().flatten()?;
+        let record = CacheDir::read_phase(self.layout().cache_root(), id)
+            .ok()
+            .flatten()?;
+        match record.phase {
+            Phase::LayingOut { pod, .. } | Phase::Serving { hold: pod, .. }
+                if self.serves(volume) =>
+            {
+                Some(format!("pod {pod}, which waits for it"))
+            }
+            _ => None,
+        }
+    }
+
     /// The published record of the claim `handle`, whose view is on
     /// `volume`'s host, if any.
     pub async fn claim_in_use(&self, volume: &str, handle: &str) -> Option<PublishedRecord> {

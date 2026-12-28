@@ -1323,6 +1323,59 @@ fn a_group_is_adopted_whole() {
     );
 }
 
+/// A database already in history that `-agentfs` now marks leaves it whole
+/// at the next open, its files as they were, after a clean stop and after a
+/// kill; it is an ordinary untracked database from there, across opens. A
+/// mark on one member alone changes nothing: a group is judged by its main
+/// path.
+///
+/// Mutations: place a member as any tracked file is (its bytes become
+/// zeros); judge each member by its own path.
+#[test]
+fn a_database_marked_never_recorded_leaves_history_with_its_files_as_they_were() {
+    for clean in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        volume(tmp.path());
+        let info = tmp.path().join("history.git/info/attributes");
+        let run = open(tmp.path());
+        for (name, n) in [("s.db", 1), ("s.db-wal", 2), ("kept.db", 3)] {
+            let file = run.open_member(name);
+            run.write(name, file, 0, &page(n));
+            run.sync(name, file);
+            run.close(name, file);
+        }
+        drop(run);
+
+        let holds = |run: &Run, at: &str| {
+            for (name, n) in [("s.db", 1), ("s.db-wal", 2), ("kept.db", 3)] {
+                let held = fs::read(run.area().join(name)).unwrap();
+                assert!(held == page(n), "{name} {at}, clean stop: {clean}");
+            }
+        };
+        fs::write(&info, format!("{RULES}s.db-wal -agentfs\n")).unwrap();
+        let run = open(tmp.path());
+        holds(&run, "with its -wal alone marked");
+        assert!(run.session.lock().unwrap().is_member("s.db-wal"));
+        drop(run);
+
+        fs::write(&info, format!("{RULES}s.db* -agentfs\n")).unwrap();
+        for at in ["left out", "opened again"] {
+            if !clean {
+                fs::remove_file(tmp.path().join("clean-stop")).ok();
+            }
+            let run = open(tmp.path());
+            holds(&run, at);
+            let made = run.points(tmp.path());
+            assert_eq!(member_at(tmp.path(), &made[0], "s.db"), None);
+            assert_eq!(member_at(tmp.path(), &made[0], "s.db-wal"), None);
+            assert_eq!(member_at(tmp.path(), &made[0], "kept.db"), Some(page(3)));
+            let guard = run.session.lock().unwrap();
+            assert!(!guard.is_member("s.db") && !guard.is_member("s.db-wal"));
+            assert!(guard.is_member("kept.db"));
+        }
+    }
+}
+
 /// (15) A database renamed onto a free name adopts that name's group by
 /// its record first: with both points failed and the volume killed, the
 /// open after recovers it.
@@ -2719,4 +2772,181 @@ fn a_lay_out_leaves_out_a_fork_row_that_is_not_dropped() {
         )
         .unwrap();
     assert_ne!(TreeId::from(fork).to_string(), "fork/1");
+}
+
+/// A volume with `w.db` and its log in history, laid out as a new node's
+/// cache under `attributes` and `exclude`: the cache, and what serves it.
+fn laid_out_by(
+    tmp: &Path,
+    attributes: &str,
+    exclude: &str,
+) -> (
+    PathBuf,
+    Arc<Recording>,
+    agentfs_engine::state_area::TreeStateArea,
+) {
+    use agentfs_contracts::replication::{CommitId, Floors, LineSnapshot, Prefix, TipOwner};
+    use agentfs_contracts::volume::Cache as _;
+    use agentfs_engine::state_area::TreeStateArea;
+    let src = tmp.join("src");
+    volume(&src);
+    let built = {
+        let run = open(&src);
+        let db = run.open_member("w.db");
+        run.write("w.db", db, 0, &[page(1), page(2)].concat());
+        let wal = run.open_member("w.db-wal");
+        run.write("w.db-wal", wal, 0, &page(3));
+        run.sync("w.db-wal", wal);
+        run.close("w.db-wal", wal);
+        run.close("w.db", db);
+        run.recording.settle().unwrap().get()
+    };
+    let prefix = Prefix::of(&identity().name);
+    let refs = prefix.refs();
+    let fetched = tmp.join("fetch.git");
+    fs::create_dir_all(&fetched).unwrap();
+    git_in(&fetched, &["init", "--quiet", "--bare"]);
+    git_in(
+        &fetched,
+        &[
+            "fetch",
+            "--quiet",
+            &format!("file://{}", src.join("history.git").display()),
+            &format!("refs/heads/root:{refs}root"),
+        ],
+    );
+    let listed = git_in(
+        &fetched,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let carried: Vec<_> = listed
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (
+                prefix.under(name).unwrap(),
+                oid.parse::<CommitId>().unwrap(),
+            )
+        })
+        .collect();
+    let root = carried[0].1;
+    let line = LineSnapshot {
+        value: root,
+        root,
+        owner: TipOwner::Volume(identity().id),
+        carried,
+        floors: Floors {
+            events: built,
+            ..Floors::default()
+        },
+    };
+    let (attributes_file, exclude_file) = (tmp.join("attributes"), tmp.join("exclude"));
+    fs::write(&attributes_file, attributes).unwrap();
+    fs::write(&exclude_file, exclude).unwrap();
+    let cache = tmp.join("cache");
+    let mut area = TreeStateArea::at(&cache).with_rules(Some(exclude_file), Some(attributes_file));
+    area.lay_out(&identity(), &line, &fetched, &PodContext::default())
+        .unwrap();
+    let recording = area.recording().unwrap();
+    (cache, recording, area)
+}
+
+/// A database recorded before a rule left its names out, or before its own
+/// line went, is one group on the next node too: a rollback journal made
+/// there is its member, and its log is in every point.
+#[test]
+fn a_recorded_database_stays_one_group_on_a_new_node() {
+    for (attributes, exclude) in [
+        (RULES.to_owned(), "*.db*\n"),
+        (format!("{RULES}w.db-wal -agentfs\n"), ""),
+        (String::new(), ""),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cache, recording, _area) = laid_out_by(tmp.path(), &attributes, exclude);
+        let run = attach(Arc::clone(&recording), |_| ROOT);
+        let db = run.open_member("w.db");
+        run.write("w.db", db, 0, &page(8));
+        run.sync("w.db", db);
+        run.recording.settle().unwrap();
+        let head = head_of(&cache, "refs/heads/root");
+        assert_eq!(
+            member_at(&cache, &head, "w.db-wal"),
+            Some(page(3)),
+            "{attributes:?} {exclude:?}: the database without its log"
+        );
+        run.unlink("w.db-wal");
+        run.recording.settle().unwrap();
+        assert!(
+            run.session.lock().unwrap().is_member("w.db-journal"),
+            "{attributes:?} {exclude:?}"
+        );
+        let journal = run.open_member("w.db-journal");
+        run.write("w.db-journal", journal, 0, &page(1));
+        run.sync("w.db-journal", journal);
+        // Half of a transaction over both pages: no commit until the
+        // journal goes.
+        let before = head_of(&cache, "refs/heads/root");
+        run.write("w.db", db, 0, &page(9));
+        run.sync("w.db", db);
+        run.recording.settle().unwrap();
+        let head = head_of(&cache, "refs/heads/root");
+        if head != before {
+            assert_eq!(
+                member_at(&cache, &head, "w.db-journal"),
+                Some(page(1)),
+                "{attributes:?} {exclude:?}: half a transaction without its journal"
+            );
+        }
+        run.close("w.db-journal", journal);
+        run.close("w.db", db);
+    }
+}
+
+/// A fork's database never lands over a file of its name the root keeps
+/// untracked, which no history holds: the change waits, said, and lands once
+/// the file is moved away.
+#[test]
+fn a_database_never_lands_over_an_untracked_one() {
+    use agentfs_engine::tree_actor::Took;
+    let tmp = tempfile::tempdir().unwrap();
+    volume(tmp.path());
+    let root = open(tmp.path());
+    let db = root.open_member("s.db");
+    root.write("s.db", db, 0, &[page(1), page(2)].concat());
+    root.close("s.db", db);
+    root.settle();
+    let fork_id: TreeId = new_fork(&root).into();
+    root.settle();
+    drop(root);
+    let info = tmp.path().join("history.git/info/attributes");
+    fs::write(&info, format!("{RULES}s.db* -agentfs\n")).unwrap();
+    let root = open(tmp.path());
+    // The root's program goes on with its untracked database.
+    fs::write(root.area().join("s.db"), page(42)).unwrap();
+    root.settle();
+    for tree in [ROOT, fork_id] {
+        while matches!(root.recording.take_next(tree), Ok(Took::Taken)) {}
+    }
+    drop(root);
+    fs::write(&info, RULES).unwrap();
+    let root = open(tmp.path());
+    let fork = attach(Arc::clone(&root.recording), |_| fork_id);
+    fs::remove_file(fork.area().join("s.db")).unwrap();
+    let db = fork.open_member("s.db");
+    fork.write("s.db", db, 0, &page(7));
+    fork.sync("s.db", db);
+    fork.close("s.db", db);
+    fork.settle();
+    let refused = root.recording.take_next(ROOT).unwrap_err().to_string();
+    assert!(
+        refused.contains("s.db is an untracked file here"),
+        "{refused}"
+    );
+    assert_eq!(area_bytes(&root, "s.db"), page(42));
+    fs::rename(root.area().join("s.db"), tmp.path().join("aside")).unwrap();
+    while matches!(root.recording.take_next(ROOT).unwrap(), Took::Taken) {}
+    root.settle();
+    assert_eq!(area_bytes(&root, "s.db"), page(7));
+    let head = head_of(tmp.path(), "refs/heads/root");
+    assert_eq!(member_at(tmp.path(), &head, "s.db"), Some(page(7)));
 }

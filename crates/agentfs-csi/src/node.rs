@@ -28,9 +28,10 @@ use agentfs_contracts::ports::Found;
 
 use agentfs_contracts::name::ForkKey;
 
-use crate::controller::{inspect, recording_format};
+use crate::claim::{ClaimError, ClaimSettings, check_size};
+use crate::controller::{claim_error, inspect, recording_format};
 use crate::error::Error;
-use crate::layout::validate_handle;
+use crate::layout::{Layout, validate_handle};
 use agentfs_contracts::identity::{IDENTITY_KEY, IdentityError, LoginKind};
 use agentfs_contracts::volume::VolumeHome;
 
@@ -47,6 +48,20 @@ pub const EPHEMERAL_REFUSED: &str = "inline ephemeral volumes are not supported 
 #[derive(Debug, Clone)]
 pub struct NodeService {
     supervisor: Arc<Supervisor>,
+}
+
+/// The volume's claim record on this node, of this release. One that does not
+/// read is none here: [`NodeService::resolve`] refuses the volume by it.
+fn record_held(layout: &Layout, volume: &str) -> Option<ClaimRecord> {
+    match records::load_claim_state(layout, volume) {
+        Ok(ClaimState::Current(record)) => Some(record),
+        _ => None,
+    }
+}
+
+/// Said once the record of the volume holds the new rules.
+fn say_changed(volume: &str) {
+    eprintln!("volume {volume}: its claim's rules changed; this start takes them");
 }
 
 impl NodeService {
@@ -179,6 +194,116 @@ fn claim(handle: &str, context: &HashMap<String, String>) -> Result<NodeClaim, E
 }
 
 impl NodeService {
+    /// `claim` with what its annotations say now, and whether that changes
+    /// what the volume last ran by: each annotation it carries wins over the
+    /// PV's value, so an edit takes effect at this start (docs/csi.md,
+    /// "Claim settings"). A fork claim runs by its source's rules, so its
+    /// start brings its source's record up to date first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rules_at_start`].
+    async fn as_claimed(&self, handle: &str, claim: NodeClaim) -> Result<(NodeClaim, bool), Error> {
+        let layout = &self.supervisor.config().layout;
+        let record = record_held(layout, handle).map(|record| record.claim);
+        if let Some(ClaimKind::Fork { source }) = &record {
+            self.source_as_claimed(source).await?;
+            return Ok((claim, false));
+        }
+        let NodeClaim::Claim(mut params) = claim else {
+            return Ok((claim, false));
+        };
+        let held = record.and_then(|claim| claim.settings().map(|s| s.claim.clone()));
+        let said = params.claim.clone();
+        params.claim = self
+            .rules_at_start(handle, &said, held.as_ref(), |rules| {
+                let mut edited = params.clone();
+                edited.claim = rules.clone();
+                check_size(&edited.to_context())
+            })
+            .await?;
+        let changed = held.is_some_and(|held| held != params.claim);
+        Ok((NodeClaim::Claim(params), changed))
+    }
+
+    /// The claim record of a fork claim's `source` with the rules its claim
+    /// has now, written while no host serves it: whichever pod of the two
+    /// starts first, the volume opens by them.
+    async fn source_as_claimed(&self, source: &str) -> Result<(), Error> {
+        let layout = &self.supervisor.config().layout;
+        let record = record_held(layout, source);
+        let Some(held) = record.and_then(|r| r.claim.settings().map(|s| s.claim.clone())) else {
+            return Ok(());
+        };
+        let rules = self
+            .rules_at_start(source, &held, Some(&held), |_| Ok(()))
+            .await?;
+        if rules == held {
+            return Ok(());
+        }
+        let _start = self.supervisor.hold_start(source).await;
+        if self.supervisor.serves(source) {
+            return Err(Error::Unavailable(format!(
+                "volume {source} is served on this node: its settings change only while it is not"
+            )));
+        }
+        let Some(mut record) = record_held(layout, source) else {
+            return Ok(());
+        };
+        if let Some(settings) = record.claim.settings_mut() {
+            settings.claim = rules;
+        }
+        records::store_claim(layout, source, &record)?;
+        say_changed(source);
+        Ok(())
+    }
+
+    /// The rules a start of `handle` serves it by: `said` (its PV's, or its
+    /// record's) under what its claim's annotations say now, once `fits`
+    /// takes them. A volume this node serves already keeps the rules it
+    /// `held`, since they are read when it opens: one a pod uses, a fork's
+    /// among them, or one laid out for a pod that waits for it.
+    ///
+    /// # Errors
+    ///
+    /// `UNAVAILABLE` when the claim cannot be read now, so no start records
+    /// by rules its claim no longer has; `INVALID_ARGUMENT` for an
+    /// annotation CreateVolume would refuse, naming it and its line. Neither
+    /// for a volume served already.
+    async fn rules_at_start(
+        &self,
+        handle: &str,
+        said: &ClaimSettings,
+        held: Option<&ClaimSettings>,
+        fits: impl FnOnce(&ClaimSettings) -> Result<(), ClaimError>,
+    ) -> Result<ClaimSettings, Error> {
+        let annotations = self.supervisor.config().claims.annotations_of(handle).await;
+        let wanted = match &annotations {
+            Ok(annotations) => said
+                .with_annotations(annotations)
+                .and_then(|rules| fits(&rules).map(|()| rules))
+                .map_err(claim_error),
+            Err(e) => Err(Error::Unavailable(format!(
+                "volume {handle}: what its claim records: {e}"
+            ))),
+        };
+        if let Some(held) = held
+            && !matches!(&wanted, Ok(rules) if rules == held)
+            && let Some(by) = self.supervisor.served_for(handle).await
+        {
+            eprintln!(
+                "volume {handle}: {} and it is in use on this node ({by}): it keeps the rules it \
+                 is served with until nothing uses it",
+                match &wanted {
+                    Err(Error::Unavailable(why)) => format!("{why};"),
+                    _ => "its claim's rules changed,".to_owned(),
+                },
+            );
+            return Ok(held.clone());
+        }
+        wanted
+    }
+
     /// For a volume homed or mirrored on the chart's git server
     /// (`serverMirror`), the volume's writer login as the kubelet
     /// brought it from the Secret the PV names (`nodePublishSecretRef`),
@@ -486,11 +611,16 @@ impl Node for NodeService {
         let handle = handle(&req.volume_id)?.to_owned();
         let pod = pod_context(&req.volume_context, &self.supervisor.config().node_id)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let claim = claim(&handle, &req.volume_context)?;
+        let (claim, changed) = self
+            .as_claimed(&handle, claim(&handle, &req.volume_context)?)
+            .await?;
         if let Some(params) = claim.params() {
             self.store_server_login(&handle, params, &req.secrets)?;
         }
         let (volume, tree) = self.resolve(&handle, &claim).await?;
+        if changed {
+            say_changed(&handle);
+        }
         self.supervisor
             .publish(ViewSpec {
                 handle,

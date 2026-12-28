@@ -186,7 +186,7 @@ identity whose id is not the handle:
 | `patchRemote` | `none`, the home or a mirror; default the home, else `none` |
 | `serverMirror` | `"true"`: a plain repository on the chart's git server beside any other home (`ClaimIdentity::server_mirror`) |
 | `identity` | The claim's identity record, JSON in one fixed form (`ClaimIdentity::to_context`) |
-| `exclude`, `attributes`, `sqlite` | The context's only: the claim's annotations, frozen (`ClaimSettings`); a static PV carries all six keys |
+| `exclude`, `attributes`, `sqlite` | The context's only: the claim's annotations at CreateVolume (`ClaimSettings`); NodePublish puts the claim's own of now in their place (`ClaimSettings::with_annotations`, read through the `BoundClaims` port); a static PV carries all six keys |
 
 `startFrom` (`START_FROM_NOT_BUILT`) and `workloadMounts`
 (`WORKLOAD_MOUNTS_NOT_BUILT`) are refused as not built; `link` and `remotes`

@@ -1128,6 +1128,9 @@ impl TreeActor {
             Change::Take { take, .. } => self.placement(tree, (&before, &held), take, &trial),
             _ => Placement::default(),
         };
+        if !placement.placed.is_empty() {
+            self.refuse_over_untracked(tree, &placement.groups)?;
+        }
         // Tried: what it added is let go of before the take is applied
         // again, so the two never stand together.
         drop(trial);

@@ -180,7 +180,7 @@ The CSI driver on tree volumes ([csi.md](csi.md)):
 
 | Value | Status | What says so |
 |---|---|---|
-| A claim's own tree volume on one node (`volumeName`), recording by its annotations (`exclude`, `attributes`, `sqlite`, frozen into its PV), made by `agentfs init` at CreateVolume | **built** ([csi.md](csi.md#7-what-each-csi-call-does)) | |
+| A claim's own tree volume on one node (`volumeName`), recording by its annotations (`exclude`, `attributes`, `sqlite`, read again at each pod's start), made by `agentfs init` at CreateVolume | **built** ([csi.md](csi.md#7-what-each-csi-call-does)) | |
 | One `agentfs host` per volume in use; each pod's view at the kubelet's target with its pod's trailers; restart with views replayed | **built** ([csi.md](csi.md#2-architecture)) | |
 | DeleteVolume keeping the directory (`onDelete: retain`) | **built** | `kept volume <pv> at <dir>: ...` in the plugin's log |
 | A static PV over a kept volume | **built** ([csi.md](csi.md#5-parameters)) | |

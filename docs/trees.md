@@ -1068,7 +1068,8 @@ open says them as `tree Unadopted`. Moving every file of the group out of
 the mount and back in adopts it whole
 ([runbook](runbooks/recording-failures.md#11-a-database-groups-point-or-adoption)).
 The record carries the form, so a later change of the rules does not move
-an adopted group. A point of the group ends its record: from there the
+an adopted group, but for `-agentfs` on its main path, which ends it at the
+next open ([rules](#rules-and-the-untracked-area)). A point of the group ends its record: from there the
 tree's shape says, and a point that finds no member leaves the group
 unadopted until its next first file.
 
@@ -1685,7 +1686,11 @@ stderr when the entry starts failing or fails otherwise, and counts every
 attempt: the metrics file's `failed_takes` and `failing_takes`, and
 `agentfs.takes.failed` and `agentfs.takes.failing`
 ([telemetry](telemetry.md)). An entry stops failing when it is taken or leaves
-its queue (a landing, or its fork dropped). The runbook is [recording
+its queue (a landing, or its fork dropped). One such failure is the tree's own
+files': a take that brings a database to a name the tree keeps untracked (a
+group it has not adopted, one of whose names is a file of its untracked area)
+records and places nothing, since no history holds that file, and lands once
+it is moved out of the tree. The runbook is [recording
 failures](runbooks/recording-failures.md#10-a-tree-views-take-keeps-failing).
 
 A fork's steps land one entry at a time, each in its own take. A file
@@ -1860,7 +1865,13 @@ the two steps leaves the path tracked with a copy in the area; the next open
 places it again and records the unlink. Its earlier commits stay in history:
 rewriting them is a manual procedure
 ([runbooks/history-rewrite.md](runbooks/history-rewrite.md)). Directories stay
-tracked.
+tracked. A database group leaves whole, when `-agentfs` marks its main path
+(`x.db`; a mark on `x.db-wal` alone changes nothing): one step, a point of
+the group with no member, and its files, which already are the untracked
+area's, are not touched. A group already recorded stays one group whatever
+the rules say of its names later, on a node its volume is laid out on too:
+`exclude` lines and a mark on its log judge new names only, and one whose own
+`agentfs.commit` line is gone is laid out as a SQLite group.
 
 **What untracked means.** An untracked file is an ordinary Linux file: a write
 is seen at once by every reader, shared mappings stay coherent, `fsync` makes it

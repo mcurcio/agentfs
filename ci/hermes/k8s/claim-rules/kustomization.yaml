@@ -1,7 +1,7 @@
 # Hermes' rules as its claim's annotations (docs/csi.md "Claim settings"):
 # deploy/examples/hermes/exclude and attributes copied into the claim
-# `hermes`'s agentfs.mcurcio.github.io/exclude and /attributes, read once
-# when its volume is made. Its SQLite lines are also the driver's own
+# `hermes`'s agentfs.mcurcio.github.io/exclude and /attributes, read
+# at each start of its pod. Its SQLite lines are also the driver's own
 # (`sqlite`, on by default): written twice, they say the same. Build with
 # --load-restrictor LoadRestrictionsNone: the files live in
 # deploy/examples/hermes.

@@ -104,7 +104,7 @@ use. Its table:
 | `renamed` into or out of the group's names | across two groups always; within one unless the `-journal` is in use (`Renamed`) |
 | `forking` | if a member changed and the `-journal` is not in use (`Fork`): the fork starts from the last point, what SQLite recovers to |
 | `stopping` | if a member changed (`Stop`) |
-| `recovering` | always, every member whole (`Recovery`), named by the volume |
+| `recovering` | always, every member whole (`Recovery`), named by the volume. A group the rules now leave out ends with a `Recovery` point of no member, made by the open itself |
 
 A point due records nothing where the group is as history holds it: a save of
 nothing commits nothing. Before it appends anything the engine compares the
