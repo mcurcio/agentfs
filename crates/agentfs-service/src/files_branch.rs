@@ -8,7 +8,10 @@
 //! it loses nothing. Beside the mirrors, never through them: a refused push
 //! of the branch stops no history, and the reverse. The stop waits for no
 //! publish: the next start sends what is due. A publish of changes waits out
-//! the remote's interval; one that answers a merge does not.
+//! the remote's interval; one that answers a merge does not. On a
+//! remote-backed volume nothing is pushed before the home holds the record
+//! of it (`HomeGate`), so a host on another node knows every publish that
+//! may be on the branch; commits land all the same while the home is down.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
@@ -21,7 +24,7 @@ use agentfs_contracts::branch::{
 use agentfs_contracts::name::{PublishedName, RemoteName};
 use agentfs_contracts::ports::{BranchStore, StoreError};
 use agentfs_contracts::remote::{AlarmLabel, Pushed, RefUpdate, Remote as _, RemoteFailure};
-use agentfs_contracts::replication::{CommitId, RemoteRef, RemoteSpec, RetrySchedule};
+use agentfs_contracts::replication::{BuiltPoint, CommitId, RemoteRef, RemoteSpec, RetrySchedule};
 use agentfs_engine::built_refs::BuiltRefs;
 use agentfs_engine::plain::{PlainError, PlainRepo, PlainTree};
 use agentfs_engine::store::TreeStore;
@@ -32,6 +35,7 @@ use agentfs_transport::program::{BindError, GitProgram};
 use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::error::ServiceError;
+use crate::home_gate::{HomeGate, Pass, Until};
 
 /// The state area's folder of the branches' own repositories.
 const BRANCHES: &str = "branches";
@@ -50,6 +54,9 @@ pub enum FilesBranchState {
     /// A commit of it waits for the root's take, which waits for the files
     /// it writes to be closed; nothing is published meanwhile.
     Landing,
+    /// A publish waits for the remote-backed volume's home to hold its
+    /// record; others' commits land meanwhile.
+    AwaitingHome,
     /// Nothing is done until someone acts: why.
     Stopped(&'static str),
     /// The last attempt failed and is retried: why.
@@ -68,6 +75,8 @@ struct Running {
     status: Arc<Mutex<FilesBranchStatus>>,
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
+    /// A remote-backed volume's: what its home lets the branch be sent.
+    gate: Option<Arc<HomeGate>>,
     /// What the thread will run, until it is started.
     ready: Option<(Worker, mpsc::Sender<()>)>,
     /// Disconnected once the thread has ended.
@@ -84,12 +93,14 @@ pub(crate) struct FilesBranches {
 
 impl FilesBranches {
     /// The files branch of each of `remotes` that names one, not followed
-    /// until [`FilesBranches::start`].
+    /// until [`FilesBranches::start`]; with a home (`homed`), sent only what
+    /// [`FilesBranches::lead`] lets through.
     pub(crate) fn ready(
         state: &Path,
         recording: &Arc<Recording>,
         remotes: &[RemoteSpec],
         retry: RetrySchedule,
+        homed: bool,
     ) -> Self {
         let mut branches = Self::default();
         for spec in remotes {
@@ -98,6 +109,7 @@ impl FilesBranches {
             };
             let source = Arc::new(BuiltRefs::new(recording));
             let stop = Arc::new(PushStop::default());
+            let gate = homed.then(|| Arc::new(HomeGate::default()));
             let status = Arc::new(Mutex::new(FilesBranchStatus {
                 remote: spec.name.clone(),
                 branch: files.branch.clone(),
@@ -113,16 +125,20 @@ impl FilesBranches {
                 recording: Arc::downgrade(recording),
                 source: Arc::clone(&source),
                 stop: Arc::clone(&stop),
+                gate: gate.clone(),
                 status: Arc::clone(&status),
                 pace: Pace::of_mirror(spec.push_interval),
                 retry,
                 published: None,
                 plain: None,
+                row: None,
+                trouble: Trouble::default(),
             };
             branches.running.push(Running {
                 status,
                 source,
                 stop,
+                gate,
                 ready: Some((worker, alive)),
                 ended,
                 thread: None,
@@ -149,17 +165,11 @@ impl FilesBranches {
         Ok(())
     }
 
-    /// A line for each files branch a remote-backed volume's settings name:
-    /// its host does not serve one.
-    pub(crate) fn not_served(remotes: &[RemoteSpec]) {
-        for spec in remotes {
-            if let Some(files) = &spec.branch {
-                eprintln!(
-                    "tree BranchStopped: {} {}: a remote-backed volume's files branch is not \
-                     built",
-                    spec.name, files.branch
-                );
-            }
+    /// A led home holds this cache's values through `through`, and, once
+    /// `fenced`, nothing more is sent.
+    pub(crate) fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
+        for gate in self.running.iter().filter_map(|r| r.gate.as_ref()) {
+            gate.lead(through, fenced);
         }
     }
 
@@ -178,6 +188,9 @@ impl FilesBranches {
             running.ready = None;
             running.source.cancel();
             running.stop.cancel();
+            if let Some(gate) = &running.gate {
+                gate.stop();
+            }
         }
         let cap = Instant::now() + LOCAL_UPDATE_CAP;
         for running in &mut self.running {
@@ -257,6 +270,7 @@ struct Worker {
     recording: Weak<Recording>,
     source: Arc<BuiltRefs>,
     stop: Arc<PushStop>,
+    gate: Option<Arc<HomeGate>>,
     status: Arc<Mutex<FilesBranchStatus>>,
     pace: Pace,
     retry: RetrySchedule,
@@ -264,7 +278,38 @@ struct Worker {
     published: Option<Instant>,
     /// The last version made into a plain tree, and that tree.
     plain: Option<(CommitId, PlainTree)>,
+    /// The row as it stands, and a built point that holds it.
+    row: Option<(BranchRow, BuiltPoint)>,
+    /// The stop or failure last told, until the branch is up to date.
+    trouble: Trouble,
 }
+
+/// What an operator was told is wrong, until the branch is up to date.
+#[derive(Default)]
+struct Trouble(Option<FilesBranchState>);
+
+impl Trouble {
+    /// The line for `state` at the branch `at`: one it stopped or failed
+    /// with, said once, or that it is up to date after one, whatever came
+    /// between.
+    fn hears(&mut self, at: &str, state: &FilesBranchState) -> Option<String> {
+        let line = match state {
+            _ if self.0.as_ref() == Some(state) => return None,
+            FilesBranchState::Stopped(why) => format!("tree BranchStopped: {at}: {why}"),
+            FilesBranchState::Failed(why) => format!("tree BranchFailed: {at}: {why}; retried"),
+            FilesBranchState::UpToDate => {
+                self.0.take()?;
+                return Some(format!("tree BranchRecovered: {at}"));
+            }
+            _ => return None,
+        };
+        self.0 = Some(state.clone());
+        Some(line)
+    }
+}
+
+/// Why a fenced cache's branch is left alone.
+const FENCED: &str = "another host holds the home's line; it follows the branch";
 
 impl Worker {
     fn run(mut self) {
@@ -275,6 +320,10 @@ impl Worker {
         let mut due = Instant::now();
         let mut waited_for = None;
         loop {
+            if self.gate.as_ref().is_some_and(|gate| gate.closed()) {
+                self.tell(FilesBranchState::Stopped(FENCED));
+                return;
+            }
             // What is built before the facts are read: anything recorded
             // after it wakes the wait below.
             let seen = self.source.carried().map(|carried| carried.at);
@@ -303,8 +352,14 @@ impl Worker {
                     failures = 0;
                     let check = due.saturating_duration_since(Instant::now());
                     let resting = state == FilesBranchState::Resting;
+                    let awaiting = state == FilesBranchState::AwaitingHome;
                     self.tell(state);
-                    if resting {
+                    if awaiting {
+                        // Nor does a save here: the home's landing, the
+                        // stop or a check does.
+                        self.home_holds(Instant::now() + check);
+                        Ok(())
+                    } else if resting {
                         // A save adds nothing to do before then, and only a
                         // check brings a commit to land.
                         self.source.rest(check.min(self.rest(Why::Changes)))
@@ -318,6 +373,17 @@ impl Worker {
             if waited.is_err() {
                 return;
             }
+        }
+    }
+
+    /// Whether the home holds the row as it stands, waited for until `by` or
+    /// the stop; always, for a volume with no home. A row the home lacks
+    /// goes with this node, so what it says is pushed only once it is held.
+    fn home_holds(&self, by: Instant) -> bool {
+        match (&self.gate, &self.row) {
+            (None, _) => true,
+            (Some(gate), Some((_, at))) => gate.wait(*at, Until::StopOr(by)) == Pass::Send,
+            (Some(_), None) => false,
         }
     }
 
@@ -348,7 +414,7 @@ impl Worker {
 
     /// `why` told, and the wait before the branch is read and tried again.
     fn failed(
-        &self,
+        &mut self,
         why: &Failure,
         failures: &mut u32,
         read: &mut Option<Option<CommitId>>,
@@ -359,27 +425,13 @@ impl Worker {
         self.source.rest(self.retry.delay(*failures))
     }
 
-    /// The state shared, and a line where it became one to act on.
-    fn tell(&self, state: FilesBranchState) {
-        let mut status = lock(&self.status);
-        if status.state == state {
-            return;
-        }
+    /// The state shared, and its line, if it has one.
+    fn tell(&mut self, state: FilesBranchState) {
         let at = format!("{} {}", self.spec.name, self.files.branch);
-        match &state {
-            FilesBranchState::Stopped(why) => eprintln!("tree BranchStopped: {at}: {why}"),
-            FilesBranchState::Failed(why) => eprintln!("tree BranchFailed: {at}: {why}; retried"),
-            FilesBranchState::UpToDate
-                if matches!(
-                    status.state,
-                    FilesBranchState::Stopped(_) | FilesBranchState::Failed(_)
-                ) =>
-            {
-                eprintln!("tree BranchRecovered: {at}");
-            }
-            _ => {}
+        if let Some(line) = self.trouble.hears(&at, &state) {
+            eprintln!("{line}");
         }
-        status.state = state;
+        lock(&self.status).state = state;
     }
 
     fn recording(&self) -> Result<Arc<Recording>, Failure> {
@@ -402,7 +454,11 @@ impl Worker {
             // what every settled commit did.
             let queued = !self.recording()?.outside_queued()?.is_empty();
             let row = BranchStore::load(&TreeStore::new(self.recording()?))?.unwrap_or_default();
-            let version = self.source.built_all()?.root;
+            let built = self.source.built_all()?;
+            let version = built.root;
+            if self.row.as_ref().is_none_or(|(known, _)| *known != row) {
+                self.row = Some((row.clone(), built.at));
+            }
             let (tip, shown) = match (&*read, &*bound) {
                 (Some(Some(at)), Some(bound)) => {
                     let tip = self.tip(&bound.repo, &row, *at)?;
@@ -455,16 +511,23 @@ impl Worker {
                 }
                 // Decided on an earlier read: read again first.
                 Step::Publish { .. } if !fresh => *read = None,
+                // Its retry branches are pushed first.
+                Step::Publish { .. }
+                    if row.untold.iter().any(|told| told.verdict.held())
+                        && !self.home_holds(Instant::now()) =>
+                {
+                    return Ok(FilesBranchState::AwaitingHome);
+                }
                 Step::Publish { on } => {
                     self.published = Some(Instant::now());
                     let bound = self.bound(bound)?;
                     let retries = self.retries(bound, &row)?;
                     let tree = self.plain(&bound.repo, version)?;
+                    let at = now();
                     let message = branch::message(version, &row.untold, &retries);
-                    let commit =
-                        bound
-                            .repo
-                            .publish(on, &self.files.folder, tree, &message, now())?;
+                    let commit = bound
+                        .repo
+                        .publish(on, &self.files.folder, tree, &message, at)?;
                     // One that did not would be made again without end.
                     if !bound.repo.shows(commit, &self.files.folder, tree)? {
                         return Err(StoreError::Damaged(format!(
@@ -476,7 +539,12 @@ impl Worker {
                         commit,
                         version,
                         on,
+                        at,
+                        retries,
                     }))?;
+                }
+                Step::Send(_) if !self.home_holds(Instant::now()) => {
+                    return Ok(FilesBranchState::AwaitingHome);
                 }
                 Step::Send(publish) => {
                     let bound = self.bound(bound)?;
@@ -489,20 +557,37 @@ impl Worker {
                             ),
                         });
                     }
-                    if bound.repo.holds(publish.commit) {
+                    if bound.repo.holds(publish.commit) || self.again(bound, &row, &publish)? {
                         self.published = Some(Instant::now());
                         self.send(bound, publish.commit)?;
                         sent = Some(publish.commit);
                         // The branch says whether it arrived.
                         *read = None;
                     } else {
-                        // Lost with the cache, and not on the branch: another
+                        // Made by a release that made it otherwise: another
                         // is made on the same commit, so only one can arrive.
                         self.record(&BranchEvent::Dropped)?;
                     }
                 }
             }
         }
+    }
+
+    /// The publish being sent made again where it went with a cache; `false`
+    /// where what it is made of gives another commit here.
+    fn again(
+        &mut self,
+        bound: &Bound,
+        row: &BranchRow,
+        publish: &Publish,
+    ) -> Result<bool, Failure> {
+        let tree = self.plain(&bound.repo, publish.version)?;
+        let message = branch::message(publish.version, &row.untold, &publish.retries);
+        let folder = &self.files.folder;
+        let made = bound
+            .repo
+            .publish(publish.on, folder, tree, &message, publish.at)?;
+        Ok(made == publish.commit)
     }
 
     fn bound<'a>(&self, bound: &'a mut Option<Bound>) -> Result<&'a mut Bound, Failure> {
@@ -534,7 +619,7 @@ impl Worker {
         Ok(Tip {
             commit: at,
             folder: repo.has(at, &self.files.folder)?,
-            sent: match row.sending {
+            sent: match &row.sending {
                 Some(sending) => repo.reaches(at, sending.commit)?,
                 None => false,
             },
@@ -658,4 +743,29 @@ fn now() -> i64 {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trouble_is_said_once_and_its_end_whatever_came_between() {
+        let mut trouble = Trouble::default();
+        let failed = FilesBranchState::Failed("refused".to_owned());
+        let mut said = |state: &FilesBranchState| {
+            let line = trouble.hears("site main", state);
+            line.map(|line| line.split(':').next().unwrap_or_default().to_owned())
+        };
+        assert_eq!(said(&FilesBranchState::UpToDate), None);
+        assert_eq!(said(&failed).as_deref(), Some("tree BranchFailed"));
+        assert_eq!(said(&FilesBranchState::AwaitingHome), None);
+        assert_eq!(said(&failed), None);
+        let stopped = FilesBranchState::Stopped(FENCED);
+        assert_eq!(said(&stopped).as_deref(), Some("tree BranchStopped"));
+        assert_eq!(said(&FilesBranchState::Resting), None);
+        let up = said(&FilesBranchState::UpToDate);
+        assert_eq!(up.as_deref(), Some("tree BranchRecovered"));
+        assert_eq!(said(&FilesBranchState::UpToDate), None);
+    }
 }

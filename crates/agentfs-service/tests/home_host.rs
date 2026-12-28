@@ -29,8 +29,8 @@ use agentfs_engine::cache::CacheDir;
 use agentfs_engine::operator_settings::{self, OperatorSettings};
 use agentfs_replication::HomeLease;
 use agentfs_service::{
-    Domains, Evicted, HomeEvent, HomeHost, HomeTurn, HomeVolume, HostWork, Launcher, Unstaged,
-    evict, home_spec, init,
+    Domains, Evicted, FilesBranchState, HomeEvent, HomeHost, HomeTurn, HomeVolume, HostWork,
+    Launcher, Unstaged, evict, home_spec, init,
 };
 use agentfs_test_home::{HttpHome, TestHome, git};
 use agentfs_transport::program::GitProgram;
@@ -1848,4 +1848,423 @@ fn more_than_the_home_takes_at_once_lands_in_steps() {
     let refs = made.refs();
     let step = prefix().steps(StepWriter::Hold(&label("pod-a"))).history;
     assert!(refs.contains_key(step.as_str()), "{refs:?}");
+}
+
+/// Every push to `repo` refused by its `pre-receive` hook.
+fn refuse_pushes(repo: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::create_dir_all(repo.join("hooks")).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A repository with a branch `main`, and a person's clone of it.
+struct Site {
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+const FILES: &str = "\tagentfsFilesBranch = main\n\tagentfsFilesFolder = config\n\
+                     \tagentfsFilesCheck = 1s\n\tagentfsPushInterval = 0\n";
+
+impl Site {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("site.git");
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "site.git"],
+        )
+        .unwrap();
+        Self::seeded(dir, repo)
+    }
+
+    /// `main` begun in the repository at `repo`.
+    fn seeded(dir: tempfile::TempDir, repo: PathBuf) -> Self {
+        let site = Self { dir, repo };
+        let url = site.repo.to_str().unwrap();
+        git(site.dir.path(), &["clone", "-q", url, "person"]).unwrap();
+        site.person(&["checkout", "-q", "-B", "main"]);
+        site.commit("README", "read me\n");
+        site.person(&["push", "-q", "origin", "main"]);
+        site
+    }
+
+    /// The remote's section, for [`made`].
+    fn remote(&self) -> String {
+        format!(
+            "[remote \"site\"]\n\turl = {}\n{FILES}",
+            self.repo.display()
+        )
+    }
+
+    fn person(&self, args: &[&str]) -> String {
+        let as_one = ["-c", "user.name=p", "-c", "user.email=p@example.invalid"];
+        git(&self.dir.path().join("person"), &[&as_one, args].concat()).unwrap()
+    }
+
+    fn commit(&self, path: &str, text: &str) {
+        let at = self.dir.path().join("person").join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+        self.person(&["add", "-A"]);
+        self.person(&["commit", "-q", "-m", "change it"]);
+    }
+
+    /// Someone's commit on `main`: `path` with `text`.
+    fn push(&self, path: &str, text: &str) {
+        self.person(&["fetch", "-q", "origin"]);
+        self.person(&["checkout", "-q", "-B", "main", "origin/main"]);
+        self.commit(path, text);
+        self.person(&["push", "-q", "origin", "main"]);
+    }
+
+    /// `path` as `main` shows it.
+    fn shown(&self, path: &str) -> Option<String> {
+        git(&self.repo, &["show", &format!("main:{path}")]).ok()
+    }
+
+    /// Every push to the repository refused, until [`Site::allow`].
+    fn refuse(&self) {
+        refuse_pushes(&self.repo);
+    }
+
+    fn allow(&self) {
+        std::fs::remove_file(self.repo.join("hooks/pre-receive")).unwrap();
+    }
+
+    fn retries(&self) -> String {
+        git(&self.repo, &["branch", "--list", "agentfs-retry/*"]).unwrap()
+    }
+
+    /// Every message on `main`.
+    fn log(&self) -> String {
+        git(&self.repo, &["log", "--format=%B", "main"]).unwrap()
+    }
+}
+
+impl Node {
+    /// The host's wakes handed to it until `done`, asked again and again:
+    /// the branch's thread tells the host nothing.
+    fn eventually(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {what}: {:?}",
+                self.branch()
+            );
+            self.handle_for(Duration::from_millis(20));
+        }
+    }
+
+    fn branch(&mut self) -> FilesBranchState {
+        let branches = self.host().domains().unwrap().files_branches();
+        branches.into_iter().next().expect("one branch").state
+    }
+
+    fn store(&mut self) -> PathBuf {
+        let domains = self.host().domains().unwrap();
+        BuiltRefs::new(domains.sessions().recording()).store()
+    }
+
+    /// The branch's row, as it is stored.
+    fn refs_row(&mut self) -> String {
+        self.root_head();
+        let store = self.store();
+        git(&store, &["log", "--format=%B", "refs/agentfs/branch"]).unwrap_or_default()
+    }
+
+    /// `name` as the live files hold it.
+    fn read(&mut self, name: &str) -> Option<String> {
+        let store = self.store();
+        let recording = self.host().domains().unwrap().sessions().recording();
+        recording.settle().unwrap();
+        let version = recording.head_commit(TreeId::Root).unwrap();
+        let files = recording.plain_files(version).unwrap();
+        let file = files.into_iter().find(|file| file.path.as_str() == name)?;
+        Some(git(&store, &["cat-file", "blob", &file.blob.to_string()]).unwrap())
+    }
+}
+
+/// The home down: a save reaches no branch, for the publish's record would
+/// go with this node; someone's commit lands live all the same; both show
+/// once the home is back.
+#[test]
+fn a_files_branch_is_sent_only_what_the_home_holds() {
+    let site = Site::new();
+    let made = made(&site.remote());
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"one\n");
+    node.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+    let away = Node::home_away(&made);
+    node.write("b.txt", b"two\n");
+    node.eventually("the publish held back", |n| {
+        n.branch() == FilesBranchState::AwaitingHome
+    });
+    site.push("config/c.txt", "three\n");
+    node.eventually("the commit landed", |n| n.read("c.txt").is_some());
+    node.handle_for(Duration::from_millis(1500));
+    assert_eq!(
+        site.shown("config/b.txt"),
+        None,
+        "the home lacks its record"
+    );
+    Node::home_back(&made, &away);
+    node.eventually("both shown", |n| {
+        site.shown("config/b.txt").is_some() && n.branch() == FilesBranchState::UpToDate
+    });
+    assert!(site.shown("config/c.txt").is_some());
+    assert_eq!(site.retries(), "");
+}
+
+/// A refused commit's retry branch waits for the home too: another node
+/// would judge the commit again.
+#[test]
+fn a_retry_branch_waits_for_the_home() {
+    let site = Site::new();
+    let made = made(&site.remote());
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"one\n");
+    node.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+    let away = Node::home_away(&made);
+    node.write("a.txt", b"live\n");
+    site.push("config/a.txt", "theirs\n");
+    node.eventually("the commit judged", |n| {
+        n.branch() == FilesBranchState::AwaitingHome && n.refs_row().contains("conflict")
+    });
+    node.handle_for(Duration::from_millis(1500));
+    assert_eq!(site.retries(), "");
+    Node::home_back(&made, &away);
+    node.eventually("the verdict told", |_| {
+        site.shown("config/a.txt").as_deref() == Some("live")
+    });
+    assert!(site.retries().contains("agentfs-retry/"));
+    assert!(site.log().contains("held conflict"), "{}", site.log());
+}
+
+/// The volume moved, its pod stopped or its node gone: the next node goes on
+/// from what the home holds, and takes no publish of the first for someone's
+/// commit.
+#[test]
+fn a_files_branch_moves_with_its_volume() {
+    for planned in [true, false] {
+        let site = Site::new();
+        let made = made(&site.remote());
+        let mut a = Node::new(&made, "pod-a");
+        a.serve();
+        a.write("a.txt", b"one\n");
+        if planned {
+            a.settle();
+        } else {
+            a.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+            // Landed here; the home may hold that or not.
+            site.push("config/c.txt", "three\n");
+            a.eventually("a commit landed", |n| n.read("c.txt").is_some());
+        }
+        drop(a);
+        let mut b = Node::new(&made, "pod-b");
+        b.serve();
+        b.write("b.txt", b"two\n");
+        b.eventually("the second node's save shown", |_| {
+            site.shown("config/b.txt").is_some()
+        });
+        assert!(site.shown("config/a.txt").is_some(), "planned: {planned}");
+        site.push("config/a.txt", "theirs\n");
+        b.eventually("a commit landed", |n| {
+            n.read("a.txt").as_deref() == Some("theirs")
+        });
+        // One for each commit, whichever node landed it.
+        let told = if planned { 1 } else { 2 };
+        b.eventually("each verdict told", |_| {
+            site.log().matches(" landed").count() == told
+        });
+        b.handle_for(Duration::from_millis(1500));
+        let log = site.log();
+        assert_eq!(log.matches("Agentfs-Verdict").count(), told, "{log}");
+        assert_eq!(site.retries(), "");
+    }
+}
+
+/// A host whose line another took sends its branch nothing more and leaves
+/// it alone; the other's follows it.
+#[test]
+fn a_fenced_host_leaves_the_files_branch() {
+    let site = Site::new();
+    let made = made(&site.remote());
+    let (mut a, mut b) = fenced_writer(&made);
+    a.eventually("the fenced host's branch stopped", |n| {
+        matches!(n.branch(), FilesBranchState::Stopped(_))
+    });
+    b.write("b.txt", b"two\n");
+    b.eventually("the holder's save shown", |_| {
+        site.shown("config/b.txt").is_some()
+    });
+    site.push("config/c.txt", "three\n");
+    b.eventually("a commit landed", |n| n.read("c.txt").is_some());
+    b.eventually("its verdict told", |_| site.log().contains(" landed"));
+    assert_eq!(site.shown("config/a.txt"), None, "the fenced save");
+    assert_eq!(a.read("c.txt"), None, "the fenced host judged it too");
+}
+
+/// Once the views have closed nothing of the branch is recorded: the release
+/// carries every record, or the cache kept here would hold one the home
+/// lacks. The next node lands the commit.
+#[test]
+fn a_leaving_host_leaves_the_files_branch() {
+    let site = Site::new();
+    let made = made(&site.remote());
+    let mut a = Node::new(&made, "pod-a");
+    a.serve();
+    a.write("a.txt", b"one\n");
+    a.eventually("a save shown", |n| {
+        site.shown("config/a.txt").is_some() && n.branch() == FilesBranchState::UpToDate
+    });
+    // A write still under way would keep the cache serving.
+    a.eventually("the home holds the publish's record", |n| {
+        let kept = n.store();
+        let here = git(&kept, &["rev-parse", "refs/agentfs/branch"]);
+        let home = &["rev-parse", "refs/agentfs/vol/v0/rows/branch"];
+        n.serving() && here.is_ok_and(|here| git(made.home.path(), home).is_ok_and(|at| at == here))
+    });
+    let away = Node::home_away(&made);
+    let _ = a.unpublish();
+    assert_eq!(a.closes, 1);
+    site.push("config/c.txt", "three\n");
+    a.handle_for(Duration::from_millis(1500));
+    let recording = a.host().domains().unwrap().sessions().recording();
+    assert_eq!(recording.outside_queued().unwrap(), []);
+    Node::home_back(&made, &away);
+    a.until("settled", |n| n.ended);
+    drop(a);
+    let mut b = Node::new(&made, "pod-b");
+    b.serve();
+    b.eventually("the commit landed", |n| n.read("c.txt").is_some());
+}
+
+/// A publish its node recorded on the home and lost the volume before the
+/// branch took it: the next node makes that very commit, so the first's
+/// late push is known for agentfs's own. Neither a first publish nor one
+/// whose files the workload has changed since stops the branch, undoes the
+/// change or gets a verdict. Mutation: drop the publish instead → red.
+#[test]
+fn a_lost_nodes_late_publish_is_no_ones_commit() {
+    for first in [true, false] {
+        let site = Site::new();
+        let made = made(&site.remote());
+        let mut a = Node::new(&made, "pod-a");
+        a.serve();
+        if !first {
+            a.write("a.txt", b"one\n");
+            a.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+        }
+        site.refuse();
+        a.write("b.txt", b"from a\n");
+        let refused = |n: &mut Node| matches!(n.branch(), FilesBranchState::Failed(_));
+        a.eventually("a publish refused", refused);
+        // Its commit, as the row and the first node's cache hold it.
+        let row = a.refs_row();
+        let sent = row.lines().find(|line| line.contains("BranchSending"));
+        let sent = sent.unwrap().split(' ').next_back().unwrap().to_owned();
+        let kept = a.cache(&made).state().join("branches/site.git");
+        git(&kept, &["cat-file", "-e", &sent]).unwrap();
+        let mut b = Node::new(&made, "pod-b");
+        b.serve();
+        drop(a.host.take());
+        b.write("b.txt", b"from b\n");
+        b.eventually("the publish refused again", refused);
+        site.allow();
+        // The late push, before the second node's or after it.
+        let late = format!("{sent}:refs/heads/main");
+        let _ = git(&kept, &["push", "-q", site.repo.to_str().unwrap(), &late]);
+        b.eventually("the second node's save shown", |n| {
+            site.shown("config/b.txt").as_deref() == Some("from b")
+                && n.branch() == FilesBranchState::UpToDate
+        });
+        assert_eq!(b.read("b.txt").as_deref(), Some("from b"), "first: {first}");
+        let on_main = git(&site.repo, &["log", "--format=%H", "main"]).unwrap();
+        assert!(on_main.contains(&sent), "first: {first}: {sent}: {on_main}");
+        assert!(!site.log().contains("Verdict"), "{}", site.log());
+        assert_eq!(site.retries(), "");
+    }
+}
+
+/// A home that lost writes holds back what it no longer has a record of.
+/// Mutation: let the gate only rise → red.
+#[test]
+fn a_home_that_lost_writes_holds_the_files_branch_back() {
+    let site = Site::new();
+    let made = made(&site.remote());
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    let (old, _) = made.line();
+    site.refuse();
+    node.write("a.txt", b"one\n");
+    node.eventually("a publish refused", |n| {
+        n.serving() && matches!(n.branch(), FilesBranchState::Failed(_))
+    });
+    refuse_pushes(made.home.path());
+    put_back(&made, &old.to_string());
+    let lost = HomeEvent::HomeLine(old.to_string().parse().unwrap());
+    let turn = node.host().on(lost).unwrap();
+    node.handle(turn);
+    node.eventually("the publish held back", |n| {
+        n.branch() == FilesBranchState::AwaitingHome
+    });
+    site.allow();
+    node.handle_for(Duration::from_millis(1500));
+    assert_eq!(site.shown("config/a.txt"), None);
+    std::fs::remove_file(made.home.path().join("hooks/pre-receive")).unwrap();
+    node.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+}
+
+/// With no check due for an hour: a publish goes as soon as the home holds
+/// its record, saves that go on without a pause do not put it off, and a
+/// stop ends its wait at once.
+#[test]
+fn a_publish_waits_for_the_home_and_nothing_else() {
+    let site = Site::new();
+    let made = made(&site.remote().replace("Check = 1s", "Check = 1h"));
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    let deadline = Instant::now() + WAIT;
+    let mut saves = 0;
+    while site.shown("config/5.txt").is_none() {
+        assert!(Instant::now() < deadline, "{saves} saves, none shown");
+        node.write(&format!("{saves}.txt"), b"one\n");
+        node.handle_for(Duration::from_millis(20));
+        saves += 1;
+    }
+    node.eventually("up to date", |n| n.branch() == FilesBranchState::UpToDate);
+    let awaiting = |n: &mut Node| n.branch() == FilesBranchState::AwaitingHome;
+    let away = Node::home_away(&made);
+    node.write("late.txt", b"two\n");
+    node.eventually("the publish held back", awaiting);
+    Node::home_back(&made, &away);
+    node.eventually("it is shown", |_| site.shown("config/late.txt").is_some());
+    node.eventually("up to date", |n| n.branch() == FilesBranchState::UpToDate);
+    let _away = Node::home_away(&made);
+    node.write("last.txt", b"three\n");
+    node.eventually("the publish held back", awaiting);
+    let asked = Instant::now();
+    drop(node);
+    assert!(asked.elapsed() < Duration::from_secs(5), "{asked:?}");
+}
+
+/// One repository may be the volume's home and show its files.
+#[test]
+fn a_home_may_hold_the_files_branch_too() {
+    let made = made(FILES);
+    let site = Site::seeded(tempfile::tempdir().unwrap(), made.home.path().to_owned());
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write("a.txt", b"one\n");
+    node.eventually("a save shown", |_| site.shown("config/a.txt").is_some());
+    site.push("config/a.txt", "theirs\n");
+    node.eventually("a commit landed", |n| {
+        n.read("a.txt").as_deref() == Some("theirs")
+    });
 }

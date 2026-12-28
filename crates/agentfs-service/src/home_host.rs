@@ -709,6 +709,13 @@ impl HomeHost {
             }
             HomeEvent::ViewOpened => {
                 self.apply(PhaseEvent::ViewOpened, &mut turn)?;
+                // After the start's patches, as a volume with no home; never
+                // in a fenced cache: the line's holder follows the branch.
+                if matches!(self.phase(), Some(Phase::Serving { .. }))
+                    && let Some(domains) = &mut self.domains
+                {
+                    domains.follow_branches()?;
+                }
             }
             HomeEvent::ViewClosed => self.views_closed(&mut turn)?,
             HomeEvent::ForkEnded if self.confirm => self.fork_ended = true,
@@ -823,7 +830,7 @@ impl HomeHost {
             {
                 // Nothing more reaches a follower.
                 if let Some(domains) = &self.domains {
-                    domains.mirrors.lead(None, true);
+                    domains.lead(None, true);
                 }
             }
         }
@@ -1294,8 +1301,8 @@ impl HomeHost {
         Ok(())
     }
 
-    /// Every view closed and Volume released: in a leaving cache, the take
-    /// worker stopped and one wait for every record built begins, so the
+    /// Every view closed and Volume released: in a leaving cache, the files
+    /// branch and the take worker stopped and one wait for every record built begins, so the
     /// release carries every record appended before the views closed.
     fn views_closed(&mut self, turn: &mut HomeTurn) -> Result<(), ServiceError> {
         self.apply(PhaseEvent::ViewClosed, turn)?;
@@ -1313,6 +1320,8 @@ impl HomeHost {
             }
             return Ok(());
         };
+        // Neither appends a record after the release's.
+        domains.leave_branches();
         domains.takes.stop(true);
         let refs = BuiltRefs::new(domains.sessions().recording());
         match Watch::start(refs, Arc::clone(&self.notify), self.retry, Since::All) {
@@ -1445,6 +1454,7 @@ impl HomeHost {
                     stats.unsettled_since.get_or_insert_with(Instant::now);
                 });
                 self.landed = Some(line);
+                self.lead_followers();
                 self.apply(PhaseEvent::Judged(Judgment::Behind(value)), turn)?;
             }
             Answered::Judged(Ok(Judged::Overtaken { by })) => {
@@ -1573,16 +1583,15 @@ impl HomeHost {
         self.lead_followers();
     }
 
-    /// The followers' gate at the last landed write's built point: only a
-    /// stage's or a release's (a take's tips are another cache's points).
+    /// The followers' gate at the last landed write's built point: a stage's
+    /// or a release's, none at a take, whose tips are another cache's points.
     fn lead_followers(&self) {
         let (Some(landed), Some(domains)) = (&self.landed, &self.domains) else {
             return;
         };
-        if matches!(landed.line().kind(), LineKind::Stage | LineKind::Release)
-            && !matches!(self.phase(), Some(Phase::Fenced { .. }))
-        {
-            domains.mirrors.lead(Some(landed.line().tips().at), false);
+        if !matches!(self.phase(), Some(Phase::Fenced { .. })) {
+            let ours = matches!(landed.line().kind(), LineKind::Stage | LineKind::Release);
+            domains.lead(ours.then(|| landed.line().tips().at), false);
         }
     }
 

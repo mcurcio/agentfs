@@ -482,6 +482,8 @@ listing shows, so a push in flight cannot tear what a node reads.
   landed on the line, and nothing once the cache is fenced (`tree
   MirrorHeldBack: <remote>: held back: ...`). The home is never one of the
   mirrors. The cost: while the home is unreachable the mirrors wait with it.
+  A [files branch](branches.md#on-a-remote-backed-volume) waits the same way,
+  on the home's repository too.
 - **The create** pushes the volume's tips and a released `line` naming
   them, every ref expected absent. A prefix whose line names the create's
   own volume id is adopted (`home adopted <id>`): `init --volume-id` fixes

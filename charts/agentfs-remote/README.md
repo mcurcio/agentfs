@@ -126,7 +126,7 @@ Kubernetes: `>=1.30.0-0`
 | files | object | `{}` | Each file's contents, by its key: `agentfsCredentials`, `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`, `agentfsKnownHosts`, `agentfsLfsCredentials`. They end up in the release record. With `githubAppToken.enabled`, `agentfsCredentials` is the minted token's and may not be given. |
 | filesBranch.branch | string | `""` | The branch, which must exist. The remote's login pushes to it directly. |
 | filesBranch.check | string | `""` | How often the branch is read (`30s`, `5m`); empty: the driver's default, 30 seconds. |
-| filesBranch.claim | string | `""` | The one claim it is for, `<namespace>/<claim>`; empty: no files branch. Its volume must use this remote as a mirror, and have no `homeRemote`. |
+| filesBranch.claim | string | `""` | The one claim it is for, `<namespace>/<claim>`; empty: no files branch. Its volume must use this remote, as its home or as a mirror. |
 | filesBranch.folder | string | `""` | The folder of the branch that shows the volume's files; nothing else may be in it. |
 | githubAppToken.appID | string | `""` | The GitHub App's id, a string of digits (quote it). |
 | githubAppToken.enabled | bool | `false` | Mint the remote's credential as a GitHub App installation token with the External Secrets Operator (ESO, `external-secrets.io/v1` and `generators.external-secrets.io/v1alpha1`, as in ESO 3.x): a `GithubAccessToken` generator and an `ExternalSecret` that writes the whole remote object (`config`, `claimNamespaces`, `files` and `agentfsCredentials` as `username=x-access-token`, `password=<token>`). ESO is then the object's one writer: the chart renders no Secret. |

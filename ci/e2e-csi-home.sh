@@ -15,6 +15,9 @@
 #      sees an agentfs mount; the PV's context holds the claim's
 #      annotation and the class's mirror; an edit of the annotation is
 #      refused (agentfs-claim-settings);
+#      The mirror's object gives the claim a files branch
+#      (docs/branches.md): it shows the pod's file, and a merge there is live
+#      in the running pod;
 #   b. the pod on A writes files, a log and a SQLite database; a plain drain of A
 #      (every pod on it evicted, a controller pod there included, which the
 #      controller's disruption budget allows one at a time) waits until the
@@ -41,6 +44,8 @@
 #      file); its save
 #      reaches the server on one line whose saves carry both nodes
 #      (Agentfs-Node), with nothing diverged or fenced;
+#      A commit put on the files branch while the home was cut off is live in
+#      the pod on B, whose own save reaches the branch;
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
 #      pod still reads and writes, the cache is not laid out again, the
 #      home's line still names B's pod and its volume row one VolumeStaged
@@ -137,6 +142,24 @@ in_pod() { ka exec "$1" -- sh -c "$2"; }
 rgit() { git --git-dir "$REMOTE" "$@"; }
 # git on the class's mirror, on the same server.
 mgit() { git --git-dir "$MIRROR" "$@"; }
+# The claim's files branch: `main` of the mirror, folder `config`.
+CLONE=$W/person
+person() { git -C "$CLONE" -c user.name=person -c user.email=person@example.com "$@"; }
+branch_shows() { [ "$(mgit show "main:config/$1" 2>/dev/null)" = "$2" ]; } # path content
+pod_reads() { [ "$(in_pod "$1" "cat /data/$2")" = "$3" ]; } # pod path content
+# One commit by someone else, `sed <script>` on the branch's app.conf, made
+# again on the newest tip when a publish came first.
+person_edits() { # script message
+  local try
+  for try in 1 2 3 4 5; do
+    person fetch -q "$MIRROR" main && person checkout -q -B main FETCH_HEAD
+    sed -i "$1" "$CLONE/config/app.conf"
+    person commit -qam "$2"
+    person push -q "$MIRROR" main && return 0
+    echo "push $try of '$2' came second; again"
+  done
+  fail "could not push '$2' to the files branch"
+}
 # Where <path>'s bytes are in a tree commit (docs/trees.md).
 file_rev() { echo "$ROOT:files/$(tree_git_fanned "$1")"; }
 home_file_is() { [ "$(rgit show "$(file_rev "$1")" 2>/dev/null)" = "$2" ]; } # path content
@@ -206,10 +229,23 @@ home_endpoints
 # over https: a home never sends a login over http:// (docs/remotes.md).
 # The remote `mirror`: the class's mirror, another repository there. Each
 # remote's object and grant are charts/agentfs-remote's.
-for remote in origin:history mirror:mirror; do
-  helm_remote "${remote%%:*}" "https://git-server.agentfs-csi.svc.cluster.local:8443/git/${remote#*:}.git" \
-    --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt"
-done
+# The mirror shows the claim `data` on its branch main; its interval is 0,
+# so a save is published as soon as the home holds it.
+git init -q -b main "$CLONE"
+echo 'The app and its settings' >"$CLONE/README.md"
+person add README.md
+person commit -qm 'Start the repository'
+person push -q "$MIRROR" main
+helm_home_remote() { # name repository [helm args...]
+  local name=$1 repo=$2
+  shift 2
+  helm_remote "$name" "https://git-server.agentfs-csi.svc.cluster.local:8443/git/$repo.git" \
+    --set-file files.agentfsCAInfo="$GIT_SERVER_DIR/tls/ca.crt" "$@"
+}
+helm_home_remote origin history
+helm_home_remote mirror mirror --set-string config.agentfsPushInterval=0 \
+  --set "filesBranch.claim=$APPS/data" --set filesBranch.branch=main \
+  --set filesBranch.folder=config --set filesBranch.check=5s
 cat >"$W/values.yaml" <<'EOF'
 image:
   repository: agentfs
@@ -323,6 +359,11 @@ assert_eq '*.log
 out=$(ka patch pvc data --type merge -p '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}' 2>&1) &&
   fail "an edit of the claim's exclude was admitted: $out"
 assert_contains "$out" "agentfs-claim-settings" "an edit of the claim's exclude is refused"
+in_pod "$P1" 'printf "size = 1\n\n\n\ncolor = red\n" >/data/app.conf'
+until_ok 180 "the files branch shows the pod's file" branch_shows app.conf $'size = 1\n\n\n\ncolor = red'
+person_edits 's/^size = 1$/size = 2/' 'Use the larger size'
+until_ok 60 "a commit on the branch is live in the running pod" \
+  pod_reads "$P1" app.conf $'size = 2\n\n\n\ncolor = red'
 
 step "(b) a drain of A waits until the home holds every recorded change"
 python3 - "$W/g.db" <<'PY'
@@ -381,6 +422,7 @@ esac
 LINE=refs/agentfs/$V/v0/line
 [ "$(line_field "$LINE" Kind)" != release ] || fail "the home's line is released while it is cut off"
 pass "the home's line is not released"
+person_edits 's/^color = red$/color = blue/' 'Use blue'
 assert_eq Pending "$(ka get pod "$P2" -o jsonpath='{.status.phase}')" "the replacement has not started"
 assert_eq "" "$(plugin_log "$NODE_B" | grep -F "[host $HANDLE]" || true)" \
   "B has started no host of the volume"
@@ -458,6 +500,11 @@ plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at " || fail "B's host ne
 pass "B's host laid the cache out from the home"
 in_pod "$P2" 'printf three > /data/c.txt'
 until_ok 180 "the home's root has c.txt from B" home_file_is c.txt three
+until_ok 60 "the commit made while the home was cut off is live on B" \
+  pod_reads "$P2" app.conf $'size = 2\n\n\n\ncolor = blue'
+until_ok 180 "B's save reaches the files branch" branch_shows c.txt three
+branch_shows app.conf $'size = 2\n\n\n\ncolor = blue' || fail "the files branch lost someone's commit"
+assert_eq 'The app and its settings' "$(mgit show main:README.md)" "the branch's other files are as they were"
 nodes=$(rgit log --format='%(trailers:key=Agentfs-Node,valueonly,separator=)' "$ROOT" | sort -u)
 echo "nodes on the home's root: $(tr '\n' ' ' <<<"$nodes")"
 grep -qx "$NODE_A" <<<"$nodes" || fail "no save on the home's root carries Agentfs-Node: $NODE_A"

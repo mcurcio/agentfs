@@ -742,7 +742,12 @@ fn it_is_followed_from_the_starts_end_to_the_last_push() {
         std::thread::sleep(Duration::from_millis(5));
     }
     domains.stop_mirrors(Duration::ZERO);
-    assert!(!following());
+    // A joined thread's entry in /proc goes a moment after the join.
+    let deadline = Instant::now() + SETTLE;
+    while following() {
+        assert!(Instant::now() < deadline, "still followed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A remote that takes connections and never answers holds no stop, whether
