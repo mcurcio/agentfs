@@ -224,10 +224,15 @@ come sooner wait for the interval's end and go together.
   answers a merge goes at once. A stop publishes nothing there: saves that
   wait for the interval are in the history, and reach the branch at the next
   start.
-- **A home that fails** is asked again on the retry schedule whatever its
-  interval, and at once each time the kubelet asks for a pod's volume to
-  start or to leave; one that lost writes is sent them again at once. A pod
-  that leaves waits for its home's answers.
+- **A home that cannot be reached**, or answers that it is not open yet, is
+  asked again 15 s after each try ends, however long it stays away: until it
+  answers, what the node recorded since is lost with the node. A try the home
+  never answers ends at the network timeouts above. One that answers and
+  refuses is asked again on the retry schedule, and so is a write that failed
+  just before the home came back (60 s). Neither waits for the remote's
+  interval, and both are asked at once each time the kubelet asks for a pod's
+  volume to start or to leave; one that lost writes is sent them again at
+  once. A pod that leaves waits for its home's answers.
 - **A mirror of a remote-backed volume** is sent only what the home holds, so
   it trails by the home's interval too.
 - **On a forge that limits pushes**, set one that every volume of the
@@ -516,7 +521,7 @@ listing shows, so a push in flight cannot tear what a node reads.
 - **Unpublish settles.** The host closes the views, waits until every
   record is built, and writes a release: the line `released` with every
   recorded change, in one push. It answers `aborted` until the release
-  lands, with no deadline, retrying a failing home on its schedule. Then
+  lands, with no deadline, retrying a failing home as a serving host does. Then
   the followers get their last push within `--push-grace`, the cache is
   kept on the node, settled (`tree CacheKept`), and the host exits 0; a
   cache settled before its lay-out finished has nothing to reopen and is

@@ -306,7 +306,9 @@ release written once every record is built and no fork is live, then the
 cache kept, settled (removed only once fenced and saved, or by `evict`). Each answers at once with the cache's phase and its CSI
 answer (`PhaseAnswer`), and returns the caller's work (`HostWork`:
 `RunPatches`, `OpenViews`, `CloseViews`). Each also makes at once a
-call on the home that waits for its retry. The home's reads and writes run
+call on the home that waits for its retry: `HOME_AWAY_RETRY` (15 s,
+`Launcher::with_home_away`) after a call that did not reach the home, the
+launcher's retry schedule after one the home refused. The home's reads and writes run
 on the host's worker thread; their results, and the host's own wakes (a new
 built point, a retry due), reach the caller through `notify` as
 `HomeEvent`s, which it hands to `on`. `watch()` gives the figures the
@@ -336,8 +338,8 @@ written: the record and the line stay for the next host.
 - `NoPod`: a `publish` named no pod uid.
 - `HomeLocal`: the cache's own objects failed a write to the home; the host
   ends, and the next one resumes from the record. A commit the cache lacks
-  is never this: the lease fetches it, and a fetch that fails is retried on
-  the schedule like any unreachable home.
+  is never this: the lease fetches it, and a fetch that fails is retried
+  like any failed call on the home.
 
 `bind`, `fork` and `end_keyed` answer their domain's error. `integrate`
 and `finish_integrations` answer `IntegrateError` (`NotOnLine`,

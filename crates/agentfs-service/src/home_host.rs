@@ -417,7 +417,10 @@ pub struct HomeHost {
     settings: OperatorSettings,
     /// Until the domains are staged.
     launcher: Option<Launcher>,
+    /// A home that answers and refuses, and a failed local read.
     retry: RetrySchedule,
+    /// How soon a home not reached is asked again.
+    home_away: Duration,
     /// The home's: how far apart a serving cache's stages start.
     pace: Pace,
     /// When the last stage or send started; none before the first.
@@ -462,7 +465,7 @@ pub struct HomeHost {
     parkings: u64,
     /// The parked effect's retry is due: it runs without waiting again.
     retry_due: bool,
-    /// Consecutive failed effects, for the retry's delay.
+    /// Consecutive effects a home reached failed, for the retry's delay.
     failures: u32,
     /// Consecutive sends judged not landed, for the next send's delay.
     sends: u32,
@@ -528,6 +531,7 @@ impl HomeHost {
             .map_err(|e| CacheError::from(agentfs_contracts::phase::StoreError::from(e)))?;
         drop(program);
         let retry = launcher.retry();
+        let home_away = launcher.home_away();
         let pace = Pace::of_home(spec.push_interval);
         let worker = Worker::start(
             Bound {
@@ -549,6 +553,7 @@ impl HomeHost {
             settings,
             launcher: Some(launcher),
             retry,
+            home_away,
             pace,
             synced: None,
             resting: false,
@@ -1016,7 +1021,7 @@ impl HomeHost {
                 };
                 if self.sends > 0 && !std::mem::take(&mut self.retry_due) {
                     // A home that refused the last send is sent to again on
-                    // the schedule.
+                    // the schedule: it answered since, so it is there.
                     self.park(effect, self.retry.delay(self.sends));
                     return Ok(Flow::Wait);
                 }
@@ -1370,7 +1375,7 @@ impl HomeHost {
                 self.failures = 0;
                 self.record_pending(pending)?;
             }
-            // A tip's history not fetched: tried again on the schedule.
+            // A tip's history not fetched: tried again.
             Answered::Prepared(Err(Prep::Lease(e))) => self.failed(effect, e, turn)?,
             Answered::Prepared(Err(Prep::Take(TakeRefused::Remote(failure)))) => {
                 self.failed(effect, LeaseError::Remote(failure), turn)?;
@@ -1495,8 +1500,8 @@ impl HomeHost {
     }
 
     /// A call on the home that reached no result: `Failed` stepped and the
-    /// effect run again on the schedule; the cache's own objects end the
-    /// host.
+    /// effect run again, soon when the home was not reached, else on the
+    /// schedule; the cache's own objects end the host.
     fn failed(
         &mut self,
         effect: Effect,
@@ -1504,6 +1509,7 @@ impl HomeHost {
         turn: &mut HomeTurn,
     ) -> Result<(), ServiceError> {
         let home = &self.volume.home;
+        let mut away = false;
         let why = match e {
             LeaseError::Local(failure) => return Err(ServiceError::HomeLocal(failure)),
             LeaseError::Remote(failure) => {
@@ -1514,6 +1520,7 @@ impl HomeHost {
                 ) {
                     self.stats.update(|stats| stats.ref_locked += 1);
                 }
+                away = not_reached(&failure);
                 self.stats.update(|stats| {
                     stats.unsettled_since.get_or_insert_with(Instant::now);
                 });
@@ -1529,14 +1536,22 @@ impl HomeHost {
             }
         };
         self.apply(PhaseEvent::Failed(why), turn)?;
-        self.failed_again(effect);
+        if away {
+            self.again(effect, self.home_away);
+        } else {
+            self.failed_again(effect);
+        }
         Ok(())
     }
 
     /// `effect` run again after the schedule's delay.
     fn failed_again(&mut self, effect: Effect) {
         self.failures = self.failures.saturating_add(1);
-        let delay = self.retry.delay(self.failures);
+        self.again(effect, self.retry.delay(self.failures));
+    }
+
+    /// `effect` run again after `delay`, and the log told.
+    fn again(&mut self, effect: Effect, delay: Duration) {
         eprintln!(
             "tree HomeRetry: {}: {effect:?} again in {delay:?}",
             self.volume.home
@@ -2157,6 +2172,16 @@ impl Watch {
     }
 }
 
+/// Whether a call failed because the home was away. An answer git gives no
+/// known reason for counts too: it only makes the next call come sooner.
+fn not_reached(failure: &RemoteFailure) -> bool {
+    matches!(
+        failure,
+        RemoteFailure::NotSent { label, .. } | RemoteFailure::Unknown { label, .. }
+            if *label == AlarmLabel::Unreachable
+    )
+}
+
 /// The watch's thread: a failed read is retried on the schedule; the stop
 /// ends it.
 fn watch(refs: &BuiltRefs, notify: &HomeNotify, retry: RetrySchedule, since: Since) {
@@ -2385,5 +2410,25 @@ fn work(mut bound: Bound, jobs: &mpsc::Receiver<Job>, notify: &HomeNotify) {
                 })));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a home that was not reached is asked soon: a refused login waits
+    /// for the schedule. Mutation: count every failure as not reached → red.
+    #[test]
+    fn a_refused_login_is_not_a_home_away() {
+        let failure = |label| RemoteFailure::NotSent {
+            label,
+            message: String::new(),
+        };
+        assert!(not_reached(&failure(AlarmLabel::Unreachable)));
+        for label in [AlarmLabel::Auth, AlarmLabel::RefLocked, AlarmLabel::Local] {
+            assert!(!not_reached(&failure(label)), "{label:?}");
+        }
+        assert!(!not_reached(&RemoteFailure::Cancelled));
     }
 }

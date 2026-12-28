@@ -21,6 +21,10 @@ design was reviewed on 2026-10-12.
   hand needs the same `allowedTopologies`
   (deploy/csi/example/disk-storageclass.yaml).
 
+- **A volume waited up to 15 minutes to send its saves once its home was
+  back.** A home that cannot be reached, or is still checking its
+  repositories, is now asked again every 15 s for as long as it is away.
+
 - **A database told to stop being recorded was overwritten with zeros.** A
   volume opened with `-agentfs` (or a claim's `sqlite: "false"`) on a database
   its history already held wrote that many zero bytes over the file. The
