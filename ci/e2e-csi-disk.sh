@@ -222,7 +222,8 @@ fi
 OLD_CHART=8871286d644dee4230a380b2386cd2a8ce923f30
 git cat-file -e "$OLD_CHART^{commit}" 2>/dev/null || git fetch --quiet --depth 1 origin "$OLD_CHART"
 mkdir "$W/old"
-git archive "$OLD_CHART" charts | tar -x -C "$W/old"
+# Charts link to files under deploy/.
+git archive "$OLD_CHART" charts deploy | tar -x -C "$W/old"
 helm install agentfs-csi "$W/old/charts/agentfs-csi" --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
 class() { kubectl get storageclass agentfs-disk -o jsonpath="{$1}"; }
 CLASS_UID=$(class .metadata.uid)
