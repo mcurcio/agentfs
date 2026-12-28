@@ -1331,6 +1331,44 @@ exec git "$@""#;
         assert!(log.status.success(), "{log:?}");
     }
 
+    /// git syncs a graph's layers but not the chain that lists them, so a
+    /// power cut can leave a chain of its full length that holds zeros
+    /// (seen on ext4). A start drops the graph for it, and for a chain that
+    /// names a layer which is not there: git reads a history whole beside
+    /// either, but its `fsck` fails. Mutation: pass over the chain in
+    /// `settle_commit_graph` → red.
+    #[test]
+    fn a_commit_graph_whose_chain_a_power_cut_emptied_goes_at_the_start() {
+        for missing_layer in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let git_dir = stopped_store(tmp.path(), 8);
+            let graphs = git_dir.join("objects/info/commit-graphs");
+            let chain = graphs.join("commit-graph-chain");
+            let slot = Mutex::new(Slot::default());
+            let git = Path::new("git");
+            run_once(
+                git,
+                &git_dir,
+                &slot,
+                &lease(),
+                EAGER,
+                &mut Memory::default(),
+            )
+            .unwrap();
+            let whole = std::fs::read(&chain).unwrap();
+            let cut = if missing_layer {
+                [&whole[..], &[b'1'; 40], b"\n"].concat()
+            } else {
+                vec![0; whole.len()]
+            };
+            std::fs::remove_file(&chain).unwrap();
+            std::fs::write(&chain, cut).unwrap();
+            crate::tree_actor::history::settle_commit_graph(&git_dir);
+            fsck(&git_dir, "after the start's check");
+            assert!(!graphs.exists());
+        }
+    }
+
     /// A roll-up adds the store's commits to its commit-graph, one layer or
     /// more that git finds whole; a graph write that fails leaves none, and
     /// the roll-up's index trusted. Mutations: skip the graph write → red;

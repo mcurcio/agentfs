@@ -196,6 +196,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 | `geometry.rs` | Which packs `git repack --geometric=2` merges (`roll_up`): what the tree history's roll-up picks, and what the git server's clean-up hook sizes |
 | `git_child.rs` | `GitChild`, a running `git` whose time, processor time and bytes written are counted under its command (`GitCommand`) when it is waited for: the tree engine's children, the repack's and the remotes' |
 | `git_cli.rs` | Running the `git` program on a state area's git directory, in an environment of its own: the one home for both engines' repacks and the patch merge; every repack's memory bounds (`PACK_CONFIG`); `counted`, the one site that starts the tree engine's Git children, and their count |
+| `stale_locks.rs` | Removing the locks a killed `git` left in a repository, by its one writer at a start: the state area's store, the patch inbox and each remote's kept repository |
 | `setup.rs` | The `libgit2` feature (on by default; the transport turns it off): the process's one libgit2 setup (`init`): fsync, cleared config search paths and home directory, and the remote timeouts; `clippy.toml` disallows every libgit2 option setter elsewhere |
 
 ### `agentfs-lines`

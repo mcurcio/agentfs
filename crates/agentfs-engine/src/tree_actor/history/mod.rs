@@ -356,47 +356,15 @@ pub(in crate::tree_actor) fn check_objects(repo: &TreeGit, pointers: &Pointers) 
     })
 }
 
-// The store's one writer calls it, before any program of its own runs there:
-// no one else can own these.
-pub(crate) fn remove_stale_locks(gitdir: &Path) -> io::Result<()> {
-    fn refs(dir: &Path) -> io::Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                refs(&entry.path())?;
-            } else if entry.file_type()?.is_file()
-                && entry.path().extension().is_some_and(|s| s == "lock")
-            {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
-    }
-    refs(&gitdir.join("refs"))?;
-    for name in [
-        "HEAD.lock",
-        "config.lock",
-        "packed-refs.lock",
-        "index.lock",
-        "objects/pack/multi-pack-index.lock",
-    ] {
-        let path = gitdir.join(name);
-        if path.is_file() {
-            fs::remove_file(path)?;
-        }
-    }
-    Ok(())
-}
-
 /// Makes the store's commit-graph sound before anything reads it. Its lock
 /// and its unfinished layers (`tmp_graph_*`) are a killed write's, which git
 /// never removes. A file whose bytes are not the ones its closing checksum
 /// was taken over takes the whole graph with it: git trusts what a graph
 /// says of a commit over the commit itself, so a damaged one would fail
-/// every read of a history that is whole. git does without a graph, and the
+/// every read of a history that is whole. So does a chain, the list of the
+/// graph's files, that does not name them: git syncs each file but not the
+/// chain, so a power cut can leave it its length and only zeros, which git
+/// reads past but its `fsck` fails on. git does without a graph, and the
 /// next roll-up writes one (repack.rs). A graph that cannot be read or
 /// removed is said, not an error.
 pub(in crate::tree_actor) fn settle_commit_graph(gitdir: &Path) {
@@ -419,8 +387,10 @@ pub(in crate::tree_actor) fn settle_commit_graph(gitdir: &Path) {
             let name = name.as_deref().unwrap_or_default();
             if name.starts_with("tmp_graph_") || name == "commit-graph-chain.lock" {
                 fs::remove_file(&path)?;
-            } else if name != "commit-graph-chain" && !checksum_holds(&path) {
-                sound = false;
+            } else if name == "commit-graph-chain" {
+                sound &= chain_holds(&path)?;
+            } else {
+                sound &= checksum_holds(&path);
             }
         }
         if !sound {
@@ -450,6 +420,17 @@ fn drop_commit_graph(gitdir: &Path) -> io::Result<()> {
     let info = gitdir.join("objects").join("info");
     gone(fs::remove_file(info.join("commit-graph")))?;
     gone(fs::remove_dir_all(info.join("commit-graphs")))
+}
+
+/// Whether each line of the commit-graph chain at `path` names a file
+/// beside it, `graph-<hash>.graph`.
+fn chain_holds(path: &Path) -> io::Result<bool> {
+    let chain = fs::read(path)?;
+    Ok(String::from_utf8_lossy(&chain).lines().all(|hash| {
+        hash.len() == 40
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && path.with_file_name(format!("graph-{hash}.graph")).is_file()
+    }))
 }
 
 /// Whether the file at `path` ends with the SHA-1 of what precedes it, as

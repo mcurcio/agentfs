@@ -49,7 +49,7 @@
 //! through `SSH_ASKPASS` (`SSH_ASKPASS_REQUIRE=force`), a wrapper that
 //! prints a 0400 copy of `agentfsSshKeyPassphrase`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -329,12 +329,15 @@ impl GitProgram {
     }
 
     /// The kept repository made when absent, its settings and its
-    /// alternates written when they differ.
+    /// alternates written when they differ; one that is there first cleared
+    /// of what a kill or a power cut left ([`GitProgram::settle_kept`],
+    /// [`GitProgram::settle_marks`]).
     fn make_kept(&self) -> io::Result<()> {
-        if !self.kept.join("HEAD").exists() {
+        if !self.settle_kept()? {
             std::fs::create_dir_all(&self.kept)?;
             self.checked(&self.kept, &["init", "--quiet", "--bare"])?;
         }
+        self.settle_marks()?;
         for (key, value) in KEPT_CONFIG {
             let now = self
                 .run(&self.kept, &["config", "--get", key])
@@ -350,6 +353,165 @@ impl GitProgram {
             std::fs::write(&alternates, wanted)?;
         }
         Ok(())
+    }
+
+    /// Whether the kept repository is there, with what would stop every git
+    /// command in it gone: the locks a killed git left, and a `HEAD` or a
+    /// `config` that git renamed in without a sync, which a power cut can
+    /// leave empty or their length and only zeros. Those two name nothing
+    /// of this repository's own ([`KEPT_CONFIG`] is written again), so `git
+    /// init` makes them anew over what is there. No object and no ref goes:
+    /// a line commit recorded and not yet sent is only here.
+    ///
+    /// Only one program is bound to a kept repository at a time. A git a
+    /// killed host left running can lose its lock to this, and fails or ends
+    /// as it would have.
+    fn settle_kept(&self) -> io::Result<bool> {
+        if !self.kept.exists() {
+            return Ok(false);
+        }
+        agentfs_git::stale_locks::remove_stale_locks(&self.kept)?;
+        let bare = self
+            .run_with(
+                &self.kept,
+                &["config", "--get", "core.bare"],
+                &[NO_SHALLOW],
+                true,
+            )
+            .map_err(child_io)?;
+        if bare.status.success() && bare.stdout == b"true\n" {
+            return Ok(true);
+        }
+        if self.kept.join("objects").exists() {
+            eprintln!(
+                "tree KeptRepaired: {}: its HEAD or config was damaged and is made again",
+                self.kept.display()
+            );
+        }
+        for name in ["HEAD", "config"] {
+            remove_if_there(&self.kept.join(name))?;
+        }
+        Ok(false)
+    }
+
+    /// The kept repository's shallow marks made again when a power cut left
+    /// them empty or full of zeros: git renames them in without a sync.
+    /// They can't just go. A commit read at depth 1 has parents held
+    /// nowhere here, and a push or a fetch that walks it without its mark
+    /// fails, every time.
+    ///
+    /// The marks are what they were for: every commit of this repository's
+    /// own with a parent it lacks and the state area does not hold whole. Its own
+    /// objects are the ones git lists without the alternates, which
+    /// [`GitProgram::make_kept`] writes next. The damaged file stays until
+    /// the new one is whole on disk, so a kill in between starts over.
+    fn settle_marks(&self) -> io::Result<()> {
+        let path = self.kept.join("shallow");
+        let marks = match std::fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => String::from_utf8(read?).unwrap_or_default(),
+        };
+        let mut ids = marks.lines().map(str::parse::<CommitId>);
+        if !marks.is_empty() && ids.all(|id| id.is_ok()) {
+            return Ok(());
+        }
+        remove_if_there(&self.kept.join("objects/info/alternates"))?;
+        let listed = self.asked(
+            &self.kept,
+            &["cat-file", "--batch-all-objects", "--batch-check"],
+            "",
+        )?;
+        let own: HashSet<&str> = listed
+            .lines()
+            .filter_map(|line| line.split_once(" commit ").map(|(id, _)| id))
+            .collect();
+        let ids: String = own.iter().flat_map(|id| [*id, "\n"]).collect();
+        let shown = if own.is_empty() {
+            String::new()
+        } else {
+            let show = ["rev-list", "--no-walk", "--parents", "--stdin"];
+            self.asked(&self.kept, &show, &ids)?
+        };
+        let away: HashSet<&str> = shown
+            .lines()
+            .flat_map(|line| line.split(' ').skip(1))
+            .filter(|parent| !own.contains(parent))
+            .collect();
+        let cut = self.cut_in_state(&away)?;
+        let marks: String = shown
+            .lines()
+            .filter(|line| line.split(' ').skip(1).any(|p| cut.contains(p)))
+            .filter_map(|line| line.split(' ').next())
+            .flat_map(|id| [id, "\n"])
+            .collect();
+        eprintln!(
+            "tree KeptRepaired: {}: its shallow marks were damaged and are made again ({})",
+            self.kept.display(),
+            marks.lines().count()
+        );
+        if marks.is_empty() {
+            return remove_if_there(&path);
+        }
+        let tmp = self.kept.join("shallow.new");
+        let mut file = std::fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, marks.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    }
+
+    /// The `commits` the state area does not hold with their whole history:
+    /// absent, or there with an ancestor missing, as a full fetch killed
+    /// while it unpacked leaves them. One walk asks about all it has, to
+    /// what its refs reach; each is asked alone only when that one fails.
+    fn cut_in_state<'a>(&self, commits: &HashSet<&'a str>) -> io::Result<HashSet<&'a str>> {
+        let asked: String = commits.iter().flat_map(|id| [*id, "\n"]).collect();
+        let listed = self.asked(&self.state, &["cat-file", "--batch-check"], &asked)?;
+        let absent: HashSet<&str> = listed
+            .lines()
+            .filter_map(|line| line.strip_suffix(" missing"))
+            .collect();
+        let (cut, there): (Vec<&str>, Vec<&str>) =
+            commits.iter().copied().partition(|id| absent.contains(id));
+        let mut cut: HashSet<&str> = cut.into_iter().collect();
+        // `--not` turns back for the ids, which come after it.
+        let walk = ["rev-list", "--quiet", "--not", "--all", "--not", "--stdin"];
+        let whole = |ids: &[&str]| -> io::Result<bool> {
+            let ids: String = ids.iter().flat_map(|id| [*id, "\n"]).collect();
+            let out = self.answer(&self.state, &walk, &ids)?;
+            Ok(out.status.success())
+        };
+        if there.is_empty() || whole(&there)? {
+            return Ok(cut);
+        }
+        for id in there {
+            if !whole(&[id])? {
+                cut.insert(id);
+            }
+        }
+        Ok(cut)
+    }
+
+    /// What git says in `dir` to `input`, its shallow marks unread; an
+    /// error when it fails.
+    fn asked(&self, dir: &Path, args: &[&str], input: &str) -> io::Result<String> {
+        let out = self.answer(dir, args, input)?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        String::from_utf8(out.stdout).map_err(io::Error::other)
+    }
+
+    /// git run in `dir` with `input`, its shallow marks unread.
+    fn answer(&self, dir: &Path, args: &[&str], input: &str) -> io::Result<Output> {
+        let path = self.kept.join(steps::INPUT);
+        std::fs::write(&path, input)?;
+        let mut command = self.command(dir, args, &[NO_SHALLOW]);
+        command.stdin(std::fs::File::open(&path)?);
+        self.stop.run(command, true).map_err(child_io)
     }
 
     /// The credential-store line of the login, written to its 0400 file
@@ -706,6 +868,14 @@ fn write_secret(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     }
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     std::fs::rename(&tmp, path)
+}
+
+/// `path` gone, whether or not it was there.
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A child that did not run, as an I/O error of a call that touches no

@@ -196,6 +196,7 @@ changes:
 | `tree PushRefused: <remote>: <ref>: <message>` | The remote refused one ref: a hook, a protected branch, a forge rule; `File exists` (`ref_locked`): a ref lock a receive-pack killed inside its update left | The message says why; a lock is handled as under **A stale ref lock** below. A host that refuses every ref outside `refs/heads/` refuses each `refs/agentfs/<volume>/v0/...` ref, so the remote is never settled while the published branch updates: allow `refs/agentfs/*` there (a rule or a hook), or use another host. No forge is tested |
 | `tree PushDiverged`, `tree PushHeldBy` | Another writer, or another volume, holds one of the volume's refs | [divergence.md](divergence.md#tree-volumes) |
 | `tree PushSettled: <remote>: held through <point>` | The remote holds the root again | Nothing |
+| `tree KeptRepaired: <path>: ...` | At a start: a kill or a power cut had damaged a file of the small repository the volume keeps for that remote, and the start made it again; every commit is still there | Nothing |
 
 There is no `agentfs push` or `status` for a tree volume, and no push
 state to inspect: what the remote holds is the record. Compare it with the

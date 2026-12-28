@@ -183,7 +183,7 @@ impl InboxRepo {
     ///
     /// [`InboxError::Io`].
     pub fn clear_cut_fetch(&self) -> Result<(), InboxError> {
-        tree_actor::remove_stale_locks(&self.path)?;
+        agentfs_git::stale_locks::remove_stale_locks(&self.path)?;
         tree_actor::clean_packs(&self.path)?;
         let objects = self.path.join("objects");
         remove_partial_objects(&objects)?;

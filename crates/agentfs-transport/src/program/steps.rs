@@ -33,7 +33,7 @@ use super::{AUTHOR, GitProgram, NO_SHALLOW, Remote as _};
 use crate::stop::ChildError;
 
 /// The file in the kept repository a child's input is handed to git in.
-const INPUT: &str = "agentfs-steps";
+pub(super) const INPUT: &str = "agentfs-steps";
 
 /// How one remote is sent more than it takes in one push.
 pub(super) struct Steps {
