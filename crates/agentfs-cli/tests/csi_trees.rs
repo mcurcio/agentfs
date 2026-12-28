@@ -5,7 +5,7 @@
 //! those events, never for a timer.
 //!
 //! Without root: CreateVolume makes a tree volume with the templated name,
-//! its claim's settings frozen into its context and its rules installed; DeleteVolume drains it
+//! its claim's settings in its context and its rules installed; DeleteVolume drains it
 //! through a host (no view, so no FUSE) and keeps it; a recording-format
 //! volume is refused; a fork claim is a keyed fork in its source's volume,
 //! approvals and forks of forks are refused, and DeleteVolume ends it.
@@ -677,7 +677,7 @@ async fn create_volume_makes_a_tree_volume_and_delete_keeps_it() {
     assert_eq!(err.code(), Code::AlreadyExists, "{err:?}");
 
     // The installed rules edited on the node: the host DeleteVolume starts
-    // installs the claim's frozen rules again before it opens the volume.
+    // installs the claim record's rules again before it opens the volume.
     fs::write(&installed, "*.log\n").unwrap();
     c.delete_volume(delete_req()).await.unwrap();
     assert_eq!(d.count(&format!("spawn host {v1}")), 1, "{:?}", d.events());

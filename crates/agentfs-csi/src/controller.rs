@@ -12,7 +12,7 @@
 //!   checks its `agentfs.mcurcio.github.io/` annotations with the Rules
 //!   domain (`INVALID_ARGUMENT`, naming the annotation and its line, which
 //!   the provisioner's `ProvisioningFailed` event carries) and every remote
-//!   definition the class names (`FAILED_PRECONDITION`), and freezes the
+//!   definition the class names (`FAILED_PRECONDITION`), and writes the
 //!   settings into the volume context, at most 4 KiB (`INVALID_ARGUMENT`).
 //!   Without the metadata (csi-sanity) the claim has the defaults.
 //! - CreateVolume makes `<base>/<id>/state` a tree volume on this node
@@ -86,6 +86,8 @@ use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
 use crate::attach;
+pub use crate::bound_claim::ClaimObject;
+use crate::bound_claim::read_claim;
 use crate::claim::{self, ClaimError, ClaimSettings};
 use crate::csi::v1::controller_server::Controller;
 use crate::csi::v1::controller_service_capability::rpc;
@@ -146,14 +148,7 @@ impl ControllerService {
     }
 }
 
-/// What CreateVolume reads of a claim: its uid and annotations.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ClaimObject {
-    pub uid: String,
-    pub annotations: BTreeMap<String, String>,
-}
-
-/// How CreateVolume reads the claim it provisions, once: the provisioner
+/// How CreateVolume reads the claim it provisions: the provisioner
 /// passes only its name and namespace (`--extra-create-metadata`), never
 /// its annotations.
 #[tonic::async_trait]
@@ -171,25 +166,9 @@ pub struct LiveClaims;
 impl ClaimReader for LiveClaims {
     async fn claim(&self, namespace: &Label, name: &Label) -> Result<Option<ClaimObject>, Error> {
         let kube = Kube::in_cluster().map_err(|e| Error::Unavailable(e.to_string()))?;
-        let path = format!(
-            "/api/v1/namespaces/{}/persistentvolumeclaims/{}",
-            namespace.as_str(),
-            name.as_str()
-        );
-        let Some(object) = kube.get(&path).await.map_err(kube_error)? else {
-            return Ok(None);
-        };
-        let metadata = &object["metadata"];
-        let uid = metadata["uid"].as_str().unwrap_or_default().to_owned();
-        let annotations = metadata["annotations"]
-            .as_object()
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Some(ClaimObject { uid, annotations }))
+        read_claim(&kube, namespace.as_str(), name.as_str())
+            .await
+            .map_err(kube_error)
     }
 }
 
@@ -1534,7 +1513,8 @@ fn in_use(handle: &str, published: &records::PublishedRecord) -> Error {
 }
 
 /// Whether the claim exists already as asked (CreateVolume is
-/// idempotent); `ALREADY_EXISTS` when it exists otherwise.
+/// idempotent); `ALREADY_EXISTS` when it exists otherwise. Rules its claim
+/// changed since are no difference: NodePublish reads them again.
 fn existing(
     layout: &Layout,
     handle: &str,
@@ -1550,7 +1530,7 @@ fn existing(
             existing.capacity_bytes
         )));
     }
-    if existing.claim != *claim {
+    if existing.claim.clone().but_rules() != claim.clone().but_rules() {
         return Err(Error::AlreadyExists(format!(
             "volume {handle} exists with other parameters ({:?})",
             existing.claim

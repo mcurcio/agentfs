@@ -1,7 +1,9 @@
 //! A claim's settings (docs/csi.md, "Claim settings"): what a volume
 //! records, set by three annotations on its PersistentVolumeClaim under
-//! [`ANNOTATION_PREFIX`], read once at CreateVolume and frozen into the PV's
-//! volume context.
+//! [`ANNOTATION_PREFIX`]. CreateVolume writes them into the PV's volume
+//! context; each NodePublish reads the claim again, and an annotation it
+//! carries then wins over the context ([`ClaimSettings::with_annotations`]),
+//! so an edit takes effect at the pod's next start.
 //!
 //! | Annotation | Context key | Meaning |
 //! |---|---|---|
@@ -11,7 +13,7 @@
 //!
 //! A fourth, `agentfs.mcurcio.github.io/live-patches` ([`live_patches`]),
 //! sets no recording: CreateVolume writes it into the volume's
-//! repositories on the chart's git server, and into the volume context's
+//! repositories on the chart's git server, once, and into the volume context's
 //! optional key [`LIVE_PATCHES`], from which each host start writes
 //! `agentfs.livePatches` into the volume's own settings.
 //!
@@ -59,7 +61,7 @@ pub const REBIND_RUNBOOK: &str = "docs/runbooks/moving.md";
 /// Where a claim's settings were read from, for messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// The claim's annotations, at CreateVolume.
+    /// The claim's annotations, at CreateVolume and at each NodePublish.
     Annotations,
     /// A volume context (a static PV's, or one CreateVolume wrote).
     Context,
@@ -195,7 +197,23 @@ impl ClaimSettings {
     /// [`ClaimError::UnknownAnnotation`], [`ClaimError::BadSwitch`],
     /// [`ClaimError::Rules`].
     pub fn from_annotations(annotations: &BTreeMap<String, String>) -> Result<Self, ClaimError> {
-        let mut settings = Self::default();
+        Self::default().with_annotations(annotations)
+    }
+
+    /// These settings with each annotation the claim carries in place of
+    /// its own value: one the claim does not carry changes nothing, so a
+    /// static PV's rules hold for a claim that names none. Only keys under
+    /// [`ANNOTATION_PREFIX`] are read, and an unknown one is refused.
+    /// Checked ([`Self::check`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_annotations`].
+    pub fn with_annotations(
+        &self,
+        annotations: &BTreeMap<String, String>,
+    ) -> Result<Self, ClaimError> {
+        let mut settings = self.clone();
         for (key, value) in annotations {
             match key.as_str() {
                 EXCLUDE_ANNOTATION => settings.exclude = value.clone(),

@@ -13,8 +13,9 @@
 #      topology key), and its handle is the id of its identity, whose
 #      home is origin; the server holds the volume's prefix; the pod on A
 #      sees an agentfs mount; the PV's context holds the claim's
-#      annotation and the class's mirror; an edit of the annotation is
-#      refused (agentfs-claim-settings);
+#      annotation and the class's mirror; the claim's rules are edited (a
+#      new exclude line, and `-agentfs` on cache.bin, already recorded),
+#      and the running pod's volume goes on recording by the old ones;
 #      The mirror's object gives the claim a files branch
 #      (docs/branches.md): it shows the pod's file, and a merge there is live
 #      in the running pod;
@@ -35,7 +36,9 @@
 #      and A keeps its cache, settled (docs/csi.md "Remote-backed
 #      volumes", a planned move);
 #   c. the pod's replacement on B reads the files, not the log (untracked,
-#      it was never on the home), and the database passes integrity_check; the volume is attached to B alone (a
+#      it was never on the home), and the database passes integrity_check;
+#      B's start took the claim's edited rules: cache.bin left the home's
+#      root and reads as before, and a new *.tmp is not recorded; the volume is attached to B alone (a
 #      VolumeAttachment: none exists without the attach step); B's start
 #      came after A's last push: its VolumeStaged descends from A's
 #      VolumeReleased on the home's volume row, the home's line is a stage
@@ -356,9 +359,13 @@ assert_eq '*.log
 |mirror|origin' \
   "$(kubectl get pv "$PV" -o go-template='{{index .spec.csi.volumeAttributes "exclude"}}|{{index .spec.csi.volumeAttributes "mirrors"}}|{{index .spec.csi.volumeAttributes "patchRemote"}}')" \
   "the PV's context holds the claim's exclude, the class's mirror and its patch remote (the home)"
-out=$(ka patch pvc data --type merge -p '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}' 2>&1) &&
-  fail "an edit of the claim's exclude was admitted: $out"
-assert_contains "$out" "agentfs-claim-settings" "an edit of the claim's exclude is refused"
+in_pod "$P1" 'printf cached > /data/cache.bin'
+until_ok 180 "the home's root has cache.bin" home_file_is cache.bin cached
+ka patch pvc data --type merge -p '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"*.log\n*.tmp\n","agentfs.mcurcio.github.io/attributes":"cache.bin -agentfs\n"}}}' ||
+  fail "an edit of what the claim records was refused"
+in_pod "$P1" 'printf early > /data/before.tmp'
+until_ok 180 "the running pod's volume still records by the rules it started with" \
+  home_file_is before.tmp early
 in_pod "$P1" 'printf "size = 1\n\n\n\ncolor = red\n" >/data/app.conf'
 until_ok 180 "the files branch shows the pod's file" branch_shows app.conf $'size = 1\n\n\n\ncolor = red'
 person_edits 's/^size = 1$/size = 2/' 'Use the larger size'
@@ -498,8 +505,20 @@ assert_eq "$GDB_SUM" "$(sha256sum <"$W/g-b.db" | cut -d' ' -f1)" "the pod on B r
 assert_eq ok "$(sqlite_integrity "$W/g-b.db")" "g.db on B passes integrity_check"
 plugin_log "$NODE_B" | grep -F "tree CacheLaidOut: $V: at " || fail "B's host never laid the cache out"
 pass "B's host laid the cache out from the home"
+assert_eq cached "$(in_pod "$P2" 'cat /data/cache.bin')" "the pod on B reads cache.bin, now left out"
+assert_eq early "$(in_pod "$P2" 'cat /data/before.tmp')" "the pod on B reads before.tmp: exclude judges new names only"
+in_pod "$P2" 'printf late > /data/after.tmp'
 in_pod "$P2" 'printf three > /data/c.txt'
 until_ok 180 "the home's root has c.txt from B" home_file_is c.txt three
+home_file_is before.tmp early || fail "before.tmp left the home's root: an exclude line judges new names only"
+for left_out in cache.bin after.tmp; do
+  if rgit cat-file -e "$(file_rev "$left_out")" 2>/dev/null; then
+    fail "the home's root has $left_out: B's start did not take the claim's edited rules"
+  fi
+done
+pass "B's start took the claim's edited rules: cache.bin left the home's root, and after.tmp was never on it"
+plugin_log "$NODE_B" | grep -F "path=cache.bin: marked -agentfs" ||
+  fail "B's host never said that cache.bin left history"
 until_ok 60 "the commit made while the home was cut off is live on B" \
   pod_reads "$P2" app.conf $'size = 2\n\n\n\ncolor = blue'
 until_ok 180 "B's save reaches the files branch" branch_shows c.txt three

@@ -1443,20 +1443,25 @@ built.
 | `remotes` | none | refused, not built (`INVALID_ARGUMENT`): in a fork class, unlinked forks are not built; in any other, it is a fork class's parameter |
 
 **Claim annotations.** A claim sets what its volume records by three
-annotations, and whether it takes live patches by a fourth, read once at
-CreateVolume (the provisioner's
+annotations, and whether it takes live patches by a fourth. CreateVolume
+reads all four (the provisioner's
 `--extra-create-metadata` names the claim; the plugin reads it with its
-own token) and frozen: the three into the volume context, `live-patches`
+own token) and writes the three into the volume context, `live-patches`
 into the volume's repositories on the chart's git server and the volume
-context's optional `livePatches`. The chart's admission
-policy `agentfs-claim-settings` (`claimAdmission.enabled`) refuses adding,
-editing or removing them once the claim exists; other annotations stay
-free. The driver reads them only when the external-provisioner runs
-with `--extra-create-metadata`, as the shipped manifests and chart set
-it; without it, CreateVolume ignores the annotations, logs a line, and
-the volume records everything, with SQLite files as database groups. A
-bad one is `INVALID_ARGUMENT`, and the provisioner's
-`ProvisioningFailed` event names the annotation and the line in it. An
+context's optional `livePatches`. Each NodePublish reads the three again
+from the claim its PV is bound to, and one the claim carries wins over the
+context's: an edit takes effect at the pod's next start
+([csi](csi.md#4-install), "Changing what a volume
+records"). The chart's admission
+policy `agentfs-claim-settings` (`claimAdmission.enabled`) lets the three be
+edited and added once the claim exists, never removed, and keeps
+`live-patches` as it was made; other annotations stay
+free. Without `--extra-create-metadata`, CreateVolume reads no claim, logs a
+line, and writes the defaults: everything recorded, SQLite files as
+database groups. A
+bad one is `INVALID_ARGUMENT` at either call, and the claim's
+`ProvisioningFailed` or the pod's `FailedMount` event names the annotation
+and the line in it. An
 unknown key under the prefix is refused too.
 
 | Annotation | Default | Meaning |

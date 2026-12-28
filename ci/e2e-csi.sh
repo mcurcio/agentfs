@@ -28,10 +28,10 @@
 #   (e) the writer's files, created through its fsGroup, are in the
 #       volume's history (`<base>/<id>/state/history.git`, ref root), with
 #       Agentfs-Pod and Agentfs-Namespace trailers naming the pod;
-#   (e2) the claim's annotations are frozen into its PV's context, its
-#       `*.log` is not recorded, and an edit, addition or removal of its
-#       agentfs.mcurcio.github.io/ annotations is refused by the
-#       agentfs-claim-settings policy;
+#   (e2) the claim's annotations are in its PV's context, its `*.log` is
+#       not recorded, and the agentfs-claim-settings policy admits an edit
+#       and an addition of what it records, and refuses a removal, a sqlite
+#       that is no switch, and an added live-patches or unknown annotation;
 #   (f) the class's mirror (HTTPS with credentials) is mirrored: logged
 #       `(alarms)` at the host's boot, and the runner's git server gets the
 #       volume's prefix root (refs/agentfs/<volume>/v0/root) at the
@@ -650,7 +650,7 @@ if plugin_log | grep "process id is 0" >/dev/null; then
 fi
 pass "the host saw its callers' groups"
 
-step "(e2) the claim's settings are frozen into its PV, and cannot change"
+step "(e2) the claim's settings are in its PV, and what it records may change"
 assert_eq '*.log
 |secrets/** -agentfs
 |true|origin' \
@@ -662,14 +662,26 @@ if hgit cat-file -e "$(file_rev skipped.log)" 2>/dev/null; then
   fail "skipped.log is in the history: the claim's exclude was not installed"
 fi
 pass "the claim's *.log is not recorded"
+# Judged by the API server and never written (ci/e2e-csi-home.sh changes a
+# claim's rules for good and restarts its pod).
 for patch in \
-  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}|an edit' \
-  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/sqlite":"false"}}}|an addition' \
-  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/attributes":null}}}|a removal'; do
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/exclude":"tmp/\n"}}}|an edit of exclude' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/attributes":""}}}|an emptied attributes' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/sqlite":"false"}}}|an added sqlite'; do
   IFS='|' read -r body what <<<"$patch"
-  out=$(ka patch pvc shared --type merge -p "$body" 2>&1) &&
-    fail "$what of the claim's annotations was admitted: $out"
-  assert_contains "$out" "agentfs-claim-settings" "$what of the claim's annotations is refused"
+  out=$(ka patch pvc shared --dry-run=server --type merge -p "$body" 2>&1) ||
+    fail "$what was refused: $out"
+  pass "$what is admitted"
+done
+for patch in \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/attributes":null}}}|a removed attributes|cannot be removed' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/sqlite":"no"}}}|a sqlite that is no switch|is "true" or "false"' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/live-patches":"true"}}}|an added live-patches|may change after it is made' \
+  '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/remote":"x"}}}|an unknown annotation|may change after it is made'; do
+  IFS='|' read -r body what why <<<"$patch"
+  out=$(ka patch pvc shared --dry-run=server --type merge -p "$body" 2>&1) &&
+    fail "$what was admitted: $out"
+  assert_contains "$(tr -s '[:space:]' ' ' <<<"$out")" "$why" "$what is refused"
 done
 ka annotate pvc shared example.com/note=free >/dev/null ||
   fail "an annotation outside agentfs.mcurcio.github.io/ was refused"

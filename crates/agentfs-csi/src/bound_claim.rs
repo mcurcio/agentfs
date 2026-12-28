@@ -1,12 +1,16 @@
 //! The claim a volume serves, read from its PersistentVolume's `claimRef`:
 //! a static PV's and a rebound one's too, which no volume context names.
 //! What a remote object gives one claim alone, its files branch
-//! ([`crate::remotes::FilesBranch`]), is judged by it at each host start.
+//! ([`crate::remotes::FilesBranch`]), is judged by it at each host start,
+//! and each NodePublish reads its annotations: what the volume records from
+//! that start on ([`crate::claim`]).
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::kube::{Kube, PVS, handle_of, is_object_name};
+use crate::kube::{Kube, KubeError, PVS, handle_of, is_object_name};
 
 /// A claim, `<namespace>/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +59,42 @@ fn bound_to(pvs: &[Value], handle: &str) -> Option<ClaimName> {
         })
 }
 
+/// What the driver reads of a claim: its uid and annotations.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaimObject {
+    pub uid: String,
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// The claim `namespace/name`, `None` when there is none.
+///
+/// # Errors
+///
+/// [`KubeError`]: the API did not answer, or refused.
+pub async fn read_claim(
+    kube: &Kube,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<ClaimObject>, KubeError> {
+    let path = format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}");
+    Ok(kube.get(&path).await?.as_ref().map(claim_object))
+}
+
+fn claim_object(object: &Value) -> ClaimObject {
+    let metadata = &object["metadata"];
+    ClaimObject {
+        uid: metadata["uid"].as_str().unwrap_or_default().to_owned(),
+        annotations: metadata["annotations"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// Where the node plugin asks which claim a volume serves.
 #[tonic::async_trait]
 pub trait BoundClaims: Send + Sync + std::fmt::Debug {
@@ -64,6 +104,15 @@ pub trait BoundClaims: Send + Sync + std::fmt::Debug {
     ///
     /// `UNAVAILABLE` when it cannot be read now.
     async fn claim_of(&self, handle: &str) -> Result<Option<ClaimName>, Error>;
+
+    /// The annotations of the claim bound to the volume `handle`, now; none
+    /// when no claim is, or when this node plugin runs outside a pod and has
+    /// no cluster to ask.
+    ///
+    /// # Errors
+    ///
+    /// `UNAVAILABLE` when they cannot be read now.
+    async fn annotations_of(&self, handle: &str) -> Result<BTreeMap<String, String>, Error>;
 }
 
 /// [`BoundClaims`] through the Kubernetes API.
@@ -82,6 +131,16 @@ impl BoundClaims for LiveBoundClaims {
             .map_err(|e| Error::Unavailable(format!("reading the PersistentVolumes: {e}")))?;
         Ok(bound_to(&pvs, handle))
     }
+
+    async fn annotations_of(&self, handle: &str) -> Result<BTreeMap<String, String>, Error> {
+        let Some(claim) = self.claim_of(handle).await? else {
+            return Ok(BTreeMap::new());
+        };
+        let object = read_claim(&self.kube, &claim.namespace, &claim.name)
+            .await
+            .map_err(|e| Error::Unavailable(format!("reading claim {claim}: {e}")))?;
+        Ok(object.unwrap_or_default().annotations)
+    }
 }
 
 /// No source: a node plugin outside a pod.
@@ -95,20 +154,39 @@ impl BoundClaims for NoBoundClaims {
             "this node plugin runs outside a pod and reads no PersistentVolume".into(),
         ))
     }
+
+    async fn annotations_of(&self, _: &str) -> Result<BTreeMap<String, String>, Error> {
+        Ok(BTreeMap::new())
+    }
 }
+
+type Annotations = BTreeMap<String, String>;
 
 /// One answer for every volume, for tests.
 #[derive(Debug)]
-pub struct FixedBoundClaim(std::sync::Mutex<Result<Option<ClaimName>, Error>>);
+pub struct FixedBoundClaim {
+    claim: std::sync::Mutex<Result<Option<ClaimName>, Error>>,
+    annotations: std::sync::Mutex<Result<Annotations, Error>>,
+}
 
 impl FixedBoundClaim {
     pub fn new(answer: Result<Option<ClaimName>, Error>) -> Self {
-        Self(std::sync::Mutex::new(answer))
+        Self {
+            claim: std::sync::Mutex::new(answer),
+            annotations: std::sync::Mutex::new(Ok(BTreeMap::new())),
+        }
     }
 
     pub fn set(&self, answer: Result<Option<ClaimName>, Error>) {
         *self
-            .0
+            .claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = answer;
+    }
+
+    pub fn annotate(&self, answer: Result<Annotations, Error>) {
+        *self
+            .annotations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = answer;
     }
@@ -117,7 +195,14 @@ impl FixedBoundClaim {
 #[tonic::async_trait]
 impl BoundClaims for FixedBoundClaim {
     async fn claim_of(&self, _: &str) -> Result<Option<ClaimName>, Error> {
-        self.0
+        self.claim
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn annotations_of(&self, _: &str) -> Result<BTreeMap<String, String>, Error> {
+        self.annotations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

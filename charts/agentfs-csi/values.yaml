@@ -179,12 +179,13 @@ disks:
   namespace: agentfs-disks
 
 claimAdmission:
-  # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`,
-  # which refuses an edit, addition or removal of a claim's
-  # `agentfs.mcurcio.github.io/` annotations after the claim is made: the
-  # driver reads them once, at CreateVolume (docs/csi.md "Who can change
-  # what"). Off: an edited annotation changes nothing, and the claim says
-  # what its volume does not do.
+  # -- Install the ValidatingAdmissionPolicy `agentfs-claim-settings`. A
+  # claim's `agentfs.mcurcio.github.io/` annotations `exclude`, `attributes`
+  # and `sqlite` may be edited and added after it is made, for its pod's next
+  # start, never removed; any other, `live-patches` among them, stays as it
+  # was made (docs/csi.md "Claim settings"). Off: a removed annotation leaves
+  # what the claim said at its creation in force, and a changed
+  # `live-patches` changes nothing.
   enabled: true
 
 classAdmission:

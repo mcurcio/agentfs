@@ -1,7 +1,12 @@
-# A claim's agentfs.mcurcio.github.io/ annotations are read once, at
-# CreateVolume, and frozen into its PV (docs/csi.md "Who can change what"):
-# no edit, addition or removal after the claim is made, so the claim never
-# says what its volume does not do. The claims of the disks' namespace are
+# A claim's exclude, attributes and sqlite annotations say what its volume
+# records: they may be edited or added after the claim is made, and its pod's
+# next start takes them (docs/csi.md "Claim settings"). They are never
+# removed, since the PV then speaks again with what the claim said at its
+# creation: an empty text, or "true" for sqlite, says the default. Every
+# other agentfs.mcurcio.github.io/ annotation, live-patches among them, is
+# read once, at CreateVolume, and stays as it was made, so the claim never
+# says what its volume does not do. A fork claim (a dataSource) records by
+# its source's rules and takes none. The claims of the disks' namespace are
 # the driver's own, and it marks one once a volume was made on its disk.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -18,21 +23,40 @@ spec:
   matchConditions:
     - name: a-workloads-claim
       expression: request.namespace != 'agentfs-disks'
+  variables:
+    - name: before
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: after
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: rules
+      expression: >-
+        ['agentfs.mcurcio.github.io/exclude',
+        'agentfs.mcurcio.github.io/attributes',
+        'agentfs.mcurcio.github.io/sqlite']
   validations:
     - expression: >-
-        (!has(oldObject.metadata.annotations) ||
-        oldObject.metadata.annotations.all(k,
-        !k.startsWith('agentfs.mcurcio.github.io/') ||
-        (has(object.metadata.annotations) && k in object.metadata.annotations &&
-        object.metadata.annotations[k] == oldObject.metadata.annotations[k])))
-        && (!has(object.metadata.annotations) ||
-        object.metadata.annotations.all(k,
-        !k.startsWith('agentfs.mcurcio.github.io/') ||
-        (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations)))
+        variables.before.all(k,
+        !k.startsWith('agentfs.mcurcio.github.io/') || k in variables.after)
       message: >-
-        a claim's agentfs.mcurcio.github.io/ annotations are read once, when
-        its volume is made: they cannot be added, changed or removed after
-        (docs/csi.md "Who can change what")
+        a claim's agentfs.mcurcio.github.io/ annotations cannot be removed:
+        set exclude or attributes to an empty text, or sqlite to "true", for
+        the default (docs/csi.md "Claim settings")
+    - expression: >-
+        variables.after.all(k,
+        !k.startsWith('agentfs.mcurcio.github.io/') ||
+        (k in variables.before && variables.after[k] == variables.before[k]) ||
+        (k in variables.rules && (k in variables.before || !has(object.spec.dataSource))))
+      message: >-
+        only a claim's exclude, attributes and sqlite annotations may change
+        after it is made, and a fork claim takes none (docs/csi.md "Claim
+        settings")
+    - expression: >-
+        !('agentfs.mcurcio.github.io/sqlite' in variables.after) ||
+        variables.after['agentfs.mcurcio.github.io/sqlite'] in ['true', 'false'] ||
+        ('agentfs.mcurcio.github.io/sqlite' in variables.before &&
+        variables.after['agentfs.mcurcio.github.io/sqlite'] ==
+        variables.before['agentfs.mcurcio.github.io/sqlite'])
+      message: agentfs.mcurcio.github.io/sqlite is "true" or "false"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

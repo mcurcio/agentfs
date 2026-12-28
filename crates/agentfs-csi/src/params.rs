@@ -1607,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn the_claims_settings_are_frozen_into_the_context() {
+    fn the_claims_settings_are_written_into_the_context() {
         let claim = ClaimSettings {
             exclude: "*.log\n".into(),
             attributes: "secrets/** -agentfs\n".into(),

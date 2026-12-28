@@ -12,6 +12,11 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **Leaving a recorded database out of history overwrote it with zeros.** With
+  `-agentfs` on a database a volume already recorded, the next open wrote an
+  empty file of the same length over it. It now leaves history with its files
+  untouched.
+
 - **A pod could never take or release its volume when its home had just lost
   that very write.** Written again within the same second it was the same
   commit, sent under a shallow mark, and the home refused it every time
@@ -125,6 +130,12 @@ design was reviewed on 2026-10-12.
   reads another tree's object map.
 
 ### Changed
+
+- **What a CSI volume records can change after it is made.** Edit the claim's
+  `exclude`, `attributes` or `sqlite` annotation and restart its pod. It took
+  a rebind to a static PV before. A claim whose annotations differ from its
+  PV's attributes (one made with `claimAdmission` off, or bound to a static
+  PV) records by its annotations from its next pod's start.
 
 - **A mirrored remote is synced at most once a minute unless its settings say
   otherwise.** `remote.<name>.agentfsPushInterval` is the least time between two
