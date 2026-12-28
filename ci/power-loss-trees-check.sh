@@ -260,7 +260,12 @@ if ! "$AGENTFS_BIN" --state "$m/state" init --volume t >"$m/recovery.log" 2>&1; 
   fail 'tree recovery'
 fi
 gitdir=$m/state/history.git
-git --git-dir="$gitdir" fsck --full --strict --no-progress > /dev/null 2>&1 || fail 'git fsck'
+if ! fsck=$(git --git-dir="$gitdir" fsck --full --strict --no-progress 2>&1); then
+  printf '%s\n' "$fsck" >&2
+  { find "$gitdir/objects/info" "$gitdir/objects/pack" -type f -printf '%s %P\n'; cat "$m/recovery.log"
+    git --git-dir="$gitdir" for-each-ref; } >&2 || true
+  fail 'git fsck'
+fi
 # The receipts known returned before this image's cut: through the mark's own
 # at a mark (the driver writes it off the device before it marks), else those
 # the image itself holds.
