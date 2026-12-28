@@ -1637,7 +1637,8 @@ impl GitProgram {
 }
 
 /// The alarm label of one of git's refusal texts (`(stale info)`, `File
-/// exists`, `but expected`, ...): for an alarm only.
+/// exists`, `but expected`, ...): for an alarm, and for how soon a home is
+/// asked again.
 pub fn label_of(git_says: &str) -> AlarmLabel {
     let says = |needles: &[&str]| needles.iter().any(|n| git_says.contains(n));
     if says(&["File exists"]) {
@@ -1665,6 +1666,7 @@ pub fn label_of(git_says: &str) -> AlarmLabel {
         "Authentication failed",
         "could not read Username",
         "could not read Password",
+        "Permission denied (",
         "returned error: 401",
         "returned error: 403",
     ]) {

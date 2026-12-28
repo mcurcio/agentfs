@@ -292,7 +292,7 @@ released.
 
   | Line | Means |
   |---|---|
-  | `tree HomeUnreachable: <home>: ...` | No answer from the home: by kind, as in [Diagnose by kind](#diagnose-by-kind). The host tries again on its schedule (`tree HomeRetry: ... again in <delay>`) |
+  | `tree HomeUnreachable: <home>: ...` | No answer from the home: by kind, as in [Diagnose by kind](#diagnose-by-kind). The host tries again (`tree HomeRetry: ... again in <delay>`): 15 s later when the home was not reached, on the schedule (1, 2, 4, 8, then every 15 minutes) when it refused |
   | `tree HomeWriteUnresolved: <home>: <label>: ...; the line is read to judge it` | A write's result is unknown or it was refused (a hook, a protected ref, a quota): the host reads `line` to judge whether it landed, then writes again |
   | `tree HomeRefLocked: <home>: a ref lock a killed push left refuses every write; ...` | [A stale ref lock on a home](#a-stale-ref-lock-on-a-home) |
   | `tree HomeRefused: <home>: the line names volume <id>, not this one` | Another volume's prefix: [divergence.md](divergence.md#tree-volumes) |
@@ -343,8 +343,9 @@ order kept whatever happens runs kube-controller-manager with
 Nearly always the fix is the home's: make it reachable, give the credential
 back its write access, lift the hook or rule that refuses
 `refs/agentfs/<volume>/v0/*`, turn `atomic` back on. The host writes again
-on its schedule, and for a pod that is leaving at the kubelet's next call,
-within about two minutes; the drain goes on by itself once the release lands.
+within 15 s of a home that was away, on its schedule after a refusal, and for
+a pod that is leaving at the kubelet's next call, within about two minutes;
+the drain goes on by itself once the release lands.
 Compare what the home holds with the cache:
 
 ```sh

@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agentfs_contracts::caps::{LaunchCap, Minter};
 use agentfs_contracts::clients::{AttachedLookup, ClientSet};
@@ -23,17 +24,23 @@ use crate::domains::{ClientsSlot, Domains, served};
 use crate::error::ServiceError;
 use crate::events::DomainEvents;
 
+/// How long after a call that did not reach a volume's home the next one is
+/// made: short and fixed, since what the cache holds past the home's line is
+/// lost with its node until the home answers.
+pub const HOME_AWAY_RETRY: Duration = Duration::from_secs(15);
+
 /// Who opens a volume, as its composition root minted it: the [`Minter`]
 /// lent to Clients alone (each read-write client's capability), the
 /// launcher's capability every call is made as, the pod context every call
-/// is made at, how the volume keeps its journal, and its mirrors' retry
-/// schedule.
+/// is made at, how the volume keeps its journal, its failing remotes' retry
+/// schedule, and how soon a home not reached is asked again.
 pub struct Launcher {
     minter: Minter,
     cap: LaunchCap,
     pub(crate) at: PodContext,
     upkeep: Upkeep,
     retry: RetrySchedule,
+    home_away: Duration,
 }
 
 impl fmt::Debug for Launcher {
@@ -43,6 +50,7 @@ impl fmt::Debug for Launcher {
             .field("cap", &self.cap)
             .field("at", &self.at)
             .field("retry", &self.retry)
+            .field("home_away", &self.home_away)
             .finish_non_exhaustive()
     }
 }
@@ -50,8 +58,9 @@ impl fmt::Debug for Launcher {
 impl Launcher {
     /// `minter` is lent to Clients alone (each read-write client's
     /// `ClientCap`); every call is made as `cap`, at `at`. The volume keeps
-    /// its journal with `Upkeep::default()`, and a failing mirror retries on
-    /// `RetrySchedule::DEFAULT`.
+    /// its journal with `Upkeep::default()`, a failing remote is retried on
+    /// `RetrySchedule::DEFAULT`, and a home not reached is asked again after
+    /// [`HOME_AWAY_RETRY`].
     pub fn new(minter: Minter, cap: LaunchCap, at: PodContext) -> Self {
         Self {
             minter,
@@ -59,13 +68,23 @@ impl Launcher {
             at,
             upkeep: Upkeep::default(),
             retry: RetrySchedule::DEFAULT,
+            home_away: HOME_AWAY_RETRY,
         }
     }
 
-    /// The same launcher, its volume's failing mirrors retried on `retry`.
+    /// The same launcher, its volume's failing remotes retried on `retry`.
     #[must_use]
     pub fn with_retry(self, retry: RetrySchedule) -> Self {
         Self { retry, ..self }
+    }
+
+    /// The same launcher, a home not reached asked again after `wait`.
+    #[must_use]
+    pub fn with_home_away(self, wait: Duration) -> Self {
+        Self {
+            home_away: wait,
+            ..self
+        }
     }
 
     /// The same launcher, its volume keeping its journal by `upkeep`.
@@ -77,6 +96,11 @@ impl Launcher {
     /// The schedule a failing remote is retried on.
     pub(crate) fn retry(&self) -> RetrySchedule {
         self.retry
+    }
+
+    /// How long after a call that did not reach the home the next one is made.
+    pub(crate) fn home_away(&self) -> Duration {
+        self.home_away
     }
 
     /// The state area at `state`, served with this launcher's upkeep.
