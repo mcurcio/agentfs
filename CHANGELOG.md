@@ -12,6 +12,12 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **`git fsck` of a volume's history could fail after a power cut on its
+  node.** git keeps a list of its commit-graph files that it does not sync, so
+  a cut could leave the list full of zeros. No history was lost and git read
+  and sent it as before, until the next roll-up wrote the list again. A start
+  now checks the list and drops such a graph.
+
 - **A database file cut short and grown back was recorded with the bytes it
   held before the cut.** The mount read it right, with zeros past the cut; its
   history, and so a restore, a fork or a mirror, did not. A cut now counts as

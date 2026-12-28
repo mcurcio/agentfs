@@ -1,4 +1,4 @@
-# Temporary: repeats the database power-cut check, removed before merging.
+# Temporary: repeats the database power-cut check on the fix, removed before merging.
 name: power-loss-repro-once
 on:
   push:
