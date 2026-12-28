@@ -1473,10 +1473,12 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
 - **NFS**: the unit tests of `agentfs_os::shared_fs` check that a base path
   on a network filesystem is recognised from the mount table and refused,
   naming the type.
+- **A home on GitHub**: run by hand on kind against a private repository, not
+  in CI (§15, "A home on GitHub").
 - **Not tested**: a base path on a real NFS export, Talos and other hardened
   node images, node reboots, an upgrade from a release before the hosts pod
   or with named profiles across several nodes,
-  the moving runbook as written, and homes on GitHub, GitLab or Gitea.
+  the moving runbook as written, and homes on GitLab or Gitea.
 
 ## 14. Forks
 
@@ -1958,7 +1960,18 @@ kept in the cache's `remotes/<home>.git` until the cache is removed. The
 chart's git server bounds no writer's push: a runaway workload can fill
 its disk, which `AgentfsGitServerDiskLow` alarms.
 
-**Not tested:** homes on GitHub, GitLab or Gitea (their `atomic` is
+**A home on GitHub.** Run by hand, not in CI: two kind nodes and one private
+repository, over HTTPS with a token. A volume was created there; a save a
+second for a minute was on GitHub within seconds, as was a save after the
+host was killed; with GitHub cut off the pod went on writing and its drain
+waited; 0.9 GB written meanwhile then went in steps (`agentfsMaxPushSize`
+at `500m`), and a pod on the other node read every file and a SQLite
+database back from GitHub. The drain ended 8 minutes after GitHub was
+reachable again; what it spent them on was not measured. Not run: several
+volumes on one repository, days of saves, and a files branch on a GitHub
+home.
+
+**Not tested:** homes on GitLab or Gitea (their `atomic` is
 documented, not run); an SSH home on kind (the transport's tests push to
 one through OpenSSH); the no-op DeleteVolume called by every node's
 provisioner (read in external-provisioner's source; on kind the one
