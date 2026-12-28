@@ -16,7 +16,8 @@ design was reviewed on 2026-10-12.
   it.** During an upgrade the scheduler could place the claim's first pod on a
   node still on an older release, which refused the claim for as long as that
   node had another volume in use. The chart's classes with `baseStorageClass`
-  now allow only nodes whose plugin can keep such volumes. A class written by
+  now allow only nodes whose plugin can keep such volumes; an upgrade adds the
+  rule to a class in place, with nothing to delete. A class written by
   hand needs the same `allowedTopologies`
   (deploy/csi/example/disk-storageclass.yaml).
 

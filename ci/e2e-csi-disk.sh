@@ -7,7 +7,8 @@
 # violation whenever a disk is staged while a filesystem anywhere still has it.
 # A Deployment's one pod appends a line, fsyncs it and only then prints it, ten
 # times a second, until it is killed: a printed line must never be missing
-# again. Each letter is a step:
+# again. The chart is an older release's first, upgraded to this one, whose
+# class rule an existing class must take in place. Each letter is a step:
 #
 #   a. the pod runs on worker A with its volume on a disk: the PV pins no node,
 #      the disk's own PV is Retain and its claim marked made;
@@ -216,7 +217,33 @@ while True:
       --set-string "files.agentfsCredentials=$SILENT_LOGIN"
   done
 fi
-helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+# The chart of the last commit whose class held no allowedTopologies, then this
+# one over it: the class an install already has takes the rule in place.
+OLD_CHART=8871286d644dee4230a380b2386cd2a8ce923f30
+git cat-file -e "$OLD_CHART^{commit}" 2>/dev/null || git fetch --quiet --depth 1 origin "$OLD_CHART"
+mkdir "$W/old"
+git archive "$OLD_CHART" charts | tar -x -C "$W/old"
+helm install agentfs-csi "$W/old/charts/agentfs-csi" --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+class() { kubectl get storageclass agentfs-disk -o jsonpath="{$1}"; }
+CLASS_UID=$(class .metadata.uid)
+assert_eq "" "$(class .allowedTopologies)" "the older chart's class allows any node"
+helm upgrade agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+assert_eq "topology.agentfs.mcurcio.github.io/disk=true" \
+  "$(class '.allowedTopologies[*].matchLabelExpressions[*].key')=$(class '.allowedTopologies[*].matchLabelExpressions[*].values[*]')" \
+  "the upgrade adds the rule to it"
+assert_eq "$CLASS_UID" "$(class .metadata.uid)" "it is the same class, not deleted and made again"
+# Idle nodes switch to the new chart's pods by themselves.
+switched() {
+  kd get daemonsets -o json | python3 -c '
+import json, sys
+sets = json.load(sys.stdin)["items"]
+for s in sets:
+    want, now = s["status"]["desiredNumberScheduled"], s["status"]
+    if s["metadata"]["generation"] != now["observedGeneration"]: sys.exit(1)
+    if now.get("updatedNumberScheduled", 0) != want or now.get("numberReady", 0) != want: sys.exit(1)
+sys.exit(not sets)'
+}
+until_ok 180 "both nodes run the new chart's pods" switched
 kubectl -n disk-driver rollout status deployment/controller --timeout=120s
 kubectl -n disk-driver rollout status daemonset/node --timeout=120s
 
