@@ -234,6 +234,10 @@ come sooner wait for the interval's end and go together.
   repository fits in together. GitHub asks for at most 6 pushes a minute per
   repository ([its limits](https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits)):
   one volume with a files branch makes two a minute at `1m`.
+  A home sends every change unless it is given an interval, so a busy volume
+  goes over that. In a run by hand GitHub took at least 36 pushes in a minute
+  from one volume without refusing any, which is no promise that it always
+  will.
 - **An interval on a home makes [live patches](patches.md#live-patches) miss
   more often**: a producer builds one on the root the home shows, which
   trails the files by up to the interval, and one built on an older root is
