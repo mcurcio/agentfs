@@ -20,6 +20,8 @@
 # own catching power is measured: 2 for rename_point_per_group, sync_overwrites_r and
 # unadopted_keeps_its_record; 6 for unlink_no_point_first; 12 for no_fork_point and
 # point_names_two_writers; 14 for bytes_point_in_use; 36 for group_lands_when_its_change_lost.
+# Checked again on 2026-12-27, after a point of an unchanged group stopped being made: each still
+# catches its bug, and seed 2 catches point_of_an_unchanged_group and unchanged_group_by_length.
 random 1 3 9 12 24 32 36 45 63
 rounds 1 3 6 9 11 12
 groups 2 4 6 12 14 36

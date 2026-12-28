@@ -59,6 +59,7 @@ pub const POINTS: &[&str] = &[
     // untracked area.
     "tree.apply_before_lay",
     "tree.replace_before_step",
+    "tree.point_begin",
     "tree.point_copy",
     "tree.point_before_step",
     "tree.close_decide",

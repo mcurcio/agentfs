@@ -2351,7 +2351,8 @@ impl TreeActor {
     /// without one, every group the trees hold, adopted ones with no point
     /// yet among them, makes its recovery point, a copy of every member,
     /// unless history's built point holds the group as the area does
-    /// ([`TreeActor::group_unchanged`]: a save of nothing commits nothing). A
+    /// ([`points::PointStart::unchanged`]: a save of nothing commits
+    /// nothing). A
     /// group's failed point is said and left to its next point, which
     /// copies all; the open goes on.
     ///
@@ -2376,15 +2377,6 @@ impl TreeActor {
         }
         for (tree, key, group) in groups {
             let group_name = key.0.clone();
-            // A group its built point holds as the area does: nothing to
-            // record. Its state is a fresh one, so its next point copies all.
-            match self.group_unchanged(tree, &key) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => eprintln!(
-                    "tree PointFailed: tree={tree} group={group_name}: recovery's compare: {e}; recorded whole"
-                ),
-            }
             let answered = self.on_group_recovering(tree, key, group);
             let done = answered.and_then(|answered| match answered {
                 due::Answered::Point(start) => self.point_here(start).map(drop),

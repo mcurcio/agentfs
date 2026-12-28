@@ -1525,7 +1525,7 @@ impl Recording {
 
     /// A member call's answer acted on: a point begun is copied off the
     /// lock, with its group's gate among `held`, and recorded before the
-    /// call returns; the point's record, if any.
+    /// call returns; the point's record, if one was made.
     ///
     /// # Errors
     ///
@@ -1543,18 +1543,19 @@ impl Recording {
                     .iter()
                     .find(|gate| *gate.key() == (start.tree, start.group.clone()))
                 else {
-                    let (tree, group, point) = (start.tree, start.group.clone(), start.point);
-                    self.actor()?.point_lost(tree, &group, point);
+                    self.actor()?.point_lost(start.tree, &start.group, None);
                     return Err(Error::Invalid);
                 };
-                self.copy_point(gate, start).map(Some)
+                self.copy_point(gate, start)
             }
             Answered::Closing(_) => Err(Error::Invalid),
         }
     }
 
     /// The copy off the lock, with `held`: batches read through the
-    /// untracked area, each appended in its own hold, then the step.
+    /// untracked area, each appended in its own hold, then the step. A
+    /// group that is as its last point holds it is not copied, and nothing
+    /// is recorded ([`PointStart::unchanged`]).
     /// Failpoints `tree.point_copy` (between batches),
     /// `tree.point_before_step`. A failure records no step, leaves the
     /// batches unread and makes the group's next point copy every member.
@@ -1567,14 +1568,14 @@ impl Recording {
         &self,
         held: &GroupHeld<'_>,
         start: PointStart,
-    ) -> Result<RecordNo, Error> {
+    ) -> Result<Option<RecordNo>, Error> {
         self.copy_points(std::slice::from_ref(held), vec![start])
     }
 
     /// [`Recording::copy_point`] of every point of `starts`, each with its
     /// group's gate among `held`, copied in order and recorded as one step:
-    /// two groups' points of a rename between them. A failure loses every
-    /// one.
+    /// two groups' points of a rename between them. Nothing is recorded
+    /// where every one is unchanged. A failure loses every one.
     ///
     /// # Errors
     ///
@@ -1583,21 +1584,30 @@ impl Recording {
         &self,
         held: &[GroupHeld<'_>],
         starts: Vec<PointStart>,
-    ) -> Result<RecordNo, Error> {
-        let lost: Vec<(TreeId, GroupKey, u64)> = starts
+    ) -> Result<Option<RecordNo>, Error> {
+        let mut lost: Vec<(TreeId, GroupKey, Option<u64>)> = starts
             .iter()
-            .map(|start| (start.tree, start.group.clone(), start.point))
+            .map(|start| (start.tree, start.group.clone(), None))
             .collect();
         let gated = starts.iter().all(|start| {
             held.iter()
                 .any(|gate| *gate.key() == (start.tree, start.group.clone()))
         });
+        if gated && starts.iter().all(PointStart::unchanged) {
+            let mut actor = self.actor()?;
+            for start in &starts {
+                actor.point_made(start.tree, &start.group);
+            }
+            return Ok(None);
+        }
         let copied: Result<Vec<_>, Error> = if gated {
             starts
                 .into_iter()
-                .map(|start| {
+                .zip(&mut lost)
+                .map(|(start, (_, _, opened))| {
+                    let point = *opened.insert(self.actor()?.point_open()?);
                     let copied = start.copy(|batch| {
-                        self.actor()?.point_bytes(&start, batch)?;
+                        self.actor()?.point_bytes(point, batch)?;
                         #[cfg(test)]
                         {
                             let hook = self
@@ -1611,7 +1621,7 @@ impl Recording {
                         }
                         Ok(())
                     })?;
-                    Ok((start, copied))
+                    Ok((start, point, copied))
                 })
                 .collect()
         } else {
@@ -1625,7 +1635,7 @@ impl Recording {
                 actor.point_lost(*tree, group, *point);
             }
         }
-        done
+        done.map(Some)
     }
 
     /// A member's write-open in `tree` by `by`: its handle. Its group's

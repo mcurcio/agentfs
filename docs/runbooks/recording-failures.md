@@ -472,6 +472,11 @@ with `recovery`, it is one group's recovery point; the open went on and the
 group's next point covers it. Any other error is a bug of the release: keep
 the state area (`cp -a "$STATE" "$STATE.saved"`) and stderr, and report them.
 
+**`tree PointCompareFailed: tree=<t> group=<g>: <error>; recorded`.** The
+group could not be compared with its last point, so the point was made
+without knowing whether it changed anything. Nothing is missing; the error
+is history's or the area's read, so check the state area's disk.
+
 **`tree StopFailed: ...`.** A group's point at the stop failed, so the stop
 wrote no `clean-stop` mark. The next open makes every group's recovery
 point, a copy of every member whole, before it serves anything: nothing to

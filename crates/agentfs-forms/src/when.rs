@@ -88,8 +88,9 @@ pub struct PointPlan {
     pub group: GroupKey,
     /// Each member's written bytes since the last point, by object; `None`
     /// copies every member whole (the group's first point after an open, a
-    /// recovery, a point after a failed copy). A member truncated but not
-    /// written is listed with no ranges: its length is what changed.
+    /// recovery, a point after a failed copy). A cut or an
+    /// extension to a length is a range from there on, past the end too: a
+    /// member cut and grown back reads as zeros no call wrote.
     pub written: Option<Vec<(u64, Ranges)>>,
     /// Why it is due.
     pub reason: PointReason,
@@ -294,77 +295,88 @@ impl Triggers {
     pub fn writing(&self, s: &mut TriggerState, w: &Write<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.writing(&mut (), w),
-            TriggerState::Points(g) => self.points.writing(g, w),
+            TriggerState::Points(g) => self.points.writing(g.asked(), w),
         }
     }
 
     pub fn wrote(&self, s: &mut TriggerState, w: &Wrote<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.wrote(&mut (), w),
-            TriggerState::Points(g) => self.points.wrote(g, w),
+            TriggerState::Points(g) => self.points.wrote(g.asked(), w),
         }
     }
 
     pub fn opened(&self, s: &mut TriggerState, o: &Opened<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.opened(&mut (), o),
-            TriggerState::Points(g) => self.points.opened(g, o),
+            TriggerState::Points(g) => self.points.opened(g.asked(), o),
         }
     }
 
     pub fn truncated(&self, s: &mut TriggerState, t: &Truncated<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.truncated(&mut (), t),
-            TriggerState::Points(g) => self.points.truncated(g, t),
+            TriggerState::Points(g) => self.points.truncated(g.asked(), t),
         }
     }
 
     pub fn synced(&self, s: &mut TriggerState, f: &Synced<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.synced(&mut (), f),
-            TriggerState::Points(g) => self.points.synced(g, f),
+            TriggerState::Points(g) => self.points.synced(g.asked(), f),
         }
     }
 
     pub fn closed(&self, s: &mut TriggerState, c: &Closed<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.closed(&mut (), c),
-            TriggerState::Points(g) => self.points.closed(g, c),
+            TriggerState::Points(g) => self.points.closed(g.asked(), c),
         }
     }
 
     pub fn unlinked(&self, s: &mut TriggerState, u: &Unlinked<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.unlinked(&mut (), u),
-            TriggerState::Points(g) => self.points.unlinked(g, u),
+            TriggerState::Points(g) => self.points.unlinked(g.asked(), u),
         }
     }
 
     pub fn renamed(&self, s: &mut TriggerState, r: &Renamed<'_>) -> Due {
         match s {
             TriggerState::Close => self.close.renamed(&mut (), r),
-            TriggerState::Points(g) => self.points.renamed(g, r),
+            TriggerState::Points(g) => self.points.renamed(g.asked(), r),
         }
     }
 
     pub fn forking(&self, s: &mut TriggerState) -> Due {
         match s {
             TriggerState::Close => self.close.forking(&mut ()),
-            TriggerState::Points(g) => self.points.forking(g),
+            TriggerState::Points(g) => self.points.forking(g.asked()),
         }
     }
 
     pub fn stopping(&self, s: &mut TriggerState) -> Due {
         match s {
             TriggerState::Close => self.close.stopping(&mut ()),
-            TriggerState::Points(g) => self.points.stopping(g),
+            TriggerState::Points(g) => self.points.stopping(g.asked()),
         }
     }
 
     pub fn recovering(&self, s: &mut TriggerState) -> Due {
         match s {
             TriggerState::Close => self.close.recovering(&mut ()),
-            TriggerState::Points(g) => self.points.recovering(g),
+            TriggerState::Points(g) => self.points.recovering(g.asked()),
+        }
+    }
+
+    /// The point due last is recorded, or found to be what the group's last
+    /// one holds. Until this is said the point is owed: the next ask finds it
+    /// lost ([`Triggers::point_lost`]), so one that never began, or was
+    /// dropped on the way, is made again.
+    pub fn point_made(&self, s: &mut TriggerState) {
+        match s {
+            TriggerState::Close => {}
+            TriggerState::Points(g) => g.made(),
         }
     }
 

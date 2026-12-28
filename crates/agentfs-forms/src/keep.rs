@@ -118,9 +118,11 @@ pub trait Store: Sealed {
     ) -> Result<Box<dyn Image + Send + Sync>, StoreError>;
 
     /// Whether commit `at` keeps exactly `file`'s bytes as the file of
-    /// value `value` at `name`: a recovery's check that a member is
-    /// unchanged since its group's last point, so a save of nothing commits
-    /// nothing (R8.2). Reads both a bounded part at a time.
+    /// value `value` at `name`: a point's check that a member is unchanged
+    /// since its group's last, so a save of nothing commits nothing (R8.2).
+    /// `within` names the ranges that may differ, the rest known to be the
+    /// same; `None` compares every byte. The lengths are always compared.
+    /// Reads both a bounded part at a time.
     ///
     /// # Errors
     ///
@@ -131,9 +133,24 @@ pub trait Store: Sealed {
         name: &str,
         at: &dyn Commit,
         file: &dyn Image,
+        within: Option<&Ranges>,
     ) -> Result<bool, StoreError> {
         let kept = self.bytes(value, name, at)?;
-        same(&*kept, 0, file, 0, file.len()).map(|same| same && kept.len() == file.len())
+        if kept.len() != file.len() {
+            return Ok(false);
+        }
+        for range in compared(within, file.len()) {
+            if !same(
+                &*kept,
+                range.start,
+                file,
+                range.start,
+                range.end - range.start,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A value the landing rules decided, as a value of this store and the
@@ -152,6 +169,19 @@ pub trait Store: Sealed {
 
 /// The bytes a part to compare holds at once.
 const COMPARED: usize = 64 << 10;
+
+/// What [`Store::holds`] compares of a file of `len` bytes: `within`, cut to
+/// the file, or every byte.
+fn compared(within: Option<&Ranges>, len: u64) -> Vec<core::ops::Range<u64>> {
+    match within {
+        None => alloc::vec![0..len],
+        Some(ranges) => ranges
+            .iter()
+            .filter(|range| range.start < len)
+            .map(|range| range.start..range.end.min(len))
+            .collect(),
+    }
+}
 
 /// Whether `len` bytes of `a` at `a_at` equal those of `b` at `b_at`: false
 /// where either ends first.

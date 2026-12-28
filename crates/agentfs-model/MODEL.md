@@ -142,6 +142,11 @@ Each trigger makes a point of its group in its tree, at the moment named (0.3 of
 | a write that takes the bytes written since the last point past `groups::POINT_AFTER` (24 bytes, the model's scale of the engine's 64 MiB, docs/library/forms.md); none while in use | before (`writing`) | commits that never sync (`synchronous=OFF`; WAL at `NORMAL`) |
 | a rename into or out of a group's names (`World::rename_member`); within one group none while in use | after; across two groups one commit holding both | the new membership |
 
+A trigger whose group is as its last point holds it, its members and their bytes, makes no point, whatever calls
+were made since (R16.1, by R8.2's save of nothing: `r16_a_group_as_its_last_point_holds_it_makes_none`). The engine
+also compares what the model has not: that each member is the same file, its mode and owner, and that the last point
+is built; where one of them differs it makes the point.
+
 The model has no clean stop: a stop's point is the library's (DB2). Points per transaction at `synchronous=FULL`,
 each a scenario:
 
@@ -213,7 +218,7 @@ nothing about what the model leaves out (below).
 | G5 (rule 16, R16.2), read from git: at each landing, each group the change made a point of lands iff the upstream before the take held the version the change's first parent held (its writer saw it) or the change's own; else a `group` collision names the change's version lost and the upstream's won, and the result keeps the upstream's. No group collision without that cause. | `group_upstream_wins` |
 | G6 (rule 16, R16.2), read from git: at each sync into a fork, a group whose version in the fork is one the upstream has not decided (no commit of the upstream's history holds it from the fork's lineage) keeps it; a removal (a point with no member, no version) is such a version, so an undecided removal keeps the group absent. | `group_sync_keeps_undecided` |
 | G7 (rule 16; principle 1, R16.1 "none dropped"): after every step, in every live tree, each group none of whose members is open there is recorded: its members as the oracle has them (names and bytes) equal its head's point. | `group_recorded` |
-| G8 (rule 16; R16.1, "A makes sense"): no point of a group while its `-journal` is in use (by the oracle's own reading), except before another writer's change and at a rename across two groups; at most one point of a group after one call; no point with nothing changed since the last, but a recovery's. | `group_one_point_per_transaction` |
+| G8 (rule 16; R16.1, "A makes sense"): no point of a group while its `-journal` is in use (by the oracle's own reading), except before another writer's change and at a rename across two groups; at most one point of a group after one call; no point with nothing changed since the last, but a recovery's; no point of a group whose last point holds the same members and bytes, but one of two at a rename across them. | `group_one_point_per_transaction` |
 | G2 widened and rule 3e for groups: no commit holds a tracked file at a group's name; a change holding points of two groups lands or loses whole with every group and line it holds. | `g2_no_part_of_a_group`, `changes_whole` |
 | R16.3: a take that writes a group into a tree (a move no group call made whose group version differs, read from git) holds no open member of it there, by the oracle's opens. | `group_locks` |
 | Groups converge when writes stop: no member is open, and every live tree holds the root's version of each group. | `check_converged` |

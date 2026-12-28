@@ -439,16 +439,24 @@ impl Oracle {
                     continue;
                 }
                 let since = before.writers.get(&(t, *g)).cloned().unwrap_or_default();
-                if since.iter().any(|x| *x != caller) {
-                    other.insert(*g);
-                    early.insert(*g);
-                } else if matches!(call, Call::Write { .. })
-                    && before.dirty(t, g)
-                    && before.written(t, g) + len > POINT_AFTER
-                    && !before.in_use(t, g)
-                {
-                    early.insert(*g);
+                let others = since.iter().any(|x| *x != caller);
+                let due = others
+                    || matches!(call, Call::Write { .. })
+                        && before.dirty(t, g)
+                        && before.written(t, g) + len > POINT_AFTER
+                        && !before.in_use(t, g);
+                if !due {
+                    continue;
                 }
+                if before.members(t, g) == members_of(&head, g) {
+                    // Its last point holds the moment already (R8.2).
+                    self.state.pointed(t, g);
+                    continue;
+                }
+                if others {
+                    other.insert(*g);
+                }
+                early.insert(*g);
             }
         }
         let leaving = self.state.apply(call);
@@ -479,6 +487,10 @@ impl Oracle {
             let writer = w.writer_of_commit(&m.to);
             let gs = self.moved_groups(w, &m);
             let r = self.raw(w, &m.to);
+            let from = match &m.from {
+                Some(from) => self.raw(w, from),
+                None => Raw::new(),
+            };
             let late = gs.is_empty()
                 || gs
                     .iter()
@@ -511,6 +523,16 @@ impl Oracle {
                 }
                 let held = members_of(&r, g);
                 let want = at.members(m.tree, g);
+                // G8: a point that holds what the last one did records nothing.
+                if held == members_of(&from, g) && !across {
+                    return Err((
+                        Check::G8,
+                        format!(
+                            "{:.7}, {g} in {:?} at {call:?}: a point of a group its last point holds",
+                            m.to, m.tree
+                        ),
+                    ));
+                }
                 if held != want {
                     return Err((
                         Check::G1,
@@ -592,6 +614,8 @@ impl Oracle {
                     ),
                 ));
             }
+            // Covered, by a point after the call or by the last one.
+            self.state.pointed(tt, g);
         }
         Ok(())
     }

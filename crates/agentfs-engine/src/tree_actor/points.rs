@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::forms::Form;
@@ -19,9 +20,11 @@ use agentfs_forms::keep::Stores;
 use agentfs_forms::when::{GroupKey, PointReason};
 use rustix::fs::FileType;
 
+use super::history::built::BuiltSnapshot;
 use super::history::ports::{Blobs, GitCommit};
 use super::journal::{Change, Entry, PointGroup, PointMember};
 use super::recording::FileMap;
+use super::tree::TreeFile;
 use super::untracked::UntrackedArea;
 use super::{Error, RecordNo, Result, TreeActor};
 
@@ -29,10 +32,11 @@ use super::{Error, RecordNo, Result, TreeActor};
 /// in its own hold of the actor's lock.
 pub(in crate::tree_actor) const COPY_BATCH: u64 = 1 << 20;
 
-/// A point begun under the lock: its plan, its id (its first record's
-/// number), its tree's untracked area, and what the copy compares with:
-/// the members its calls reported and each member's length at the group's
-/// last point.
+/// A point due, taken under the lock: its plan, its tree's untracked area,
+/// and what the copy compares with: the members its calls reported, each
+/// member's length at the group's last point, and that point as history
+/// holds it. No record is appended before [`PointStart::unchanged`] has
+/// answered that there is something to record.
 #[derive(Debug)]
 pub(in crate::tree_actor) struct PointStart {
     pub(in crate::tree_actor) tree: TreeId,
@@ -43,13 +47,40 @@ pub(in crate::tree_actor) struct PointStart {
     written: Option<BTreeMap<u64, Ranges>>,
     reason: PointReason,
     by: WriterAt,
-    pub(in crate::tree_actor) point: u64,
     area: UntrackedArea,
     /// Each member by path: its object, as the tree or a call's report
     /// named it.
     known: BTreeMap<String, u64>,
     /// Each member's path and length at the group's last point, by object.
     before: BTreeMap<u64, (String, u64)>,
+    /// The group's last point as history's built head holds it; `None`
+    /// where a step since changed a member or the head is not built.
+    last: Option<Box<LastPoint>>,
+}
+
+/// A group's last point, read from history off the lock.
+struct LastPoint {
+    at: BuiltSnapshot,
+    members: Vec<LastMember>,
+}
+
+impl std::fmt::Debug for LastPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastPoint")
+            .field("at", &self.at.at())
+            .field("members", &self.members)
+            .finish()
+    }
+}
+
+/// One member at its group's last point: its path, object, value and
+/// metadata.
+#[derive(Debug)]
+struct LastMember {
+    path: String,
+    object: u64,
+    file: Arc<TreeFile>,
+    meta: Meta,
 }
 
 /// One member as its copy found it: its path, object (`None` for a file no
@@ -64,6 +95,75 @@ pub(in crate::tree_actor) struct Copied {
 }
 
 impl PointStart {
+    /// Whether this point would hold what history's last one does, so it
+    /// commits nothing (R8.2: a save of nothing commits nothing): the area
+    /// holds exactly that point's members, each the same object with its
+    /// metadata, length and bytes, every piece a call may have changed
+    /// compared. A read that fails is said and answers false, and the point
+    /// is made. Off the actor's lock, with the group's gate held.
+    pub(in crate::tree_actor) fn unchanged(&self) -> bool {
+        self.compare().unwrap_or_else(|e| {
+            eprintln!(
+                "tree PointCompareFailed: tree={} group={}: {e}; recorded",
+                self.tree, self.group.0
+            );
+            false
+        })
+    }
+
+    fn compare(&self) -> Result<bool> {
+        let Some(last) = &self.last else {
+            return Ok(false);
+        };
+        let found = area_members(&self.area, &self.form, &self.group)?;
+        if !last.members.iter().map(|m| &m.path).eq(found.iter()) {
+            return Ok(false);
+        }
+        if last.members.is_empty() {
+            return Ok(true);
+        }
+        // What costs no read of history first: a log's new length is seen
+        // before a byte of the database is.
+        let mut files = Vec::with_capacity(last.members.len());
+        for member in &last.members {
+            if self.known.get(&member.path) != Some(&member.object) {
+                return Ok(false);
+            }
+            let fd = match self.area.open_file(&member.path) {
+                Ok(fd) => fd,
+                Err(e) if agentfs_os::confined::is_gone(&e) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            let (meta, len) = area_meta(&fd)?;
+            let before = self.before.get(&member.object).map(|(_, len)| *len);
+            if meta != member.meta || before != Some(len) {
+                return Ok(false);
+            }
+            files.push((member, AreaFile(std::fs::File::from(fd), len)));
+        }
+        let Some(head) = last.at.head(self.tree) else {
+            return Ok(false);
+        };
+        let blobs = Blobs::default();
+        let commit = GitCommit::new(last.at.repo(), head, &blobs)?;
+        let stores = Stores::new();
+        let none = Ranges::new();
+        for (member, file) in &files {
+            let within = self
+                .written
+                .as_ref()
+                .map(|written| written.get(&member.object).unwrap_or(&none));
+            let value = &member.file.value;
+            if !stores
+                .store(value.keep())
+                .holds(value, &member.path, &commit, file, within)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The group's member files in the area, in path order, each with what
     /// its copy holds, the bytes read and handed to `append` in batches of
     /// at most [`COPY_BATCH`]. Failpoint `tree.point_copy` before each
@@ -241,13 +341,14 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> io::Result<()
 }
 
 impl TreeActor {
-    /// Begins a point of `group` in `tree` under the lock: appends its first
-    /// record (an empty batch whose number is the point's id) and takes
-    /// what the copy compares with.
+    /// Begins a point of `group` in `tree` under the lock: takes what the
+    /// copy compares with. It appends nothing ([`TreeActor::point_open`]).
+    /// One that fails here is owed still ([`TreeActor::point_made`]).
+    /// Failpoint `tree.point_begin`.
     ///
     /// # Errors
     ///
-    /// [`Error::Stopped`]; the append's failure; the area's open.
+    /// [`Error::Stopped`]; the area's open.
     pub(in crate::tree_actor) fn point_begin(
         &mut self,
         tree: TreeId,
@@ -259,7 +360,10 @@ impl TreeActor {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
+        // The last point as built, when the builder has it by now.
+        self.caught_up();
         let form = self.member_of(tree, &group.0)?.3;
+        agentfs_failpoints::hit("tree.point_begin")?;
         let area = self.untracked_area(tree)?;
         let t = self.tree(tree)?;
         let mut known: BTreeMap<String, u64> = t.group_members(&group.0).into_iter().collect();
@@ -270,11 +374,7 @@ impl TreeActor {
             .filter_map(|(path, object)| Some((object, (path, t.bytes.get(&object)?.len()))))
             .collect();
         let by = by.unwrap_or_else(|| self.agentfs());
-        let point = self.next;
-        let (seq, _) = self.append_record(Entry::PointBytes { point }, &[])?;
-        if seq.record().get() != point {
-            return Err(Error::Format);
-        }
+        let last = self.last_point(tree, &group, reason)?;
         Ok(PointStart {
             tree,
             group,
@@ -282,31 +382,79 @@ impl TreeActor {
             written: written.map(|w| w.into_iter().collect()),
             reason,
             by,
-            point,
             area,
             known,
             before,
+            last,
         })
     }
 
-    /// One batch of point `start`'s copy, appended in its own hold.
+    /// `group`'s last point in `tree` as history's built head holds it:
+    /// `None` where a step since changed a member, or none is built; and for
+    /// a group with no member, whose point ends its adoption, but at a
+    /// recovery.
+    fn last_point(
+        &self,
+        tree: TreeId,
+        group: &GroupKey,
+        reason: PointReason,
+    ) -> Result<Option<Box<LastPoint>>> {
+        let t = self.tree(tree)?;
+        let members = t.group_members(&group.0);
+        if members.is_empty() && reason != PointReason::Recovery {
+            return Ok(None);
+        }
+        let members: Option<Vec<LastMember>> = members
+            .into_iter()
+            .map(|(path, object)| {
+                Some(LastMember {
+                    file: Arc::clone(t.bytes.built_unchanged(&object)?),
+                    meta: *t.meta_of(object)?,
+                    path,
+                    object,
+                })
+            })
+            .collect();
+        Ok(members.map(|members| {
+            Box::new(LastPoint {
+                at: self.history.snapshot(),
+                members,
+            })
+        }))
+    }
+
+    /// A point's first record, an empty batch whose number is the point's
+    /// id: what its batches and its step name.
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`]; the append's failure.
-    pub(in crate::tree_actor) fn point_bytes(
-        &mut self,
-        start: &PointStart,
-        batch: &[u8],
-    ) -> Result<()> {
+    pub(in crate::tree_actor) fn point_open(&mut self) -> Result<u64> {
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
-        self.append_record(Entry::PointBytes { point: start.point }, batch)?;
+        let point = self.next;
+        let (seq, _) = self.append_record(Entry::PointBytes { point }, &[])?;
+        if seq.record().get() != point {
+            return Err(Error::Format);
+        }
+        Ok(point)
+    }
+
+    /// One batch of point `point`'s copy, appended in its own hold.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`]; the append's failure.
+    pub(in crate::tree_actor) fn point_bytes(&mut self, point: u64, batch: &[u8]) -> Result<()> {
+        if self.is_stopped() {
+            return Err(Error::Stopped);
+        }
+        self.append_record(Entry::PointBytes { point }, batch)?;
         Ok(())
     }
 
-    /// The step of points `parts`, each begun and copied: one group's, or
+    /// The step of points `parts`, each begun, opened and copied: one group's, or
     /// two of one tree for a rename between them, recorded as one step so
     /// the change lands or loses whole (rule 3e). From what each copy
     /// found: each member's object (a new number for a file no call
@@ -319,21 +467,21 @@ impl TreeActor {
     /// trees; a point that does not apply to the tree; the step's append.
     pub(in crate::tree_actor) fn point_finish(
         &mut self,
-        parts: Vec<(PointStart, Vec<Copied>)>,
+        parts: Vec<(PointStart, u64, Vec<Copied>)>,
     ) -> Result<RecordNo> {
         agentfs_failpoints::hit("tree.point_before_step")?;
         if self.is_stopped() {
             return Err(Error::Stopped);
         }
-        let Some((first, _)) = parts.first() else {
+        let Some((first, ..)) = parts.first() else {
             return Err(Error::Invalid);
         };
         let (tree, reason, by) = (first.tree, first.reason, first.by.clone());
-        if parts.iter().any(|(start, _)| start.tree != tree) {
+        if parts.iter().any(|(start, ..)| start.tree != tree) {
             return Err(Error::Invalid);
         }
         let mut groups = Vec::with_capacity(parts.len());
-        for (start, copied) in parts {
+        for (start, point, copied) in parts {
             let mut members = Vec::with_capacity(copied.len());
             for found in copied {
                 let object = match found.object {
@@ -352,7 +500,7 @@ impl TreeActor {
                 group: start.group.0,
                 form: start.form,
                 members,
-                point: start.point,
+                point,
             });
         }
         let change = Change::Point {
@@ -395,67 +543,12 @@ impl TreeActor {
                 &GroupKey(g.group.clone()),
                 g.members.iter().map(|m| (m.path.clone(), m.object)),
             );
+            self.point_made(tree, &GroupKey(g.group.clone()));
         }
         self.touch(tree, recorded, keys);
         self.count_save(started);
         self.after_step();
         Ok(RecordNo::new(recorded))
-    }
-
-    /// Whether a recovery's point of `group` in `tree` would hold what
-    /// history already does, so it commits nothing (R8.2: a save of nothing
-    /// commits nothing): no step since the built point changed a member,
-    /// and the area holds exactly the built head's members, each with its
-    /// metadata, length and bytes, every piece compared. Any doubt answers
-    /// false, and the recovery point is made.
-    ///
-    /// # Errors
-    ///
-    /// The area's or history's read.
-    pub(in crate::tree_actor) fn group_unchanged(
-        &self,
-        tree: TreeId,
-        group: &GroupKey,
-    ) -> Result<bool> {
-        let form = self.member_of(tree, &group.0)?.3;
-        let area = self.untracked_area(tree)?;
-        let t = self.tree(tree)?;
-        let members = t.group_members(&group.0);
-        let found = area_members(&area, &form, group)?;
-        if !members.iter().map(|(path, _)| path).eq(found.iter()) {
-            return Ok(false);
-        }
-        if members.is_empty() {
-            return Ok(true);
-        }
-        let snapshot = self.history.snapshot();
-        let Some(head) = snapshot.head(tree) else {
-            return Ok(false);
-        };
-        let blobs = Blobs::default();
-        let commit = GitCommit::new(snapshot.repo(), head, &blobs)?;
-        let stores = Stores::new();
-        for (path, object) in members {
-            let (Some(built), Some(meta)) = (t.bytes.built_unchanged(&object), t.meta_of(object))
-            else {
-                return Ok(false);
-            };
-            let fd = match area.open_file(&path) {
-                Ok(fd) => fd,
-                Err(e) if agentfs_os::confined::is_gone(&e) => return Ok(false),
-                Err(e) => return Err(e.into()),
-            };
-            let (found, len) = area_meta(&fd)?;
-            let file = AreaFile(std::fs::File::from(fd), len);
-            if found != *meta
-                || !stores
-                    .store(built.value.keep())
-                    .holds(&built.value, &path, &commit, &file)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// At open, before any close or recovery point: each take's note a stop
@@ -674,22 +767,32 @@ impl TreeActor {
     }
 
     /// Point `start` copied and recorded with the actor's lock held: a
-    /// stop's and a recovery's, when no call runs. A failure is the point's
-    /// loss ([`TreeActor::point_lost`]).
+    /// stop's, a fork's and a recovery's, when no call runs. One that would
+    /// hold what the last does records nothing ([`PointStart::unchanged`]).
+    /// A failure is the point's loss ([`TreeActor::point_lost`]).
     ///
     /// # Errors
     ///
     /// The copy's or the step's failure.
-    pub(in crate::tree_actor) fn point_here(&mut self, start: PointStart) -> Result<RecordNo> {
-        let (tree, group, point) = (start.tree, start.group.clone(), start.point);
+    pub(in crate::tree_actor) fn point_here(
+        &mut self,
+        start: PointStart,
+    ) -> Result<Option<RecordNo>> {
+        let (tree, group) = (start.tree, start.group.clone());
+        if start.unchanged() {
+            self.point_made(tree, &group);
+            return Ok(None);
+        }
+        let mut opened = None;
         let done = (|| {
-            let copied = start.copy(|batch| self.point_bytes(&start, batch))?;
-            self.point_finish(vec![(start, copied)])
+            let point = *opened.insert(self.point_open()?);
+            let copied = start.copy(|batch| self.point_bytes(point, batch))?;
+            self.point_finish(vec![(start, point, copied)])
         })();
         if done.is_err() {
-            self.point_lost(tree, &group, point);
+            self.point_lost(tree, &group, opened);
         }
-        done
+        done.map(Some)
     }
 }
 

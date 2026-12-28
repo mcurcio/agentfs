@@ -104,17 +104,27 @@ use. Its table:
 | `renamed` into or out of the group's names | across two groups always; within one unless the `-journal` is in use (`Renamed`) |
 | `forking` | if a member changed and the `-journal` is not in use (`Fork`): the fork starts from the last point, what SQLite recovers to |
 | `stopping` | if a member changed (`Stop`) |
-| `recovering` | always, every member whole (`Recovery`), named by the volume; the engine asks it only of a group whose files differ from what history holds of it (below) |
+| `recovering` | always, every member whole (`Recovery`), named by the volume |
 
-After a stop that was not clean the engine first compares each group's
-files in the tree's untracked area with its built head, where no step since
-the built point changed a member: the same member names, and each member's
-mode, owner, length and bytes (`Store::holds`). A group that matches makes no
-recovery point (a save of nothing commits nothing); any difference, or a
-group whose last point is not built yet, makes one.
+A point due records nothing where the group is as history holds it: a save of
+nothing commits nothing. Before it appends anything the engine compares the
+group's files in the tree's untracked area with its last point, off the
+actor's lock and with the group's gate held: the same members (each the same file, not only the same name),
+and each member's mode, owner, length and the pieces its calls wrote
+(every piece at a first point and at a recovery; `Store::holds`). So a program
+that opens a WAL database to read it, whose last close makes and unlinks a
+log, or writes the bytes that are there, adds no commit. Any difference, a
+read that fails, or a last point not built yet makes the point.
 
-The first point after an open, and the next after `Triggers::point_lost`
-(a copy that failed), copies every member whole, and so does a point of a
+A cut or an extension of a member counts as written from its new length on,
+so a member cut and grown back is copied as it reads, with its zeros.
+
+A point due is owed until it is said made (`Triggers::point_made`: recorded,
+or found to be what the last one holds). One still owed at the group's next
+ask never began or was dropped on the way, and is due again.
+
+The first point after an open that found the group changed, and the next after
+`Triggers::point_lost` (a copy that failed, or a point owed), copies every member whole, and so does a point of a
 member renamed since the last point (its pieces are kept by path).
 The trait is sealed: a new form is a new `When` or `Keep` arm and a module, and
 the compiler lists every match that must answer it.
@@ -129,9 +139,10 @@ one consumer: `Nothing` appends nothing and mints no receipt, so a write's
 ask takes no lock beyond the actor's and copies nothing of its writer;
 `Save` begins RELEASE's close (its `CloseBegun` record first), the
 only way a close begins. A save due anywhere but a release is refused
-(`Error::Invalid`). `Point` begins the group's point (`point_begin`: its first
-record appended, `Answered::Point`), which the caller copies off the lock with
-the group's gate held and records (`Recording::copy_point`). A group's state
+(`Error::Invalid`). `Point` begins the group's point (`point_begin`:
+`Answered::Point`), which the caller compares with the last off the lock with
+the group's gate held and, where it differs, opens (its first record), copies
+and records (`Recording::copy_point`). A group's state
 is one per group, made at its first member's ask and shared by every member's
 calls; a member is numbered when a call first reports it. The calls' bytes and errnos are those of the engine before
 forms: a golden text of a volume's history and journal
@@ -180,7 +191,7 @@ answers for one file:
 | `remove(name, prior, entries)` | The entries of a name that is gone, whatever `prior` holds |
 | `check_out(to, checkout)` | The store's files of commit `to` in a tree's private checkout; the port owns what the checkout holds now and writes only what differs |
 | `bytes(value, name, commit)` | One file's bytes at a commit |
-| `holds(value, name, commit, file)` | Whether a commit keeps exactly `file`'s bytes for the file: a recovery's check that a member is unchanged since its group's last point. `Pieces` compares piece by piece, reading one at a time; `Lines` compares its blob |
+| `holds(value, name, commit, file, within)` | Whether a commit keeps exactly `file`'s bytes for the file: a point's check that a member is unchanged since its group's last. `within` names the ranges that may differ, `None` every byte. `Pieces` compares piece by piece, reading one at a time; `Lines` compares its blob |
 | `assemble(decided, sources)` | A value the landing rules decided, as the parts of its sources' bytes it is made of, in file order |
 | `extent(written)` | The bytes a point copies for these written ranges |
 

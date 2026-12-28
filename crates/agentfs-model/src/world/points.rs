@@ -12,9 +12,9 @@
 //! | more than [`groups::POINT_AFTER`] bytes written since the last point, none while in use | [`World::member_write`], before the write |
 //! | a rename into or out of a group's names | [`World::rename_member`], after the rename: one commit holding both groups when it crosses two, else none while in use |
 //!
-//! A trigger with no change since the group's last point makes no point: that
-//! point already holds the instant (as a save that changes nothing commits nothing,
-//! R8.2). A member path call that leaves no member of its group open is the group's
+//! A trigger whose group is as its last point holds it, its members and their bytes,
+//! makes no point: that point already holds the instant (as a save that changes
+//! nothing commits nothing, R8.2), whatever calls were made since. A member path call that leaves no member of its group open is the group's
 //! last close too, so no change waits unrecorded with nothing open. While the
 //! `-journal` is in use ([`groups::Groups::in_use`]) no point is made but before
 //! another writer's change and at a rename across two groups.
@@ -163,7 +163,7 @@ impl World {
         }
     }
 
-    /// Makes the point `due` (none if nothing changed since the group's last).
+    /// Makes the point `due`, if one is due.
     fn point_if(&mut self, due: Option<Due>) {
         if let Some(due) = due {
             self.point(&[due]);
@@ -182,7 +182,8 @@ impl World {
     /// One point of each of `dues`' groups, all in one tree and naming one writer:
     /// every recorded member's bytes at this instant, one commit (`Point by
     /// <writer>`) on the tree's head, moving it and queueing the move both ways,
-    /// before the call that made it returns. Two groups share a commit only at a
+    /// before the call that made it returns. None where every group is as its last
+    /// point holds it (R8.2's save of nothing). Two groups share a commit only at a
     /// rename across them, which lands or loses whole (rule 3e).
     fn point(&mut self, dues: &[Due]) {
         let Some(first) = dues.first() else {
@@ -191,6 +192,15 @@ impl World {
         let (t, writer) = (first.tree, first.writer.clone());
         let head = self.head(t);
         let before = self.group_raw(&head);
+        if dues.iter().all(|due| {
+            let held = Point::read(&before, due.group).map(|p| p.members);
+            self.groups.members(t, due.group) == held.unwrap_or_default()
+        }) {
+            for due in dues {
+                self.groups.unchanged(t, due.group);
+            }
+            return;
+        }
         let mut writes = entries::Writes::new();
         let mut made = Vec::new();
         for due in dues {
@@ -199,13 +209,6 @@ impl World {
             made.push((due.group, point));
         }
         let tree = self.tree_writing(Some(&head), &BTreeMap::new(), &writes);
-        if tree == self.tree_of(&head) {
-            // A group with no member and no record: nothing to record (R8.2).
-            for (g, point) in made {
-                self.groups.recorded(t, g, &point);
-            }
-            return;
-        }
         let c = self.commit(&[&head], &tree, &writer, "Point", &self.names.name(t));
         for (g, point) in made {
             self.groups.recorded(t, g, &point);
@@ -508,16 +511,12 @@ impl World {
             return;
         }
         let i = self.group_call(Call::Recover { tree: t });
-        let raw = self.group_raw(&self.head(t));
         for g in groups::GROUPS {
-            let held = Point::read(&raw, g).map(|p| p.members).unwrap_or_default();
-            if self.groups.members(t, g) != held {
-                self.point_if(Some(Due {
-                    tree: t,
-                    group: g,
-                    writer: groups::VOLUME.to_string(),
-                }));
-            }
+            self.point_if(Some(Due {
+                tree: t,
+                group: g,
+                writer: groups::VOLUME.to_string(),
+            }));
         }
         self.group_call_done(i, None);
         // The trace's crash shows its restart's recovery points.
