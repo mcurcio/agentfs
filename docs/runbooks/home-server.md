@@ -432,18 +432,17 @@ The server runs one replica, with no standby: while it is down, every
 volume homed on it waits for it
 ([csi](../csi.md#15-remote-backed-volumes), "Where the home runs").
 
-**What waits.** A pod already serving keeps reading and writing, and its
-node records every change in the volume's cache. Each write to the home
-fails and is tried again (`tree HomeUnreachable`, `tree HomeRetry` in the
-node plugin's log), and `AgentfsHomeUnsettled` fires after 15 minutes. A
-pod that leaves its node stays `Terminating` until the home takes its
-release, so a drain of that node waits; a pod that starts waits in
-`ContainerCreating` (NodePublish `UNAVAILABLE`); CreateVolume answers
-`Unavailable` and the provisioner tries again. All of it goes on by itself
-once the server serves again
-([stuck-pushes](stuck-pushes.md#homes)). Keep a node whose cache is
-leaving Ready meanwhile: a node unready for six minutes is detached by
-force, and its tail lands later only as saves under `fenced/`
+**What waits.** A pod already serving keeps reading and writing, and its node
+records every change in the volume's cache. Each write to the home fails and
+is tried again 15 s later (`tree HomeUnreachable`, `tree HomeRetry` in the
+node plugin's log), and `AgentfsHomeUnsettled` fires after 15 minutes. A pod
+that leaves its node stays `Terminating` until the home takes its release, so
+a drain of that node waits; a pod that starts waits in `ContainerCreating`
+(NodePublish `UNAVAILABLE`); CreateVolume answers `Unavailable` and the
+provisioner tries again. All of it goes on by itself once the server serves
+again ([stuck-pushes](stuck-pushes.md#homes)). Keep a node whose cache is
+leaving Ready meanwhile: a node unready for six minutes is detached by force,
+and its tail lands later only as saves under `fenced/`
 ([stuck-pushes](stuck-pushes.md#the-phase-record)).
 
 **Bring it back.** Find why the pod does not serve:

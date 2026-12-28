@@ -273,7 +273,9 @@ fn launcher_and_publish() -> (Launcher, PublishCap, IntegratorCap) {
     let publish = PublishCap::mint(&minter);
     let by = IntegratorCap::mint(&minter);
     (
-        Launcher::new(minter, cap, PodContext::default()).with_retry(QUICK),
+        Launcher::new(minter, cap, PodContext::default())
+            .with_retry(QUICK)
+            .with_home_away(QUICK.base),
         publish,
         by,
     )

@@ -729,4 +729,8 @@ fn e3_each_refusal_has_its_label() {
     let without = TestHome::without_atomic().unwrap();
     let refused = push(&[&without.url(), &format!("{b}:{ROOT}")]);
     assert_eq!(label_of(&refused), AlarmLabel::NoAtomic);
+    assert_eq!(
+        label_of("git@home: Permission denied (publickey)."),
+        AlarmLabel::Auth
+    );
 }

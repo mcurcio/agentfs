@@ -221,8 +221,10 @@ struct Node {
     closes: usize,
     /// How many times the host asked for its views served.
     opens: usize,
-    /// How long its host waits after a failed call.
+    /// How long its host waits after a call its home refused.
     retry: RetrySchedule,
+    /// The same after one that did not reach its home.
+    home_away: Duration,
     /// The volume's `info/attributes`, when its claim has any.
     attributes: Option<PathBuf>,
 }
@@ -243,6 +245,7 @@ impl Node {
             closes: 0,
             opens: 0,
             retry: QUICK,
+            home_away: QUICK.base,
             attributes: None,
         };
         node.open(made);
@@ -258,7 +261,9 @@ impl Node {
         let cache = self.cache(made);
         let lock = cache.lock().unwrap();
         let (launcher, publish) = launcher_and_publish();
-        let launcher = launcher.with_retry(self.retry);
+        let launcher = launcher
+            .with_retry(self.retry)
+            .with_home_away(self.home_away);
         let (sent, events) = mpsc::channel();
         self.events = events;
         let notify: agentfs_service::HomeNotify = Arc::new(move |event| {
@@ -810,6 +815,48 @@ fn a_leaving_waits_for_no_interval_after_a_failed_call() {
     node.until("settled", |node| node.ended);
 }
 
+/// A serving host asks a home it does not reach again and again, a short
+/// fixed wait apart however long the home is away, and one that refuses a
+/// write, whatever its words, on the schedule. Mutations, each red: ask a home
+/// not reached on the schedule; send again soon after an unexplained refusal.
+#[test]
+fn a_home_away_is_asked_soon_and_a_refusing_one_on_the_schedule() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.host = None;
+    node.retry = RetrySchedule {
+        base: Duration::from_secs(3600),
+        cap: Duration::from_secs(3600),
+    };
+    node.home_away = Duration::from_millis(100);
+    node.open(&made);
+    node.serve();
+    node.until("serving, nothing pending", Node::serving);
+    let away = Node::home_away(&made);
+    node.write("a.txt", b"one\n");
+    node.until_a_call_failed();
+    node.handle_for(Duration::from_secs(1));
+    Node::home_back(&made, &away);
+    let head = node.root_head();
+    node.until("the write staged", |n| {
+        n.serving() && made.line().1.tips().root == head
+    });
+
+    // Refused in words `label_of` does not know.
+    let hidden = |set: &[&str]| git(made.home.path(), &[&["config"], set].concat()).unwrap();
+    hidden(&["receive.hideRefs", "refs/agentfs"]);
+    node.write("a.txt", b"two\n");
+    node.until_a_call_failed();
+    node.handle_for(Duration::from_secs(1));
+    hidden(&["--unset", "receive.hideRefs"]);
+    node.handle_for(Duration::from_secs(1));
+    assert_eq!(
+        made.line().1.tips().root,
+        head,
+        "the schedule waits an hour"
+    );
+}
+
 /// A pod that leaves while its home is down is asked to again and again;
 /// once the home is back the first of those calls ends it, whatever is left
 /// of the retry schedule's wait, a restart's confirm among what waited.
@@ -825,6 +872,7 @@ fn a_repeated_unpublish_asks_a_sleeping_home_at_once() {
         let mut node = Node::new(&made, "pod-a");
         node.host = None;
         node.retry = slow;
+        node.home_away = slow.base;
         node.open(&made);
         node.serve();
         let away = Node::home_away(&made);
@@ -860,6 +908,7 @@ fn a_repeated_publish_asks_a_sleeping_home_at_once() {
         base: Duration::from_secs(3600),
         cap: Duration::from_secs(3600),
     };
+    node.home_away = node.retry.base;
     node.open(&made);
     let away = Node::home_away(&made);
     assert_eq!(node.publish(), Answer::Unavailable(None));
@@ -884,6 +933,7 @@ fn a_timer_of_an_ended_wait_wakes_nothing() {
         base: wait,
         cap: wait,
     };
+    node.home_away = wait;
     node.open(&made);
     node.serve();
     let away = Node::home_away(&made);

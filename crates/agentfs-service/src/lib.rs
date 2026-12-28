@@ -46,7 +46,7 @@ pub use self::home_host::{
 };
 pub use self::hooks::{HookRefusal, inbox_pre_receive, server_pre_receive};
 pub use self::integrate::{IntegrateError, Integrated, TakeFailing};
-pub use self::launch::{Launcher, end_fork, init};
+pub use self::launch::{HOME_AWAY_RETRY, Launcher, end_fork, init};
 pub use self::mirrors::{CredentialUnderView, MirrorStatus, credentials_under};
 pub use self::patches::{Fetch, FetchHold, QueueRun, fetch_inbox, queue_status};
 pub use self::recover::{RecoverError, Restored, revert_key};

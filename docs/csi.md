@@ -1496,7 +1496,7 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   reply judged landed, a restart resuming its pending write, a fenced
   unpublish waiting for its save, a publish while leaving waiting, the
   followers seeing only landed values, a live fork holding the release, a
-  failing home retried on its schedule); the phase machine over every pair
+  home that was away asked soon and one that refuses on the schedule); the phase machine over every pair
   (`agentfs-volume`'s `phase` tests); `agentfs host --home` against a local
   bare home (`crates/agentfs-cli/tests/launcher_host.rs`: from publish to
   removal, end of input never releasing the line, an `open` waiting until
@@ -1825,7 +1825,7 @@ The host prints `tree HomePublished`, `tree HomeLanded: <volume>: the home
 <remote>'s line is take at <value>`, `tree CacheLaidOut: <volume>: at
 <value> of the home <remote>` and `tree HomeLanded: ... stage at <value>`
 on the way. An unreachable home, a redirect or another volume's line keeps
-it waiting, retried on its schedule (`tree HomeUnreachable`, `tree
+it waiting, retried (`tree HomeUnreachable`, `tree HomeRetry`, `tree
 HomeRefused`). Every lay-out records its own `VolumeStaged`, even over a
 row staged for a pod that died. The history is whole (the owner,
 2026-12-08: "Q2. Full history"): every lay-out fetches it, and a restore, a
@@ -1858,10 +1858,12 @@ claim's `csi.json`, login and settings go too (`volume <handle> left this
 node: ...`). The next NodeUnpublish answers OK. Until then the old pod
 stays `Terminating`, and a drain ends only once the home holds everything.
 Each NodeUnpublish also asks a home that failed again at once, and so does
-each NodePublish of a pod that waits for its cache to be laid out. The
-kubelet repeats either at most about two minutes apart, so the home is asked
-that soon after it is back, not after the retry schedule's wait of up to 15
-minutes. The pod then leaves at a later call, two or three in all.
+each NodePublish of a pod that waits for its cache to be laid out. The kubelet
+repeats either at most about two minutes apart, so a home that refused, and
+would else wait up to 15 minutes, is asked that soon after it is mended; one
+that was only away is asked every 15 s
+([remotes](remotes.md#how-often-a-remote-is-synced)). The pod then leaves at a
+later call, two or three in all.
 
 The new pod waits for the same moment at the attach step (§2, §7).
 Kubernetes attaches a ReadWriteOncePod volume to one node at a time, and
