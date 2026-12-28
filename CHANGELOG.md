@@ -22,10 +22,12 @@ design was reviewed on 2026-10-12.
   root's file, which no history held. That landing now waits, and
   `tree TakeFailed` names the file to move away.
 
-- **Leaving a recorded database out of history overwrote it with zeros.** With
-  `-agentfs` on a database a volume already recorded, the next open wrote an
-  empty file of the same length over it. It now leaves history with its files
-  untouched.
+- **The git server could store a growing file's history a thousand times too
+  large.** Two files saved together could make a push of over 100 objects,
+  which git keeps as it came: one file's version record stayed a delta of the
+  other's for good. The server now lets each clean-up judge pushes of up to
+  500 objects again. Records already stored that way stay so
+  (docs/runbooks/home-server.md, "The server's disk").
 
 - **A pod could never take or release its volume when its home had just lost
   that very write.** Written again within the same second it was the same

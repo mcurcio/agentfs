@@ -305,6 +305,20 @@ ones hold half its number of objects. It never drops an unreachable object.
 A repository's own `maintenance.*` settings override that; its `gc.auto`
 does not.
 
+A push of fewer than 500 objects is stored loose until then; a larger one is
+a pack from the start, and git keeps the deltas its sender chose. While that
+limit was git's own 100, two files saved together could each time leave one
+file's version record stored as a delta of the other's, about its whole
+compressed size. To see whether a repository holds many, look for versions of
+one `lines/` path whose `%(deltabase)` in `git cat-file --batch-check` is an
+object of another path; a version not packed yet has none. They stay so, and
+cost only disk: grow the claim for them. Do not rewrite the repository by hand
+while it takes pushes: a clean-up that starts meanwhile removes the rewrite's
+unfinished pack.
+
+The other cost of the limit: a push of 100 to 499 objects that holds many
+versions of a large file keeps each whole until the next clean-up.
+
 A clean-up writes the merged pack before it removes the old ones, so it
 needs their size free, with a twentieth of the disk to spare. Without that
 room it is skipped, and the `git-server` container logs

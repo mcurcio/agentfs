@@ -52,6 +52,15 @@
 	# by walking every file of the volume: its cost does not grow with the
 	# volume. A push of more than 1,000 commits is walked whole.
 	connectivityCheck = auto
+[receive]
+	# A push of fewer objects is stored loose, for the next clean-up to pack.
+	# git keeps a larger one as the pack it came in, and never judges its
+	# deltas again: a file's version record, which grows with every save, sent
+	# beside another file's can be a delta of that one, over 1,000 times the
+	# size of a delta of its own last version. git's own limit is 100, which
+	# two saved files pass. The cost: each object is synced alone, and many
+	# versions of a large file in one push stay whole until that clean-up.
+	unpackLimit = 500
 [http]
 	receivepack = true
 [safe]

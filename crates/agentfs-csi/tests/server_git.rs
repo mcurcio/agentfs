@@ -310,6 +310,78 @@ fn a_push_merges_small_packs_and_drops_nothing() {
     }
 }
 
+/// A file's version record after `saves` saves, as history keeps it: an
+/// entry per save, the versions of files saved together close to each other.
+fn record(file: usize, saves: usize) -> String {
+    let version = |n: usize| 1_000_000 + 97 * n + 7 * file;
+    (1..saves)
+        .map(|n| {
+            format!(
+                "{{\"version\":\"{}:1\",\"count\":1,\"over\":\"{}:1\"}},",
+                version(n),
+                version(n - 1)
+            )
+        })
+        .collect()
+}
+
+/// Two files saved together, push after push, each push of over 100
+/// objects: once cleaned up, every version of a file's record but the first
+/// few is a delta of that record, never of the other file's.
+/// Mutation: drop `receive.unpackLimit` → red.
+#[test]
+fn records_pushed_together_are_deltas_of_their_own() {
+    const PUSHES: usize = 12;
+    const FILES: [&str; 2] = ["ab/cd/state/a.heartbeat", "12/34/cron/b_heartbeat"];
+    let dir = tempfile::tempdir().unwrap();
+    let work = bare(&dir.path().join("work.git"));
+    let server = server(&dir.path().join("server.git"));
+    ok(&server, &["config", "maintenance.auto", "false"], None);
+    let mut records: Vec<Vec<String>> = vec![Vec::new(); FILES.len()];
+    for push in 0..PUSHES {
+        let mut save = format!(
+            "commit refs/heads/main\ncommitter t <t@example.invalid> {} +0000\ndata 0\n",
+            1_000_000_000 + push
+        );
+        if push > 0 {
+            save.push_str("from refs/heads/main^0\n");
+        }
+        let mut file = |path: &str, text: &str| {
+            save.push_str(&format!(
+                "M 100644 inline {path}\ndata {}\n{text}\n",
+                text.len()
+            ));
+        };
+        for (n, path) in FILES.iter().enumerate() {
+            file(&format!("files/{path}"), &format!("{push}"));
+            file(&format!("lines/{path}"), &record(n, 2000 + push));
+        }
+        for name in 0..100 {
+            file(&format!("names/{push}/{name}"), &format!("{push} {name}"));
+        }
+        ok(&work, &["fast-import", "--quiet"], Some(&save));
+        assert!(lands(&work, &server, "main", "main"));
+        for (n, path) in FILES.iter().enumerate() {
+            let record = format!("main:lines/{path}");
+            records[n].push(ok(&work, &["rev-parse", &record], None));
+        }
+        if push % 4 == 3 {
+            let task = ["maintenance", "run", "--task=geometric-repack", "--quiet"];
+            ok(&server, &task, None);
+        }
+    }
+    for own in &records {
+        let format = "--batch-check=%(deltabase)";
+        let bases = ok(&server, &["cat-file", format], Some(&own.join("\n")));
+        let deltas = bases
+            .lines()
+            .filter(|base| own.iter().any(|o| o == base))
+            .count();
+        // One each clean-up may start a chain anew.
+        assert!(deltas >= PUSHES - 3, "{deltas} of {PUSHES}: {bases}");
+    }
+}
+
 /// The server's `pre-auto-gc` hook decides on every clean-up: git asks it
 /// before a merge, and runs none it refuses (the hook itself:
 /// agentfs-cli's tests/server_hook.rs).
