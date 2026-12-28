@@ -201,7 +201,8 @@ pid=
 kill "$client"
 wait "$client" 2>/dev/null || true
 client=
-kill -KILL "$writer"
+# The dead mount may have failed the writer's save already, which ends it.
+kill -KILL "$writer" 2>/dev/null || true
 wait "$writer" 2>/dev/null || true
 writer=
 "$bin" --state "$work/state" init --volume t
@@ -328,6 +329,9 @@ git --git-dir="$git_dir" log --format=%s "refs/agentfs/trees/$unkeyed" | grep -F
 : >"$work/term.log"
 # The root alone: no fork, so no queue entry holds the release back, and the
 # drain's detach is all that stands between the stop and the release.
+# History is built behind the calls, so until this mount's VolumeStaged is
+# built the volume's row still ends in the last stop's VolumeReleased.
+staged_on=$(git --git-dir="$git_dir" rev-parse refs/agentfs/volume)
 "$bin" --state "$work/state" mount "$work/main" >>"$work/term.log" 2>&1 &
 pid=$!
 for _ in $(seq 1 200); do
@@ -358,13 +362,19 @@ test -f "$work/ack"
 kill -TERM "$pid"
 released=
 for _ in $(seq 1 300); do
-    kind=$(git --git-dir="$git_dir" log -1 --format='%(trailers:key=Agentfs-Kind,valueonly)' \
+    row=$(git --git-dir="$git_dir" log -1 --format='%H %(trailers:key=Agentfs-Kind,valueonly)' \
         refs/agentfs/volume 2>/dev/null || true)
-    if [ "$kind" = VolumeReleased ]; then released=1; break; fi
+    # This stop's release, and the root it was built with: a batch's refs move
+    # one by one, the volume's perhaps first.
+    if [ "${row#* }" = VolumeReleased ] && [ "${row%% *}" != "$staged_on" ] &&
+        tree_git_file "$git_dir" root held >/dev/null 2>&1; then
+        released=1
+        break
+    fi
     kill -0 "$pid"
     sleep 0.1
 done
-test -n "$released" || { echo "SIGTERM did not release the volume" >&2; exit 1; }
+test -n "$released" || { echo "SIGTERM did not release the volume with the held file saved" >&2; exit 1; }
 # Saved by the drain while the file is still open: in the root's history now.
 test "$(tree_git_file "$git_dir" root held | wc -c)" -eq 4096
 test -z "$(tree_git_file "$git_dir" root held | tr -d h)"
