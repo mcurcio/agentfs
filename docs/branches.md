@@ -131,7 +131,7 @@ refuses it, so it is never applied twice. A retry branch is made before the
 publish that names it, and found there if it is made again. The branch's
 repository in the state area, `<state>/branches/<remote>.git`, is a cache.
 Losing it costs a fetch, and a publish recorded and not yet on the branch is
-made anew; a refused commit that the branch no longer holds either is then
+made again as it was; a refused commit that the branch no longer holds either is then
 told without its retry branch.
 
 The branch is followed once the start's own changes (the [patch
@@ -153,18 +153,16 @@ node at any time, so the home must know what the branch was sent:
 - **Someone's commit still lands while the home is down.** The branch only has
   to be readable. Its verdict follows once the home answers.
 - **After a move the next node goes on** from the home's record: a commit that
-  landed is not landed again, one that arrived in between lands there, and the
-  publish recorded last is sent if it never arrived.
+  landed is not landed again, and one that arrived in between lands there. The
+  publish recorded last is made again, the very same commit, and sent if it
+  never arrived. So a push the first node had begun may arrive as late as it
+  likes: it is known for agentfs's own.
 - **A node that lost the volume leaves the branch**: once it finds that
   another host holds the home's line, it sends nothing more and prints
   `BranchStopped`. What it landed and the home never took is judged again by
   the host that holds the volume.
 - **It costs the home two more writes for each publish**, one before the push
   and one after it.
-
-A push that a lost node had already begun can still arrive late. If it does,
-the host that holds the volume takes it for someone's commit and judges it by
-the same rules: it lands, or is refused and kept on a retry branch.
 
 ## When it stops
 

@@ -132,6 +132,7 @@ impl FilesBranches {
                 published: None,
                 plain: None,
                 row: None,
+                trouble: Trouble::default(),
             };
             branches.running.push(Running {
                 status,
@@ -279,6 +280,32 @@ struct Worker {
     plain: Option<(CommitId, PlainTree)>,
     /// The row as it stands, and a built point that holds it.
     row: Option<(BranchRow, BuiltPoint)>,
+    /// The stop or failure last told, until the branch is up to date.
+    trouble: Trouble,
+}
+
+/// What an operator was told is wrong, until the branch is up to date.
+#[derive(Default)]
+struct Trouble(Option<FilesBranchState>);
+
+impl Trouble {
+    /// The line for `state` at the branch `at`: one it stopped or failed
+    /// with, said once, or that it is up to date after one, whatever came
+    /// between.
+    fn hears(&mut self, at: &str, state: &FilesBranchState) -> Option<String> {
+        let line = match state {
+            _ if self.0.as_ref() == Some(state) => return None,
+            FilesBranchState::Stopped(why) => format!("tree BranchStopped: {at}: {why}"),
+            FilesBranchState::Failed(why) => format!("tree BranchFailed: {at}: {why}; retried"),
+            FilesBranchState::UpToDate => {
+                self.0.take()?;
+                return Some(format!("tree BranchRecovered: {at}"));
+            }
+            _ => return None,
+        };
+        self.0 = Some(state.clone());
+        Some(line)
+    }
 }
 
 /// Why a fenced cache's branch is left alone.
@@ -293,12 +320,12 @@ impl Worker {
         let mut due = Instant::now();
         let mut waited_for = None;
         loop {
-            // What is built before the facts are read: anything recorded
-            // after it wakes the wait below.
             if self.gate.as_ref().is_some_and(|gate| gate.closed()) {
                 self.tell(FilesBranchState::Stopped(FENCED));
                 return;
             }
+            // What is built before the facts are read: anything recorded
+            // after it wakes the wait below.
             let seen = self.source.carried().map(|carried| carried.at);
             let check = Instant::now() >= due;
             if check {
@@ -387,7 +414,7 @@ impl Worker {
 
     /// `why` told, and the wait before the branch is read and tried again.
     fn failed(
-        &self,
+        &mut self,
         why: &Failure,
         failures: &mut u32,
         read: &mut Option<Option<CommitId>>,
@@ -398,27 +425,13 @@ impl Worker {
         self.source.rest(self.retry.delay(*failures))
     }
 
-    /// The state shared, and a line where it became one to act on.
-    fn tell(&self, state: FilesBranchState) {
-        let mut status = lock(&self.status);
-        if status.state == state {
-            return;
-        }
+    /// The state shared, and its line, if it has one.
+    fn tell(&mut self, state: FilesBranchState) {
         let at = format!("{} {}", self.spec.name, self.files.branch);
-        match &state {
-            FilesBranchState::Stopped(why) => eprintln!("tree BranchStopped: {at}: {why}"),
-            FilesBranchState::Failed(why) => eprintln!("tree BranchFailed: {at}: {why}; retried"),
-            FilesBranchState::UpToDate
-                if matches!(
-                    status.state,
-                    FilesBranchState::Stopped(_) | FilesBranchState::Failed(_)
-                ) =>
-            {
-                eprintln!("tree BranchRecovered: {at}");
-            }
-            _ => {}
+        if let Some(line) = self.trouble.hears(&at, &state) {
+            eprintln!("{line}");
         }
-        status.state = state;
+        lock(&self.status).state = state;
     }
 
     fn recording(&self) -> Result<Arc<Recording>, Failure> {
@@ -510,11 +523,11 @@ impl Worker {
                     let bound = self.bound(bound)?;
                     let retries = self.retries(bound, &row)?;
                     let tree = self.plain(&bound.repo, version)?;
+                    let at = now();
                     let message = branch::message(version, &row.untold, &retries);
-                    let commit =
-                        bound
-                            .repo
-                            .publish(on, &self.files.folder, tree, &message, now())?;
+                    let commit = bound
+                        .repo
+                        .publish(on, &self.files.folder, tree, &message, at)?;
                     // One that did not would be made again without end.
                     if !bound.repo.shows(commit, &self.files.folder, tree)? {
                         return Err(StoreError::Damaged(format!(
@@ -526,6 +539,8 @@ impl Worker {
                         commit,
                         version,
                         on,
+                        at,
+                        retries,
                     }))?;
                 }
                 Step::Send(_) if !self.home_holds(Instant::now()) => {
@@ -542,20 +557,37 @@ impl Worker {
                             ),
                         });
                     }
-                    if bound.repo.holds(publish.commit) {
+                    if bound.repo.holds(publish.commit) || self.again(bound, &row, &publish)? {
                         self.published = Some(Instant::now());
                         self.send(bound, publish.commit)?;
                         sent = Some(publish.commit);
                         // The branch says whether it arrived.
                         *read = None;
                     } else {
-                        // Lost with the cache, and not on the branch: another
+                        // Made by a release that made it otherwise: another
                         // is made on the same commit, so only one can arrive.
                         self.record(&BranchEvent::Dropped)?;
                     }
                 }
             }
         }
+    }
+
+    /// The publish being sent made again where it went with a cache; `false`
+    /// where what it is made of gives another commit here.
+    fn again(
+        &mut self,
+        bound: &Bound,
+        row: &BranchRow,
+        publish: &Publish,
+    ) -> Result<bool, Failure> {
+        let tree = self.plain(&bound.repo, publish.version)?;
+        let message = branch::message(publish.version, &row.untold, &publish.retries);
+        let folder = &self.files.folder;
+        let made = bound
+            .repo
+            .publish(publish.on, folder, tree, &message, publish.at)?;
+        Ok(made == publish.commit)
     }
 
     fn bound<'a>(&self, bound: &'a mut Option<Bound>) -> Result<&'a mut Bound, Failure> {
@@ -587,7 +619,7 @@ impl Worker {
         Ok(Tip {
             commit: at,
             folder: repo.has(at, &self.files.folder)?,
-            sent: match row.sending {
+            sent: match &row.sending {
                 Some(sending) => repo.reaches(at, sending.commit)?,
                 None => false,
             },
@@ -711,4 +743,29 @@ fn now() -> i64 {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trouble_is_said_once_and_its_end_whatever_came_between() {
+        let mut trouble = Trouble::default();
+        let failed = FilesBranchState::Failed("refused".to_owned());
+        let mut said = |state: &FilesBranchState| {
+            let line = trouble.hears("site main", state);
+            line.map(|line| line.split(':').next().unwrap_or_default().to_owned())
+        };
+        assert_eq!(said(&FilesBranchState::UpToDate), None);
+        assert_eq!(said(&failed).as_deref(), Some("tree BranchFailed"));
+        assert_eq!(said(&FilesBranchState::AwaitingHome), None);
+        assert_eq!(said(&failed), None);
+        let stopped = FilesBranchState::Stopped(FENCED);
+        assert_eq!(said(&stopped).as_deref(), Some("tree BranchStopped"));
+        assert_eq!(said(&FilesBranchState::Resting), None);
+        let up = said(&FilesBranchState::UpToDate);
+        assert_eq!(up.as_deref(), Some("tree BranchRecovered"));
+        assert_eq!(said(&FilesBranchState::UpToDate), None);
+    }
 }

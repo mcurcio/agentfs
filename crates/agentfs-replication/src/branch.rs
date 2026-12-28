@@ -97,11 +97,11 @@ pub fn next(
         Some(None) => return Step::Stopped(Stop::NoBranch),
         Some(Some(tip)) => tip,
     };
-    if let Some(sending) = row.sending {
+    if let Some(sending) = &row.sending {
         return if tip.sent {
             Step::Confirm
         } else if tip.commit == sending.on {
-            Step::Send(sending)
+            Step::Send(sending.clone())
         } else {
             Step::Drop
         };
@@ -250,6 +250,8 @@ mod tests {
             commit: c(2),
             version: c(102),
             on: c(1),
+            at: 0,
+            retries: vec![],
         }
     }
 

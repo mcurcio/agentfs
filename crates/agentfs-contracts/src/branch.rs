@@ -82,12 +82,20 @@ pub struct Settled {
 }
 
 /// One publish: a commit showing `version`'s files, on the branch's commit
-/// `on`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `on`. With the verdicts it tells (the row's `untold`) it holds all that
+/// the commit is made of, so a host without the commit makes the same one
+/// again, and never takes it for someone's when it arrives late.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publish {
     pub commit: CommitId,
     pub version: CommitId,
     pub on: CommitId,
+    /// Its date, in Unix seconds.
+    #[serde(default)]
+    pub at: i64,
+    /// The refused commits whose retry branches its message names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retries: Vec<CommitId>,
 }
 
 /// A verdict on the branch's commit `commit`, and on `also`, those judged
@@ -190,7 +198,7 @@ impl BranchRow {
                     ..Self::default()
                 };
             }
-            BranchEvent::Sending(publish) => self.sending = Some(*publish),
+            BranchEvent::Sending(publish) => self.sending = Some(publish.clone()),
             BranchEvent::Confirmed => {
                 let Some(sent) = self.sending.take() else {
                     return false;
@@ -306,6 +314,8 @@ mod tests {
             commit: commit(3),
             version: commit(8),
             on: commit(2),
+            at: 0,
+            retries: Vec::new(),
         })));
         assert_eq!(row.untold.len(), 1);
         assert!(row.apply(&BranchEvent::Confirmed));

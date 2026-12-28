@@ -55,11 +55,12 @@ impl HomeGate {
     }
 
     /// The home's line holds this cache's values through `through`, the last
-    /// landed write's built point, and once `fenced` nothing more is sent.
+    /// landed write's built point, lower than before where the home lost
+    /// writes; and once `fenced` nothing more is sent.
     pub(crate) fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
         let mut state = self.lock();
         state.closed |= fenced;
-        state.through = state.through.max(through);
+        state.through = through;
         drop(state);
         self.changed.notify_all();
     }
@@ -133,13 +134,16 @@ mod tests {
         assert_eq!(gate.wait(BuiltPoint(4), Until::Stop), Pass::NotYet);
         assert_eq!(gate.wait(BuiltPoint(4), Until::StopOr(far)), Pass::NotYet);
         // A last attempt waits on through the stop.
-        assert_eq!(
-            gate.wait(BuiltPoint(4), Until::Deadline(soon())),
-            Pass::NotYet
-        );
+        let asked = Instant::now();
+        let last = Until::Deadline(asked + Duration::from_millis(20));
+        assert_eq!(gate.wait(BuiltPoint(4), last), Pass::NotYet);
+        assert!(asked.elapsed() >= Duration::from_millis(20));
+        // The home lost writes.
+        gate.lead(Some(BuiltPoint(2)), false);
+        assert_eq!(gate.wait(BuiltPoint(3), Until::Stop), Pass::NotYet);
         gate.lead(None, true);
         assert!(gate.closed());
-        assert_eq!(gate.wait(BuiltPoint(3), Until::Stop), Pass::Closed);
+        assert_eq!(gate.wait(BuiltPoint(2), Until::Stop), Pass::Closed);
     }
 
     #[test]

@@ -710,7 +710,7 @@ impl HomeHost {
             HomeEvent::ViewOpened => {
                 self.apply(PhaseEvent::ViewOpened, &mut turn)?;
                 // After the start's patches, as a volume with no home; never
-                // in a fenced cache, whose records reach nobody.
+                // in a fenced cache: the line's holder follows the branch.
                 if matches!(self.phase(), Some(Phase::Serving { .. }))
                     && let Some(domains) = &mut self.domains
                 {
@@ -1454,6 +1454,7 @@ impl HomeHost {
                     stats.unsettled_since.get_or_insert_with(Instant::now);
                 });
                 self.landed = Some(line);
+                self.lead_followers();
                 self.apply(PhaseEvent::Judged(Judgment::Behind(value)), turn)?;
             }
             Answered::Judged(Ok(Judged::Overtaken { by })) => {
@@ -1582,16 +1583,15 @@ impl HomeHost {
         self.lead_followers();
     }
 
-    /// The followers' gate at the last landed write's built point: only a
-    /// stage's or a release's (a take's tips are another cache's points).
+    /// The followers' gate at the last landed write's built point: a stage's
+    /// or a release's, none at a take, whose tips are another cache's points.
     fn lead_followers(&self) {
         let (Some(landed), Some(domains)) = (&self.landed, &self.domains) else {
             return;
         };
-        if matches!(landed.line().kind(), LineKind::Stage | LineKind::Release)
-            && !matches!(self.phase(), Some(Phase::Fenced { .. }))
-        {
-            domains.lead(Some(landed.line().tips().at), false);
+        if !matches!(self.phase(), Some(Phase::Fenced { .. })) {
+            let ours = matches!(landed.line().kind(), LineKind::Stage | LineKind::Release);
+            domains.lead(ours.then(|| landed.line().tips().at), false);
         }
     }
 
