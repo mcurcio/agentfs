@@ -30,7 +30,7 @@
 //! that walk short, but git reads no commit-graph from a shallow
 //! repository, and a home that lost a line refuses it from a repository
 //! still shallow at it. So a push whose whole history is held here passes
-//! over the shallow marks ([`GitProgram::history_held`]).
+//! over the shallow marks ([`GitProgram::marks_for`]).
 //!
 //! The login: `agentfsCredentials` is read (re-read when its file changes)
 //! and written as one line of git's `credential-store` format, 0400, beside
@@ -154,6 +154,9 @@ const FETCHED_ONE: &str = "refs/keep/fetched/";
 /// git reads no shallow marks: its own switch for a child that must see a
 /// repository whole (`git --shallow-file ""`, as fetch-pack starts one).
 const NO_SHALLOW: (&str, &str) = ("GIT_SHALLOW_FILE", "");
+/// The marks a push reads when it needs only some ([`Marks::Fewer`]), in the
+/// kept repository.
+const MARKS_LEFT: &str = "agentfs-marks";
 /// Where [`GitProgram::fetch_branch`] keeps a published branch.
 const FETCHED_BRANCH: &str = "refs/fetched/";
 /// The last line commit written.
@@ -1032,9 +1035,11 @@ impl Remote for GitProgram {
         if updates.is_empty() {
             return Ok(Pushed::Landed);
         }
-        let whole = self.history_held(updates);
+        let marks = self.marks_for(updates);
         // git measures nothing whole past a shallow mark: a take goes as it is.
-        if whole && let Some(refused) = self.send_ahead(updates)? {
+        if marks == Marks::PassedOver
+            && let Some(refused) = self.send_ahead(updates)?
+        {
             return Ok(refused);
         }
         let url = self.url().to_owned();
@@ -1064,7 +1069,15 @@ impl Remote for GitProgram {
                 .map(|u| format!("{}:{}", u.to(), u.name().as_str())),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let env: &[(&str, &str)] = if whole { &[NO_SHALLOW] } else { &[] };
+        let left;
+        let env: &[(&str, &str)] = match &marks {
+            Marks::PassedOver => &[NO_SHALLOW],
+            Marks::Read => &[],
+            Marks::Fewer(file) => {
+                left = [(NO_SHALLOW.0, file.as_str())];
+                &left
+            }
+        };
         let pushed = self
             .network_with(&self.kept, &args, env)
             .and_then(|out| self.pushed(&out));
@@ -1483,7 +1496,51 @@ impl LineObjects for GitProgram {
     }
 }
 
+/// Which of the kept repository's shallow marks a push reads.
+#[derive(Debug, PartialEq, Eq)]
+enum Marks {
+    /// None: this side holds every history git walks.
+    PassedOver,
+    /// All of them.
+    Read,
+    /// The ones in this file: those whose history is not all here.
+    Fewer(String),
+}
+
 impl GitProgram {
+    /// The shallow marks a push of `updates` reads: none when it needs none
+    /// ([`GitProgram::history_held`]). Else, when the history of all it
+    /// sends is here and only a replaced value's is not, only the marks on
+    /// commits whose own history is not here. A home refuses what it is sent
+    /// under a mark none of its refs reaches (`shallow update not allowed`),
+    /// at every retry, and a mark outlives its use: a line read at depth 1,
+    /// lost by the home, then written again within its second is the same
+    /// commit, still marked. A failure reads them all.
+    fn marks_for(&self, updates: &[RefUpdate]) -> Marks {
+        if self.history_held(updates) {
+            return Marks::PassedOver;
+        }
+        let sent: Vec<String> = updates.iter().map(|u| u.to().to_string()).collect();
+        let Ok(marks) = std::fs::read_to_string(self.kept.join("shallow")) else {
+            return Marks::Read;
+        };
+        if !self.whole(&sent) {
+            return Marks::Read;
+        }
+        let left: Vec<&str> = marks
+            .lines()
+            .filter(|mark| !self.whole(&[(*mark).to_owned()]))
+            .collect();
+        if left.len() == marks.lines().count() {
+            return Marks::Read;
+        }
+        let file = self.kept.join(MARKS_LEFT);
+        match (std::fs::write(&file, left.join("\n") + "\n"), file.to_str()) {
+            (Ok(()), Some(file)) => Marks::Fewer(file.to_owned()),
+            _ => Marks::Read,
+        }
+    }
+
     /// Whether the kept repository's shallow marks can be passed over for a
     /// push of `updates`: this side holds the whole history of every commit
     /// it sends and of every value it replaces, both of which git walks. A
@@ -1493,11 +1550,8 @@ impl GitProgram {
     /// a take, sent before the history it takes is fetched. A failure uses
     /// them.
     ///
-    /// One walk to what the state area's refs reach, as git checks what a
-    /// fetch brought. It runs in the state area, which is never shallow,
-    /// with the kept repository's objects lent to it, since a take's parent
-    /// is a line only that one holds. A replaced value held nowhere here is
-    /// left out (`--ignore-missing`): git cannot walk it either.
+    /// A replaced value held nowhere here is left out: git cannot walk it
+    /// either.
     fn history_held(&self, updates: &[RefUpdate]) -> bool {
         if !self.kept.join("shallow").exists() {
             return true;
@@ -1515,8 +1569,17 @@ impl GitProgram {
                 }
             }
         }
+        self.whole(&walked)
+    }
+
+    /// Whether this side holds the whole history of each of `commits` that
+    /// it has (`--ignore-missing`). One walk to what the state area's refs
+    /// reach, as git checks what a fetch brought. It runs in the state area,
+    /// which is never shallow, with the kept repository's objects lent to
+    /// it, since a take's parent is a line only that one holds.
+    fn whole(&self, commits: &[String]) -> bool {
         let mut args = vec!["rev-list", "--quiet", "--ignore-missing"];
-        args.extend(walked.iter().map(String::as_str));
+        args.extend(commits.iter().map(String::as_str));
         args.extend(["--not", "--all"]);
         let kept_objects = self.kept.join("objects").display().to_string();
         let lent = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", kept_objects.as_str())];

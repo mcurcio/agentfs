@@ -112,3 +112,40 @@ fn a_push_reads_the_marks_only_without_its_history() {
     assert_eq!(last(), "", "the history is fetched");
     assert_eq!(std::fs::read_to_string(&marks).unwrap(), marked);
 }
+
+/// B reads the line A released, at depth 1, so it is marked. The home loses
+/// that release and goes back to A's take, which B reads too; B holds the
+/// release's history by then, but not that of the take. B sends the release
+/// again, the same commit: its own mark is left out, or the home refuses it
+/// (`shallow update not allowed`), and the take's is read, or git cannot
+/// walk it. Mutations: read every mark, or none, in place of the ones left →
+/// red.
+#[test]
+fn a_line_the_home_lost_goes_again_without_its_own_mark() {
+    let home = TestHome::new().unwrap();
+    let (a_node, b_node) = (Node::new(), Node::new());
+    let mut a = a_node.open(&home.url());
+    let root = a_commit(&a, "root");
+    let made = a
+        .write_line(&LineCommit::create(volume(), tips(root)))
+        .unwrap();
+    let take = LineCommit::take(volume(), hold("pod-a"), made, None, tips(root));
+    let a_take = a.write_line(&take).unwrap();
+    let release = LineCommit::release(volume(), hold("pod-a"), a_take, tips(root));
+    let released = a.write_line(&release).unwrap();
+    for (line, was) in [(made, None), (a_take, Some(made)), (released, Some(a_take))] {
+        let sent = a.push(&[RefUpdate::line(&prefix(), &line, was.as_ref())], true);
+        assert_eq!(sent, Ok(Pushed::Landed));
+    }
+
+    let mut b = b_node.open(&home.url());
+    b.fetch(&[prefix().line()], Depth::One).unwrap();
+    b.fetch(&[prefix().line()], Depth::Full).unwrap();
+    home.operator_write(prefix().line().as_str(), &a_take.to_string())
+        .unwrap();
+    b.fetch(&[prefix().line()], Depth::One).unwrap();
+    let update = [RefUpdate::line(&prefix(), &released, Some(&a_take))];
+    assert_eq!(b.push(&update, true), Ok(Pushed::Landed));
+    let marks = std::fs::read_to_string(b.kept.join("shallow")).unwrap();
+    assert_eq!(marks.lines().count(), 2, "no push edits a mark");
+}
