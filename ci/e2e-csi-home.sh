@@ -52,7 +52,9 @@
 #   d. the host on B killed with SIGKILL is started again on B's cache: the
 #      pod still reads and writes, the cache is not laid out again, the
 #      home's line still names B's pod and its volume row one VolumeStaged
-#      for the pod;
+#      for the pod; then the claim's rules are edited again and the pod is
+#      deleted while A is cordoned: the new pod on B is served the cache kept
+#      there, by the new rules;
 #   e. a fork claim of the volume, provisioned on A, which holds only its
 #      settled cache, is refused: forks of remote-backed volumes are not
 #      built;
@@ -555,6 +557,27 @@ assert_eq 1 "$(plugin_log "$NODE_B" | grep -c -F "tree CacheLaidOut: $V: at ")" 
 assert_eq 1 "$(staged)" "the home's volume row still names one VolumeStaged for the pod"
 assert_eq "$P2_UID held" "$(line_field "$LINE" Hold) $(line_field "$LINE" State)" \
   "the home's line still names the pod on B: the restart took nothing"
+
+step "(d2) the pod restarted on B takes the rules edited since, on the cache kept there"
+in_pod "$P2" 'printf five > /data/old.bak'
+until_ok 180 "the home's root has old.bak" home_file_is old.bak five
+ka patch pvc data --type merge -p '{"metadata":{"annotations":{"agentfs.mcurcio.github.io/attributes":"cache.bin -agentfs\n*.bak -agentfs\n"}}}' ||
+  fail "a second edit of what the claim records was refused"
+ka delete pod "$P2" --wait=true --timeout=300s
+until_ok 300 "the app's pod is Ready on B again" app_ready_on "$NODE_B"
+read -r P3 _ <<<"$(app_pod)"
+[ "$P3" != "$P2" ] || fail "the pod on B was not replaced"
+plugin_log "$NODE_B" | grep -F "tree CacheReopened: $V: " ||
+  fail "B's host did not reopen the cache kept on B"
+assert_eq five "$(in_pod "$P3" 'cat /data/old.bak')" "the new pod reads old.bak, now left out"
+in_pod "$P3" 'printf six > /data/new.bak && printf six > /data/e.txt'
+until_ok 180 "the home's root has e.txt from the new pod" home_file_is e.txt six
+for left_out in old.bak new.bak; do
+  if rgit cat-file -e "$(file_rev "$left_out")" 2>/dev/null; then
+    fail "the home's root has $left_out: the restart on B kept the old rules"
+  fi
+done
+pass "a restart on the same node took the edited rules: old.bak left the home's root, new.bak was never on it"
 
 step "(e) a fork claim of the volume is refused on a node that holds nothing of it"
 # A was drained in (b): it takes the fork claim's pod, and B, which holds

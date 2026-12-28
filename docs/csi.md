@@ -548,7 +548,9 @@ kubectl -n <namespace> delete pod <pod>
 NodePublish reads the claim before it starts the volume's host, and each
 annotation there wins over the PV's value of the same name; the PV itself
 is never rewritten. The plugin logs `volume <handle>: its claim's rules
-changed; this start takes them`. Until then the running pod's volume goes
+changed; this start takes them`, and a remote-backed volume's host `tree
+RulesChanged` where the cache kept on its node opens by other rules than
+before. Until then the running pod's volume goes
 on by the rules it started with, a restart of its host after a crash
 included: the node keeps them in the volume's claim record. What the new
 rules do to files that exist ([trees](trees.md#rules-and-the-untracked-area)):
@@ -571,7 +573,12 @@ on its node only (below).
 - **A volume another claim holds in use keeps its rules.** A fork claim's pod
   uses its source's volume: while one runs, the source's restarted pod gets
   the volume by the rules it is served with, and the plugin logs that. Stop
-  the forks' pods too.
+  the forks' pods too; then whichever pod starts first, a fork's or the
+  source's, the volume opens by the source claim's rules.
+- **An edit while a pod waits for its volume** (a remote-backed one's first
+  lay-out, or its home out of reach) does not reach that start: it goes on by
+  the rules it began with, and the plugin logs that. Restart the pod once
+  more.
 - **A static PV** ([moving](runbooks/moving.md#a-remote-backed-volume-under-a-new-claim))
   works the same way: its attributes hold wherever its claim has no
   annotation.

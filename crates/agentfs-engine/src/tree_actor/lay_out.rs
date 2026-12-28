@@ -246,16 +246,9 @@ impl TreeActor {
                 .path()?
                 .ok_or(Error::Format)?
                 .to_owned();
-            let facts = agentfs_rules::PathFacts {
-                parent_untracked: false,
-            };
-            let placed = match rule_set.place(&path, agentfs_rules::NewKind::File, facts) {
-                agentfs_rules::Placement::Tracked(form) => Some(form),
-                _ => None,
-            };
-            let form = kept
-                .get(id)
-                .map_or(Form::LINES, |value| value.laid_out_form(placed));
+            let form = kept.get(id).map_or(Form::LINES, |value| {
+                value.laid_out_form(|| rule_set.recorded_group(&path))
+            });
             // A member's number is a member's: its group's points.
             let kind = if form.group().is_some() {
                 Taken::Member

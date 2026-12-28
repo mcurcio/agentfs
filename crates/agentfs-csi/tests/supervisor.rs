@@ -3654,3 +3654,183 @@ async fn a_disk_volumes_pv_names_no_node() {
     let here = info.accessible_topology.unwrap().segments;
     assert_eq!(here[DISK_TOPOLOGY_KEY], "true");
 }
+
+/// NodePublish as the kubelet asks it, over the fake hosts: when an edited
+/// claim's rules reach a volume (docs/csi.md, "Changing what a volume
+/// records").
+mod edited_rules {
+    use std::collections::HashMap;
+
+    use agentfs_csi::csi::v1::node_server::Node as _;
+    use agentfs_csi::csi::v1::volume_capability::{
+        AccessMode, AccessType, MountVolume, access_mode::Mode,
+    };
+    use agentfs_csi::csi::v1::{NodePublishVolumeRequest, VolumeCapability};
+    use agentfs_csi::node::NodeService;
+    use agentfs_csi::params::VolumeParams;
+
+    use super::*;
+
+    /// The PV of a claim with no annotations, of a class with `class`.
+    fn pv(class: &[(&str, &str)]) -> VolumeParams {
+        let class = class
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        VolumeParams::from_create("pv", &class, None, ClaimSettings::default()).unwrap()
+    }
+
+    async fn publish(
+        n: &Node,
+        handle: &str,
+        context: HashMap<String, String>,
+        target: &Path,
+    ) -> Result<(), String> {
+        let request = NodePublishVolumeRequest {
+            volume_id: handle.into(),
+            target_path: target.to_str().unwrap().into(),
+            volume_context: context,
+            volume_capability: Some(VolumeCapability {
+                access_mode: Some(AccessMode {
+                    mode: Mode::SingleNodeWriter as i32,
+                }),
+                access_type: Some(AccessType::Mount(MountVolume::default())),
+            }),
+            ..Default::default()
+        };
+        NodeService::new(n.sup.clone())
+            .node_publish_volume(tonic::Request::new(request))
+            .await
+            .map(drop)
+            .map_err(|e| e.message().to_owned())
+    }
+
+    /// The claim's `exclude` edited to `value`.
+    fn exclude(n: &Node, value: &str) {
+        let key = agentfs_csi::claim::EXCLUDE_ANNOTATION.to_owned();
+        n.claims.annotate(Ok([(key, value.to_owned())].into()));
+    }
+
+    fn recorded(n: &Node, handle: &str) -> String {
+        records::load_claim(&n.layout, handle)
+            .unwrap()
+            .unwrap()
+            .claim
+            .settings()
+            .unwrap()
+            .claim
+            .exclude
+            .clone()
+    }
+
+    fn store(n: &Node, handle: &str, claim: ClaimKind) {
+        let record = ClaimRecord {
+            v: CLAIM_RECORD_VERSION,
+            capacity_bytes: 0,
+            claim,
+        };
+        records::store_claim(&n.layout, handle, &record).unwrap();
+    }
+
+    /// A remote-backed volume's first start answers UNAVAILABLE until its
+    /// cache is laid out: an edit made meanwhile never holds that pod back.
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_never_holds_back_a_pod_that_waits() {
+        let n = Node::new();
+        let pv = pv(&[("homeRemote", "server")]);
+        let waits = Answer::Unavailable(Some(Blocked::HomeUnreachable));
+        n.fake.world.lock().unwrap().publish.push_back(waits);
+        let target = n.target("a");
+        publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap_err();
+        assert!(n.sup.serves(&pv.handle()));
+        let id = pv.handle();
+        write_phase(
+            &n,
+            &id,
+            serde_json::json!({"kind": "laying_out", "pod": "pod-a", "line": null, "pending": null}),
+        );
+        exclude(&n, "secret/\n");
+        publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded(&n, &pv.handle()),
+            "",
+            "the rules it is laid out by"
+        );
+    }
+
+    /// One whose host still leaves for an earlier pod is waited for, and the
+    /// start after it takes the edit.
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_waits_for_the_host_that_leaves() {
+        let n = Node::new();
+        let pv = pv(&[("homeRemote", "server")]);
+        let waits = Answer::Unavailable(Some(Blocked::HomeUnreachable));
+        n.fake.world.lock().unwrap().publish.push_back(waits);
+        let target = n.target("a");
+        publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap_err();
+        let line = "0123456789012345678901234567890123456789";
+        write_phase(
+            &n,
+            &pv.handle(),
+            serde_json::json!({
+                "kind": "leaving", "hold": "pod-a", "line": line, "pending": null, "blocked": null
+            }),
+        );
+        exclude(&n, "secret/\n");
+        let refused = publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("is served on this node"), "{refused}");
+    }
+
+    /// Whichever pod starts first, a fork's or its source's, the source
+    /// opens by the rules its claim has now.
+    #[tokio::test(start_paused = true)]
+    async fn a_forks_pod_first_takes_its_sources_edit() {
+        let n = Node::new();
+        let pv = pv(&[]);
+        let source = pv.handle();
+        n.volume(&source);
+        let name = pv.name().clone();
+        let settings = pv.settings();
+        store(&n, &source, ClaimKind::Volume { name, settings });
+        let of = source.clone();
+        store(&n, "fork-pv", ClaimKind::Fork { source: of });
+
+        n.claims.annotate(Err(Error::Unavailable("down".into())));
+        let refused = publish(&n, "fork-pv", HashMap::new(), &n.target("f"))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("what its claim records"), "{refused}");
+
+        exclude(&n, "secret/\n");
+        publish(&n, "fork-pv", HashMap::new(), &n.target("f"))
+            .await
+            .unwrap();
+        assert_eq!(recorded(&n, &source), "secret/\n");
+        let installed = n.layout.rules_dir(&source).join("exclude");
+        assert_eq!(fs::read_to_string(installed).unwrap(), "secret/\n");
+    }
+
+    /// A volume in use is published again whatever its claim says, or
+    /// whether it can be read at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_claim_never_stops_a_volume_in_use() {
+        let n = Node::new();
+        let pv = pv(&[("homeRemote", "server")]);
+        let target = n.target("a");
+        publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap();
+        n.claims.annotate(Err(Error::Unavailable("down".into())));
+        publish(&n, &pv.handle(), pv.to_context(), &target)
+            .await
+            .unwrap();
+    }
+}

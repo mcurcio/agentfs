@@ -43,7 +43,8 @@ rules:
     resources: [persistentvolumes]
     verbs: [get, list, watch, create, patch, delete]
   # Watches claims to provision, and marks them (annotations, finalizer);
-  # CreateVolume reads a claim's own annotations once.
+  # CreateVolume reads a claim's own annotations (NodePublish too, as the
+  # node plugin's account).
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [get, list, watch, update]

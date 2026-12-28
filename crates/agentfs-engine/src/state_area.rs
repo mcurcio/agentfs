@@ -24,7 +24,7 @@ use agentfs_contracts::volume::{
 };
 use agentfs_os::file_lock::{FileLock, Mode};
 
-use crate::operator_settings::RuleFiles;
+use crate::operator_settings::{RuleFiles, install_rules};
 use crate::store::{TreeStore, io_kind};
 use crate::tree_actor::{self, Recording, Upkeep};
 
@@ -35,9 +35,10 @@ pub struct TreeStateArea {
     upkeep: Upkeep,
     /// The volume `open` recovered, and the store over it.
     served: Option<(Arc<Recording>, TreeStore)>,
-    /// The rule files a lay-out installs: `info/exclude` and
+    /// The rule files the volume is served by: `info/exclude` and
     /// `info/attributes`, as `OperatorSettings::install_rules` takes them.
-    rules: (Option<PathBuf>, Option<PathBuf>),
+    /// `None`: those installed there stand.
+    rules: Option<(Option<PathBuf>, Option<PathBuf>)>,
 }
 
 impl TreeStateArea {
@@ -47,15 +48,18 @@ impl TreeStateArea {
             root: root.to_owned(),
             upkeep: Upkeep::default(),
             served: None,
-            rules: (None, None),
+            rules: None,
         }
     }
 
-    /// The rule files [`Cache::lay_out`] installs before it reads each
-    /// file's form: the operator's `info/exclude` and `info/attributes`.
+    /// The operator's `info/exclude` and `info/attributes`, in full (`None`:
+    /// no such file): installed by [`Cache::lay_out`] before it reads each
+    /// file's form, and by every `open` before the volume is recovered, so
+    /// no way to serve it leaves an earlier text in force. For a caller that
+    /// holds the volume alone (a remote-backed cache's lock).
     #[must_use]
     pub fn with_rules(mut self, exclude: Option<PathBuf>, attributes: Option<PathBuf>) -> Self {
-        self.rules = (exclude, attributes);
+        self.rules = Some((exclude, attributes));
         self
     }
 
@@ -87,6 +91,36 @@ impl TreeStateArea {
         self.served
             .as_ref()
             .map(|(recording, _)| Arc::clone(recording))
+    }
+
+    /// The rule files this area was given installed, and said when they
+    /// change what the volume last opened with.
+    fn take_rules(&self) -> Result<(), VolumeError> {
+        let Some(rules) = self.rule_files() else {
+            return Ok(());
+        };
+        let info = tree_actor::rules_dir(&self.root);
+        let installed =
+            || ["exclude", "attributes"].map(|name| std::fs::read(info.join(name)).ok());
+        let before = installed();
+        install_rules(&self.root, rules).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound if !info.exists() => VolumeError::NotCreated,
+            _ => volume_error(&self.root, &e.into()),
+        })?;
+        if before != installed() {
+            eprintln!(
+                "tree RulesChanged: the state area {}: it opens by other rules than before",
+                self.root.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn rule_files(&self) -> Option<RuleFiles<'_>> {
+        self.rules.as_ref().map(|(exclude, attributes)| RuleFiles {
+            exclude: exclude.as_deref(),
+            attributes: attributes.as_deref(),
+        })
     }
 
     fn store(&self) -> Option<&TreeStore> {
@@ -169,6 +203,7 @@ impl StateArea for TreeStateArea {
                 .identity()
                 .clone());
         }
+        self.take_rules()?;
         let recording = Recording::open_with(&self.root, at, self.upkeep.clone())
             .map_err(|e| volume_error(&self.root, &e))?;
 
@@ -250,10 +285,10 @@ impl Cache for TreeStateArea {
         objects: &Path,
         at: &PodContext,
     ) -> Result<LaidOut, VolumeError> {
-        let rules = RuleFiles {
-            exclude: self.rules.0.as_deref(),
-            attributes: self.rules.1.as_deref(),
-        };
+        let rules = self.rule_files().unwrap_or(RuleFiles {
+            exclude: None,
+            attributes: None,
+        });
         let forks_left = match Recording::lay_out(&self.root, identity, line, objects, rules) {
             Ok(left) => left,
             Err(tree_actor::Error::Exists) => return Err(VolumeError::OtherFormat),

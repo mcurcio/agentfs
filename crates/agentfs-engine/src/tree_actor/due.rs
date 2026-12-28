@@ -5,7 +5,7 @@
 //! `Triggers`, `TriggerState` or `Due` (a check in `agentfs-repo`), so no
 //! call can skip the ask or act on a due step itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentfs_contracts::TreeId;
 use agentfs_contracts::forms::{Form, Group, GroupKind, Role};
@@ -670,21 +670,57 @@ impl TreeActor {
         if self.tree(tree)?.holds_other_at_group(group.kind, &key.0) {
             return Ok(Adoption::Taken);
         }
-        if let Some(area) = self.areas.existing(tree)? {
-            let (dir, _) = key.0.rsplit_once('/').unwrap_or(("", &key.0));
-            let taken = area.entries(dir)?.into_iter().any(|(name, _)| {
-                let path = if dir.is_empty() {
-                    name
-                } else {
-                    format!("{dir}/{name}")
-                };
-                group.kind.role(&key.0, &path).is_some()
-            });
-            if taken {
-                return Ok(Adoption::Taken);
-            }
+        if self.area_name_of(tree, &key, group.kind)?.is_some() {
+            return Ok(Adoption::Taken);
         }
         Ok(Adoption::Adopts(form))
+    }
+
+    /// A name of group `key` that `tree`'s untracked area holds, if any.
+    fn area_name_of(
+        &self,
+        tree: TreeId,
+        key: &GroupKey,
+        kind: GroupKind,
+    ) -> Result<Option<String>> {
+        let Some(area) = self.areas.existing(tree)? else {
+            return Ok(None);
+        };
+        let (dir, _) = key.0.rsplit_once('/').unwrap_or(("", &key.0));
+        Ok(area.entries(dir)?.into_iter().find_map(|(name, _)| {
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            kind.role(&key.0, &path).is_some().then_some(path)
+        }))
+    }
+
+    /// Refuses a take that would place a member of one of `groups` over an
+    /// untracked database of `tree`: a group the tree has not adopted, one of
+    /// whose names is a file of its untracked area. History holds no byte of
+    /// that file, so nothing may be placed over it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::GroupTaken`], naming the file; a failed read of the area.
+    pub(in crate::tree_actor) fn refuse_over_untracked(
+        &self,
+        tree: TreeId,
+        groups: &BTreeSet<GroupKey>,
+    ) -> Result<()> {
+        for key in groups {
+            if self.adopted_form(tree, key)?.is_some() {
+                continue;
+            }
+            for kind in [GroupKind::Sqlite, GroupKind::One] {
+                if let Some(path) = self.area_name_of(tree, key, kind)? {
+                    return Err(Error::GroupTaken { path });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Group `group` of `tree` adopted whole by `by`, with `form`: appends

@@ -223,6 +223,8 @@ struct Node {
     opens: usize,
     /// How long its host waits after a failed call.
     retry: RetrySchedule,
+    /// The volume's `info/attributes`, when its claim has any.
+    attributes: Option<PathBuf>,
 }
 
 impl Node {
@@ -241,6 +243,7 @@ impl Node {
             closes: 0,
             opens: 0,
             retry: QUICK,
+            attributes: None,
         };
         node.open(made);
         node
@@ -266,7 +269,7 @@ impl Node {
             home: home_name(),
             includes: vec![made.include.clone()],
             exclude: None,
-            attributes: None,
+            attributes: self.attributes.clone(),
             push_grace: Duration::from_secs(5),
         };
         let (host, turn) = HomeHost::open(
@@ -2267,4 +2270,39 @@ fn a_home_may_hold_the_files_branch_too() {
     node.eventually("a commit landed", |n| {
         n.read("a.txt").as_deref() == Some("theirs")
     });
+}
+
+/// The cache a settled volume left on its node takes the rules its next
+/// start is given, as a new node's would: a file they mark leaves history,
+/// and a new one of its kind is not recorded.
+#[test]
+fn a_reopened_cache_takes_the_rules_it_is_given() {
+    let made = made("");
+    let mut node = Node::new(&made, "pod-a");
+    node.serve();
+    node.write_staged(&made, "a.key", b"old\n");
+    node.settle();
+    let rules = made.dir.path().join("attributes");
+    std::fs::write(&rules, "*.key -agentfs\n").unwrap();
+    node.attributes = Some(rules);
+    node.restart(&made);
+    node.serve();
+    let recording = node
+        .host()
+        .domains()
+        .unwrap()
+        .sessions()
+        .recording()
+        .clone();
+    assert!(
+        recording.actor().unwrap().rules().never_records("b.key"),
+        "the pod's next start did not take the edited rules"
+    );
+    assert!(
+        recording
+            .actor()
+            .unwrap()
+            .read(TreeId::Root, "a.key")
+            .is_err()
+    );
 }

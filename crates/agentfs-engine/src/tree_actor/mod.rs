@@ -295,6 +295,14 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+    /// A take brings a database to a name whose group the tree keeps
+    /// untracked, at `path`: nothing was recorded or placed, and the entry
+    /// stays queued until that file is moved away (docs/trees.md, "Members
+    /// and points").
+    #[error(
+        "{path} is an untracked file here, and the change would replace its database: move it out of the tree, and the change lands"
+    )]
+    GroupTaken { path: String },
     /// A record a landing compares (a file's metadata, a directory's
     /// record) could not be read in `commit`: the error names which, so a
     /// take that fails on it says where (docs/trees.md, "Takes").
@@ -387,7 +395,7 @@ impl Error {
             Self::ReadOnly => libc::EROFS,
             Self::Name => libc::EINVAL,
             Self::TooLarge => libc::EFBIG,
-            Self::Busy | Self::LeaseHeld => libc::EBUSY,
+            Self::Busy | Self::LeaseHeld | Self::GroupTaken { .. } => libc::EBUSY,
             Self::Untracked { .. } => libc::EXDEV,
             Self::Rules(_) => libc::EINVAL,
             Self::Durable(e) => e.errno(),

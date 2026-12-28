@@ -12,6 +12,16 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A database told to stop being recorded was overwritten with zeros.** A
+  volume opened with `-agentfs` (or a claim's `sqlite: "false"`) on a database
+  its history already held wrote that many zero bytes over the file. The
+  database now leaves history whole, its files untouched.
+
+- **A fork's database could replace one its root keeps unrecorded.** After a
+  mark was removed, a fork's new database of the same name landed over the
+  root's file, which no history held. That landing now waits, and
+  `tree TakeFailed` names the file to move away.
+
 - **Leaving a recorded database out of history overwrote it with zeros.** With
   `-agentfs` on a database a volume already recorded, the next open wrote an
   empty file of the same length over it. It now leaves history with its files

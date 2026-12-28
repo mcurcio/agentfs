@@ -218,6 +218,20 @@ impl RuleSet {
         Some(kind.member(path).map(|_| Group { kind }))
     }
 
+    /// The group of a file already recorded at `path` in a group, whatever
+    /// `-agentfs` and `info/exclude` say of its name now (they judge new
+    /// names, and a recorded group leaves whole or not at all): the one
+    /// `info/attributes` puts the name in, else SQLite's, whose members are
+    /// one database, so a group whose line went is never split into files
+    /// recorded apart.
+    pub fn recorded_group(&self, path: &str) -> Group {
+        self.group_of(path, NewKind::File)
+            .flatten()
+            .unwrap_or(Group {
+                kind: GroupKind::Sqlite,
+            })
+    }
+
     /// Whether `info/attributes` unsets `merge` for `path`: `-merge`, or
     /// `binary`.
     fn kept_whole(&self, path: &str) -> bool {

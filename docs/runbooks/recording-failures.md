@@ -445,11 +445,18 @@ dropped), clears it.
 1. Read the error. A full or failing state area is
    [1](#1-the-state-area-is-full-or-unwritable); fix that and the next built
    event takes the entry.
-2. Any other error is a bug of the release (`take of <ref> does not apply to
+2. `<path> is an untracked file here, and the change would replace its
+   database`: the fork records a database at a name whose file this tree keeps
+   untracked, for example after a `-agentfs` mark was removed. Decide which
+   one stays. For the fork's, stop the program that uses this tree's file and
+   move every file of the database out of the mount: the next built event
+   takes the entry. To keep this tree's, move its files out, let the change
+   land, then move them back over it.
+3. Any other error is a bug of the release (`take of <ref> does not apply to
    its tree`, `not a tree state area (or unsupported format)`): keep the state
    area as it is (`cp -a "$STATE" "$STATE.saved"`), stderr and the metrics
    file, and report them.
-3. Restart the mount with a release that fixes it. A restart decides the
+4. Restart the mount with a release that fixes it. A restart decides the
    entry again from history, as the next start after a stop that left it does;
    nothing of the failed attempts was recorded.
    Never remove a queue entry or edit the journal by hand: the entry is the
