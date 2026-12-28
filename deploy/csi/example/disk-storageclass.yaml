@@ -17,3 +17,9 @@ parameters:
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: false
+# The nodes whose plugin can keep such a volume: a claim's first pod is placed
+# before the volume exists to say so itself.
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: topology.agentfs.mcurcio.github.io/disk
+        values: ["true"]

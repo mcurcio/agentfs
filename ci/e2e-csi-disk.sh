@@ -31,6 +31,8 @@
 #      claim, a privileged pod;
 #   f. the claim is deleted: the disk, its claim and its history are kept, and
 #      no node has the disk;
+#   g. a new claim's pod prefers a node without the label of a plugin that can
+#      make disks, as a node on an older release is: it runs on the other one;
 #   throughout, no violation, and one helper pod for each move.
 #
 # Needs docker, kind, kubectl, helm and FUSE, and a kind cluster $KIND_CLUSTER
@@ -509,5 +511,56 @@ no_violation
 
 sort -u "$W/helpers" | grep -v '^ ' >"$W/helpers.each" || true
 assert_eq "$MOUNTS" "$(wc -l <"$W/helpers.each")" "one helper pod for each time the disk was mounted"
+
+step "(g) a new claim's first pod keeps off a node that cannot make its disk"
+# $AWAY looks like a node on a release from before such volumes: no label. The
+# pod prefers it, so only the class's allowedTopologies keep it away.
+kubectl uncordon "$NODE_A"
+kubectl uncordon "$NODE_B"
+kubectl label node "$AWAY" topology.agentfs.mcurcio.github.io/disk-
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: second, namespace: $APPS }
+spec:
+  storageClassName: agentfs-disk
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 256Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: second, namespace: $APPS, labels: { app: app } }
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - { key: kubernetes.io/hostname, operator: In, values: ["$AWAY"] }
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data, mountPropagation: HostToContainer }
+  volumes:
+    - { name: data, persistentVolumeClaim: { claimName: second } }
+EOF
+second_ready() { ka wait pod/second --for=condition=Ready --timeout=1s; }
+until_ok 180 "the pod runs" second_ready
+assert_eq "$AT" "$(ka get pod second -o jsonpath='{.spec.nodeName}')" \
+  "on the node that can make its disk, not the one it prefers"
+no_violation
 
 step "e2e-csi-disk passed"
