@@ -39,6 +39,7 @@ use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::domains::Domains;
 use crate::error::ServiceError;
+use crate::home_gate::{HomeGate, Pass, Until};
 
 /// One mirror's last offer and result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,100 +112,6 @@ impl HeldBack {
     }
 }
 
-/// What a remote-backed volume's home lets its mirrors send
-/// (docs/remotes.md, "Homes"): the values built through the last landed
-/// write's built point, as its host leads it ([`Mirrors::lead`]), and
-/// nothing once the cache is fenced. A mirror so trails the home: a stage
-/// the home never took, or a tail another host's take fenced, reaches no
-/// mirror.
-struct HomeGate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct GateState {
-    /// The last landed write's built point.
-    through: Option<BuiltPoint>,
-    /// The cache is fenced.
-    closed: bool,
-    /// The stop has begun: a mirror's offers no longer wait.
-    stopping: bool,
-}
-
-/// What a mirror may do with values built at one point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pass {
-    /// The home's line held them: send.
-    Send,
-    /// This hold is fenced: send nothing more.
-    Closed,
-    /// Not yet: the stop began, or the deadline passed.
-    NotYet,
-}
-
-impl HomeGate {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(GateState::default()),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, GateState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A host that leads the home (`crate::HomeHost`): its line holds this
-    /// cache's values through `through`, the last landed write's built
-    /// point, and once `fenced` nothing more is sent.
-    fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
-        let mut state = self.lock();
-        state.closed |= fenced;
-        state.through = state.through.max(through);
-        drop(state);
-        self.changed.notify_all();
-    }
-
-    /// The stop has begun.
-    fn stop(&self) {
-        self.lock().stopping = true;
-        self.changed.notify_all();
-    }
-
-    /// Waits until the home's line held the values built at `at`, or this
-    /// hold is fenced; with no `deadline`, until the stop begins, else
-    /// until the deadline.
-    fn wait(&self, at: BuiltPoint, deadline: Option<Instant>) -> Pass {
-        let mut state = self.lock();
-        loop {
-            if state.closed {
-                return Pass::Closed;
-            }
-            if state.through >= Some(at) {
-                return Pass::Send;
-            }
-            state = match deadline {
-                None if state.stopping => return Pass::NotYet,
-                None => self
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner),
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Pass::NotYet;
-                    }
-                    self.changed
-                        .wait_timeout(state, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-            };
-        }
-    }
-}
-
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
@@ -253,7 +160,7 @@ impl Mirrors {
         retry: RetrySchedule,
         home: Option<&RemoteName>,
     ) -> Result<Self, ServiceError> {
-        let gate = home.map(|_| Arc::new(HomeGate::new()));
+        let gate = home.map(|_| Arc::new(HomeGate::default()));
         let mut mirrors = Self {
             gate: gate.clone(),
             ..Self::default()
@@ -678,7 +585,7 @@ impl<M: Replica> Driver<M> {
                 }
             };
             read_failures = 0;
-            if !self.may_offer(carried.at, None) {
+            if !self.may_offer(carried.at, Until::Stop) {
                 break;
             }
             if !self.begin() {
@@ -717,20 +624,20 @@ impl<M: Replica> Driver<M> {
 
     /// Whether this mirror may offer the values built at `at`: always, but
     /// for a remote-backed volume's mirror, which waits until the home's
-    /// line held them (until `deadline`, or with none until the stop), and
-    /// offers nothing once the cache is fenced (`tree MirrorHeldBack`).
-    fn may_offer(&self, at: BuiltPoint, deadline: Option<Instant>) -> bool {
+    /// line held them (at most `until`), and offers nothing once the cache
+    /// is fenced (`tree MirrorHeldBack`).
+    fn may_offer(&self, at: BuiltPoint, until: Until) -> bool {
         let Some(gate) = &self.gate else {
             return true;
         };
-        match gate.wait(at, deadline) {
+        match gate.wait(at, until) {
             Pass::Send => true,
             Pass::Closed => {
                 self.hold_back(HeldBack::Fenced);
                 false
             }
             Pass::NotYet => {
-                if deadline.is_some() {
+                if until != Until::Stop {
                     self.hold_back(HeldBack::NotOnLine);
                 }
                 false
@@ -793,7 +700,8 @@ impl<M: Replica> Driver<M> {
             };
             (carried, state.grace_ends)
         };
-        if !self.may_offer(carried.at, Some(grace_ends.unwrap_or_else(Instant::now))) {
+        let ends = Until::Deadline(grace_ends.unwrap_or_else(Instant::now));
+        if !self.may_offer(carried.at, ends) {
             return;
         }
         self.shared.update(|state| state.attempting = true);

@@ -169,8 +169,8 @@ why at each start, `volume <v>: the files branch on remote <remote>: ...`:
 | `it is claim <c>'s, and this volume's is <d>` | Nothing, where `<d>` is another volume on the remote. Otherwise name the claim right |
 | `this volume's claim was not read, so it goes without` | The API was not reached and the claim did not have the branch at this node's last start: restart the workload's pod once the API answers |
 
-Then restart the workload's pod. No such line, and still no branch: the claim's
-class does not mirror the remote, or its volume's host said why it stopped
+Then restart the workload's pod. No such line, and still no branch: the remote
+is neither the home nor a mirror of the claim's class, or its volume's host said why it stopped
 ([when it stops](../branches.md#when-it-stops)).
 
 **Moving it to another claim:** stop the first claim's pod, change

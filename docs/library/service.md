@@ -229,9 +229,13 @@ state (`FilesBranchState`). Call `follow_branches()` once
 `finish_integrations` and `run_patches` are over: a commit of the branch that
 landed while they run would move the fork they write (above). `stop_mirrors`
 ends the thread before the stop's build, so nothing is recorded for the branch
-after it; it waits for no publish. A
-[remote-backed volume](../remotes.md#homes) starts
-none and prints a line.
+after it; it waits for no publish.
+
+On a [remote-backed volume](../remotes.md#homes) `HomeHost` calls
+`follow_branches()` itself, once its first view is open, and ends the thread
+before the release is built. What the thread would push waits until the home
+holds its record (`FilesBranchState::AwaitingHome`); once the cache is fenced
+it stops (`Stopped`).
 
 ## Mirrors
 

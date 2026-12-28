@@ -135,10 +135,36 @@ made anew; a refused commit that the branch no longer holds either is then
 told without its retry branch.
 
 The branch is followed once the start's own changes (the [patch
-queue](patches.md)) are done, before the workload's first call.
+queue](patches.md)) are done, before the workload's first call. On a
+remote-backed volume that is once its home holds the start.
 
 At a stop nothing waits for the branch: what is due, or waits for the
 interval, is published at the next start.
+
+## On a remote-backed volume
+
+A volume whose data sits on a remote (its [home](remotes.md#homes)) has a
+files branch too, on its home or on a mirror. The pod may start on another
+node at any time, so the home must know what the branch was sent:
+
+- **Nothing is pushed to the branch before the home holds the record of it.**
+  A save, a verdict and a retry branch so reach the branch after they reach
+  the home, and wait while the home is down or its interval runs.
+- **Someone's commit still lands while the home is down.** The branch only has
+  to be readable. Its verdict follows once the home answers.
+- **After a move the next node goes on** from the home's record: a commit that
+  landed is not landed again, one that arrived in between lands there, and the
+  publish recorded last is sent if it never arrived.
+- **A node that lost the volume leaves the branch**: once it finds that
+  another host holds the home's line, it sends nothing more and prints
+  `BranchStopped`. What it landed and the home never took is judged again by
+  the host that holds the volume.
+- **It costs the home two more writes for each publish**, one before the push
+  and one after it.
+
+A push that a lost node had already begun can still arrive late. If it does,
+the host that holds the volume takes it for someone's commit and judges it by
+the same rules: it lands, or is refused and kept on a retry branch.
 
 ## When it stops
 
@@ -150,7 +176,7 @@ It reads the branch at every check and goes on by itself once it can:
 | the branch does not exist | Create it with one commit |
 | the folder already holds files this volume did not publish | If another volume follows this branch, stop it first: a file taken off the branch is taken from its live files. Then move them, or name another folder |
 | the branch was rewritten and no longer holds the last commit this volume settled | Restore the branch; or remove the folder from it, and agentfs starts over with a first publish |
-| a remote-backed volume's files branch is not built | See [Limits](#limits); the volume records and mirrors as before |
+| another host holds the home's line; it follows the branch | Nothing: the volume moved, and its new host follows the branch ([above](#on-a-remote-backed-volume)). This host does not go on |
 
 A failed attempt prints `tree BranchFailed: <remote> <branch>: <why>; retried`
 once for each reason, and `tree BranchRecovered` when the branch shows the
@@ -161,8 +187,7 @@ Nothing else waits for it: history is recorded and mirrored all the same.
 ## Limits
 
 - One files branch per volume. A second remote that names one is left out.
-- Not on a [remote-backed volume](remotes.md#homes) yet: a CSI volume needs a
-  class without `homeRemote`, so not the shared class.
+- Not on a CSI fork claim: its source's host serves its views.
 - A mode other than the executable bit, an owner and an empty directory
   cannot be said in git, so they cannot be changed from the branch; a new
   file is owned as the folder above it.

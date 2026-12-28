@@ -25,6 +25,7 @@ mod error;
 mod events;
 mod files_branch;
 mod home;
+mod home_gate;
 mod home_host;
 mod hooks;
 mod integrate;

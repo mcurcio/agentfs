@@ -422,9 +422,11 @@ node's copy of the remote, which every volume reads, does not hold it.
   second volume finds the folder taken and waits
   ([when it stops](branches.md#when-it-stops)); emptying the folder while the
   first still follows it deletes the first's live files.
-- The remote must be one of the volume's mirrors. A volume with a `homeRemote`
-  does not serve one yet ([limits](branches.md#limits)), nor does a fork claim:
-  its views are served by its source's host.
+- The remote must be the volume's home or one of its mirrors. On a volume with
+  a `homeRemote` the branch is sent only what the home holds, and follows the
+  volume to its next node ([remote-backed
+  volumes](branches.md#on-a-remote-backed-volume)). A fork claim has none: its
+  views are served by its source's host.
 - A volume has one: when a second of its remotes gives its claim one, the
   first is kept, in the class's order, and the plugin's log says so. The second
   remote is mirrored all the same. A start without the first remote has no
@@ -1399,6 +1401,9 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   the old pod's `VolumeReleased` with no fenced start, the pod on the other
   worker reading the files and the database passing `integrity_check`, the
   home's root one line whose saves carry both nodes,
+  the claim's files branch on the class's mirror: a commit there live in the
+  running pod, one made while the home was cut off live in the pod on the
+  other worker, and that pod's save shown,
   the host killed and its cache served again, staged once, a fork claim of
   it refused on the worker that holds nothing of it, and the claim deleted:
   its PV gone, no worker holding its directory, its prefix still on the

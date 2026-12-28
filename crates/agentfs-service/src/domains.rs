@@ -17,7 +17,7 @@ use agentfs_contracts::clients::{
 use agentfs_contracts::name::{ClientLabel, ForkKey, RemoteName};
 use agentfs_contracts::pod::PodContext;
 use agentfs_contracts::ports::{Event, Found, StateArea as _};
-use agentfs_contracts::replication::RetrySchedule;
+use agentfs_contracts::replication::{BuiltPoint, RetrySchedule};
 use agentfs_contracts::trees::{ForkPhase, ForkSettings, TreeError, Trees, TreesEvent};
 use agentfs_contracts::volume::{Volume, VolumeError, VolumeEvent, VolumeState};
 use agentfs_engine::operator_settings::OperatorSettings;
@@ -198,12 +198,7 @@ impl Domains {
                     .and_then(|remote| remote.max_blob),
             )
             .map_err(ServiceError::Serve)?;
-        let mut branches = FilesBranches::default();
-        if home.is_none() {
-            branches = FilesBranches::ready(state, &recording, &remotes, retry);
-        } else {
-            FilesBranches::not_served(&remotes);
-        }
+        let branches = FilesBranches::ready(state, &recording, &remotes, retry, home.is_some());
         let mirrors = Mirrors::start(state, &recording, &identity, remotes, retry, home)?;
         let takes = Takes::start(&recording)?;
         let mut domains =
@@ -409,6 +404,14 @@ impl Domains {
     /// [`ServiceError::BranchThread`]: its thread not started.
     pub fn follow_branches(&mut self) -> Result<(), ServiceError> {
         self.branches.start()
+    }
+
+    /// A remote-backed volume's home, which its host leads, holds this
+    /// cache's values through `through`; once `fenced`, nothing more is sent
+    /// to its mirrors or to its files branch.
+    pub(crate) fn lead(&self, through: Option<BuiltPoint>, fenced: bool) {
+        self.mirrors.lead(through, fenced);
+        self.branches.lead(through, fenced);
     }
 
     /// Ends the files branch's thread: nothing is recorded for it after.

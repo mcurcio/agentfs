@@ -40,8 +40,7 @@ claimNamespaces: []
 # (docs/branches.md). It starts with the claim's next pod.
 filesBranch:
   # -- The one claim it is for, `<namespace>/<claim>`; empty: no files
-  # branch. Its volume must use this remote as a mirror, and have no
-  # `homeRemote`.
+  # branch. Its volume must use this remote, as its home or as a mirror.
   claim: ""
   # -- The branch, which must exist. The remote's login pushes to it
   # directly.
