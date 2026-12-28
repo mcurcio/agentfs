@@ -103,6 +103,16 @@ repository's). Any other push reads the marks and walks the history: a take,
 for example, is pushed before the history it takes is fetched. The marks are
 never edited, since a later push may need one this push does not.
 
+A kill or a power cut can leave the kept repository with a lock no git
+removes, or with a file git renames in unsynced holding zeros, and either
+fails every later command there. So a bind, before it runs anything in a
+kept repository, removes the locks, drops shallow marks that are not commit
+ids (the next depth-1 read makes them again), and makes a damaged `HEAD` or
+`config` anew. It keeps every object and ref: a line commit recorded and not
+yet sent is only there. A repair is logged as `tree KeptRepaired: <path>:
+...`; nothing is asked of an operator. One program is bound to a kept
+repository at a time.
+
 ## What a push does
 
 `Remote::push(&updates, atomic)` moves the volume's refs in one

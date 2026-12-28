@@ -12,6 +12,7 @@ pub mod git_child;
 pub mod git_cli;
 #[cfg(feature = "libgit2")]
 mod setup;
+pub mod stale_locks;
 
 #[cfg(feature = "libgit2")]
 pub use setup::init;

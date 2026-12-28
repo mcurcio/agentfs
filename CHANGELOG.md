@@ -12,10 +12,16 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A kill or a power cut could stop a volume's syncs to one remote until
+  someone deleted files by hand.** The small repository a volume keeps for
+  each remote could be left with a lock, or with a file full of zeros, that
+  failed every later fetch and push there. A start now removes the locks and
+  repairs those files, and logs `tree KeptRepaired`.
+
 - **`git fsck` of a volume's history could fail after a power cut on its
   node.** git keeps a list of its commit-graph files that it does not sync, so
-  a cut could leave the list full of zeros. No history was lost and git read
-  and sent it as before, until the next roll-up wrote the list again. A start
+  a cut could leave the list full of zeros. No history was lost, and git still
+  read and sent it whole; the next roll-up wrote the list again. A start
   now checks the list and drops such a graph.
 
 - **A database file cut short and grown back was recorded with the bytes it

@@ -114,6 +114,20 @@ impl Node {
     fn new(url: &str, hold: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "--quiet", "--bare", "state"]).unwrap();
+        let lease = Self::bound(dir.path(), url, hold);
+        Self { dir, lease }
+    }
+
+    /// The node after a restart: its repositories as they are, bound again.
+    fn restarted(self, url: &str) -> Self {
+        let Self { dir, lease } = self;
+        let hold = lease.hold().as_str().to_owned();
+        drop(lease);
+        let lease = Self::bound(dir.path(), url, &hold);
+        Self { dir, lease }
+    }
+
+    fn bound(dir: &Path, url: &str, hold: &str) -> HomeLease<GitProgram> {
         let spec = RemoteSpec {
             name: RemoteName::parse("home").unwrap(),
             push_url: url.to_owned(),
@@ -127,15 +141,12 @@ impl Node {
         };
         let program = GitProgram::bind(
             &spec,
-            &dir.path().join("remotes/home.git"),
-            &dir.path().join("state"),
+            &dir.join("remotes/home.git"),
+            &dir.join("state"),
             Arc::new(PushStop::default()),
         )
         .unwrap();
-        Self {
-            dir,
-            lease: HomeLease::new(program, identity(), label(hold)),
-        }
+        HomeLease::new(program, identity(), label(hold))
     }
 
     fn state(&self) -> std::path::PathBuf {
@@ -497,6 +508,52 @@ fn a_line_read_back_is_sent_again_to_a_home_that_went_back() {
         on_home(&home, &line_ref()),
         Some(staged.value().to_string())
     );
+}
+
+/// A power cut or a kill leaves the kept repository with git's locks, and
+/// with files git renames in unsynced holding zeros. The next start serves
+/// it: a take recorded before the cut, its line read at depth 1 alone, is
+/// read back and lands, and so do a fresh read, the history and a stage.
+/// Mutations: leave the locks, or the shallow marks, or `HEAD` and `config`
+/// → red.
+#[test]
+fn a_kept_repository_a_cut_damaged_serves_again() {
+    let home = TestHome::new().unwrap();
+    let (mut a, took, r0) = taken(&home);
+    let r1 = a.commit(&[r0], "r1");
+    let stage = a.stage(&took, r1);
+    landed(a.lease.send(&stage));
+
+    let mut b = Node::new(&home.url(), "pod-b");
+    let seen = b.lease.read().unwrap().unwrap();
+    let grant = TakeGrant::attached(&PublishCap::mint(&minter()), b.lease.hold().clone());
+    let take = b.lease.prepare_take(&seen, &grant).unwrap();
+    let kept = b.kept();
+    for name in ["shallow", "HEAD", "config"] {
+        let len = std::fs::read(kept.join(name)).unwrap().len();
+        std::fs::write(kept.join(name), vec![0; len]).unwrap();
+    }
+    let fetched = kept.join("refs/keep/fetched");
+    let line = fetched.join(line_ref().strip_prefix("refs/").unwrap());
+    assert!(line.is_file(), "the read's own ref");
+    for lock in [
+        kept.join("shallow.lock"),
+        kept.join("config.lock"),
+        kept.join("refs/keep/pending.lock"),
+        line.with_extension("lock"),
+    ] {
+        std::fs::write(lock, b"").unwrap();
+    }
+
+    let mut b = b.restarted(&home.url());
+    let b_took = landed(b.lease.send(&recorded(take)));
+    b.lease.read().unwrap().unwrap();
+    b.lease.fetch_history(&b_took).unwrap();
+    assert!(b.holds(r1) && b.holds(r0));
+    let r2 = b.commit(&[r1], "r2");
+    let next = b.stage(&b_took, r2);
+    landed(b.lease.send(&next));
+    assert_eq!(on_home(&home, &root_ref()), Some(r2.to_string()));
 }
 
 /// A home that does not advertise `atomic` cannot be made a home, and

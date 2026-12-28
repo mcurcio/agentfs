@@ -356,41 +356,6 @@ pub(in crate::tree_actor) fn check_objects(repo: &TreeGit, pointers: &Pointers) 
     })
 }
 
-// The store's one writer calls it, before any program of its own runs there:
-// no one else can own these.
-pub(crate) fn remove_stale_locks(gitdir: &Path) -> io::Result<()> {
-    fn refs(dir: &Path) -> io::Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                refs(&entry.path())?;
-            } else if entry.file_type()?.is_file()
-                && entry.path().extension().is_some_and(|s| s == "lock")
-            {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
-    }
-    refs(&gitdir.join("refs"))?;
-    for name in [
-        "HEAD.lock",
-        "config.lock",
-        "packed-refs.lock",
-        "index.lock",
-        "objects/pack/multi-pack-index.lock",
-    ] {
-        let path = gitdir.join(name);
-        if path.is_file() {
-            fs::remove_file(path)?;
-        }
-    }
-    Ok(())
-}
-
 /// Makes the store's commit-graph sound before anything reads it. Its lock
 /// and its unfinished layers (`tmp_graph_*`) are a killed write's, which git
 /// never removes. A file whose bytes are not the ones its closing checksum

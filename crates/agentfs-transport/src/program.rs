@@ -329,9 +329,10 @@ impl GitProgram {
     }
 
     /// The kept repository made when absent, its settings and its
-    /// alternates written when they differ.
+    /// alternates written when they differ; one that is there first cleared
+    /// of what a kill or a power cut left ([`GitProgram::settle_kept`]).
     fn make_kept(&self) -> io::Result<()> {
-        if !self.kept.join("HEAD").exists() {
+        if !self.settle_kept()? {
             std::fs::create_dir_all(&self.kept)?;
             self.checked(&self.kept, &["init", "--quiet", "--bare"])?;
         }
@@ -350,6 +351,59 @@ impl GitProgram {
             std::fs::write(&alternates, wanted)?;
         }
         Ok(())
+    }
+
+    /// Whether the kept repository is there, with what would stop every git
+    /// command in it gone: the locks a killed git left, and the files git
+    /// renames in without a sync, which a power cut can leave their length
+    /// and only zeros. Only one program is bound to a kept repository at a
+    /// time, so nothing runs in it now. No object and no ref goes: a line
+    /// commit recorded and not yet sent is only here.
+    ///
+    /// - `HEAD` and `config` name nothing of this repository's own
+    ///   ([`KEPT_CONFIG`] is written again): `git init` makes them anew over
+    ///   what is there.
+    /// - The shallow marks go whole. A read of `line` at depth 1 makes them
+    ///   again, a push of what was read before needs none (git asks nothing
+    ///   of what the remote's own value reaches), and history fetched in
+    ///   full has none.
+    fn settle_kept(&self) -> io::Result<bool> {
+        if !self.kept.exists() {
+            return Ok(false);
+        }
+        agentfs_git::stale_locks::remove_stale_locks(&self.kept)?;
+        let gone = |name: &str| match std::fs::remove_file(self.kept.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        match std::fs::read_to_string(self.kept.join("shallow")) {
+            Ok(marks) if marks.lines().all(|mark| mark.parse::<CommitId>().is_ok()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
+            _ => {
+                eprintln!(
+                    "tree KeptRepaired: {}: the shallow marks were damaged and are gone; \
+                     the next read of the line makes them again",
+                    self.kept.display()
+                );
+                gone("shallow")?;
+            }
+        }
+        let bare = self
+            .run(&self.kept, &["config", "--get", "core.bare"])
+            .map_err(child_io)?;
+        if bare.status.success() && bare.stdout == b"true\n" {
+            return Ok(true);
+        }
+        if self.kept.join("objects").exists() {
+            eprintln!(
+                "tree KeptRepaired: {}: its HEAD or config was damaged and is made again",
+                self.kept.display()
+            );
+        }
+        gone("HEAD")?;
+        gone("config")?;
+        Ok(false)
     }
 
     /// The credential-store line of the login, written to its 0400 file

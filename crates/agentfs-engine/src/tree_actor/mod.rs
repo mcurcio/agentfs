@@ -70,6 +70,7 @@ pub use history::built::{
 };
 pub(crate) use history::built::{CarriedPointers, WeakHistory};
 use history::built_log::{self, BuiltLog};
+pub(crate) use history::clean_packs;
 use history::compactor::{COMPACT_FROM, Compactor};
 use history::message::Message;
 use history::repack::Repacker;
@@ -81,7 +82,6 @@ pub use history::verify::{
     VerifyReport, release, verify_flagged,
 };
 use history::{check_objects, read_trees, refs, sync_marker};
-pub(crate) use history::{clean_packs, remove_stale_locks};
 #[cfg_attr(feature = "test-util", visibility::make(pub))]
 pub(crate) use journal::compaction::CompactGate;
 #[cfg(any(test, feature = "test-util"))]
@@ -1004,7 +1004,7 @@ impl TreeActor {
         service: &PodContext,
     ) -> Result<Started> {
         let git_dir = root.join("history.git");
-        remove_stale_locks(&git_dir)?;
+        agentfs_git::stale_locks::remove_stale_locks(&git_dir)?;
         clean_packs(&git_dir)?;
         history::settle_commit_graph(&git_dir);
         let repo = history::open_store(&git_dir, Arc::clone(lock))?;
