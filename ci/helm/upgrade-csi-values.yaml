@@ -1,0 +1,38 @@
+# charts/agentfs-csi's values for ci/e2e-helm-upgrade.sh, which installs the
+# chart of the commit before under them and upgrades it to this tree's: a
+# class of each kind docs/csi.md has, the shared class as it is by default,
+# and each part that is off by default and needs no other chart's CRD. Add a
+# new kind of class, or a new part, here. Leave every default alone that
+# feeds an immutable field (the server's disk size): set here, a change of it
+# would not show. No pod has to run, so the driver's image is never pulled.
+image:
+  pullPolicy: Never
+disks:
+  enabled: true
+server:
+  enabled: true
+  image:
+    pullPolicy: Never
+storageClasses:
+  - name: agentfs
+    parameters:
+      volumeName: "{pvcNamespace}.{pvcName}.{pvName}"
+      onDelete: retain
+      mirrors: origin
+  - name: agentfs-fork
+    parameters:
+      fork: "true"
+  - name: agentfs-home
+    parameters:
+      homeRemote: origin
+  - name: agentfs-disk
+    parameters:
+      baseStorageClass: iscsi
+  - name: agentfs-server-home
+    parameters:
+      homeRemote: agentfs-server
+  - name: agentfs-server-mirror
+    parameters:
+      serverMirror: "true"
+remoteClass:
+  enabled: true

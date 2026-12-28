@@ -480,7 +480,8 @@ Four more workflows test what ships beside the binary:
 - [`.github/workflows/helm.yml`](../.github/workflows/helm.yml), on every
   push: the charts linted and checked against `deploy/`, the remote
   chart's renders checked against the Kubernetes and ESO schemas, the CSI
-  chart installed on kind and put through `ci/e2e-csi.sh`
+  chart installed on kind and put through `ci/e2e-csi.sh`, and both
+  upgraded there from the commit before with nothing deleted by hand
   ([helm.md](helm.md#6-how-it-is-tested)).
 - [`.github/workflows/charts-publish.yml`](../.github/workflows/charts-publish.yml),
   when the helm or the image workflow of a push to `main` or a `v*` tag

@@ -4,7 +4,8 @@ name: helm
 # deploy/ on every push and pull request, the remote chart's renders
 # checked against the Kubernetes and ESO schemas, the CSI chart installed
 # with chart-testing on kind and put through ci/e2e-csi.sh (the remote
-# chart's install is f8.yml's e2e-csi-remotes). charts-publish.yml
+# chart's install is f8.yml's e2e-csi-remotes), and both charts upgraded
+# from the commit before. charts-publish.yml
 # publishes the charts from main and v* tags once this workflow has passed
 # and image.yml has ended.
 
@@ -138,3 +139,42 @@ jobs:
         run: |
           kind delete cluster --name agentfs-csi || true
           ci/git-http-server.sh stop "$RUNNER_TEMP/git-server"
+
+  # `helm upgrade` from the commit before needs no object deleted by hand
+  # (ci/e2e-helm-upgrade.sh): a StorageClass's parameters and the other
+  # immutable fields, which only a real API server refuses. No agentfs image.
+  e2e-upgrade:
+    name: e2e (chart upgrade)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: ./.github/actions/docker-hub-mirror
+      - name: install kind and kubectl
+        uses: ./.github/actions/kind
+      - name: create the cluster
+        run: ci/kind-cluster.sh agentfs-upgrade ci/kind/cluster.yaml 120s
+      - name: upgrade the charts from the commit before
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Main, a tag and a run by hand upgrade from the last commit of main
+        # this workflow passed at, never from a red or cancelled one.
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] &&
+            { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF_TYPE" = tag ]; }; then
+            UPGRADE_FROM=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/helm.yml/runs?branch=main&event=push&status=success&per_page=50" \
+              --jq '.workflow_runs[].head_sha')
+            export UPGRADE_FROM
+          fi
+          ci/e2e-helm-upgrade.sh
+      - name: clean up
+        if: always()
+        run: kind delete cluster --name agentfs-upgrade || true

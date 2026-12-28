@@ -156,6 +156,11 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A setting of the shared class is changed without deleting it.** The
+  runbook gives the class a new name and keeps the old one in the same
+  upgrade. CI upgrades the charts of the commit before to each commit's, so
+  no release needs an object deleted by hand first.
+
 - **What a CSI volume records can change after it is made.** Edit the claim's
   `exclude`, `attributes` or `sqlite` annotation and restart its pod. It took
   a rebind to a static PV before. A claim whose annotations differ from its
