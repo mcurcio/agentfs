@@ -514,8 +514,9 @@ fn a_line_read_back_is_sent_again_to_a_home_that_went_back() {
 /// with files git renames in unsynced holding zeros. The next start serves
 /// it: a take recorded before the cut, its line read at depth 1 alone, is
 /// read back and lands, and so do a fresh read, the history and a stage.
-/// Mutations: leave the locks, or the shallow marks, or `HEAD` and `config`
-/// → red.
+/// A second cut, once the history is here, leaves nothing to mark.
+/// Mutations: leave the locks, or the shallow marks, or `HEAD` and `config`,
+/// or mark a commit whose parents the state area holds → red.
 #[test]
 fn a_kept_repository_a_cut_damaged_serves_again() {
     let home = TestHome::new().unwrap();
@@ -529,6 +530,8 @@ fn a_kept_repository_a_cut_damaged_serves_again() {
     let grant = TakeGrant::attached(&PublishCap::mint(&minter()), b.lease.hold().clone());
     let take = b.lease.prepare_take(&seen, &grant).unwrap();
     let kept = b.kept();
+    let marks = marks(&kept);
+    assert!(!marks.is_empty(), "the read was at depth 1");
     for name in ["shallow", "HEAD", "config"] {
         let len = std::fs::read(kept.join(name)).unwrap().len();
         std::fs::write(kept.join(name), vec![0; len]).unwrap();
@@ -546,14 +549,61 @@ fn a_kept_repository_a_cut_damaged_serves_again() {
     }
 
     let mut b = b.restarted(&home.url());
+    assert_eq!(self::marks(&kept), marks);
     let b_took = landed(b.lease.send(&recorded(take)));
     b.lease.read().unwrap().unwrap();
     b.lease.fetch_history(&b_took).unwrap();
     assert!(b.holds(r1) && b.holds(r0));
     let r2 = b.commit(&[r1], "r2");
     let next = b.stage(&b_took, r2);
-    landed(b.lease.send(&next));
+    let b_next = landed(b.lease.send(&next));
     assert_eq!(on_home(&home, &root_ref()), Some(r2.to_string()));
+
+    // The state area holds the history now: no commit needs a mark.
+    std::fs::write(kept.join("shallow"), b"").unwrap();
+    let mut b = b.restarted(&home.url());
+    assert!(!kept.join("shallow").exists());
+    let r3 = b.commit(&[r2], "r3");
+    let last = b.stage(&b_next, r3);
+    landed(b.lease.send(&last));
+}
+
+/// The shallow marks of a kept repository, in order.
+fn marks(kept: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(kept.join("shallow")).unwrap_or_default();
+    let mut marks: Vec<String> = text.lines().map(str::to_owned).collect();
+    marks.sort();
+    marks
+}
+
+/// A line read at depth 1, its marks lost to a power cut (empty, or full of
+/// zeros), then moved on by its writer: the next read, which tells the home
+/// what this side holds, walks the old value and still lands. Mutation: drop
+/// damaged marks instead of making them again, or take an empty file as
+/// whole → red.
+#[test]
+fn a_line_whose_marks_a_cut_damaged_is_read_after_it_moved() {
+    for zeros in [false, true] {
+        let home = TestHome::new().unwrap();
+        let (mut a, took, r0) = taken(&home);
+        let r1 = a.commit(&[r0], "r1");
+        let stage = a.stage(&took, r1);
+        let first = landed(a.lease.send(&stage));
+        let mut b = Node::new(&home.url(), "pod-b");
+        b.lease.read().unwrap().unwrap();
+        let kept = b.kept();
+        let before = marks(&kept);
+        let len = if zeros { 41 } else { 0 };
+        std::fs::write(kept.join("shallow"), vec![0; len]).unwrap();
+        let r2 = a.commit(&[r1], "r2");
+        let stage = a.stage(&first, r2);
+        let second = landed(a.lease.send(&stage));
+
+        let mut b = b.restarted(&home.url());
+        assert_eq!(marks(&kept), before, "zeros: {zeros}");
+        let read = b.lease.read().unwrap().unwrap();
+        assert_eq!(read.value, *second.value());
+    }
 }
 
 /// A home that does not advertise `atomic` cannot be made a home, and

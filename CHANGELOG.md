@@ -14,9 +14,9 @@ design was reviewed on 2026-10-12.
 
 - **A kill or a power cut could stop a volume's syncs to one remote until
   someone deleted files by hand.** The small repository a volume keeps for
-  each remote could be left with a lock, or with a file full of zeros, that
-  failed every later fetch and push there. A start now removes the locks and
-  repairs those files, and logs `tree KeptRepaired`.
+  each remote could be left with a lock, or with an empty or zeroed file, that
+  failed later fetches and pushes there. A start now removes the locks and
+  makes those files again, and logs `tree KeptRepaired`.
 
 - **`git fsck` of a volume's history could fail after a power cut on its
   node.** git keeps a list of its commit-graph files that it does not sync, so
