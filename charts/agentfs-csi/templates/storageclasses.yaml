@@ -4,9 +4,14 @@ StorageClasses of the driver. `parameters` go to the driver as written
 operator's, and pod authors only choose the class. A class with
 `homeRemote: agentfs-server` or `serverMirror: "true"` gets the four
 secret parameters of the chart's git server
-(agentfs-common.homeSecretParameters).
+(agentfs-common.homeSecretParameters). A class with `baseStorageClass`
+allows only the nodes whose plugin can keep a volume on a disk of its own
+(docs/csi.md "Volumes on a disk of their own").
 */}}
 {{- range .Values.storageClasses }}
+{{- if and (.parameters | default dict).baseStorageClass (not $.Values.disks.enabled) }}
+{{- fail (printf "storageClasses: %s has a baseStorageClass, which needs disks.enabled: true (docs/helm.md)" .name) }}
+{{- end }}
 ---
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -32,6 +37,16 @@ parameters:
 reclaimPolicy: {{ .reclaimPolicy | default "Delete" }}
 volumeBindingMode: {{ .volumeBindingMode | default "WaitForFirstConsumer" }}
 allowVolumeExpansion: false
+{{- if (.parameters | default dict).baseStorageClass }}
+# A claim's first pod is placed before its volume exists, so its
+# PersistentVolume cannot yet say which nodes can use it: the class does. A
+# node gets the label once its plugin can keep such volumes, and keeps it
+# from then on.
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: topology.agentfs.mcurcio.github.io/disk
+        values: ["true"]
+{{- end }}
 {{- end }}
 {{- /*
 The shared class (remoteClass, docs/csi.md "Remotes and credentials"): every

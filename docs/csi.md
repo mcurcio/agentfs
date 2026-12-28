@@ -2053,6 +2053,16 @@ claim is made or at the first start ([configuration](configuration.md)).
 A network filesystem is one of those: nothing could tell when a node has let it
 go.
 
+**Where a new claim's first pod may start.** The scheduler picks that pod's node
+before the volume exists. The class's `allowedTopologies` keep it to nodes with
+the label `topology.agentfs.mcurcio.github.io/disk`, which a node gets from a
+plugin that can keep such volumes. A node that has only run releases from before
+them has no such label and would refuse the claim, so no pod is placed there. The
+kubelet never takes the label off: a node put back on such a release keeps it,
+and its claims are refused until you remove the label. The chart writes the rule
+into every class with `baseStorageClass`; a class you write yourself needs it too
+(the example has it).
+
 **When a pod moves.** The old pod's host records what is left and exits. The
 controller ends the old node's helper, which waits for the last host, with no
 time limit. The kubelet unmounts the disk. The node plugin then asks its kernel

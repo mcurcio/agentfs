@@ -263,6 +263,12 @@ storageClasses:
       baseStorageClass: iscsi   # your storage's class
 ```
 
+The chart lets such a class's claims start only on nodes whose plugin can keep
+the volume on a disk, by the label `topology.agentfs.mcurcio.github.io/disk`
+(the class's `allowedTopologies`). So a workload may be given such a claim
+while a node is still on an older release: its pod starts on another node, or
+waits until one has switched.
+
 The chart makes the namespace `agentfs-disks` for the disks' claims and the
 pods that keep them mounted, and gives the driver its rights there. `helm
 uninstall` keeps that namespace, and every disk is kept even without it. With

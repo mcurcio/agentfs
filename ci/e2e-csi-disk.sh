@@ -7,7 +7,8 @@
 # violation whenever a disk is staged while a filesystem anywhere still has it.
 # A Deployment's one pod appends a line, fsyncs it and only then prints it, ten
 # times a second, until it is killed: a printed line must never be missing
-# again. Each letter is a step:
+# again. The chart is an older release's first, upgraded to this one, whose
+# class rule an existing class must take in place. Each letter is a step:
 #
 #   a. the pod runs on worker A with its volume on a disk: the PV pins no node,
 #      the disk's own PV is Retain and its claim marked made;
@@ -31,6 +32,8 @@
 #      claim, a privileged pod;
 #   f. the claim is deleted: the disk, its claim and its history are kept, and
 #      no node has the disk;
+#   g. a new claim's pod prefers a node without the label of a plugin that can
+#      make disks, as a node on an older release is: it runs on the other one;
 #   throughout, no violation, and one helper pod for each move.
 #
 # Needs docker, kind, kubectl, helm and FUSE, and a kind cluster $KIND_CLUSTER
@@ -214,7 +217,22 @@ while True:
       --set-string "files.agentfsCredentials=$SILENT_LOGIN"
   done
 fi
-helm install agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+# The chart of a release whose class held no allowedTopologies, then this
+# one over it: the class an install already has takes the rule in place.
+OLD_CHART=8871286d644dee4230a380b2386cd2a8ce923f30
+git cat-file -e "$OLD_CHART^{commit}" 2>/dev/null || git fetch --quiet --depth 1 origin "$OLD_CHART"
+mkdir "$W/old"
+# Charts link to files under deploy/.
+git archive "$OLD_CHART" charts deploy | tar -x -C "$W/old"
+helm install agentfs-csi "$W/old/charts/agentfs-csi" --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+class() { kubectl get storageclass agentfs-disk -o jsonpath="{$1}"; }
+CLASS_UID=$(class .metadata.uid)
+assert_eq "" "$(class .allowedTopologies)" "the older chart's class allows any node"
+helm upgrade agentfs-csi charts/agentfs-csi --namespace "$DNS" -f "$W/values.yaml" --wait --timeout 4m
+assert_eq "topology.agentfs.mcurcio.github.io/disk=true" \
+  "$(class '.allowedTopologies[*].matchLabelExpressions[*].key')=$(class '.allowedTopologies[*].matchLabelExpressions[*].values[*]')" \
+  "the upgrade adds the rule to it"
+assert_eq "$CLASS_UID" "$(class .metadata.uid)" "it is the same class, not deleted and made again"
 kubectl -n disk-driver rollout status deployment/controller --timeout=120s
 kubectl -n disk-driver rollout status daemonset/node --timeout=120s
 
@@ -509,5 +527,56 @@ no_violation
 
 sort -u "$W/helpers" | grep -v '^ ' >"$W/helpers.each" || true
 assert_eq "$MOUNTS" "$(wc -l <"$W/helpers.each")" "one helper pod for each time the disk was mounted"
+
+step "(g) a new claim's first pod keeps off a node that cannot make its disk"
+# $AWAY looks like a node on a release from before such volumes: no label. The
+# pod prefers it, so only the class's allowedTopologies keep it away.
+kubectl uncordon "$NODE_A"
+kubectl uncordon "$NODE_B"
+kubectl label node "$AWAY" topology.agentfs.mcurcio.github.io/disk-
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: second, namespace: $APPS }
+spec:
+  storageClassName: agentfs-disk
+  accessModes: [ReadWriteOncePod]
+  resources: { requests: { storage: 256Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: second, namespace: $APPS, labels: { app: app } }
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - { key: kubernetes.io/hostname, operator: In, values: ["$AWAY"] }
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: agentfs:ci
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: data, mountPath: /data, mountPropagation: HostToContainer }
+  volumes:
+    - { name: data, persistentVolumeClaim: { claimName: second } }
+EOF
+second_ready() { ka wait pod/second --for=condition=Ready --timeout=1s; }
+until_ok 180 "the pod runs" second_ready
+assert_eq "$AT" "$(ka get pod second -o jsonpath='{.spec.nodeName}')" \
+  "on the node that can make its disk, not the one it prefers"
+no_violation
 
 step "e2e-csi-disk passed"

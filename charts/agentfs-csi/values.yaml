@@ -169,7 +169,7 @@ controller:
 disks:
   # -- Give the driver what such volumes need: the namespace of the disks'
   # claims and of the pods that keep them mounted, and its rights there. Off,
-  # a claim of such a class is refused. Never turn it off while a pod uses
+  # the chart refuses such a class. Never turn it off while a pod uses
   # such a volume: its helper, in that namespace, could then not be ended.
   enabled: false
   # -- That namespace, made by the chart and kept when it is uninstalled.

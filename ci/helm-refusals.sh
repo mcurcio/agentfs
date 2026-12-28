@@ -168,5 +168,9 @@ step "the CSI chart's disks"
 csi "disks in a namespace of their own" '{"disks":{"enabled":true}}' -
 csi "disks in the driver's namespace" \
   '{"disks":{"enabled":true,"namespace":"agentfs-csi"}}' "disks.namespace"
+csi "a class of disk volumes" \
+  '{"disks":{"enabled":true},"storageClasses":[{"name":"d","parameters":{"baseStorageClass":"iscsi"}}]}' -
+csi "a class of disk volumes with disks off" \
+  '{"storageClasses":[{"name":"d","parameters":{"baseStorageClass":"iscsi"}}]}' "disks.enabled"
 
 step "helm-refusals passed"

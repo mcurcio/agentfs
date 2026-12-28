@@ -12,6 +12,15 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A new claim on a disk of its own could be sent to a node that cannot keep
+  it.** During an upgrade the scheduler could place the claim's first pod on a
+  node still on an older release, which refused the claim for as long as that
+  node had another volume in use. The chart's classes with `baseStorageClass`
+  now allow only nodes whose plugin can keep such volumes; an upgrade adds the
+  rule to a class in place, with nothing to delete. The chart now refuses such a
+  class while `disks.enabled` is off. A class written by hand needs the same `allowedTopologies`
+  (deploy/csi/example/disk-storageclass.yaml).
+
 - **A volume waited up to 15 minutes to send its saves once its home was
   back.** A home that cannot be reached, or is still checking its
   repositories, is now asked again every 15 s for as long as it is away.
