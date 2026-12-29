@@ -83,13 +83,27 @@ class Shared:
         return found.split()
 
     def still_used(self, disk):
-        """`loops`, once those that are only just going are gone: a device
-        over a loop device goes a moment after its filesystem."""
+        """`loops`, but for those that are only just going: a device over a
+        loop device goes a moment after the last that had it open."""
         for _ in range(20 if self.faults else 0):
-            if not self.loops(disk):
-                break
+            loops = self.loops(disk)
+            if not loops or any(self.open_over(loop) for loop in loops):
+                return loops
             time.sleep(0.1)
         return self.loops(disk)
+
+    @staticmethod
+    def open_over(loop):
+        """Whether a device over the loop device is open."""
+        over = Path("/sys/block", Path(loop).name, "holders")
+        try:
+            names = [(holder / "dm/name").read_text().strip() for holder in over.iterdir()]
+            return any(
+                run("dmsetup", "info", "-c", "--noheadings", "-o", "open", name) != "0"
+                for name in names
+            )
+        except (FileNotFoundError, RuntimeError):
+            return False  # It went while it was asked.
 
 
 # What iSCSI disks often come with, in KiB: far more than Linux's own 128.
@@ -188,13 +202,13 @@ class Node(rpc.NodeServicer):
         if mounted(path):
             return csi.NodeStageVolumeResponse()
         self.shared.call("stage", disk)
-        if (self.shared.directory / "storage-down").exists():
-            raise RuntimeError(f"{disk}: the storage does not answer")
         if loops := self.shared.still_used(disk):
             self.shared.line(
                 "violations", f"{self.shared.node} stages {disk}, which {' '.join(loops)} still has"
             )
             raise RuntimeError(f"{disk} is still in use")
+        if (self.shared.directory / "storage-down").exists():
+            raise RuntimeError(f"{disk}: the storage does not answer")
         loop = device = attach_loop(self.shared.image(disk))
         over = f"agentfs-test-{self.shared.node}-{disk}" if self.shared.faults else None
         try:

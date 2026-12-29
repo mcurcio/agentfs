@@ -105,7 +105,7 @@ nothing_lost() { # node
 }
 no_violation() {
   local seen
-  seen=$(shared 'cat violations 2>/dev/null' || true)
+  seen=$(shared 'cat violations 2>/dev/null; true') || fail "the test driver's violations could not be read"
   [ -z "$seen" ] || fail "a disk was in use twice: $seen"
   pass "no disk was ever in use twice"
 }
@@ -115,15 +115,51 @@ helper_on() { # node: its uid
   kh get pods -l agentfs.mcurcio.github.io/helper=true --field-selector "spec.nodeName=$1" \
     -o jsonpath='{.items[*].metadata.uid}'
 }
-no_helper_on() { [ -z "$(helper_on "$1")" ]; }
+# This and the next are false, too, when the question gets no answer.
+no_helper_on() {
+  local uids
+  uids=$(helper_on "$1") && [ -z "$uids" ]
+}
 # A disk's filesystem is on its loop device or, with $FAULTS, on one over it.
-nothing_mounted_on() { ! docker exec "$1" grep -qE ' /dev/(loop|mapper/agentfs-test)' /proc/1/mountinfo; }
+nothing_mounted_on() {
+  local mounts
+  mounts=$(docker exec "$1" cat /proc/1/mountinfo) && ! grep -qE ' /dev/(loop|mapper/agentfs-test)' <<<"$mounts"
+}
 claim_event() { # reason: its message
   ka get events --field-selector "involvedObject.name=data,reason=$1" -o jsonpath='{.items[*].message}'
 }
 history_on() { # node: the volume's git directory, on its disk
   on "$1" sh -c 'for d in /var/lib/kubelet/pods/*/volumes/kubernetes.io~csi/*/mount; do
     find "$d" -maxdepth 4 -name history.git 2>/dev/null; done' | sed -n 1p
+}
+# git fsck on the volume's history on <node>, the pod there writing nothing
+# meanwhile: each save may have packs rolled up and the old ones deleted, which
+# fsck reads for longer than that.
+history_is_sound() { # node
+  local pod git last
+  pod=$(running_pod_on "$1") || fail "no app pod runs on $1"
+  git=$(history_on "$1")
+  [ -n "$git" ] || fail "no history on the disk on $1"
+  ka exec "$pod" -- touch /dev/shm/pause
+  sleep 1
+  last=$(ka exec "$pod" -- tail -n 1 /data/log)
+  [ -n "$last" ] || fail "the pod on $1 has written nothing"
+  history_has() {
+    on "$1" git --git-dir "$2" show "root:files/$(tree_git_fanned log)" >"$W/recorded" && grep -qxF "$3" "$W/recorded"
+  }
+  until_ok 60 "the history on $1 has the pod's last line" history_has "$1" "$git" "$last"
+  history_rests() {
+    local before
+    before=$(on "$1" ls "$2/objects/pack") || return 1
+    sleep 3
+    ! docker exec "$1" pgrep -f 'git .*(pack-objects|multi-pack-index|commit-graph)' &&
+      [ "$before" = "$(on "$1" ls "$2/objects/pack")" ]
+  }
+  until_ok 60 "and nothing works on it" history_rests "$1" "$git"
+  on "$1" git --git-dir "$git" fsck --full --strict >"$W/fsck" 2>&1 ||
+    fail "git fsck: $(grep -v '^dangling' "$W/fsck" | head -n 10)"
+  pass "git fsck passes on it"
+  ka exec "$pod" -- rm /dev/shm/pause
 }
 # The driver gives every disk it attaches 4096 KiB.
 small_read_ahead_on() { # node
@@ -213,6 +249,7 @@ spec:
             - |
               n=0
               while :; do
+                [ ! -e /dev/shm/pause ] || { sleep 0.1; continue; }
                 n=\$((n + 1))
                 line="\$HOSTNAME \$n"
                 { echo "\$line" >>/data/log && sync /data/log; } 2>/dev/null && echo "\$line"

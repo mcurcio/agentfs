@@ -25,7 +25,7 @@ name: f8
 # once with remotes that accept and never answer, between the two workers, and
 # checks that no two nodes ever use its disk
 # (ci/e2e-csi-disk.sh, docs/csi.md "Volumes on a disk of their own"). Its third
-# job has the storage hang and fail under the volume, then cuts its node off for
+# job has the storage hang and fail under the volume, then silences its node for
 # longer than Kubernetes waits, and kills it (ci/e2e-csi-disk-faults.sh).
 
 on:

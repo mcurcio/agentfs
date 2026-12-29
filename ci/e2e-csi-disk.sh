@@ -156,13 +156,12 @@ follow "$NODE_B"
 nothing_lost "$NODE_B"
 GIT=$(history_on "$NODE_B")
 [ -n "$GIT" ] || fail "no history on the disk on $NODE_B"
-on "$NODE_B" git --git-dir "$GIT" fsck --full --strict >"$W/fsck" 2>&1 || fail "git fsck: $(tail -n 5 "$W/fsck")"
-pass "git fsck passes on the history on $NODE_B"
 LAST=$(sed -n '$p' "$W/printed.$FIRST_POD")
 recorded() {
   on "$NODE_B" git --git-dir "$GIT" show "root:files/$(tree_git_fanned log)" >"$W/recorded" && grep -qx "$LAST" "$W/recorded"
 }
 until_ok 60 "the history on $NODE_B has the last line $NODE_A's pod wrote" recorded
+history_is_sound "$NODE_B"
 no_violation
 kubectl uncordon "$NODE_A"
 
