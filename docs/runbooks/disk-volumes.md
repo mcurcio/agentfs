@@ -61,7 +61,11 @@ still writes. So nothing moves until you say which it is. In this order:
 
    Kubernetes and the driver both read this taint as "this node is off". The
    disk moves and the pod starts, with everything the volume had made durable.
-   Deleting the Node object says the same.
+   The taint counts only while the node is not Ready: a node that answers is
+   running, whatever its taints say.
+
+   Do not delete the Node object to free a disk. The driver reads that as "this
+   node is off" too, and it proves no more than the taint does.
 3. **Before the node comes back**, take the taint off:
 
    ```sh

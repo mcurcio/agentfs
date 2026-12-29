@@ -1416,7 +1416,14 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   open, and an event names it; with the silent remotes, a host killed while it
   waits for one leaves no call behind, the drain after it takes at most two
   minutes, and no login is on the disk or stays on the node it left; the
-  policies' refusals; a deleted claim's disk kept. A dead node, a storage outage and a power cut under such a volume are
+  policies' refusals; a deleted claim's disk kept);
+  `ci/e2e-csi-disk-faults.sh` (the same pod and driver, no remote: storage that
+  hangs for 40 seconds, then storage that fails for a minute, with the pod
+  writing on from the same mount or from a fresh one; a node whose
+  kubelet is stopped while its pod writes and is deleted by force, the disk
+  staying its own for longer than Kubernetes waits before it detaches one; that node without power, its unwritten pages lost, the pod on the other
+  node with every fsynced line once it is tainted out of service; the node
+  back. A node with its whole network cut, and storage that loses its own power under a node that goes on writing, are
   not tested); `ci/e2e-csi-remotes.sh`
   (remote objects, each a release of `charts/agentfs-remote`: one added
   after the install serving a new claim, its copy 0700 with 0600 files; a
@@ -2088,8 +2095,8 @@ drain asks again).
 
 **When a node dies** the volume waits. Nothing in the cluster can tell a dead
 node from one that is cut off and still writing, so the disk moves only once
-someone says that the node is off, by the `out-of-service` taint or by
-deleting the Node. An event on the claim says so and names the command
+someone says that the node is off, by the `out-of-service` taint, which
+counts only while the node is not Ready. An event on the claim says so and names the command
 ([disk volumes](runbooks/disk-volumes.md#a-node-stopped-answering)).
 
 **When a host dies** its disk is mounted afresh before the next one starts. A

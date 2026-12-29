@@ -24,7 +24,9 @@ name: f8
 # e2e-csi-disk moves a volume on a disk of its own, once with no remote and
 # once with remotes that accept and never answer, between the two workers, and
 # checks that no two nodes ever use its disk
-# (ci/e2e-csi-disk.sh, docs/csi.md "Volumes on a disk of their own").
+# (ci/e2e-csi-disk.sh, docs/csi.md "Volumes on a disk of their own"). Its third
+# job has the storage hang and fail under the volume, then silences its node for
+# longer than Kubernetes waits, and kills it (ci/e2e-csi-disk-faults.sh).
 
 on:
   push:
@@ -94,15 +96,19 @@ jobs:
   # A volume on a disk of its own (ci/e2e-csi-disk.sh), with no remote and with
   # silent ones: two workers, and a test driver whose disks either can be given.
   e2e-csi-disk:
-    name: e2e (CSI volume on a disk of its own${{ matrix.silent && ', its remotes silent' || '' }})
+    name: e2e (CSI volume on a disk of its own${{ matrix.faults && ', its storage and node failing' || matrix.silent && ', its remotes silent' || '' }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        silent: ['', '1']
+        include:
+          - silent: ''
+          - silent: '1'
+          - faults: '1'
     env:
       SILENT_REMOTES: ${{ matrix.silent }}
+      SCRIPT: ${{ matrix.faults && 'ci/e2e-csi-disk-faults.sh' || 'ci/e2e-csi-disk.sh' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
@@ -123,11 +129,13 @@ jobs:
           provenance: false
       - name: build the test disk driver
         run: |
-          docker build -t disk-driver:ci --build-context proto=crates/agentfs-csi/proto ci/disk-driver
-      - name: FUSE
+          docker build -t disk-driver:ci --build-context proto=crates/agentfs-csi/proto \
+            --build-context ci=ci ci/disk-driver
+      - name: FUSE and device-mapper
         run: |
-          sudo modprobe fuse
+          sudo modprobe -a fuse dm-mod
           ls -l /dev/fuse
+          sudo dmsetup version
           uname -a
       - name: install kind and kubectl
         uses: ./.github/actions/kind
@@ -137,10 +145,10 @@ jobs:
           ci/kind-cluster.sh agentfs-disk ci/kind/two-workers-disks.yaml 180s
           kind load docker-image agentfs:ci disk-driver:ci --name agentfs-disk
           kubectl get nodes -o wide
-      - run: ci/e2e-csi-disk.sh
+      - run: $SCRIPT
       - name: diagnose
         if: failure()
-        run: ci/e2e-csi-disk.sh diagnose
+        run: $SCRIPT diagnose
       - name: clean up
         if: always()
         run: kind delete cluster --name agentfs-disk || true

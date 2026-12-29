@@ -256,7 +256,7 @@ fn waiting(volume: &str, on: &NodeName, why: Waiting) -> String {
         Waiting::Unmounting => format!("node {on} is unmounting its disk"),
         Waiting::NodeNotAnswering => format!(
             "node {on} has its disk and does not answer. If the node is off, say so: `kubectl \
-             taint node {on} {OUT_OF_SERVICE_TAINT}=nodeshutdown:NoExecute`, or delete the node. \
+             taint node {on} {OUT_OF_SERVICE_TAINT}=nodeshutdown:NoExecute`. \
              Only after it is powered off: a node that still runs would go on writing to the disk \
              (docs/runbooks/disk-volumes.md)"
         ),
