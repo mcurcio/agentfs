@@ -1077,9 +1077,10 @@ loop device with a cold cache; local observations, not CI:
 |---|---|---|---|---|
 | 4 MiB | 2 GiB | as fast as it goes | 720 GB | 308 s |
 | 128 KiB | 2 GiB | as fast as it goes | 20 GB | 58 s |
+| 4 MiB | 4 GiB | held to 115 MB/s and 1,000 reads a second | 38 GB | 487 s |
 | 128 KiB | 4 GiB | held to 115 MB/s and 1,000 reads a second | 7.7 GB | 218 s |
 
-So a volume's own disk gets a read-ahead of at most 128 KiB
+So a volume's own disk has its read-ahead lowered to 128 KiB at each start
 ([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)). What is left grows with the
 tree: every start lays the checkout out again.
 

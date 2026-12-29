@@ -12,7 +12,7 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
-- **A large volume on a disk of its own took many minutes to open.** Network
+- **A large volume on a disk of its own read many times its history to open.** Network
   disks often come with megabytes of read-ahead, which each of a start's many small
   reads then cost. The node plugin now lowers such a disk's read-ahead to
   128 KiB, Linux's own default (docs/csi.md §16).

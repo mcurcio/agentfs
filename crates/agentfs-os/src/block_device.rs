@@ -107,7 +107,8 @@ impl BlockDevice {
     /// when it was no more than that already. A file takes the setting when
     /// it is opened, so files open by now keep the old one. A partition has
     /// no setting of its own, only its whole disk's, which others may use:
-    /// it is left as it is, as is a btrfs mount's own.
+    /// it is left as it is. btrfs files use btrfs's own setting, not this
+    /// one. Waits until the device's reads and writes have ended.
     pub fn read_ahead_at_most(&self, kib: u32) -> io::Result<Option<u32>> {
         self.read_ahead_at_most_in(Path::new(SYS), kib)
     }
