@@ -157,7 +157,7 @@ history_is_sound() { # node
   }
   until_ok 60 "and nothing works on it" history_rests "$1" "$git"
   on "$1" git --git-dir "$git" fsck --full --strict >"$W/fsck" 2>&1 ||
-    fail "git fsck: $(grep -v '^dangling' "$W/fsck" | head -n 10)"
+    fail "git fsck: $(grep -v '^dangling' "$W/fsck" | sed -n '1,10p')"
   pass "git fsck passes on it"
   ka exec "$pod" -- rm /dev/shm/pause
 }
