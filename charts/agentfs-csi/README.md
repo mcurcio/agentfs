@@ -83,6 +83,8 @@ Kubernetes: `>=1.30.0-0`
 | remoteClass.patchRemote | string | `"home"` | Where each volume's patch queue is read from: `home` (the git server), `mirror` (the namespace's remote) or `none`. |
 | remoteClass.volumeName | string | `""` | The agentfs volume name's template over `{pvcNamespace}`, `{pvcName}` and `{pvName}`, containing `{pvName}`; empty: the driver's default. |
 | server.affinity | object | `{}` | The server's affinity. |
+| server.agentfsImage.digest | string | `""` | That tag's digest (`sha256:...`), optional. |
+| server.agentfsImage.tag | string | `""` | Empty: the driver's image. Else a release, the same as `server.image.tag`. |
 | server.cgiWorkers | int | `16` | How many git requests the server runs at once, of every volume together (fcgiwrap's processes); more wait for a free one. Each running request is one git process: its memory counts against `server.resources`. |
 | server.enabled | bool | `false` | Run the chart's git server. Off by default. |
 | server.image.digest | string | `""` | A digest (`sha256:...`), optional; when set, it pins the image's content too. |
