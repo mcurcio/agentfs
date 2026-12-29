@@ -178,6 +178,8 @@ csi "the git server kept on a release" \
   '{"server":{"enabled":true,"image":{"tag":"1.0.0"},"agentfsImage":{"tag":"1.0.0"}}}' -
 csi "its agentfs image on another release than its own" \
   '{"server":{"enabled":true,"agentfsImage":{"tag":"1.0.0"}}}' "server.image.tag"
+csi "its own image on another release than the driver's" \
+  '{"server":{"enabled":true,"image":{"tag":"1.0.0"}}}' "server.agentfsImage.tag"
 csi "a digest with no tag" \
   '{"server":{"enabled":true,"agentfsImage":{"digest":"sha256:'"$(printf 'a%.0s' {1..64})"'"}}}' \
   "server.agentfsImage.tag"

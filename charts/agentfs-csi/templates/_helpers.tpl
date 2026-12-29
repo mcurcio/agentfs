@@ -75,6 +75,8 @@ driver moves (docs/helm.md "Keeping the git server on its release").
 {{- if ne $own.tag .Values.server.image.tag }}
 {{- fail "server.agentfsImage.tag: set server.image.tag to the same release: the git server's two images are of one release (docs/helm.md)" }}
 {{- end }}
+{{- else if and .Values.server.image.tag (ne .Values.server.image.tag (.Values.image.tag | default .Chart.AppVersion)) }}
+{{- fail "server.image.tag: it is not the driver's release, so set server.agentfsImage.tag to it too: the git server's two images are of one release (docs/helm.md)" }}
 {{- end -}}
 {{- $image := ternary (dict "repository" .Values.image.repository "tag" $own.tag "digest" $own.digest) .Values.image (ne $own.tag "") -}}
 image: {{ include "agentfs-csi.image" (dict "image" $image "tag" .Chart.AppVersion) }}

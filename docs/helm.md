@@ -380,11 +380,12 @@ chart, and off by default.
     agentfsImage: { tag: <release>, digest: <its digest, if you pin one> }
   ```
 
-  The upgrade then leaves the pod running, unless the chart's own template of
-  it changes. The chart
-  refuses the two on different releases. CI does not run a driver against an
-  older server, so keep it only over releases whose changelog names no change
-  of the git server's requests, and move it at a time of your choosing.
+  The upgrade then leaves the pod running, unless `image.repository`,
+  `image.pullPolicy`, a setting of `server` or the chart's template of the pod
+  changes. The chart refuses the server's two images on different releases.
+  The cost: a kept server gets none of its fixes either. CI does not run a
+  driver against an older server, so keep it only over releases that change
+  nothing the two say to each other, and move it at a time of your choosing.
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,
   of `server.storage.storageClassName` (empty: the cluster default) with
   `server.storage.size` and `server.storage.accessModes`. It needs network

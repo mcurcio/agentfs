@@ -149,15 +149,16 @@ release() { # driver tag, helm args...
   wait_for 60 settled || fail "the git server's StatefulSet was not observed"
 }
 revision() { server_pod | cut -d' ' -f3; }
-KEPT=(--set server.image.tag=1.0.0 --set server.agentfsImage.tag=1.0.0)
-release 1.0.0
+digest() { echo "sha256:$(printf "$1%.0s" {1..64})"; }
+OLD=$(digest a) SERVER=$(digest b) NEW=$(digest c)
+KEPT=(--set server.image.tag=1.0.0 --set server.image.digest="$SERVER"
+  --set server.agentfsImage.tag=1.0.0 --set server.agentfsImage.digest="$OLD")
+# A server that follows the driver, then kept where it is as the driver moves.
+release 1.0.0 --set image.digest="$OLD" --set server.image.tag=1.0.0 --set server.image.digest="$SERVER"
 before=$(revision)
-release 1.0.0 "${KEPT[@]}"
-[ "$before" != "$(revision)" ] || fail "(5) a server of another release has the same revision: this check sees nothing"
-before=$(revision)
-release 1.1.0 "${KEPT[@]}"
-assert_contains "$(driver_images)" ":1.1.0" "the driver moved"
+release 1.1.0 --set image.digest="$NEW" "${KEPT[@]}"
+assert_contains "$(driver_images)" ":1.1.0@$NEW" "the driver moved"
 assert_eq "$before" "$(revision)" "the kept server's pod is unchanged"
-release 1.2.0
+release 1.1.0 --set image.digest="$NEW"
 [ "$before" != "$(revision)" ] || fail "(5) a server that is not kept did not follow the driver"
 pass "(5) the server's pod changes only with its own release"
