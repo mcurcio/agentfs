@@ -46,156 +46,17 @@
 
 . "$(dirname "$0")/lib.sh"
 . "$(dirname "$0")/tree-git-test-lib.sh"
+. "$(dirname "$0")/disk-test-lib.sh"
 
-KIND_CLUSTER=${KIND_CLUSTER:-agentfs-disk}
-NODE_A=$KIND_CLUSTER-worker
-NODE_B=$KIND_CLUSTER-worker2
-DNS=agentfs-csi
-DISKS=agentfs-disks
-APPS=agentfs-csi-e2e-disk
-IN_USE=agentfs.mcurcio.github.io/disk-in-use
-SHARED=/var/lib/test-disks
-VOLUMES=/var/lib/agentfs-csi/volumes
 SILENT_REMOTES=${SILENT_REMOTES:-}
 SILENT_LOGIN=never-on-the-disk
 # How long a drain may take, its remotes silent or not, once nothing but the
 # volume's own host has the disk; and how long until the pod runs after it.
 MOVE_LIMIT=120
 
-kd() { kubectl -n "$DNS" "$@"; }
-kh() { kubectl -n "$DISKS" "$@"; }
-ka() { kubectl -n "$APPS" "$@"; }
-# The disks' directory, as every node has it.
-shared() { docker exec "$NODE_A" sh -c "cd $SHARED && $1"; }
-
-diagnose() {
-  set +e
-  step "diagnose"
-  kubectl get nodes -o wide
-  kubectl get pods -A -o wide
-  kubectl get pv,pvc,volumeattachment -A -o wide
-  kh get statefulset,pod -o yaml
-  ka describe pvc,pods
-  kh describe pvc,pods
-  kubectl get events -A --sort-by=.lastTimestamp | tail -n 80
-  shared 'ls -la; echo "-- violations"; cat violations; echo "-- events"; tail -n 80 events'
-  kd logs deployment/agentfs-csi-controller --all-pods --all-containers --prefix --tail=150
-  for pod in $(kd get pods -l app.kubernetes.io/name=agentfs-csi-node -o name) \
-    $(kd get pods -l app.kubernetes.io/name=agentfs-csi-hosts -o name); do
-    kd logs "$pod" --all-containers --prefix --tail=200
-  done
-  kubectl -n disk-driver logs -l app=disk-driver-node --all-containers --prefix --tail=60
-  for node in "$NODE_A" "$NODE_B"; do
-    echo "---- $node"
-    docker exec "$node" sh -c 'grep /dev/loop /proc/1/mountinfo; journalctl -u kubelet --no-pager | grep -iE "disk|unmount" | tail -n 30'
-  done
-  return 0
-}
-
-case "${1:-}" in
-diagnose) diagnose; exit 0 ;;
-"") ;;
-*) echo "usage: $0 [diagnose]" >&2; exit 2 ;;
-esac
-
-W=$(mktemp -d "${RUNNER_TEMP:-/tmp}/e2e-disk.XXXXXX")
-JOBS=()
-on_exit 'kill "${JOBS[@]}" 2>/dev/null || true'
-
-# Waits up to <seconds> for <command...> to succeed.
-until_ok() { # seconds message command...
-  local deadline=$((SECONDS + $1)) message=$2
-  shift 2
-  until "$@" >/dev/null 2>&1; do
-    [ $SECONDS -lt $deadline ] || fail "not within the time: $message"
-    sleep 0.5
-  done
-  pass "$message"
-}
-
-plugin_on() { # node
-  kd get pod -l app.kubernetes.io/name=agentfs-csi-node --field-selector "spec.nodeName=$1" \
-    -o jsonpath='{.items[0].metadata.name}'
-}
-on() { # node command...
-  local node=$1
-  shift
-  kd exec "$(plugin_on "$node")" -c agentfs-csi -- "$@"
-}
-plugin_said() { kd logs "$(plugin_on "$1")" -c agentfs-csi | grep -F "$2" >/dev/null; } # node text
-running_pod_on() { # node: the app's Ready pod there
-  local pod
-  pod=$(ka get pods -l app=app --field-selector "spec.nodeName=$1" -o go-template --template \
-    '{{range $pod := .items}}{{if not .metadata.deletionTimestamp}}{{range .status.conditions}}{{if and (eq .type "Ready") (eq .status "True")}}{{$pod.metadata.name}}{{end}}{{end}}{{end}}{{end}}')
-  [ -n "$pod" ] && echo "$pod"
-}
-# Follows the app pod's output on <node> into a file of its own.
-follow() { # node
-  local pod
-  pod=$(running_pod_on "$1") || fail "no app pod runs on $1"
-  ka logs -f "$pod" >"$W/printed.$pod" 2>/dev/null &
-  JOBS+=($!)
-}
-# Every line any pod printed is in the volume's log, read by the pod on <node>.
-nothing_lost() { # node
-  local pod printed
-  pod=$(running_pod_on "$1") || fail "no app pod runs on $1"
-  sort -u "$W"/printed.* >"$W/printed"
-  ka exec "$pod" -- cat /data/log | sort -u >"$W/log"
-  printed=$(wc -l <"$W/printed")
-  [ "$printed" -gt 0 ] || fail "no line was ever printed"
-  comm -23 "$W/printed" "$W/log" >"$W/lost"
-  [ ! -s "$W/lost" ] || fail "fsynced lines are missing on $1: $(head -n 3 "$W/lost")"
-  pass "all $printed fsynced lines are there on $1"
-}
-no_violation() {
-  local seen
-  seen=$(shared 'cat violations 2>/dev/null' || true)
-  [ -z "$seen" ] || fail "a disk was in use twice: $seen"
-  pass "no disk was ever in use twice"
-}
-calls() { shared "grep -c ' $1 ' events" || true; } # "<node> <call>"
-called_since() { [ "$(calls "$1")" -gt "$2" ]; }
-helper_on() { # node: its uid
-  kh get pods -l agentfs.mcurcio.github.io/helper=true --field-selector "spec.nodeName=$1" \
-    -o jsonpath='{.items[*].metadata.uid}'
-}
-no_helper_on() { [ -z "$(helper_on "$1")" ]; }
-nothing_mounted_on() { ! docker exec "$1" grep -q ' /dev/loop' /proc/1/mountinfo; }
-claim_event() { # reason: its message
-  ka get events --field-selector "involvedObject.name=data,reason=$1" -o jsonpath='{.items[*].message}'
-}
-history_on() { # node: the volume's git directory, on its disk
-  on "$1" sh -c 'for d in /var/lib/kubelet/pods/*/volumes/kubernetes.io~csi/*/mount; do
-    find "$d" -maxdepth 4 -name history.git 2>/dev/null; done' | sed -n 1p
-}
-# The driver gives every disk it attaches 4096 KiB.
-small_read_ahead_on() { # node
-  assert_eq 128 "$(on "$1" sh -c 'cat "/sys/dev/block/$(awk "/kubernetes.io~csi/ && / \/dev\/loop/ { print \$3; exit }" /proc/self/mountinfo)/queue/read_ahead_kb"')" \
-    "the disk's read-ahead on $1 is 128 KiB"
-  plugin_said "$1" "read-ahead is 128 KiB now, 4096 KiB before" || fail "the plugin did not say so"
-}
-drain() { kubectl drain "$1" --ignore-daemonsets --delete-emptydir-data --timeout=240s; }
-
 step "the test driver, and agentfs with disks of their own"
-shared 'rm -f events violations pause-*'
-helm template agentfs-csi charts/agentfs-csi >"$W/chart.yaml"
-cp ci/disk-driver/driver.yaml "$W/driver.yaml"
-for sidecar in csi-provisioner csi-attacher csi-node-driver-registrar; do
-  image=$(grep -oE "registry.k8s.io/sig-storage/$sidecar:[^\" ]+" "$W/chart.yaml" | sed -n 1p)
-  [ -n "$image" ] || fail "the chart names no $sidecar"
-  sed -i "s|registry.k8s.io/sig-storage/$sidecar:pinned|$image|" "$W/driver.yaml"
-done
-kubectl apply -f "$W/driver.yaml"
-cat >"$W/values.yaml" <<'EOF'
-image: { repository: agentfs, tag: ci }
-disks: { enabled: true }
-storageClasses:
-  - name: agentfs-disk
-    parameters:
-      baseStorageClass: test-disk
-EOF
-kubectl apply -f deploy/csi/namespace.yaml
+apply_disk_driver
+agentfs_values
 if [ -n "$SILENT_REMOTES" ]; then
   cat >>"$W/values.yaml" <<'EOF'
       mirrors: silent-a,silent-b
@@ -240,8 +101,7 @@ assert_eq "topology.agentfs.mcurcio.github.io/disk=true" \
   "$(class '.allowedTopologies[*].matchLabelExpressions[*].key')=$(class '.allowedTopologies[*].matchLabelExpressions[*].values[*]')" \
   "the upgrade adds the rule to it"
 assert_eq "$CLASS_UID" "$(class .metadata.uid)" "it is the same class, not deleted and made again"
-kubectl -n disk-driver rollout status deployment/controller --timeout=120s
-kubectl -n disk-driver rollout status daemonset/node --timeout=120s
+disk_driver_runs
 
 # Every helper pod there ever was, by node and uid.
 kh get pods -l agentfs.mcurcio.github.io/helper=true --watch \
@@ -250,63 +110,7 @@ JOBS+=($!)
 
 step "(a) a pod on $NODE_A, its volume on a disk"
 kubectl cordon "$NODE_B"
-kubectl apply -f - <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: $APPS
-  labels: { pod-security.kubernetes.io/enforce: restricted }
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: { name: data, namespace: $APPS }
-spec:
-  storageClassName: agentfs-disk
-  accessModes: [ReadWriteOncePod]
-  resources: { requests: { storage: 256Mi } }
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: app, namespace: $APPS }
-spec:
-  strategy: { type: Recreate }
-  selector: { matchLabels: { app: app } }
-  template:
-    metadata: { labels: { app: app } }
-    spec:
-      automountServiceAccountToken: false
-      # It writes until it is killed.
-      terminationGracePeriodSeconds: 3
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10000
-        runAsGroup: 10000
-        fsGroup: 10000
-        fsGroupChangePolicy: OnRootMismatch
-        seccompProfile: { type: RuntimeDefault }
-      containers:
-        - name: app
-          image: agentfs:ci
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              n=0
-              while :; do
-                n=\$((n + 1))
-                line="\$HOSTNAME \$n"
-                { echo "\$line" >>/data/log && sync /data/log; } 2>/dev/null && echo "\$line"
-                sleep 0.1
-              done
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities: { drop: [ALL] }
-          volumeMounts:
-            - { name: data, mountPath: /data, mountPropagation: HostToContainer }
-      volumes:
-        - { name: data, persistentVolumeClaim: { claimName: data } }
-EOF
+apply_app
 until_ok 180 "the pod runs on $NODE_A" running_pod_on "$NODE_A"
 follow "$NODE_A"
 printed_some() { [ "$(cat "$W"/printed.* | wc -l)" -gt 10 ]; }

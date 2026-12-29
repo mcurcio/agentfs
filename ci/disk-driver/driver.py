@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A CSI driver of disks for ci/e2e-csi-disk.sh, and for nothing else.
+"""A CSI driver of disks for ci/e2e-csi-disk.sh and ci/e2e-csi-disk-faults.sh,
+and for nothing else.
 
 A disk is a sparse file in a directory every node of the kind cluster shares,
 and a node that stages it gives it a loop device: an ordinary block device, on
@@ -12,6 +13,12 @@ witness:
                still used it, on any node: two filesystems on one disk
   pause-<call> while this file is there, that call waits (after its line in
                events, before it does anything)
+  storage-down while this file is there, no disk can be staged
+
+With --faults a node puts a device-mapper device over the loop device,
+agentfs-test-<node>-<disk>, and the filesystem on that: a test gives it a table
+that hangs or fails, as storage that stopped answering, for that node alone. It
+goes, like the loop device, once the kernel no longer uses it.
 """
 
 import argparse
@@ -40,9 +47,20 @@ def run(*command):
     return done.stdout.strip()
 
 
+def mapper(*command):
+    """ci/lib.sh is the one home of device-mapper calls."""
+    env = {**os.environ, "DM_DISABLE_UDEV": "1"}
+    script = '. /driver/lib.sh; "$@"'
+    done = subprocess.run(
+        ["bash", "-c", script, "mapper", *command], capture_output=True, text=True, env=env
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"{' '.join(command)}: {done.stderr.strip()}")
+
+
 class Shared:
-    def __init__(self, directory, node):
-        self.directory, self.node = Path(directory), node
+    def __init__(self, directory, node, faults):
+        self.directory, self.node, self.faults = Path(directory), node, faults
 
     def image(self, disk):
         if "/" in disk or disk.startswith("."):
@@ -63,6 +81,15 @@ class Shared:
         """The loop devices that have the disk, on every node."""
         found = run("losetup", "--noheadings", "--output", "NAME", "-j", str(self.image(disk)))
         return found.split()
+
+    def still_used(self, disk):
+        """`loops`, once those that are only just going are gone: a device
+        over a loop device goes a moment after its filesystem."""
+        for _ in range(20 if self.faults else 0):
+            if not self.loops(disk):
+                break
+            time.sleep(0.1)
+        return self.loops(disk)
 
 
 # What iSCSI disks often come with, in KiB: far more than Linux's own 128.
@@ -161,13 +188,21 @@ class Node(rpc.NodeServicer):
         if mounted(path):
             return csi.NodeStageVolumeResponse()
         self.shared.call("stage", disk)
-        if loops := self.shared.loops(disk):
+        if (self.shared.directory / "storage-down").exists():
+            raise RuntimeError(f"{disk}: the storage does not answer")
+        if loops := self.shared.still_used(disk):
             self.shared.line(
                 "violations", f"{self.shared.node} stages {disk}, which {' '.join(loops)} still has"
             )
             raise RuntimeError(f"{disk} is still in use")
-        device = attach_loop(self.shared.image(disk))
+        loop = device = attach_loop(self.shared.image(disk))
+        over = f"agentfs-test-{self.shared.node}-{disk}" if self.shared.faults else None
         try:
+            if over:
+                sectors = run("blockdev", "--getsz", loop)
+                mapper("dm_create", over, f"0 {sectors} linear {loop} 0")
+                device = f"/dev/mapper/{over}"
+                run("blockdev", "--setra", str(READ_AHEAD_KIB * 2), device)
             fs = request.volume_capability.mount.fs_type or "ext4"
             if subprocess.run(["blkid", "-p", device], capture_output=True).returncode == 2:
                 run(f"mkfs.{fs}", "-q", device)
@@ -176,7 +211,9 @@ class Node(rpc.NodeServicer):
         finally:
             # Mounted, it goes only once the kernel no longer uses it, whoever
             # unmounts it: a loop device there is a disk in use.
-            run("losetup", "-d", device)
+            if device != loop:
+                mapper("dm_remove_on_close", over)
+            run("losetup", "-d", loop)
         return csi.NodeStageVolumeResponse()
 
     def NodeUnstageVolume(self, request, context):
@@ -233,8 +270,9 @@ def main():
     parser.add_argument("--node", required=True)
     parser.add_argument("--endpoint", default="/csi/csi.sock")
     parser.add_argument("--disks", default="/disks")
+    parser.add_argument("--faults", action="store_true")
     args = parser.parse_args()
-    shared = Shared(args.disks, args.node)
+    shared = Shared(args.disks, args.node, args.faults)
     Path(args.endpoint).unlink(missing_ok=True)
     server = grpc.server(futures.ThreadPoolExecutor(16), interceptors=[Refusals()])
     rpc.add_IdentityServicer_to_server(Identity(args.role == "controller"), server)

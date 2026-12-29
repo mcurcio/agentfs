@@ -116,6 +116,19 @@ dm_remove() {
   fi
 }
 
+# dm_remove_on_close <name>: the device <name> goes by itself once nothing has
+# it open any more, at once if nothing has now.
+dm_remove_on_close() { dmsetup remove --deferred "$1"; }
+
+# dm_table <name> <table>: gives the device <name>, which may be in use,
+# another table; what it had been asked and not answered is answered by it.
+# Without waiting for udev, which may be waiting for the device. As root.
+dm_table() {
+  sudo dmsetup suspend --noflush --nolockfs --noudevsync "$1" &&
+    sudo dmsetup load "$1" --table "$2" &&
+    sudo dmsetup resume --noudevsync "$1"
+}
+
 # Pinned downloads for the ci/install-*.sh scripts that cache what they
 # verified (docs/development.md, "Runners, images and runbooks").
 #

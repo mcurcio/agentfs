@@ -1416,7 +1416,14 @@ Each node keeps its volumes under its own `--base-path`, on its own disk.
   open, and an event names it; with the silent remotes, a host killed while it
   waits for one leaves no call behind, the drain after it takes at most two
   minutes, and no login is on the disk or stays on the node it left; the
-  policies' refusals; a deleted claim's disk kept. A dead node, a storage outage and a power cut under such a volume are
+  policies' refusals; a deleted claim's disk kept);
+  `ci/e2e-csi-disk-faults.sh` (the same pod and driver, no remote: storage that
+  hangs for 40 seconds, then storage that fails for a minute, with the pod
+  writing on from the same mount or from a fresh one; a node cut off for eight
+  minutes while its pod writes and is deleted by force, the disk staying its
+  own; that node without power, its unwritten pages lost, the pod on the other
+  node with every fsynced line once it is tainted out of service; the node
+  back. Storage that loses its own power under a node that goes on writing is
   not tested); `ci/e2e-csi-remotes.sh`
   (remote objects, each a release of `charts/agentfs-remote`: one added
   after the install serving a new claim, its copy 0700 with 0600 files; a
