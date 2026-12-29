@@ -166,8 +166,7 @@ step "(f) $NODE_A comes back"
 docker start "$NODE_A"
 until_ok 180 "$NODE_A is Ready" ready "$NODE_A" True
 kubectl taint node "$NODE_A" "$TAINT-"
-kd rollout status daemonset -l app.kubernetes.io/name=agentfs-csi-node --timeout=180s
-kubectl -n disk-driver rollout status daemonset/node --timeout=180s
+until_ok 180 "the node plugin runs there again" on "$NODE_A" true
 nothing_mounted_on "$NODE_A" || fail "$NODE_A has a disk mounted"
 no_helper_on "$NODE_A" || fail "$NODE_A has a helper"
 drain "$NODE_B" >"$W/drain" 2>&1 || fail "the drain failed: $(tail -n 5 "$W/drain")"
