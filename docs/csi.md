@@ -2063,6 +2063,19 @@ and its claims are refused until you remove the label. The chart writes the rule
 into every class with `baseStorageClass`; a class you write yourself needs it too
 (the example has it).
 
+**The disk's read-ahead** is lowered to 128 KiB, Linux's own default, each time a
+host starts, before it opens a file of the disk; the node plugin says so in its
+log. Many iSCSI and other network disks ask for megabytes. A host reads its history
+in many small pieces all over the disk, so each piece would cost a read of that
+size, most of it dropped again before it is used: with 4 MiB, opening a volume of
+70,000 files under a 2 GiB memory limit read 720 GB for a history of 4.3 GB, and
+with 128 KiB 20 GB ([performance](performance.md#opening-a-volume-on-a-network-disk)).
+What it costs: one long read of a large file may be slower on a disk that answers
+late, which was not measured. A disk with less keeps it. A rescan of the disk or a
+multipath reload may raise it again until the next start. A partition and a btrfs
+filesystem keep their own, and so does the node's disk, under node-homed volumes and
+caches. A setting that fails is said in the log, and the disk is used as it is.
+
 **When a pod moves.** The old pod's host records what is left and exits. The
 controller ends the old node's helper, which waits for the last host, with no
 time limit. The kubelet unmounts the disk. The node plugin then asks its kernel

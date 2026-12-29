@@ -65,6 +65,10 @@ class Shared:
         return found.split()
 
 
+# What iSCSI disks often come with, in KiB: far more than Linux's own 128.
+READ_AHEAD_KIB = 4096
+
+
 def attach_loop(image):
     """The other node's driver may take the free number first: ask again."""
     for _ in range(20):
@@ -74,6 +78,7 @@ def attach_loop(image):
         if not os.path.exists(device):
             os.mknod(device, 0o660 | 0o060000, os.makedev(LOOP_MAJOR, number))
         if subprocess.run(["losetup", device, str(image)], capture_output=True).returncode == 0:
+            run("blockdev", "--setra", str(READ_AHEAD_KIB * 2), device)
             return device
         time.sleep(0.1)
     raise RuntimeError(f"no loop device for {image}")

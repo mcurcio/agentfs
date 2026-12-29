@@ -47,6 +47,11 @@ const BUSY_FIRST: Duration = Duration::from_millis(500);
 const BUSY_MOST: Duration = Duration::from_secs(30);
 /// Rounds a disk stays in use before the claim is told who keeps it.
 const TOLD_AFTER: u32 = 6;
+/// The most the kernel reads past what was asked of a volume's disk, in KiB:
+/// its own default. A host reads its history in many small pieces all over
+/// the disk, and iSCSI and other network disks often ask for megabytes of
+/// read-ahead, which each of those pieces then costs (docs/csi.md).
+const READ_AHEAD_KIB: u32 = 128;
 /// The reason of that event.
 pub const IN_USE_REASON: &str = "DiskStillInUse";
 
@@ -132,6 +137,8 @@ pub trait Kernel: Send + Sync + std::fmt::Debug {
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
     fn device(&self, mount: &MountEntry) -> Result<BlockDevice, DeviceError>;
     fn in_use(&self, device: &BlockDevice) -> io::Result<bool>;
+    /// Lowers the device's read-ahead to `kib`; what it was, if it was more.
+    fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>>;
     /// An ordinary unmount: refused while something uses the mount.
     fn unmount(&self, path: &Path) -> io::Result<()>;
     /// The processes whose mount table has the device.
@@ -153,6 +160,10 @@ impl Kernel for NodeKernel {
 
     fn in_use(&self, device: &BlockDevice) -> io::Result<bool> {
         device.in_use(Path::new("/dev"))
+    }
+
+    fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>> {
+        device.read_ahead_at_most(kib)
     }
 
     fn unmount(&self, path: &Path) -> io::Result<()> {
@@ -207,12 +218,22 @@ pub struct LiveNodeDisks {
     /// Each volume's start lock, shared with the supervisor: what the node
     /// keeps of a volume goes only while no host of it can start.
     pub starts: VolumeLocks,
+    /// How long one question to the kernel may take.
+    ask_limit: Duration,
     /// Helpers whose question to the kernel is not answered yet.
     asking: Arc<Mutex<HashSet<String>>>,
 }
 
 fn record_path(layout: &Layout, helper: &str) -> PathBuf {
     layout.disks_dir().join(format!("{helper}.json"))
+}
+
+/// A disk as it is mounted for a helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mounted {
+    dir: PathBuf,
+    device: BlockDevice,
+    btrfs: bool,
 }
 
 /// The kubelet's own mount of a disk, behind every pod's.
@@ -259,6 +280,7 @@ impl LiveNodeDisks {
             kernel,
             make_limit: MAKE_LIMIT,
             starts: VolumeLocks::default(),
+            ask_limit: ASK_LIMIT,
             asking: Arc::default(),
         })
     }
@@ -384,7 +406,7 @@ impl LiveNodeDisks {
     }
 
     /// The disk mounted for `helper`, its device written down.
-    fn find(&self, volume: &str, helper: &str, disk: &str) -> Result<PathBuf, Error> {
+    fn find(&self, volume: &str, helper: &str, disk: &str) -> Result<Mounted, Error> {
         let dir = self.mount_path(helper, disk);
         let mounts = self
             .kernel
@@ -418,7 +440,11 @@ impl LiveNodeDisks {
         std::fs::create_dir_all(self.layout.disks_dir())
             .and_then(|()| write_json_atomic(&path, &record))
             .map_err(|e| Error::io(format!("writing {}", path.display()), e))?;
-        Ok(dir)
+        Ok(Mounted {
+            dir,
+            device,
+            btrfs: mount.fstype == "btrfs",
+        })
     }
 
     /// Lifts the hold of this node's ended helpers as their disks come
@@ -600,25 +626,64 @@ impl LiveNodeDisks {
         }))
     }
 
-    /// One question to the kernel, off the runtime's threads: a disk that
-    /// does not answer may keep it for long. While it does, the disk is in
-    /// use, and it is not asked twice.
-    async fn ask(&self, helper: &str, node_mount: Option<NodeMount>) -> Result<Answer, Error> {
+    /// One question to the kernel about `helper`'s disk, off the runtime's
+    /// threads: a disk that does not answer may keep it for long. None while
+    /// it does, and the disk is not asked twice.
+    async fn asked<T: Send + 'static>(
+        &self,
+        helper: &str,
+        question: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<Option<T>, Error> {
         if !lock(&self.asking).insert(helper.to_owned()) {
-            return Ok(Answer::InUse(Vec::new()));
+            return Ok(None);
         }
         let asked = tokio::task::spawn_blocking({
             let (this, helper) = (self.clone(), helper.to_owned());
             move || {
-                let answer = this.ask_kernel(&helper, node_mount.as_ref());
+                let answer = question(&this);
                 lock(&this.asking).remove(&helper);
                 answer
             }
         });
-        match tokio::time::timeout(ASK_LIMIT, asked).await {
-            Ok(Ok(answer)) => answer,
+        match tokio::time::timeout(self.ask_limit, asked).await {
+            Ok(Ok(answer)) => Ok(Some(answer)),
             Ok(Err(e)) => Err(Error::Internal(e.to_string())),
-            Err(_) => Ok(Answer::InUse(Vec::new())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Whether an ended helper's disk is free. One that does not answer is
+    /// in use.
+    async fn ask(&self, helper: &str, node_mount: Option<NodeMount>) -> Result<Answer, Error> {
+        let ended = helper.to_owned();
+        self.asked(helper, move |this| {
+            this.ask_kernel(&ended, node_mount.as_ref())
+        })
+        .await?
+        .unwrap_or(Ok(Answer::InUse(Vec::new())))
+    }
+
+    /// Keeps the disk's read-ahead small, before a host opens a file of it.
+    /// The kernel waits for the disk's reads and writes to end first. A disk
+    /// left as it was is slow, not wrong, so nothing here fails a start.
+    async fn small_read_ahead(&self, volume: &str, helper: &str, disk: &Mounted) {
+        let say = |what: String| eprintln!("volume {volume}: its disk's read-ahead is {what}");
+        if disk.btrfs {
+            // Its files use btrfs's own, not the device's.
+            return say("not lowered: btrfs has its own".into());
+        }
+        let device = disk.device.clone();
+        let lowered = self
+            .asked(helper, move |this| {
+                this.kernel.read_ahead_at_most(&device, READ_AHEAD_KIB)
+            })
+            .await;
+        match lowered {
+            Ok(Some(Ok(Some(was)))) => say(format!("{READ_AHEAD_KIB} KiB now, {was} KiB before")),
+            Ok(Some(Ok(None))) => {}
+            Ok(Some(Err(e))) => say(format!("not lowered: {e}")),
+            Ok(None) => say("not lowered: the disk does not answer".into()),
+            Err(e) => say(format!("not lowered: {e}")),
         }
     }
 
@@ -808,7 +873,9 @@ impl NodeDisks for LiveNodeDisks {
         let pod = self.pod_here(volume).await?;
         let helper = objects::uid_of(&pod).0;
         let disk = claim["spec"]["volumeName"].as_str().unwrap_or_default();
-        let dir = self.find(volume, &helper, disk)?;
+        let disk = self.find(volume, &helper, disk)?;
+        self.small_read_ahead(volume, &helper, &disk).await;
+        let dir = disk.dir;
         // A disk that answers an error here is mounted: whoever opens it
         // finds the error, and spends the mount.
         if matches!(helper::mark_of(&dir).try_exists(), Ok(false)) {
@@ -875,6 +942,10 @@ mod tests {
     struct FakeKernel {
         mounts: Mutex<Vec<MountEntry>>,
         kept: Mutex<bool>,
+        /// The device's read-ahead; none refuses to be set.
+        read_ahead: Mutex<Option<u32>>,
+        /// Held by a test, the disk does not answer.
+        silent: Arc<Mutex<()>>,
     }
 
     const DEVICE: BlockDevice = BlockDevice {
@@ -905,6 +976,14 @@ mod tests {
         }
         fn in_use(&self, _: &BlockDevice) -> io::Result<bool> {
             Ok(*lock(&self.kept) || !lock(&self.mounts).is_empty())
+        }
+        fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>> {
+            assert_eq!(*device, DEVICE);
+            let _answers = lock(&self.silent);
+            let mut now = lock(&self.read_ahead);
+            let was = now.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            *now = Some(was.min(kib));
+            Ok((was > kib).then_some(was))
         }
         fn unmount(&self, path: &Path) -> io::Result<()> {
             lock(&self.mounts).retain(|m| m.mountpoint != path);
@@ -1249,6 +1328,56 @@ mod tests {
         bench.disks.boot = "the next".into();
         bench.disks.sweep(&[]);
         assert!(!bench.disks.layout.volume_dir(ID).exists());
+    }
+
+    #[tokio::test]
+    async fn a_disks_read_ahead_is_small_before_a_host_has_it() {
+        let bench = bench();
+        *lock(&bench.kernel.read_ahead) = Some(4096);
+        bench.mounted("ext4").await;
+        bench.disks.here(ID).await.unwrap();
+        assert_eq!(*lock(&bench.kernel.read_ahead), Some(READ_AHEAD_KIB));
+    }
+
+    /// btrfs reads by a setting of its own: nothing is said to be lowered.
+    #[tokio::test]
+    async fn a_btrfs_disks_read_ahead_is_left_alone() {
+        let bench = bench();
+        *lock(&bench.kernel.read_ahead) = Some(4096);
+        bench.mounted("btrfs").await;
+        bench.disks.here(ID).await.unwrap();
+        assert_eq!(*lock(&bench.kernel.read_ahead), Some(4096));
+    }
+
+    /// The kernel waits for the disk before it sets it. Neither a start nor
+    /// the loop that lets every other volume's disk go waits with it.
+    #[tokio::test]
+    async fn a_silent_disk_holds_up_neither_a_start_nor_the_release_loop() {
+        let mut bench = bench();
+        bench.disks.ask_limit = Duration::from_millis(20);
+        *lock(&bench.kernel.read_ahead) = Some(4096);
+        bench.mounted("ext4").await;
+        let silent = bench.kernel.silent.clone();
+        let (held, end) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let disk = std::thread::spawn(move || {
+            let _silent = lock(&silent);
+            held.0.send(()).unwrap();
+            let _ = end.1.recv();
+        });
+        held.1.recv().unwrap();
+        bench.round().await;
+        bench.disks.here(ID).await.unwrap();
+        bench.disks.here(ID).await.unwrap();
+        drop(end.0);
+        disk.join().unwrap();
+    }
+
+    /// A slow disk still serves.
+    #[tokio::test]
+    async fn a_disk_that_refuses_the_read_ahead_is_used_all_the_same() {
+        let bench = bench();
+        let dir = bench.mounted("ext4").await;
+        assert_eq!(bench.disks.here(ID).await.unwrap().dir, dir);
     }
 
     #[tokio::test]

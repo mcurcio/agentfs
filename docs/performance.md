@@ -1066,6 +1066,24 @@ The budget is a regression alarm, not a promise about other hardware.
 On a dedicated disk with a fast `fsync` the small-file numbers are lower;
 on network storage they are higher, by the cost of an `fsync` per change.
 
+## Opening a volume on a network disk
+
+A start reads the history in small pieces all over its packs, through memory maps,
+and the kernel reads each missing piece with the disk's whole read-ahead. One
+volume of 70,000 files (3.7 GB, its history 4.3 GB in 344 packs) opened on an ext4
+loop device with a cold cache; local observations, not CI:
+
+| Read-ahead | Memory limit | Disk | Read | Open after |
+|---|---|---|---|---|
+| 4 MiB | 2 GiB | as fast as it goes | 720 GB | 308 s |
+| 128 KiB | 2 GiB | as fast as it goes | 20 GB | 58 s |
+| 4 MiB | 4 GiB | held to 115 MB/s and 1,000 reads a second | 38 GB | 487 s |
+| 128 KiB | 4 GiB | held to 115 MB/s and 1,000 reads a second | 7.7 GB | 218 s |
+
+So a volume's own disk has its read-ahead lowered to 128 KiB at each start
+([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)). What is left grows with the
+tree: every start lays the checkout out again.
+
 ## The recording benchmark
 
 The recording engine's figures above came from a benchmark workflow,
