@@ -11,7 +11,8 @@
 # class rule an existing class must take in place. Each letter is a step:
 #
 #   a. the pod runs on worker A with its volume on a disk: the PV pins no node,
-#      the disk's own PV is Retain and its claim marked made;
+#      the disk's own PV is Retain and its claim marked made; the disk came
+#      with a read-ahead of 4 MiB and has the kernel's 128 KiB;
 #   b. `kubectl drain` of A exits 0 and the pod runs on B with every printed
 #      line. A's kubelet is restarted between its two unmounts of the disk;
 #      nothing stays mounted there. git fsck passes on the history on B, which
@@ -315,6 +316,9 @@ assert_eq Retain "$(kubectl get pv "$DISK_PV" -o jsonpath='{.spec.persistentVolu
   "the disk outlives its claim"
 assert_eq true "$(kh get pvc "$DISK_CLAIM" -o jsonpath='{.metadata.annotations.agentfs\.mcurcio\.github\.io/made}')" \
   "the disk's claim says that a volume was made on it"
+assert_eq 128 "$(on "$NODE_A" sh -c 'cat "/sys/dev/block/$(awk "/kubernetes.io~csi/ && / \/dev\/loop/ { print \$3; exit }" /proc/self/mountinfo)/queue/read_ahead_kb"')" \
+  "the disk came with a read-ahead of 4096 KiB and has 128"
+plugin_said "$NODE_A" "read-ahead is 128 KiB now, 4096 KiB before" || fail "the plugin did not say so"
 nothing_lost "$NODE_A"
 if [ -n "$SILENT_REMOTES" ]; then
   [ "$(grep -c asked "$W/silent")" -gt 0 ] || fail "no silent remote was ever asked"

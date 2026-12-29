@@ -11,6 +11,9 @@
 //!
 //! A device number is used again once its disk is gone, so a device is kept
 //! with the kernel's sequence number for the disk (`diskseq`), which is not.
+//!
+//! It also sets how much the kernel reads past what a program asked of the
+//! device ([`BlockDevice::read_ahead_at_most`]).
 
 use std::fs::OpenOptions;
 use std::io;
@@ -98,6 +101,33 @@ impl BlockDevice {
     /// after it started.
     pub fn in_use(&self, scratch: &Path) -> io::Result<bool> {
         self.in_use_in(Path::new(SYS), scratch)
+    }
+
+    /// Lowers the device's read-ahead to `kib`, and answers what it was; none
+    /// when it was no more than that already. A file takes the setting when
+    /// it is opened, so files open by now keep the old one. A partition has
+    /// no setting of its own, only its whole disk's, which others may use:
+    /// it is left as it is, as is a btrfs mount's own.
+    pub fn read_ahead_at_most(&self, kib: u32) -> io::Result<Option<u32>> {
+        self.read_ahead_at_most_in(Path::new(SYS), kib)
+    }
+
+    fn read_ahead_at_most_in(&self, sys: &Path, kib: u32) -> io::Result<Option<u32>> {
+        let path = sys.join(format!(
+            "dev/block/{}:{}/queue/read_ahead_kb",
+            self.major, self.minor
+        ));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let was = text.trim().parse::<u32>().map_err(io::Error::other)?;
+        if was <= kib {
+            return Ok(None);
+        }
+        std::fs::write(&path, kib.to_string())?;
+        Ok(Some(was))
     }
 
     fn in_use_in(&self, sys: &Path, scratch: &Path) -> io::Result<bool> {
@@ -211,5 +241,31 @@ mod tests {
         };
         let nowhere = Path::new("/nonexistent");
         assert!(!ours.in_use_in(sys.path(), nowhere).unwrap());
+    }
+
+    const DISK: BlockDevice = BlockDevice {
+        major: 8,
+        minor: 16,
+        diskseq: Some(41),
+    };
+
+    #[test]
+    fn a_large_read_ahead_is_lowered_and_a_small_one_is_kept() {
+        const AT: &str = "dev/block/8:16/queue/read_ahead_kb";
+        for (was, answer, now) in [
+            ("4096\n", Some(4096), "128"),
+            ("128\n", None, "128\n"),
+            ("0\n", None, "0\n"),
+        ] {
+            let sys = sys(&[(AT, was)]);
+            assert_eq!(DISK.read_ahead_at_most_in(sys.path(), 128).unwrap(), answer);
+            assert_eq!(std::fs::read_to_string(sys.path().join(AT)).unwrap(), now);
+        }
+    }
+
+    #[test]
+    fn a_partition_keeps_its_disks_read_ahead() {
+        let sys = sys(&[("dev/block/8:16/partition", "1\n")]);
+        assert_eq!(DISK.read_ahead_at_most_in(sys.path(), 128).unwrap(), None);
     }
 }

@@ -12,6 +12,11 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A large volume on a disk of its own took many minutes to open.** Network
+  disks often come with megabytes of read-ahead, which each of a start's many small
+  reads then cost. The node plugin now lowers such a disk's read-ahead to
+  128 KiB, Linux's own default (docs/csi.md §16).
+
 - **A new claim on a disk of its own could be sent to a node that cannot keep
   it.** During an upgrade the scheduler could place the claim's first pod on a
   node still on an older release, which refused the claim for as long as that

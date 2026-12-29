@@ -47,6 +47,11 @@ const BUSY_FIRST: Duration = Duration::from_millis(500);
 const BUSY_MOST: Duration = Duration::from_secs(30);
 /// Rounds a disk stays in use before the claim is told who keeps it.
 const TOLD_AFTER: u32 = 6;
+/// The most the kernel reads past what was asked of a volume's disk, in KiB:
+/// its own default. A host reads its history in many small pieces all over
+/// the disk, and iSCSI and other network disks often ask for megabytes of
+/// read-ahead, which each of those pieces then costs (docs/csi.md).
+const READ_AHEAD_KIB: u32 = 128;
 /// The reason of that event.
 pub const IN_USE_REASON: &str = "DiskStillInUse";
 
@@ -132,6 +137,8 @@ pub trait Kernel: Send + Sync + std::fmt::Debug {
     fn mounts(&self) -> io::Result<Vec<MountEntry>>;
     fn device(&self, mount: &MountEntry) -> Result<BlockDevice, DeviceError>;
     fn in_use(&self, device: &BlockDevice) -> io::Result<bool>;
+    /// Lowers the device's read-ahead to `kib`; what it was, if it was more.
+    fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>>;
     /// An ordinary unmount: refused while something uses the mount.
     fn unmount(&self, path: &Path) -> io::Result<()>;
     /// The processes whose mount table has the device.
@@ -153,6 +160,10 @@ impl Kernel for NodeKernel {
 
     fn in_use(&self, device: &BlockDevice) -> io::Result<bool> {
         device.in_use(Path::new("/dev"))
+    }
+
+    fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>> {
+        device.read_ahead_at_most(kib)
     }
 
     fn unmount(&self, path: &Path) -> io::Result<()> {
@@ -383,7 +394,8 @@ impl LiveNodeDisks {
             .join("globalmount")
     }
 
-    /// The disk mounted for `helper`, its device written down.
+    /// The disk mounted for `helper`, its device written down and its
+    /// read-ahead small, before any host opens a file of it.
     fn find(&self, volume: &str, helper: &str, disk: &str) -> Result<PathBuf, Error> {
         let dir = self.mount_path(helper, disk);
         let mounts = self
@@ -418,6 +430,14 @@ impl LiveNodeDisks {
         std::fs::create_dir_all(self.layout.disks_dir())
             .and_then(|()| write_json_atomic(&path, &record))
             .map_err(|e| Error::io(format!("writing {}", path.display()), e))?;
+        // A disk left as it was is slow, not wrong.
+        match self.kernel.read_ahead_at_most(&device, READ_AHEAD_KIB) {
+            Ok(Some(was)) => eprintln!(
+                "volume {volume}: its disk's read-ahead is {READ_AHEAD_KIB} KiB now, {was} KiB before"
+            ),
+            Ok(None) => {}
+            Err(e) => eprintln!("volume {volume}: its disk's read-ahead is not lowered: {e}"),
+        }
         Ok(dir)
     }
 
@@ -875,6 +895,8 @@ mod tests {
     struct FakeKernel {
         mounts: Mutex<Vec<MountEntry>>,
         kept: Mutex<bool>,
+        /// The device's read-ahead; none refuses to be set.
+        read_ahead: Mutex<Option<u32>>,
     }
 
     const DEVICE: BlockDevice = BlockDevice {
@@ -905,6 +927,13 @@ mod tests {
         }
         fn in_use(&self, _: &BlockDevice) -> io::Result<bool> {
             Ok(*lock(&self.kept) || !lock(&self.mounts).is_empty())
+        }
+        fn read_ahead_at_most(&self, device: &BlockDevice, kib: u32) -> io::Result<Option<u32>> {
+            assert_eq!(*device, DEVICE);
+            let mut now = lock(&self.read_ahead);
+            let was = now.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            *now = Some(was.min(kib));
+            Ok((was > kib).then_some(was))
         }
         fn unmount(&self, path: &Path) -> io::Result<()> {
             lock(&self.mounts).retain(|m| m.mountpoint != path);
@@ -1249,6 +1278,23 @@ mod tests {
         bench.disks.boot = "the next".into();
         bench.disks.sweep(&[]);
         assert!(!bench.disks.layout.volume_dir(ID).exists());
+    }
+
+    #[tokio::test]
+    async fn a_disks_read_ahead_is_small_before_a_host_has_it() {
+        let bench = bench();
+        *lock(&bench.kernel.read_ahead) = Some(4096);
+        bench.mounted("ext4").await;
+        bench.disks.here(ID).await.unwrap();
+        assert_eq!(*lock(&bench.kernel.read_ahead), Some(READ_AHEAD_KIB));
+    }
+
+    /// A slow disk still serves.
+    #[tokio::test]
+    async fn a_disk_that_refuses_the_read_ahead_is_used_all_the_same() {
+        let bench = bench();
+        let dir = bench.mounted("ext4").await;
+        assert_eq!(bench.disks.here(ID).await.unwrap().dir, dir);
     }
 
     #[tokio::test]

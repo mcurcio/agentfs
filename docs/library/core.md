@@ -407,7 +407,8 @@ a mount's disk: `of(&mount)` names the device, `in_use(scratch)` opens it
 exclusively through a device node made in `scratch`, which needs root. It is
 true while a filesystem on it is alive anywhere on the machine, a mount kept in
 another container or a lazy unmount with a file still open included. Tested
-on ext4.
+on ext4. `read_ahead_at_most(kib)` lowers how far the kernel reads past what was
+asked of the device, for files opened from then on, and answers what it was.
 
 `lock::StateLock::acquire(&state, "command", wait)` takes the
 state-area lock, `meta/lock`. It is exclusive and the kernel releases it

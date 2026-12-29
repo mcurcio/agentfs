@@ -175,7 +175,7 @@ row names a module that no longer exists; `tests.rs` files are not listed.
 |---|---|
 | `lib.rs` | Crate root: the operating-system leaves' overview |
 | `allocator.rs` | The process's allocator settings, one home: `limit_arenas` caps glibc's malloc arenas (`M_ARENA_MAX`), called first thing by each binary, never by the library |
-| `block_device.rs` | Which block device a mount is on, and whether the kernel still uses it (an exclusive open), in any mount namespace |
+| `block_device.rs` | Which block device a mount is on, and whether the kernel still uses it (an exclusive open), in any mount namespace; lowers the device's read-ahead |
 | `confined.rs` | `openat2`-confined access to a directory tree (`Dir`, and the resolution flags `RESOLVE` and `proc_path` that agentfs-fuse's `backing.rs` shares), for restores, the recording engine's reads of the backing tree and the tree engine's untracked areas |
 | `durable.rs` | `Durable`: a file system synced by many processes, closed to all of them by the first sync that fails, since the kernel reports a failed write once |
 | `file_lock.rs` | `FileLock`, the one way agentfs takes an advisory file lock (`flock`, shared or exclusive, waiting or not), unlocked before its file is closed so a child process still sharing the file cannot hold it on; `clippy.toml` disallows the lock calls elsewhere. With the `test-util` feature, the lock tests' shared helper |
