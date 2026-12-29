@@ -161,6 +161,11 @@ design was reviewed on 2026-10-12.
 
 ### Changed
 
+- **A release of the driver can leave the git server running.** The chart's
+  `server.agentfsImage` and `server.image` keep the server on its release
+  while the driver moves on, so an upgrade does not close every repository
+  while the server reads it again.
+
 - **A setting of the shared class is changed without deleting it.** The
   runbook gives the class a new name and keeps the old one in the same
   upgrade. CI upgrades the charts of the commit before to each commit's, so

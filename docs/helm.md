@@ -369,6 +369,23 @@ chart, and off by default.
   The Service serves it at
   `https://agentfs-git-server.<namespace>.svc:<server.service.port>` (port
   8443 by default). It does not answer plain HTTP.
+- **Keeping the git server on its release.** A change of either image
+  restarts the pod, and it opens no repository until it has read it whole:
+  minutes for a large one, while saves wait on their nodes. To upgrade the
+  driver alone, name the release the server runs now, in both places:
+
+  ```yaml
+  server:
+    image: { tag: <release>, digest: <its digest, if you pin one> }
+    agentfsImage: { tag: <release>, digest: <its digest, if you pin one> }
+  ```
+
+  The upgrade then leaves the pod running, unless `image.repository`,
+  `image.pullPolicy`, a setting of `server` or the chart's template of the pod
+  changes. The chart refuses the server's two images on different releases.
+  The cost: a kept server gets none of its fixes either. CI does not run a
+  driver against an older server, so keep it only over releases that change
+  nothing the two say to each other, and move it at a time of your choosing.
 - **Where the history lives.** On the claim `repos-agentfs-git-server-0`,
   of `server.storage.storageClassName` (empty: the cluster default) with
   `server.storage.size` and `server.storage.accessModes`. It needs network
@@ -644,7 +661,8 @@ on every push and pull request:
   and upgrades them to this one's: nothing is refused, and every
   StorageClass, CSIDriver, StatefulSet and claim is still the same object. A
   changed class parameter is refused, and the runbook's way to change one
-  works. On main the commit before is the last one this workflow passed at.
+  works. A git server kept on its release keeps its pod while the
+  driver's image changes. On main the commit before is the last one this workflow passed at.
   No agentfs pod runs in it.
 - **e2e (the remote chart)**, in the f8 workflow:
   [`ci/e2e-csi-remotes.sh`](../ci/e2e-csi-remotes.sh) installs each remote

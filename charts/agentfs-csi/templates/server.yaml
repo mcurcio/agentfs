@@ -210,7 +210,7 @@ spec:
       {{- end }}
       initContainers:
         - name: setup
-          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          {{- include "agentfs-csi.serverAgentfsImage" . | nindent 10 }}
           command: [agentfs-csi]
           args:
             - server-setup
@@ -268,7 +268,7 @@ spec:
             - { name: tls, mountPath: /etc/git-server/tls, readOnly: true }
             {{- end }}
         - name: admin
-          {{- include "agentfs-csi.agentfsImage" . | nindent 10 }}
+          {{- include "agentfs-csi.serverAgentfsImage" . | nindent 10 }}
           command: [agentfs-csi]
           args:
             - server-admin

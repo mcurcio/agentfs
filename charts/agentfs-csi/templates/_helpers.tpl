@@ -61,6 +61,30 @@ imagePullPolicy: {{ . }}
 {{- end }}
 {{- end }}
 
+{{/*
+The agentfs image of the git server's pod (its setup and admin containers):
+the driver's, or the release server.agentfsImage keeps it on while the
+driver moves (docs/helm.md "Keeping the git server on its release").
+*/}}
+{{- define "agentfs-csi.serverAgentfsImage" -}}
+{{- $own := .Values.server.agentfsImage -}}
+{{- if or $own.tag $own.digest -}}
+{{- if not $own.tag }}
+{{- fail "server.agentfsImage.digest: set server.agentfsImage.tag too, or the tag follows the chart and each release restarts the git server (docs/helm.md)" }}
+{{- end }}
+{{- if ne $own.tag .Values.server.image.tag }}
+{{- fail "server.agentfsImage.tag: set server.image.tag to the same release: the git server's two images are of one release (docs/helm.md)" }}
+{{- end }}
+{{- else if and .Values.server.image.tag (ne .Values.server.image.tag (.Values.image.tag | default .Chart.AppVersion)) }}
+{{- fail "server.image.tag: it is not the driver's release, so set server.agentfsImage.tag to it too: the git server's two images are of one release (docs/helm.md)" }}
+{{- end -}}
+{{- $image := ternary (dict "repository" .Values.image.repository "tag" $own.tag "digest" $own.digest) .Values.image (ne $own.tag "") -}}
+image: {{ include "agentfs-csi.image" (dict "image" $image "tag" .Chart.AppVersion) }}
+{{- with .Values.image.pullPolicy }}
+imagePullPolicy: {{ . }}
+{{- end }}
+{{- end }}
+
 {{/* The git server's containers: non-root, a read-only root filesystem. */}}
 {{- define "agentfs-csi.serverSecurityContext" -}}
 securityContext:

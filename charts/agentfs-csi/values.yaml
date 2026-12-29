@@ -243,6 +243,17 @@ server:
     digest: ""
     # -- The pull policy; empty leaves the Kubernetes default.
     pullPolicy: ""
+  # The agentfs image of the server pod's setup and admin containers, from
+  # `image.repository`. Set both tags of the server, here and in
+  # `server.image`, to keep it on its release while the driver moves on: an
+  # upgrade then leaves its pod running (docs/helm.md "Keeping the git server
+  # on its release").
+  agentfsImage:
+    # -- Empty: the driver's image. Else a release, the same as
+    # `server.image.tag`.
+    tag: ""
+    # -- That tag's digest (`sha256:...`), optional.
+    digest: ""
   storage:
     # -- StorageClass of the server's claim. Empty: the cluster default. As the
     # home of remote-backed volumes it needs network storage (NFS 4.0, iSCSI),

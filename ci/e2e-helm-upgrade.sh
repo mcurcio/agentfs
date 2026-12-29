@@ -17,7 +17,10 @@
 #       would see one;
 #   (4) the way to change one, as docs/runbooks/remote-objects.md
 #       "Changing the shared class" writes it: a class of a new name, the old
-#       one kept, the same object.
+#       one kept, the same object;
+#   (5) with the git server kept on its release (docs/helm.md "Keeping the
+#       git server on its release"), an upgrade to another release of the
+#       driver changes nothing of the server's pod.
 #
 # The values are the older commit's (ci/helm/upgrade-csi-values.yaml,
 # remote-origin-values.yaml), as an operator's are, unchanged across the
@@ -126,3 +129,36 @@ assert_eq "$old" "$(old_class "$WORK/renamed" || true)" "the old class is the sa
 assert_eq '{pvcNamespace}' \
   "$(kubectl get storageclass agentfs-remote-mirror -o jsonpath='{.parameters.patchRemote}')" \
   "the new class has the new setting"
+
+step "(5) a release of the driver leaves the kept git server's pod alone"
+server_pod() { # generation, the one observed, the pod's revision
+  kubectl -n "$NS" get statefulset agentfs-git-server \
+    -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.updateRevision}'
+}
+settled() {
+  local wanted observed _
+  read -r wanted observed _ < <(server_pod)
+  [ -n "$wanted" ] && [ "$wanted" = "$observed" ]
+}
+driver_images() { kubectl -n "$NS" get daemonset agentfs-csi-node -o jsonpath='{.spec.template.spec.containers[*].image}'; }
+release() { # driver tag, helm args...
+  local tag=$1
+  shift
+  upgrade agentfs-csi agentfs-csi "$CSI_VALUES" --set image.tag="$tag" "$@" ||
+    fail "the driver does not upgrade to $tag: $(cat "$WORK/upgrade.log")"
+  wait_for 60 settled || fail "the git server's StatefulSet was not observed"
+}
+revision() { server_pod | cut -d' ' -f3; }
+digest() { echo "sha256:$(printf "$1%.0s" {1..64})"; }
+OLD=$(digest a) SERVER=$(digest b) NEW=$(digest c)
+KEPT=(--set server.image.tag=1.0.0 --set server.image.digest="$SERVER"
+  --set server.agentfsImage.tag=1.0.0 --set server.agentfsImage.digest="$OLD")
+# A server that follows the driver, then kept where it is as the driver moves.
+release 1.0.0 --set image.digest="$OLD" --set server.image.tag=1.0.0 --set server.image.digest="$SERVER"
+before=$(revision)
+release 1.1.0 --set image.digest="$NEW" "${KEPT[@]}"
+assert_contains "$(driver_images)" ":1.1.0@$NEW" "the driver moved"
+assert_eq "$before" "$(revision)" "the kept server's pod is unchanged"
+release 1.1.0 --set image.digest="$NEW"
+[ "$before" != "$(revision)" ] || fail "(5) a server that is not kept did not follow the driver"
+pass "(5) the server's pod changes only with its own release"
