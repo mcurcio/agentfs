@@ -1283,6 +1283,12 @@ pub(super) enum At {
     End,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The [`frame_at`] calls this thread made, for tests of what a start reads.
+    static FRAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The frame at byte `at` of `segment`, when it checks and numbers at most
 /// `through`: the builder's read, which never parses past what it was asked
 /// for. A carried frame or a checkpoint numbers at most `through` always.
@@ -1292,6 +1298,8 @@ pub(super) fn frame_at(
     salt: u32,
     through: RecordNo,
 ) -> io::Result<At> {
+    #[cfg(test)]
+    FRAMES_READ.with(|n| n.set(n.get() + 1));
     let mut header = [0; HEADER];
     match segment.read_exact_at(&mut header, at) {
         Ok(()) => {}
@@ -2657,6 +2665,41 @@ mod tests {
             .unwrap();
         let read: Vec<u64> = frames.iter().map(|(r, _)| r.seq.get()).collect();
         assert_eq!(read, vec![1, 2], "the unsynced frame waits for its fsync");
+    }
+
+    /// The builder's reader starts in the segment that holds its cursor's next
+    /// record, named by the segment's first: a start reads no segment before
+    /// it, whose every record is built.
+    #[test]
+    fn the_builders_reader_opens_at_its_cursor_reading_no_built_segment() {
+        use crate::tree_actor::history::builder::JournalReader;
+        // One record a segment.
+        let (_tmp, _dir, mut journal) = journal_of(1);
+        for seq in 1..=6 {
+            let (record, tail) = call(seq, 1, b"durable");
+            journal.append(&record, &tail).unwrap();
+        }
+        journal.durability().make_all_durable().unwrap();
+        let read_after = |cursor: u64| {
+            let before = FRAMES_READ.get();
+            let mut reader = JournalReader::open(
+                Arc::clone(journal.durability()),
+                journal.salt(),
+                RecordNo::new(cursor),
+            )
+            .unwrap();
+            let opening = FRAMES_READ.get() - before;
+            let through = journal.durability().appended();
+            let (frames, _) = reader.read(through, usize::MAX).unwrap();
+            let read: Vec<u64> = frames.iter().map(|(r, _)| r.seq.get()).collect();
+            (opening, read)
+        };
+        assert_eq!(read_after(4), (1, vec![5, 6]));
+        assert_eq!(read_after(0), (1, vec![1, 2, 3, 4, 5, 6]));
+        // All built: only the last segment is looked at.
+        let (opening, read) = read_after(6);
+        assert!(opening <= 2, "{opening} frames");
+        assert_eq!(read, Vec::<u64>::new());
     }
 
     /// Rewrites, in the live segment, the head of the first frame whose head

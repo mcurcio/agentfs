@@ -33,6 +33,7 @@
 //! places its entries and its leaf, never what is in them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice::from_ref;
 
 use agentfs_contracts::meta::{Kind, Meta};
 use agentfs_contracts::paths::{StoredAt, TreeName, stored_at};
@@ -43,6 +44,7 @@ use super::built::TreeAt;
 use super::feed::Edit;
 use super::message;
 use super::ports::{BlobOf, FeedEntries};
+use crate::at_once;
 use crate::tree_actor::stages::{Timer, Which};
 use crate::tree_actor::tree::Tree;
 use crate::tree_actor::{Error, Result};
@@ -535,11 +537,13 @@ fn entry(entries: &[TreeEntry], name: &str) -> Option<Oid> {
 /// under them: `decode` of what the tree names it and its blob, a path and a
 /// value. A leaf in a folder its path does not hash to cannot come from the
 /// builder: [`Error::Format`]. A blob beside the fan-out folders (`dirs/root`)
-/// is left to the caller.
-fn leaves<T>(
-    repo: &TreeGit,
+/// is left to the caller. Each of `readers` reads top folders of its own at
+/// the same time, and gives itself to `decode`; the leaves are in the tree's
+/// order all the same.
+fn leaves<T: Send>(
+    readers: &[TreeGit],
     top: Option<Oid>,
-    mut decode: impl FnMut(&str, Oid) -> Result<(String, T)>,
+    decode: impl Fn(&TreeGit, &str, Oid) -> Result<(String, T)> + Sync,
 ) -> Result<Vec<(String, T)>> {
     fn nested(
         repo: &TreeGit,
@@ -558,19 +562,21 @@ fn leaves<T>(
         }
         Ok(())
     }
-    let mut leaves = Vec::new();
-    let Some(top) = top else {
-        return Ok(leaves);
+    let (Some(top), [repo, ..]) = (top, readers) else {
+        return Ok(Vec::new());
     };
-    for aa in repo.list_tree(top)? {
-        if aa.mode != FOLDER {
-            continue;
-        }
+    let folders: Vec<TreeEntry> = repo
+        .list_tree(top)?
+        .into_iter()
+        .filter(|entry| entry.mode == FOLDER)
+        .collect();
+    let read = at_once::each(readers, &folders, |_, repo, aa| {
+        let mut leaves = Vec::new();
         for bb in repo.list_tree(aa.oid)? {
             let mut found = Vec::new();
             nested(repo, bb.oid, "", &mut found)?;
             for (name, oid) in found {
-                let (path, value) = decode(&name, oid)?;
+                let (path, value) = decode(repo, &name, oid)?;
                 let (a, b) = fanout(&path);
                 if a.as_bytes() != aa.name || b.as_bytes() != bb.name {
                     return Err(Error::Format);
@@ -578,24 +584,20 @@ fn leaves<T>(
                 leaves.push((path, value));
             }
         }
-    }
-    Ok(leaves)
-}
-
-/// A leaf whose name is its path, and its blob.
-#[allow(clippy::unnecessary_wraps, reason = "one of `leaves`' decoders")]
-fn as_is(name: &str, blob: Oid) -> Result<(String, Oid)> {
-    Ok((name.to_owned(), blob))
+        Ok(leaves)
+    })?;
+    Ok(read.into_iter().flatten().collect())
 }
 
 /// Each directory record of a commit's top tree, by path (`""` the root).
 /// A record not at its path's key, or a root record naming a path, is
 /// [`Error::Format`].
-fn read_dirs(repo: &TreeGit, entries: &[TreeEntry]) -> Result<BTreeMap<String, Meta>> {
+fn read_dirs(readers: &[TreeGit], entries: &[TreeEntry]) -> Result<BTreeMap<String, Meta>> {
+    let repo = readers.first().ok_or(Error::Invalid)?;
     let Some(top) = entry(entries, DIRS) else {
         return Ok(BTreeMap::new());
     };
-    let mut dirs: BTreeMap<String, Meta> = leaves(repo, Some(top), |name, blob| {
+    let mut dirs: BTreeMap<String, Meta> = leaves(readers, Some(top), |repo, name, blob| {
         let (path, meta) = read_dir_record(repo, blob)?;
         if path.is_empty() || dir_key(&path) != name {
             return Err(Error::Format);
@@ -620,17 +622,17 @@ pub(in crate::tree_actor) fn read_tree(
     repo: &TreeGit,
     at: TreeAt<'_>,
 ) -> Result<agentfs_referee::Snapshot> {
-    Ok(read_snapshot(repo, at.head(), Some(at.objects()))?.0)
+    Ok(read_snapshot(from_ref(repo), at.head(), Some(at.objects()))?.0)
 }
 
 /// [`read_tree`], with the value of each file whose store keeps a record
 /// beside its landing value (a member's length): what installing the tree
-/// needs to keep it.
+/// needs to keep it. A start's: its folders are read several at once.
 pub(in crate::tree_actor) fn read_tree_kept(
     repo: &TreeGit,
     at: TreeAt<'_>,
 ) -> Result<(agentfs_referee::Snapshot, Records)> {
-    read_snapshot(repo, at.head(), Some(at.objects()))
+    read_snapshot(&repo.readers(), at.head(), Some(at.objects()))
 }
 
 /// Each file's value whose store keeps a record beside its landing value,
@@ -644,7 +646,7 @@ pub(in crate::tree_actor) fn read_commit_snapshot(
     repo: &TreeGit,
     commit: Oid,
 ) -> Result<agentfs_referee::Snapshot> {
-    Ok(read_snapshot(repo, commit, None)?.0)
+    Ok(read_snapshot(from_ref(repo), commit, None)?.0)
 }
 
 /// [`read_commit_snapshot`], with the value of each file whose store keeps a
@@ -654,21 +656,23 @@ pub(in crate::tree_actor) fn read_commit_kept(
     repo: &TreeGit,
     commit: Oid,
 ) -> Result<(agentfs_referee::Snapshot, Records)> {
-    read_snapshot(repo, commit, None)
+    read_snapshot(from_ref(repo), commit, None)
 }
 
 /// The snapshot a commit holds; the Root commit's is empty. Each file's object
 /// is the one `objects` gives its identity, a file it lacks [`Error::Format`];
-/// with none, its identity's number.
+/// with none, its identity's number. Each of `readers`, all of one store, reads
+/// folders of its own at the same time.
 fn read_snapshot(
-    repo: &TreeGit,
+    readers: &[TreeGit],
     commit: Oid,
     objects: Option<&Objects>,
 ) -> Result<(agentfs_referee::Snapshot, Records)> {
     let _timer = Timer::start(Which::SnapshotRead);
+    let repo = readers.first().ok_or(Error::Invalid)?;
     let commit = repo.read_commit(commit)?;
     let entries = repo.list_tree(commit.tree)?;
-    let dirs = read_dirs(repo, &entries)?;
+    let dirs = read_dirs(readers, &entries)?;
     if !message::is_envelope(&commit.message) {
         // The Root commit alone has no envelope, and the root directory's
         // record alone.
@@ -685,21 +689,24 @@ fn read_snapshot(
     }
     let mut kept = Records::new();
     let mut names = BTreeMap::new();
-    for (id, oid) in leaves(repo, entry(&entries, NAMES), as_is)? {
+    let histories = leaves(readers, entry(&entries, NAMES), |repo, id, blob| {
+        let history: NameHistory = serde_json::from_slice(&repo.read_blob(blob)?)?;
+        Ok((id.to_owned(), history))
+    })?;
+    for (id, history) in histories {
         let id = MergeFileIdentity(id.parse().map_err(|_| Error::Format)?);
-        let history: NameHistory = serde_json::from_slice(&repo.read_blob(oid)?)?;
         names.insert(id, history);
     }
     let mut files = BTreeMap::new();
     // A named leaf at a path git refuses, or a keyed one at a path it
     // accepts, cannot come from the builder: each path has one place.
-    let named = leaves(repo, entry(&entries, LINES), |name, blob| {
+    let named = leaves(readers, entry(&entries, LINES), |repo, name, blob| {
         if keyed(name) {
             return Err(Error::Format);
         }
         Ok((name.to_owned(), repo.read_blob(blob)?))
     })?;
-    let keyed_leaves = leaves(repo, entry(&entries, KEYED_LINES), |key, blob| {
+    let keyed_leaves = leaves(readers, entry(&entries, KEYED_LINES), |repo, key, blob| {
         let (path, leaf) = read_keyed_leaf(&repo.read_blob(blob)?)?;
         if dir_key(&path) != key {
             return Err(Error::Format);
@@ -1008,6 +1015,46 @@ mod tests {
             });
         }
         repo.write_tree(&here).unwrap()
+    }
+
+    /// A start reads a head's folders at once, and reads what one reader does.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test makes a store of its own")]
+    fn a_heads_folders_are_read_at_once_by_the_readers_given() {
+        use crate::at_once::{AT_ONCE, STARTED};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = TreeGit::init(tmp.path().join("history.git")).unwrap();
+        let meta = Meta::new(Kind::File, crate::tree_actor::test_support::ATTRS);
+        let meta = serde_json::to_string(&meta).unwrap();
+        let mut files = Vec::new();
+        for id in 0..60 {
+            let path = format!("file-{id}");
+            let history = NameHistory::created(EventNumber::new(9), path.clone());
+            files.push((
+                names_path(MergeFileIdentity(id)),
+                serde_json::to_vec(&history).unwrap(),
+            ));
+            let leaf =
+                format!(r#"[{id},{{"version":9,"history":{{"9":null}}}},{meta},{{"whole":{{}}}}]"#);
+            files.push((lines_path(&path), leaf.into_bytes()));
+        }
+        let files: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+        let commit = repo
+            .write_commit(
+                tree_of(&repo, &files),
+                &[],
+                &format!("Add\n\n{}\n", message::Envelope::Lines.trailer()),
+            )
+            .unwrap();
+        let before = STARTED.get();
+        let one = read_snapshot(std::slice::from_ref(&repo), commit, None).unwrap();
+        assert_eq!(STARTED.get(), before);
+        assert_eq!(one.0.files.len(), 60);
+        let many = read_snapshot(&repo.readers(), commit, None).unwrap();
+        // The names' folders, then the lines'.
+        assert_eq!(STARTED.get() - before, 2 * (AT_ONCE - 1));
+        assert_eq!(format!("{one:?}"), format!("{many:?}"));
     }
 
     /// A file kept whole and one kept in pieces carry four-element leaves:

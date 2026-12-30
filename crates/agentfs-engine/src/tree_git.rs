@@ -10,7 +10,7 @@
 //! "Technology choices"): objects, the ref copy and the checkout. Only reads
 //! that walk history, and `init`, run the `git` program.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -24,6 +24,8 @@ use agentfs_git::git_child::GitChild;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::{ErrorCode, ObjectType, Oid, Repository};
 use thiserror::Error;
+
+use crate::at_once::{self, AT_ONCE};
 
 /// Errors from the Git executable or its storage.
 #[derive(Debug, Error)]
@@ -117,6 +119,15 @@ pub struct Commit {
     pub tree: Oid,
     pub parents: Vec<Oid>,
     pub message: Vec<u8>,
+}
+
+/// What [`TreeGit::under`] found of one object.
+enum Under {
+    /// It is lost itself.
+    Missing,
+    /// The folders it names, still to be read, and the files it names that
+    /// are lost.
+    Holds { folders: Vec<Oid>, lost: Vec<Oid> },
 }
 
 /// An atomic compare-and-swap of one reference. None means absent/deleted.
@@ -484,49 +495,75 @@ impl TreeGit {
         Ok(())
     }
 
-    /// What is lost of each tip's commit, tree and blobs, parents not walked.
+    /// What is lost of each tip's commit, tree and blobs, parents not walked:
+    /// every folder read, level by level and [`AT_ONCE`] at a time, and every
+    /// file looked up by name, its bytes not read. A folder that is there and
+    /// cannot be read is an error.
     pub fn missing_objects(&self, tips: &[Oid]) -> Result<Vec<Oid>> {
-        let mut input = String::new();
-        for tip in tips {
-            input.push_str(&format!("{tip}\n"));
+        let readers = self.readers();
+        let mut missing = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut level: Vec<Oid> = tips.to_vec();
+        while !level.is_empty() {
+            level.retain(|oid| seen.insert(*oid));
+            let read = at_once::each(&readers, &level, |_, repo, oid| repo.under(*oid))?;
+            let mut below = Vec::new();
+            for (oid, under) in level.iter().zip(read) {
+                match under {
+                    Under::Missing => {
+                        missing.insert(*oid);
+                    }
+                    Under::Holds { folders, lost } => {
+                        below.extend(folders);
+                        missing.extend(lost);
+                    }
+                }
+            }
+            level = below;
         }
-        // Some git releases (2.43 among them) fail `rev-list --missing=print`
-        // with "bad object" for a missing tip instead of printing it, so the
-        // tips are checked first and only those present are walked.
-        let out = self.run(&["cat-file", "--batch-check"], Some(input.as_bytes()), true)?;
-        let mut missing: Vec<Oid> = out
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| line.strip_suffix(b" missing"))
-            .map(parse_oid)
-            .collect::<Result<_>>()?;
-        let present: String = tips
-            .iter()
-            .filter(|tip| !missing.contains(tip))
-            .map(|tip| format!("{tip}\n"))
-            .collect();
-        if present.is_empty() {
-            return Ok(missing);
-        }
-        let out = self.run(
-            &[
-                "rev-list",
-                "--objects",
-                "--no-walk",
-                "--missing=print",
-                "--stdin",
-            ],
-            Some(present.as_bytes()),
-            true,
-        )?;
-        for oid in out
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| line.strip_prefix(b"?"))
-        {
-            missing.push(parse_oid(oid)?);
-        }
-        Ok(missing)
+        Ok(missing.into_iter().collect())
+    }
+
+    /// What `oid` names directly: a commit its tree, a folder its entries, a
+    /// file nothing.
+    fn under(&self, oid: Oid) -> Result<Under> {
+        self.with_repo(|repo| {
+            let odb = repo.odb()?;
+            let kind = match odb.read_header(oid) {
+                Ok((_, kind)) => kind,
+                Err(e) if e.code() == ErrorCode::NotFound => return Ok(Under::Missing),
+                Err(e) => return Err(e.into()),
+            };
+            let (mut folders, mut lost) = (Vec::new(), Vec::new());
+            match kind {
+                ObjectType::Blob => {}
+                ObjectType::Commit => folders.push(repo.find_commit(oid)?.tree_id()),
+                ObjectType::Tree => {
+                    for entry in repo.find_tree(oid)?.iter() {
+                        match entry.kind() {
+                            Some(ObjectType::Tree) => folders.push(entry.id()),
+                            Some(ObjectType::Blob) if !odb.exists(entry.id()) => {
+                                lost.push(entry.id());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return Err(Error::Invalid(format!("{oid} is a {kind}"))),
+            }
+            Ok(Under::Holds { folders, lost })
+        })
+    }
+
+    /// This store for each of [`AT_ONCE`] threads: a [`TreeGit`] holds one
+    /// libgit2 repository behind a lock, so its clones read one at a time.
+    pub(crate) fn readers(&self) -> Vec<Self> {
+        let reader = |_| Self {
+            path: self.path.clone(),
+            lease: Arc::clone(&self.lease),
+            store: Arc::default(),
+        };
+        (0..AT_ONCE).map(reader).collect()
     }
 
     fn command(&self, bare: bool) -> Command {
@@ -931,19 +968,31 @@ impl TreeGit {
     /// Make a private cache directory the exact tree, without Git filters.
     /// With `previous`, the tree the directory holds now, only entries that
     /// differ are rewritten (git-model §3); without it the directory is
-    /// replaced whole. Each file is written to a temporary name beside the
+    /// replaced whole, [`AT_ONCE`] of its top's entries at a time. Each file is written to a temporary name beside the
     /// tree's top and renamed into place, so a reader holding the file it
     /// replaces keeps reading the old bytes (docs/trees.md, "File maps").
     pub fn checkout_tree(&self, tree: Oid, dest: &Path, previous: Option<Oid>) -> Result<()> {
-        let scratch = dest.join(CHECKOUT_SCRATCH);
         if let Some(previous) = previous {
-            return self.checkout_changes(previous, tree, dest, &scratch);
+            return self.checkout_changes(previous, tree, dest, &dest.join(CHECKOUT_SCRATCH));
         }
+        let readers = self.readers();
         if dest.exists() {
-            std::fs::remove_dir_all(dest)?;
+            let held: Vec<_> = std::fs::read_dir(dest)?.collect::<io::Result<_>>()?;
+            at_once::each(&readers, &held, |_, _, entry| {
+                if entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                }
+            })?;
         }
         std::fs::create_dir_all(dest)?;
-        self.checkout_entries(tree, dest, &scratch)
+        at_once::each(&readers, &self.list_tree(tree)?, |number, repo, entry| {
+            // A temporary name of each thread's own.
+            let scratch = dest.join(format!("{CHECKOUT_SCRATCH}-{number}"));
+            repo.checkout_entry(entry, dest, &scratch)
+        })?;
+        Ok(())
     }
     fn checkout_entries(&self, tree: Oid, dest: &Path, scratch: &Path) -> Result<()> {
         for entry in self.list_tree(tree)? {
@@ -1028,8 +1077,9 @@ impl TreeGit {
     }
 }
 
-/// The temporary name a checkout writes each file to before its rename: in
-/// the tree's top folder, where only two-hex-digit folders live.
+/// The temporary name a checkout writes each file to before its rename (a
+/// whole one's threads each add their number): in the tree's top folder, where
+/// only two-hex-digit folders live.
 const CHECKOUT_SCRATCH: &str = ".agentfs-checkout";
 
 /// A blob over this many bytes is streamed by `git cat-file`, never read whole
@@ -1335,5 +1385,91 @@ mod tests {
                 .is_err()
         );
         assert_eq!(none, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test makes a store of its own")]
+mod at_once_tests {
+    use super::*;
+    use crate::at_once::{AT_ONCE, STARTED};
+
+    /// A tree of `dirs` folders of two files each, and one file beside them,
+    /// as a commit: its id, its tree and every blob's bytes by path.
+    fn folders(repo: &TreeGit, dirs: usize) -> (Oid, Oid, BTreeMap<String, Vec<u8>>) {
+        let mut files = BTreeMap::new();
+        let mut blob = |path: String, mode: u32| {
+            let bytes = format!("bytes of {path}").into_bytes();
+            let oid = repo.write_blob(&bytes).unwrap();
+            let name = path.rsplit('/').next().unwrap().as_bytes().to_vec();
+            files.insert(path, bytes);
+            TreeEntry { name, mode, oid }
+        };
+        let mut entries = vec![blob("alone".into(), 0o100644)];
+        for dir in 0..dirs {
+            let name = format!("{dir:02x}");
+            let inner = [
+                blob(format!("{name}/a"), 0o100644),
+                blob(format!("{name}/b"), 0o100755),
+            ];
+            entries.push(TreeEntry {
+                name: name.into_bytes(),
+                mode: 0o40000,
+                oid: repo.write_tree(&inner).unwrap(),
+            });
+        }
+        let tree = repo.write_tree(&entries).unwrap();
+        (repo.write_commit(tree, &[], "tip\n").unwrap(), tree, files)
+    }
+
+    /// The threads `work` started for its reads.
+    fn started(work: impl FnOnce()) -> usize {
+        let before = STARTED.get();
+        work();
+        STARTED.get() - before
+    }
+
+    #[test]
+    fn a_whole_checkout_replaces_and_writes_its_folders_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = TreeGit::init(temp.path().join("repo.git")).unwrap();
+        let (_, tree, files) = folders(&repo, 40);
+        let at = temp.path().join("cache");
+        for stale in 0..40 {
+            std::fs::create_dir_all(at.join(format!("{stale:02x}/stale"))).unwrap();
+        }
+        std::fs::write(at.join("stale"), b"stale").unwrap();
+        let threads = started(|| repo.checkout_tree(tree, &at, None).unwrap());
+        // The old folders removed at once, then the new ones written so.
+        assert_eq!(threads, 2 * (AT_ONCE - 1));
+        for (path, bytes) in &files {
+            assert_eq!(&std::fs::read(at.join(path)).unwrap(), bytes, "{path}");
+        }
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 41);
+        assert_eq!(std::fs::read_dir(at.join("07")).unwrap().count(), 2);
+        let mode = |path: &str| at.join(path).metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("07/a"), mode("07/b")), (0o644, 0o755));
+    }
+
+    #[test]
+    fn missing_objects_reads_a_tips_folders_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("repo.git");
+        let repo = TreeGit::init(&path).unwrap();
+        let (tip, tree, _) = folders(&repo, 40);
+        let threads = started(|| assert_eq!(repo.missing_objects(&[tip]).unwrap(), vec![]));
+        assert_eq!(threads, AT_ONCE - 1);
+        // A lost folder is named itself, and a lost file beside it.
+        let entries = repo.list_tree(tree).unwrap();
+        let inner = repo.list_tree(entries[5].oid).unwrap();
+        let mut lost = vec![entries[9].oid, inner[1].oid];
+        for oid in &lost {
+            let name = oid.to_string();
+            std::fs::remove_file(path.join("objects").join(&name[..2]).join(&name[2..])).unwrap();
+        }
+        lost.sort();
+        let mut found = repo.missing_objects(&[tip]).unwrap();
+        found.sort();
+        assert_eq!(found, lost);
     }
 }
