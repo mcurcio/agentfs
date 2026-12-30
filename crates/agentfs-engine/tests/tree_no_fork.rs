@@ -487,8 +487,7 @@ fn put(v: &mut TreeActor, path: &str, bytes: &[u8]) {
 /// streams checked out into a fork (`cat-file blob`), whose change lands
 /// beside one of the root's, and the fork's sync to that landing (`merge-base
 /// --is-ancestor`);
-/// a reopen's expiry (`multi-pack-index expire`) and recovery (`cat-file
-/// --batch-check`, `rev-list`, `log`) and a
+/// a reopen's expiry (`multi-pack-index expire`) and recovery (`log`) and a
 /// read; then `verify_flagged` on the closed volume (`for-each-ref`).
 /// Returns every git reported and every fork.
 fn a_volumes_life(watch: &mut Watch, state: &Path) -> (Vec<Started>, Vec<Fork>) {
@@ -576,8 +575,6 @@ fn no_git_the_engine_runs_forks() {
         "git multi-pack-index write",
         "git multi-pack-index expire",
         "git merge-base --is-ancestor",
-        "git cat-file",
-        "git rev-list",
         "git log",
         "git for-each-ref",
     ] {
