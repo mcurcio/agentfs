@@ -83,11 +83,15 @@ pub(in crate::tree_actor) struct JournalReader {
 
 impl JournalReader {
     /// A reader of the journal whose cursor is `cursor`: the next read starts
-    /// after it.
+    /// after it. A segment is named by its first record, so the last one that
+    /// starts at or before that read holds it, and none before is read.
     pub fn open(durability: Arc<Durability>, salt: u32, cursor: RecordNo) -> Result<Self> {
-        let segment = durability
-            .segments()
-            .first()
+        let segments = durability.table();
+        let segment = segments
+            .iter()
+            .rev()
+            .find(|segment| segment.first() <= cursor.next())
+            .or(segments.first())
             .cloned()
             .ok_or(Error::CorruptJournal(0))?;
         let mut reader = Self {

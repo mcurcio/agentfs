@@ -10,6 +10,7 @@
 //! ranks refuse an edge between them (docs/architecture.md). See
 //! docs/library/engine.md.
 
+mod at_once;
 pub mod built_refs;
 pub mod cache;
 pub mod inbox;

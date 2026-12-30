@@ -2180,7 +2180,9 @@ What the tree views do not support:
   submodule: it is the tree's files, in the volume's history.
 - **A restart copies every checkout.** Each start writes the private checkouts
   of the built point whole, so its time grows with the tree (38 to 39 s for
-  100,000 files in one local run).
+  100,000 files in one local run). It reads several pieces of the history and the
+  checkouts at once, which matters most on a network disk
+  ([performance](performance.md#opening-a-volume-on-a-network-disk)).
 - **Shared mappings have a gap.** A write through an `mmap` is saved as a page. A
   mapped store that writes the bytes its page last held records nothing, so a
   descriptor write made meanwhile stands where Linux would keep the store: with a

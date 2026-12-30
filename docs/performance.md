@@ -1084,6 +1084,27 @@ So a volume's own disk has its read-ahead lowered to 128 KiB at each start
 ([csi.md](csi.md#16-volumes-on-a-disk-of-their-own)). What is left grows with the
 tree: every start lays the checkout out again.
 
+The pieces are also scattered, so a start that asks for one and waits before it asks
+for the next spends its time waiting. It reads eight at once: the history's folders
+when it checks them and when it builds the trees, and the checkout's folders as it
+removes the old ones and writes the new. A volume of 4,000 files (210 MB) opened on a
+disk that answers a read of up to 16 KiB in 1.2 ms and a larger one in 8 ms, eight at
+a time, with a cold cache; one run each, local observations, not CI:
+
+| Reads in flight | Memory limit | Open after |
+|---|---|---|
+| 1 | none | 36 s |
+| 8 | none | 6 s |
+| 1 | 250 MiB | 79 s |
+| 8 | 250 MiB | 16 s |
+
+The rows with eight also read the journal once at the start; the rows with one read it
+twice, which shows only under the memory limit. A disk that answers one read at a time
+gains nothing from the eight. They cost memory while they run: each may hold a file of
+up to 8 MiB twice, so a whole checkout of such files can take 128 MiB, and took 105 to
+119 MiB for 64 files of 7 MiB where one at a time took 14 MiB. A new fork's first
+checkout is written the same way while the volume serves.
+
 ## The recording benchmark
 
 The recording engine's figures above came from a benchmark workflow,
