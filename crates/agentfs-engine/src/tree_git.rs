@@ -123,8 +123,8 @@ pub struct Commit {
 
 /// What [`TreeGit::under`] found of one object.
 enum Under {
-    /// It is lost itself.
-    Missing,
+    /// It is lost itself, or cannot be read.
+    Lost,
     /// The folders it names, still to be read, and the files it names that
     /// are lost.
     Holds { folders: Vec<Oid>, lost: Vec<Oid> },
@@ -497,8 +497,8 @@ impl TreeGit {
 
     /// What is lost of each tip's commit, tree and blobs, parents not walked:
     /// every folder read, level by level and [`AT_ONCE`] at a time, and every
-    /// file looked up by name, its bytes not read. A folder that is there and
-    /// cannot be read is an error.
+    /// file looked up by name, its bytes not read. A tip or a folder that is
+    /// there and cannot be read is lost too.
     pub fn missing_objects(&self, tips: &[Oid]) -> Result<Vec<Oid>> {
         let readers = self.readers();
         let mut missing = BTreeSet::new();
@@ -510,7 +510,7 @@ impl TreeGit {
             let mut below = Vec::new();
             for (oid, under) in level.iter().zip(read) {
                 match under {
-                    Under::Missing => {
+                    Under::Lost => {
                         missing.insert(*oid);
                     }
                     Under::Holds { folders, lost } => {
@@ -525,21 +525,28 @@ impl TreeGit {
     }
 
     /// What `oid` names directly: a commit its tree, a folder its entries, a
-    /// file nothing.
+    /// file nothing. One that is there and cannot be read (a damaged pack) is
+    /// as lost as one that is not: whoever reads the tip next would fail on it.
     fn under(&self, oid: Oid) -> Result<Under> {
         self.with_repo(|repo| {
             let odb = repo.odb()?;
-            let kind = match odb.read_header(oid) {
-                Ok((_, kind)) => kind,
-                Err(e) if e.code() == ErrorCode::NotFound => return Ok(Under::Missing),
-                Err(e) => return Err(e.into()),
+            // Read whole, never by its header alone: libgit2 answers a zeroed
+            // entry's header with a type git2 panics on.
+            let Ok(object) = odb.read(oid) else {
+                return Ok(Under::Lost);
             };
             let (mut folders, mut lost) = (Vec::new(), Vec::new());
-            match kind {
+            match object.kind() {
                 ObjectType::Blob => {}
-                ObjectType::Commit => folders.push(repo.find_commit(oid)?.tree_id()),
+                ObjectType::Commit => match repo.find_commit(oid) {
+                    Ok(commit) => folders.push(commit.tree_id()),
+                    Err(_) => return Ok(Under::Lost),
+                },
                 ObjectType::Tree => {
-                    for entry in repo.find_tree(oid)?.iter() {
+                    let Ok(tree) = repo.find_tree(oid) else {
+                        return Ok(Under::Lost);
+                    };
+                    for entry in tree.iter() {
                         match entry.kind() {
                             Some(ObjectType::Tree) => folders.push(entry.id()),
                             Some(ObjectType::Blob) if !odb.exists(entry.id()) => {
@@ -549,7 +556,7 @@ impl TreeGit {
                         }
                     }
                 }
-                _ => return Err(Error::Invalid(format!("{oid} is a {kind}"))),
+                kind => return Err(Error::Invalid(format!("{oid} is a {kind}"))),
             }
             Ok(Under::Holds { folders, lost })
         })

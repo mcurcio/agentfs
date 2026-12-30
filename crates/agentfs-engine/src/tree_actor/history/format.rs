@@ -562,9 +562,10 @@ fn leaves<T: Send>(
         }
         Ok(())
     }
-    let (Some(top), [repo, ..]) = (top, readers) else {
+    let Some(top) = top else {
         return Ok(Vec::new());
     };
+    let repo = readers.first().ok_or(Error::Invalid)?;
     let folders: Vec<TreeEntry> = repo
         .list_tree(top)?
         .into_iter()

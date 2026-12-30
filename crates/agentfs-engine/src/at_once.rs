@@ -1,13 +1,15 @@
-//! A start's reads of a volume's store, several at once (docs/performance.md,
-//! "Opening a volume on a network disk"). A start reads small pieces scattered over the disk:
+//! Reads of a volume's store, several at once: a start's, and a new fork's
+//! first checkout (docs/performance.md, "Opening a volume on a network disk").
+//! A start reads small pieces scattered over the disk:
 //! one after another each waits for the last, and on a network disk the wait
 //! is most of the start.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// How many reads of a start are in flight at once. It is about waiting for a
-/// disk and not about processors, so it is no count of them; each may hold one
-/// small blob (`tree_git::STREAMED_BLOB`), which bounds the memory.
+/// How many reads are in flight at once. It is about waiting for a
+/// disk and not about processors, so it is no count of them. Each may hold one
+/// small blob twice, as libgit2 read it and as a copy: at most 16 times
+/// `tree_git::STREAMED_BLOB`, 128 MiB, for all of them.
 pub(crate) const AT_ONCE: usize = 8;
 
 /// `work` done on every item of `items`, each item by one of `workers` with
@@ -18,11 +20,17 @@ pub(crate) const AT_ONCE: usize = 8;
 ///
 /// The error of the first item, by order, whose work failed. No item is begun
 /// after a failure; those begun are finished first.
+///
+/// # Panics
+///
+/// With no worker: no item would be done, and an empty answer would say all
+/// were. A thread the system refuses is done without.
 pub(crate) fn each<W: Sync, T: Sync, R: Send, E: Send>(
     workers: &[W],
     items: &[T],
     work: impl Fn(usize, &W, &T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
+    assert!(!workers.is_empty(), "work with no worker");
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let run = |number: usize, worker: &W| {
@@ -43,14 +51,18 @@ pub(crate) fn each<W: Sync, T: Sync, R: Send, E: Send>(
         [] => return Ok(Vec::new()),
         [one] => run(0, one),
         [mine, others @ ..] => std::thread::scope(|scope| {
-            #[cfg(test)]
-            STARTED.with(|n| n.set(n.get() + others.len()));
             let run = &run;
             let started: Vec<_> = others
                 .iter()
                 .enumerate()
-                .map(|(n, worker)| scope.spawn(move || run(n + 1, worker)))
+                .filter_map(|(n, worker)| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || run(n + 1, worker))
+                        .ok()
+                })
                 .collect();
+            #[cfg(test)]
+            STARTED.with(|n| n.set(n.get() + started.len()));
             let mut done = run(0, mine);
             for thread in started {
                 match thread.join() {
@@ -115,6 +127,12 @@ mod tests {
         });
         assert_eq!(answered, Err("lost"));
         assert_eq!(begun.into_inner(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "work with no worker")]
+    fn no_worker_never_answers_that_all_is_done() {
+        let _ = each(&[] as &[()], &[1], |_, (), n| Ok::<_, ()>(*n));
     }
 
     #[test]

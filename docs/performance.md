@@ -1100,7 +1100,10 @@ a time, with a cold cache; one run each, local observations, not CI:
 
 The rows with eight also read the journal once at the start; the rows with one read it
 twice, which shows only under the memory limit. A disk that answers one read at a time
-gains nothing from the eight.
+gains nothing from the eight. They cost memory while they run: each may hold a file of
+up to 8 MiB twice, so a whole checkout of such files can take 128 MiB, and took 105 to
+119 MiB for 64 files of 7 MiB where one at a time took 14 MiB. A new fork's first
+checkout is written the same way while the volume serves.
 
 ## The recording benchmark
 

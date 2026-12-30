@@ -1283,6 +1283,64 @@ fn a_lost_object_at_a_tip_refuses_to_serve() {
     let _ = head;
 }
 
+/// Damage in a pack, as a power cut can leave it (zeros, the entry's header
+/// among them or not): the start names the branch and what of it cannot be
+/// read, as for a lost object (docs/runbooks/recording-failures.md).
+#[test]
+fn a_damaged_object_at_a_tip_refuses_to_serve_and_is_named() {
+    use std::os::unix::fs::FileExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut v = new_actor(tmp.path());
+    put(&mut v, ROOT, "a", b"its folders will be damaged");
+    drop(v);
+    let said = |out: std::process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let packs = tmp.path().join("history.git/objects/pack");
+    let indexes: Vec<_> = fs::read_dir(&packs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "idx"))
+        .collect();
+    for what in ["root", "root^{tree}", "root:files"] {
+        let oid = said(git(tmp.path(), &["rev-parse", what]))
+            .trim()
+            .to_owned();
+        // `<oid> <type> <size> <size in the pack> <offset>`
+        let (index, at, len) = indexes
+            .iter()
+            .find_map(|index| {
+                let listed = said(git(tmp.path(), &["verify-pack", "-v", index.to_str()?]));
+                let line = listed.lines().find(|line| line.starts_with(&oid))?;
+                let field = |n: usize| line.split_whitespace().nth(n)?.parse::<usize>().ok();
+                Some((index, field(4)?, field(3)?))
+            })
+            .unwrap();
+        for kept in [0, 2] {
+            let copy = tempfile::tempdir().unwrap();
+            copy_dir(tmp.path(), copy.path());
+            let pack = index.with_extension("pack");
+            let pack = copy.path().join(pack.strip_prefix(tmp.path()).unwrap());
+            let mut perms = fs::metadata(&pack).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+            fs::set_permissions(&pack, perms).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&pack).unwrap();
+            file.write_all_at(&vec![0; len - kept], (at + kept) as u64)
+                .unwrap();
+            let opened = TreeActor::open(copy.path(), &PodContext::default());
+            match opened {
+                Err(Error::MissingObject { name, oid: named }) => {
+                    assert!(name.starts_with("refs/"), "{what}: {name}");
+                    assert_eq!(named.to_string(), oid, "{what}");
+                }
+                Err(e) => panic!("{what}, its first {kept} bytes kept: {e}"),
+                Ok(_) => panic!("{what}, its first {kept} bytes kept: it opened"),
+            }
+        }
+    }
+}
+
 #[test]
 fn a_missing_journal_refuses_and_keeps_history() {
     let tmp = tempfile::tempdir().unwrap();
