@@ -117,8 +117,8 @@ pub enum Health {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeLag {
     pub tree: TreeId,
-    /// Estimated seconds: each unbuilt step's fixed cost plus its bytes over
-    /// the throughput, both measured on the last batch.
+    /// Estimated seconds: the larger of its unbuilt steps' count and their
+    /// bytes, each at the rate the last batch gave ([`super::lag`]).
     pub seconds: f64,
     pub steps: u64,
 }

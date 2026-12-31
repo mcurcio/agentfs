@@ -1505,7 +1505,14 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   steps: the larger of their count at a cost per step and the bytes they write
   (the bytes a save or take leaves, plus a constant for the commit and its three
   hashed folder levels, which do not grow with the tree) at a cost per byte, each
-  measured on the last batch as if it bore the whole batch. Over 120 s, a call
+  the last batch's time over its work, or over a full batch's (256 steps, 128 MB)
+  when it did less. A batch has a cost of its own whatever its size, over a second
+  on a network disk, so one small save's time says nothing of the next ones' each.
+  The estimate is therefore too low for a slow builder until a full batch has
+  run: at 50 ms a step, the 13 s that batch takes, in which new work is not held.
+  Once it has, new work waits until the queued steps are under the limit. Steps that
+  are in no tree's lag (times alone) fill a batch too, and lower the estimate by
+  their share. Over 120 s, a call
   that starts new work in that tree (a create, a write-open, `O_TMPFILE`, a link,
   a mkdir, an rmdir, a rename, an unlink, a chmod, a path truncate) waits for the built event that brings the
   lag under; other trees, writes, flushes and closes do not wait, and the view
