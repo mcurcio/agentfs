@@ -1505,7 +1505,11 @@ the private checkouts copied, the checked-out files' maps rebased onto them
   steps: the larger of their count at a cost per step and the bytes they write
   (the bytes a save or take leaves, plus a constant for the commit and its three
   hashed folder levels, which do not grow with the tree) at a cost per byte, each
-  measured on the last batch as if it bore the whole batch. Over 120 s, a call
+  measured on the last batch as if it bore the whole batch. A backlog is built in
+  batches of 256 steps, so each cost is a full batch's: a smaller batch, whose
+  commit and flushes cost as much as a full one's, is filled up with steps at the
+  last full batch's cost. Until a full batch has run, a builder that slowed down
+  is therefore seen late, by up to that batch's time. Over 120 s, a call
   that starts new work in that tree (a create, a write-open, `O_TMPFILE`, a link,
   a mkdir, an rmdir, a rename, an unlink, a chmod, a path truncate) waits for the built event that brings the
   lag under; other trees, writes, flushes and closes do not wait, and the view

@@ -64,7 +64,7 @@ use agentfs_referee::{EventNumber, MergeFileIdentity, NameHistory, NameVersion};
 
 /// The most steps one batch builds: a batch's built event wakes the lag gate,
 /// so a long backlog is built in slices that each end in one.
-const MAX_BATCH_STEPS: usize = 256;
+pub(super) const MAX_BATCH_STEPS: usize = 256;
 
 /// Where a reader stands: a segment and a byte in it.
 type ReadAt = (Arc<Segment>, u64);

@@ -725,7 +725,7 @@ impl PointMember {
 /// tree's three hashed folder levels down each changed path, and a line map
 /// (docs/trees.md, "What a commit holds"). Hashed sub-folders hold at most
 /// 256 entries a level, so this does not grow with the tree.
-const STEP_LISTINGS: u64 = 3 * 256 * 40;
+pub(super) const STEP_LISTINGS: u64 = 3 * 256 * 40;
 
 impl Change {
     /// The tree a step's build works in, and about how many bytes it writes:

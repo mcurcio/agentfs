@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use super::super::journal::STEP_LISTINGS;
 use super::super::journal::durable::RecordNo;
+use super::builder::MAX_BATCH_STEPS;
 use super::built::{Health, TreeLag};
 pub(in crate::tree_actor) use crate::tree_actor::stages::GateCause;
 use agentfs_contracts::TreeId;
@@ -25,6 +27,55 @@ pub(in crate::tree_actor) const OVERLAY_LIMIT: u64 =
 /// The builder's rates before it has measured a batch.
 const INITIAL_NS_PER_STEP: u64 = 5_000_000;
 const INITIAL_NS_PER_BYTE: u64 = 10;
+/// A full batch: the most steps one builds, and the bytes that many steps
+/// write at the least.
+const FULL_STEPS: u64 = MAX_BATCH_STEPS as u64;
+const FULL_BYTES: u64 = FULL_STEPS * STEP_LISTINGS;
+
+/// The builder's time per unit of work (a step, or a byte), as a backlog
+/// would cost it. A backlog is built in full batches, so the rate is a full
+/// batch's: a smaller one pays the same fixed work (a commit's flushes) for
+/// fewer units, over a second for one step on a network disk, and is no
+/// measure of the units after it by itself.
+struct Rate {
+    /// The units in a full batch.
+    full: u64,
+    /// The last full batch's rate.
+    of_full: u64,
+    /// What a unit is estimated at now.
+    now: u64,
+}
+
+impl Rate {
+    fn new(full: u64, initial: u64) -> Self {
+        Self {
+            full,
+            of_full: initial,
+            now: initial,
+        }
+    }
+
+    /// A batch of `units` took `elapsed` ns. A full one is the rate. A
+    /// smaller one is filled up to a full batch with units at the last full
+    /// batch's rate; its own time per unit bounds that from above.
+    fn measured(&mut self, elapsed: u64, units: u64) {
+        let Some(own) = elapsed.checked_div(units) else {
+            return;
+        };
+        if units >= self.full {
+            self.of_full = own.max(1);
+            self.now = self.of_full;
+            return;
+        }
+        let filled =
+            elapsed.saturating_add((self.full - units).saturating_mul(self.of_full)) / self.full;
+        self.now = own.min(filled).max(1);
+    }
+
+    fn estimate(&self, units: u64) -> u64 {
+        units.saturating_mul(self.now)
+    }
+}
 
 /// Whose unbuilt steps a lag counts: a tree's own files (`None`), or one
 /// group's points in it, so no file waits for a group's points and a
@@ -35,8 +86,8 @@ type LagKey = (TreeId, Option<String>);
 /// builder's last measured rates, and its health.
 pub(in crate::tree_actor) struct LagGate {
     unbuilt: BTreeMap<LagKey, VecDeque<(RecordNo, u64)>>,
-    ns_per_step: u64,
-    ns_per_byte: u64,
+    per_step: Rate,
+    per_byte: Rate,
     limit: Duration,
     alarm: Duration,
     failed: bool,
@@ -60,8 +111,8 @@ impl LagGate {
     pub(in crate::tree_actor) fn with_limits(alarm: Duration, limit: Duration) -> Self {
         Self {
             unbuilt: BTreeMap::new(),
-            ns_per_step: INITIAL_NS_PER_STEP,
-            ns_per_byte: INITIAL_NS_PER_BYTE,
+            per_step: Rate::new(FULL_STEPS, INITIAL_NS_PER_STEP),
+            per_byte: Rate::new(FULL_BYTES, INITIAL_NS_PER_BYTE),
             limit,
             alarm,
             failed: false,
@@ -151,12 +202,8 @@ impl LagGate {
         }
         self.unbuilt.retain(|_, queue| !queue.is_empty());
         let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        if let Some(per_step) = elapsed.checked_div(steps) {
-            self.ns_per_step = per_step.max(1);
-        }
-        if let Some(per_byte) = elapsed.checked_div(bytes) {
-            self.ns_per_byte = per_byte.max(1);
-        }
+        self.per_step.measured(elapsed, steps);
+        self.per_byte.measured(elapsed, bytes);
         self.failed = false;
         self.log();
     }
@@ -179,9 +226,10 @@ impl LagGate {
             return Duration::ZERO;
         };
         let bytes: u64 = queue.iter().map(|(_, bytes)| *bytes).sum();
-        let nanos = (queue.len() as u64)
-            .saturating_mul(self.ns_per_step)
-            .max(bytes.saturating_mul(self.ns_per_byte));
+        let nanos = self
+            .per_step
+            .estimate(queue.len() as u64)
+            .max(self.per_byte.estimate(bytes));
         Duration::from_nanos(nanos)
     }
 
@@ -397,6 +445,51 @@ mod tests {
         assert_eq!(gate.trees()[0].steps, 1);
     }
 
+    /// A batch of one step costs a whole batch's fixed work (its commit, its
+    /// flushes), over a second on a network disk. It says little of the next
+    /// 256 steps' cost each, so it holds no new work.
+    #[test]
+    fn a_slow_batch_of_one_step_stalls_nothing() {
+        let mut gate = LagGate::default();
+        for n in 1..=50 {
+            gate.appended(A, None, step(n), STEP_LISTINGS);
+            gate.built(step(n), Duration::from_millis(1_200));
+        }
+        for n in 51..=379 {
+            gate.appended(A, None, step(n), STEP_LISTINGS);
+        }
+        assert_eq!(gate.health(), Health::Current, "{}", gate.why());
+        assert!(gate.admits(A));
+    }
+
+    /// A builder that is slow at full batches stalls the tree at once.
+    #[test]
+    fn a_slow_full_batch_holds_the_next_steps() {
+        let mut gate = LagGate::default();
+        for n in 1..=512 {
+            gate.appended(A, None, step(n), STEP_LISTINGS);
+        }
+        gate.built(step(256), Duration::from_secs(256));
+        assert_eq!(gate.lag(A), Duration::from_secs(256));
+        assert!(!gate.admits(A));
+    }
+
+    /// A batch short of full still counts for the time it took: 100 steps at
+    /// a second each say that a full batch takes 100 s at least.
+    #[test]
+    fn a_slow_batch_short_of_full_raises_the_estimate() {
+        let mut gate = LagGate::default();
+        for n in 1..=100 {
+            gate.appended(A, None, step(n), STEP_LISTINGS);
+        }
+        gate.built(step(100), Duration::from_secs(100));
+        for n in 101..=356 {
+            gate.appended(A, None, step(n), STEP_LISTINGS);
+        }
+        assert!(gate.lag(A) >= Duration::from_secs(100), "{:?}", gate.lag(A));
+        assert!(gate.lag(A) < Duration::from_secs(256), "{:?}", gate.lag(A));
+    }
+
     /// The builder's cost per step grows with the tree's listings until the
     /// commit layout costs only its change. A batch of small-tree steps sets
     /// the byte rate; a step in a tree ten times as large is estimated at ten
@@ -404,12 +497,12 @@ mod tests {
     #[test]
     fn a_cost_that_grows_with_the_tree_is_estimated_by_its_bytes() {
         let mut gate = LagGate::with_limits(Duration::from_secs(30), Duration::from_secs(120));
-        for n in 1..=100 {
-            gate.appended(A, None, step(n), 1_000);
+        for n in 1..=256 {
+            gate.appended(A, None, step(n), 100_000);
         }
-        gate.built(step(100), Duration::from_millis(100));
-        for n in 101..=200 {
-            gate.appended(A, None, step(n), 10_000);
+        gate.built(step(256), Duration::from_millis(256));
+        for n in 257..=356 {
+            gate.appended(A, None, step(n), 1_000_000);
         }
         assert_eq!(gate.lag(A), Duration::from_millis(1_000));
     }
