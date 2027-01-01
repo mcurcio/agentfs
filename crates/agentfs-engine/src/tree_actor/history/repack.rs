@@ -45,10 +45,14 @@
 //! (history/mod.rs, `settle_commit_graph`).
 //!
 //! **An object in two packs.** An object that a pack left alone holds too is
-//! left out of the new pack, and the index may find it in the pack rolled up,
-//! which then does not expire. The next roll-up finds that pack still there
-//! ([`Rolled`]) and names no pack left alone, so it writes every object of
-//! what it takes and the run after expires it. The builder's `fast-import`
+//! left out of the new pack, so the index must find it in the pack left
+//! alone, or the pack rolled up would never expire. git finds such an object
+//! in the newest pack, and counts all the last index found as dated 0, so the
+//! packs rolled up are first dated 0 too ([`date_last`]): at the same date it
+//! keeps what the last index found. A pack that the last index already found
+//! the object in outlives one expiry so. Its date tells it at the next
+//! roll-up that takes it, which has git write the index from the packs alone:
+//! slower, as every pack's own index is read. The builder's `fast-import`
 //! writes no object a pack holds; a fetched pack may.
 //!
 //! Which pack goes is git's judgement, from the index, not a list of names
@@ -213,21 +217,11 @@ enum Midx {
 #[derive(Debug)]
 struct Memory {
     midx: Midx,
-    /// The last roll-up this process wrote.
-    rolled: Option<Rolled>,
-}
-
-/// A roll-up this process wrote.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Rolled {
-    /// The new pack (`pack-<hash>`): a rewrite of the index prefers it, so
-    /// the packs it rolled up hold no object of it the index finds there,
-    /// whichever of them git would pick by its own order (the pack's mtime
-    /// in seconds, then its name).
-    pack: String,
-    /// The packs it rolled up. One its expiry left holds an object that a
-    /// pack left alone holds too.
-    took: BTreeSet<String>,
+    /// The last roll-up this process wrote (`pack-<hash>`): a rewrite of
+    /// the index prefers it, so the packs it rolled up hold no object the
+    /// index finds there, whichever of them git would pick by its own order
+    /// (the pack's mtime in seconds, then its name).
+    rolled: Option<String>,
 }
 
 impl Default for Memory {
@@ -286,11 +280,13 @@ pub(in crate::tree_actor) const REPACK_FROM: usize = 50;
 /// the packs' own did, up to a million objects.
 const REPACK_BYTES: u64 = 64 << 20;
 
-/// The size from which a pack is left alone for good, as git's own
-/// `gc.bigPackThreshold` keeps one: 512 MiB. Merging every pack walks the
+/// The size from which a pack is left alone for good, as git's
+/// `gc.bigPackThreshold`, where it is set, keeps one: 512 MiB. Merging every pack walks the
 /// whole history with each of its objects in memory, and reads a store
-/// larger than the page cache many times over. The cost is one pack more for
-/// each 512 MiB of history, and no deltas between them.
+/// larger than the page cache many times over. The cost is disk: no
+/// deltas between these packs, so a batch that large, such as a rewrite of
+/// most of a large volume, stays a full copy. A file over 64 MiB is one in any
+/// pack ([`PACK_CONFIG`], `core.bigFileThreshold`).
 const LARGE_BYTES: u64 = 512 << 20;
 
 /// Why one run failed: the task logs it and tries again at the next event.
@@ -529,8 +525,8 @@ fn steps(
             let preferred = memory
                 .rolled
                 .as_ref()
-                .filter(|rolled| listed.contains_key(&rolled.pack))
-                .map(|rolled| format!("--preferred-pack={}.pack", rolled.pack));
+                .filter(|name| listed.contains_key(*name))
+                .map(|name| format!("--preferred-pack={name}.pack"));
             let mut write = vec!["multi-pack-index", "write"];
             write.extend(preferred.as_deref());
             if command(git, git_dir, slot, lease, &write, None, false)? == Ran::Stopped {
@@ -799,7 +795,7 @@ fn roll_up_once(
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
     from: usize,
-    rolled: &mut Option<Rolled>,
+    rolled: &mut Option<String>,
 ) -> Result<Ran<bool>, TaskError> {
     let _timer = Timer::start(Which::Repack);
     let listed = packs(&git_dir.join("objects").join("pack"))?;
@@ -821,20 +817,11 @@ fn roll_up_once(
         });
     }
     let took: BTreeSet<String> = by_size[..n].iter().map(|(_, n)| (*n).clone()).collect();
-    // A pack the last roll-up took and its expiry left: see the module docs,
-    // "An object in two packs".
-    let left_over = rolled
-        .as_ref()
-        .is_some_and(|last| !last.took.is_disjoint(&took));
-    let alone = if left_over {
-        BTreeSet::new()
-    } else {
-        whole_packs(&store)?
-            .into_keys()
-            .filter(|name| !took.contains(name))
-            .collect()
-    };
-    roll(git, git_dir, slot, lease, took, &alone, rolled)
+    let alone: BTreeSet<String> = whole_packs(&store)?
+        .into_keys()
+        .filter(|name| !took.contains(name))
+        .collect();
+    roll(git, git_dir, slot, lease, &took, &alone, rolled)
 }
 
 /// Writes the packs `took` into one new pack, which `rolled` then names,
@@ -846,12 +833,12 @@ fn roll(
     git_dir: &Path,
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
-    took: BTreeSet<String>,
+    took: &BTreeSet<String>,
     alone: &BTreeSet<String>,
-    rolled: &mut Option<Rolled>,
+    rolled: &mut Option<String>,
 ) -> Result<Ran<bool>, TaskError> {
     let mut input = String::new();
-    for name in &took {
+    for name in took {
         input.push_str(name);
         input.push_str(".pack\n");
     }
@@ -880,15 +867,49 @@ fn roll(
     }
     let pack = format!("pack-{hash}");
     let preferred = format!("--preferred-pack={pack}.pack");
-    let took = took.into_iter().filter(|name| *name != pack).collect();
-    *rolled = Some(Rolled { pack, took });
-    let write = ["multi-pack-index", "write", preferred.as_str()];
-    if command(git, git_dir, slot, lease, &write, None, false)? == Ran::Stopped {
+    let store = git_dir.join("objects").join("pack");
+    let left_over = date_last(&store, took.iter().filter(|name| **name != pack))?;
+    *rolled = Some(pack);
+    let mut write = vec!["multi-pack-index", "write", preferred.as_str()];
+    let mut all = String::new();
+    if left_over {
+        write.push("--stdin-packs");
+        for name in whole_packs(&store)?.keys() {
+            all.push_str(name);
+            all.push_str(".idx\n");
+        }
+    }
+    let input = left_over.then_some(all.as_bytes());
+    if command(git, git_dir, slot, lease, &write, input, false)? == Ran::Stopped {
         return Ok(Ran::Stopped);
     }
     // The new pack's name is durable before any pack it rolled up can go.
     sync_store(git_dir)?;
     Ok(Ran::Done(true))
+}
+
+/// Dates the packs `took` of `dir` 0, so an index write finds an object that
+/// a pack left alone holds too in that one. True when one was dated so
+/// already: an earlier roll-up took it and its expiry left it (see the module
+/// docs, "An object in two packs").
+fn date_last<'a>(dir: &Path, took: impl Iterator<Item = &'a String>) -> Result<bool, TaskError> {
+    let zero = rustix::fs::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let times = rustix::fs::Timestamps {
+        last_access: zero,
+        last_modification: zero,
+    };
+    let mut left_over = false;
+    for name in took {
+        let path = dir.join(format!("{name}.pack"));
+        let meta = std::fs::metadata(&path).map_err(io_error("reading the date of", &path))?;
+        left_over |= meta.mtime() == 0;
+        rustix::fs::utimensat(rustix::fs::CWD, &path, &times, rustix::fs::AtFlags::empty())
+            .map_err(|e| io_error("dating", &path)(e.into()))?;
+    }
+    Ok(left_over)
 }
 
 /// The packs listed in `dir` a roll-up may take: each whole one no `.keep`
@@ -1422,56 +1443,60 @@ exec git "$@""#;
         fsck(&git_dir, "after the stop");
     }
 
-    /// Packs that hold objects a large pack left alone holds too go at the
-    /// latest with the roll-up after the one that left them, and no object
-    /// goes with them: one that holds another object as well, and one
-    /// that holds none.
+    /// A pack that holds an object a pack left alone holds too goes, and no
+    /// object with it: with its own roll-up's expiry when that roll-up is
+    /// the first to index it, and with the next one's when an index already
+    /// found the object there. No roll-up after it leaves a pack behind, and
+    /// each names the pack left alone.
     #[test]
-    fn a_pack_with_another_packs_objects_goes() {
-        for with_new in [true, false] {
+    fn a_pack_with_another_packs_object_goes() {
+        for indexed_first in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let git_dir = tmp.path().join("history.git");
             let (mut v, large) = a_large_pack(tmp.path());
             // Left alone by every run, however many batches come.
-            std::fs::write(git_dir.join(format!("objects/pack/{large}.keep")), b"").unwrap();
+            let keep = |pack: &str| git_dir.join(format!("objects/pack/{pack}.keep"));
+            std::fs::write(keep(&large), b"").unwrap();
             let repo = Repository::open_bare(&git_dir).unwrap();
             let held = repo
-                .head()
-                .ok()
-                .and_then(|head| head.target())
-                .or_else(|| repo.references().unwrap().find_map(|r| r.unwrap().target()))
+                .references()
+                .unwrap()
+                .find_map(|r| r.unwrap().target())
                 .unwrap();
-            let mut copies = vec![held];
-            let mut copied = vec![pack_of(&git_dir, &copies)];
-            if with_new {
-                copies.push(repo.blob(b"only here\n").unwrap());
-                batches(&mut v, 64, 2);
-            } else {
-                let tree = repo.find_commit(held).unwrap().tree_id();
-                copies.push(tree);
-            }
-            copied.push(pack_of(&git_dir, &copies));
-            let objects = all_objects(&git_dir);
-            let took = picked(&git_dir);
-            assert!(took.is_superset(&copied.iter().cloned().collect()));
-            assert!(!took.contains(&large));
-
-            let git = Path::new("git");
+            let copy = pack_of(&git_dir, &[held, repo.blob(b"only here\n").unwrap()]);
+            // Newer than the pack left alone, in git's seconds.
+            File::open(git_dir.join(format!("objects/pack/{copy}.pack")))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+            let git = tmp.path().join("asked");
+            script(&git, ASKED);
             let slot = Mutex::new(Slot::default());
             let lease = lease();
             let mut memory = Memory::default();
-            // A roll-up, two more each after the expiry of the one
-            // before, and the last one's expiry.
-            for i in 0..4 {
-                run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap();
-                if i < 2 {
-                    batches(&mut v, 70 + 4 * i, 4);
-                }
+            if indexed_first {
+                std::fs::write(keep(&copy), b"").unwrap();
+                batches(&mut v, 64, 4);
+                run_once(&git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap();
+                std::fs::remove_file(keep(&copy)).unwrap();
             }
-            let left = listed(&git_dir);
-            assert!(left.is_disjoint(&took), "{took:?} left in {left:?}");
+            let objects = all_objects(&git_dir);
+            let mut left = Vec::new();
+            for i in 0..5 {
+                batches(&mut v, 70 + 4 * i, 4);
+                let took = picked(&git_dir);
+                run_once(&git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap();
+                let asked = std::fs::read_to_string(tmp.path().join("asked.asked")).unwrap();
+                assert!(asked.contains(&format!("^{large}.pack")), "{asked}");
+                expire_now(&git_dir);
+                left.push(listed(&git_dir).intersection(&took).count());
+            }
+            let first = usize::from(indexed_first);
+            assert_eq!(left, [first, 0, 0, 0, 0], "{indexed_first}");
+            assert!(!listed(&git_dir).contains(&copy));
             assert!(all_objects(&git_dir).is_superset(&objects));
             git_reads_everything(&git_dir, "after the runs");
+            midx_verify(&git_dir);
             drop(v);
             fsck(&git_dir, "after the stop");
         }
@@ -1770,6 +1795,16 @@ exec git "$@""#,
         batches(&mut v, 0, 8);
         let objects = all_objects(&git_dir);
         let set = listed(&git_dir);
+        let dates: Vec<_> = set
+            .iter()
+            .map(|pack| git_dir.join(format!("objects/pack/{pack}.pack")))
+            .map(|pack| {
+                (
+                    pack.clone(),
+                    std::fs::metadata(pack).unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
         let slot = Mutex::new(Slot::default());
         let lease = lease();
         let git = Path::new("git");
@@ -1779,7 +1814,7 @@ exec git "$@""#,
                 &git_dir,
                 &slot,
                 &lease,
-                set.clone(),
+                &set,
                 &BTreeSet::new(),
                 &mut None
             )
@@ -1787,14 +1822,18 @@ exec git "$@""#,
         ));
         let first: BTreeSet<String> = listed(&git_dir).difference(&set).cloned().collect();
         assert_eq!(first.len(), 1, "{first:?}");
-        // The same packs again: the same pack, already in the store.
+        // The same packs again, dated as they were (git reads packs in the
+        // order of their dates): the same pack, already in the store.
+        for (pack, at) in &dates {
+            File::open(pack).unwrap().set_modified(*at).unwrap();
+        }
         assert!(rolled(
             roll(
                 git,
                 &git_dir,
                 &slot,
                 &lease,
-                set.clone(),
+                &set,
                 &BTreeSet::new(),
                 &mut None
             )
@@ -2638,7 +2677,7 @@ exec git "$@""#;
         run_once(git, &git_dir, &slot, &lease, EAGER, &mut memory).unwrap_err();
         assert_eq!(memory.midx, Midx::InDoubt);
         assert!(!lock.exists(), "the stale lock is kept");
-        let roll_up = memory.rolled.clone().expect("the roll-up is known").pack;
+        let roll_up = memory.rolled.clone().expect("the roll-up's pack is known");
         assert!(listed(&git_dir).contains(&roll_up));
         let later = std::time::SystemTime::now() + Duration::from_secs(60);
         // Git writes packs read-only; the owner may set times through a
