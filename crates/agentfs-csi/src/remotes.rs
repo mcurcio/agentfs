@@ -59,10 +59,11 @@ pub const FILES_BRANCH_CLAIM_KEY: &str = "filesBranchClaim";
 pub const FILES_BRANCH_KEY: &str = "filesBranch";
 
 /// The git keys of a files branch (docs/branches.md).
-pub const FILES_BRANCH_KEYS: [&str; 3] = [
+pub const FILES_BRANCH_KEYS: [&str; 4] = [
     "agentfsFilesBranch",
     "agentfsFilesFolder",
     "agentfsFilesCheck",
+    "agentfsFilesPattern",
 ];
 
 /// The file keys an object may hold, each the contents of the file the git
@@ -1049,7 +1050,9 @@ mod tests {
     #[test]
     fn a_files_branch_is_one_claims() {
         const BRANCH: &str = "[remote \"origin\"]\n\tagentfsFilesBranch = main\n\t\
-                              agentfsFilesFolder = config\n";
+                              agentfsFilesFolder = config\n\t\
+                              agentfsFilesPattern = *\n\t\
+                              agentfsFilesPattern = !logs/\n";
         let root = tempfile::tempdir().unwrap();
         let scratch = root.path().join("scratch");
         let judged = |extra: &[(&str, &str)]| {
@@ -1085,6 +1088,7 @@ mod tests {
         let other = BRANCH.replace("origin", "other");
         let include = format!("{BRANCH}[include]\n\tpath = /none\n");
         let rooted = BRANCH.replace("= config", "= /config");
+        let chooses_none = BRANCH.replace("= *", "= !a");
         let no_folder = "[remote \"origin\"]\n\tagentfsFilesBranch = main\n";
         for (extra, says) in [
             (vec![claim], "it has no filesBranch"),
@@ -1100,6 +1104,10 @@ mod tests {
             (vec![claim, (FILES_BRANCH_KEY, &other)], "remote.other."),
             (vec![claim, (FILES_BRANCH_KEY, &include)], "include.path"),
             (vec![claim, (FILES_BRANCH_KEY, &rooted)], "/config"),
+            (
+                vec![claim, (FILES_BRANCH_KEY, &chooses_none)],
+                "agentfsFilesPattern",
+            ),
             (vec![claim, (FILES_BRANCH_KEY, "")], "no agentfsFilesBranch"),
             (
                 vec![claim, (FILES_BRANCH_KEY, no_folder)],

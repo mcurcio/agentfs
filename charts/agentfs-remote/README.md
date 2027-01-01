@@ -128,6 +128,7 @@ Kubernetes: `>=1.30.0-0`
 | filesBranch.check | string | `""` | How often the branch is read (`30s`, `5m`); empty: the driver's default, 30 seconds. |
 | filesBranch.claim | string | `""` | The one claim it is for, `<namespace>/<claim>`; empty: no files branch. Its volume must use this remote, as its home or as a mirror. |
 | filesBranch.folder | string | `""` | The folder of the branch that shows the volume's files; nothing else may be in it. |
+| filesBranch.patterns | list | `[]` | Which of the volume's files it shows, each a pattern in `.gitignore`'s syntax: one that matches a folder matches all it holds, the last match decides, and `!` leaves out (`["*", "!logs/"]`); empty: every file. A commit that touches another path is refused. |
 | githubAppToken.appID | string | `""` | The GitHub App's id, a string of digits (quote it). |
 | githubAppToken.enabled | bool | `false` | Mint the remote's credential as a GitHub App installation token with the External Secrets Operator (ESO, `external-secrets.io/v1` and `generators.external-secrets.io/v1alpha1`, as in ESO 3.x): a `GithubAccessToken` generator and an `ExternalSecret` that writes the whole remote object (`config`, `claimNamespaces`, `files` and `agentfsCredentials` as `username=x-access-token`, `password=<token>`). ESO is then the object's one writer: the chart renders no Secret. |
 | githubAppToken.installID | string | `""` | The App's installation id, a string of digits (quote it). |

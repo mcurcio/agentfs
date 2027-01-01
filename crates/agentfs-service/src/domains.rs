@@ -198,7 +198,7 @@ impl Domains {
                     .and_then(|remote| remote.max_blob),
             )
             .map_err(ServiceError::Serve)?;
-        let branches = FilesBranches::ready(state, &recording, &remotes, retry, home.is_some());
+        let branches = FilesBranches::ready(state, &recording, &remotes, retry, home.is_some())?;
         let mirrors = Mirrors::start(state, &recording, &identity, remotes, retry, home)?;
         let takes = Takes::start(&recording)?;
         let mut domains =

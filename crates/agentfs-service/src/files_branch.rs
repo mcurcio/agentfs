@@ -26,7 +26,7 @@ use agentfs_contracts::ports::{BranchStore, StoreError};
 use agentfs_contracts::remote::{AlarmLabel, Pushed, RefUpdate, Remote as _, RemoteFailure};
 use agentfs_contracts::replication::{BuiltPoint, CommitId, RemoteRef, RemoteSpec, RetrySchedule};
 use agentfs_engine::built_refs::BuiltRefs;
-use agentfs_engine::plain::{PlainError, PlainRepo, PlainTree};
+use agentfs_engine::plain::{PlainError, PlainRepo, PlainTree, Shown, ShownError};
 use agentfs_engine::store::TreeStore;
 use agentfs_engine::tree_actor::{self, Recording};
 use agentfs_replication::branch::{self, Did, Step};
@@ -101,7 +101,7 @@ impl FilesBranches {
         remotes: &[RemoteSpec],
         retry: RetrySchedule,
         homed: bool,
-    ) -> Self {
+    ) -> Result<Self, ServiceError> {
         let mut branches = Self::default();
         for spec in remotes {
             let Some(files) = spec.branch.clone() else {
@@ -121,7 +121,6 @@ impl FilesBranches {
                 into: RemoteRef::published(&files.branch),
                 kept: state.join(BRANCHES).join(format!("{}.git", spec.name)),
                 spec: spec.clone(),
-                files,
                 recording: Arc::downgrade(recording),
                 source: Arc::clone(&source),
                 stop: Arc::clone(&stop),
@@ -130,9 +129,11 @@ impl FilesBranches {
                 pace: Pace::of_mirror(spec.push_interval),
                 retry,
                 published: None,
-                plain: None,
+                shown: Shown::new(&files)
+                    .map_err(|e| ServiceError::BranchPatterns(e.to_string()))?,
                 row: None,
                 trouble: Trouble::default(),
+                files,
             };
             branches.running.push(Running {
                 status,
@@ -144,7 +145,7 @@ impl FilesBranches {
                 thread: None,
             });
         }
-        branches
+        Ok(branches)
     }
 
     /// Each branch followed, on its own thread. Idempotent.
@@ -244,6 +245,15 @@ impl From<StoreError> for Failure {
     }
 }
 
+impl From<ShownError> for Failure {
+    fn from(e: ShownError) -> Self {
+        match e {
+            ShownError::Engine(e) => Self::Engine(e),
+            ShownError::Plain(e) => Self::Plain(e),
+        }
+    }
+}
+
 impl From<RemoteFailure> for Failure {
     fn from(e: RemoteFailure) -> Self {
         match e {
@@ -276,8 +286,8 @@ struct Worker {
     retry: RetrySchedule,
     /// When the last publish was made or sent; none before the first.
     published: Option<Instant>,
-    /// The last version made into a plain tree, and that tree.
-    plain: Option<(CommitId, PlainTree)>,
+    /// The live files the branch shows, as last read.
+    shown: Shown,
     /// The row as it stands, and a built point that holds it.
     row: Option<(BranchRow, BuiltPoint)>,
     /// The stop or failure last told, until the branch is up to date.
@@ -464,7 +474,7 @@ impl Worker {
                     let tip = self.tip(&bound.repo, &row, *at)?;
                     let shown = match row.settled {
                         // Asked only where it decides between a publish and
-                        // nothing: the tree reads every file's name.
+                        // nothing: the tree reads what changed.
                         Some(settled)
                             if settled.commit == *at
                                 && !queued
@@ -630,16 +640,11 @@ impl Worker {
         })
     }
 
-    /// `version`'s files as one plain tree, made once for each version.
+    /// The files of `version` the branch shows as one plain tree, made from
+    /// what changed since the last version asked for.
     fn plain(&mut self, repo: &PlainRepo, version: CommitId) -> Result<PlainTree, Failure> {
-        if let Some((made, tree)) = self.plain
-            && made == version
-        {
-            return Ok(tree);
-        }
-        let tree = repo.tree(&self.recording()?.plain_files(version)?)?;
-        self.plain = Some((version, tree));
-        Ok(tree)
+        let recording = self.recording()?;
+        Ok(self.shown.tree(&recording, repo, version)?)
     }
 
     /// `judged` recorded as a change made to the version the last settled
@@ -654,6 +659,7 @@ impl Worker {
             Did::Elsewhere
         } else {
             let recording = self.recording()?;
+            let theirs = self.shown.admit(&recording, settled.beneath, theirs)?;
             let change = recording.plan_outside(
                 repo.path(),
                 settled.beneath,

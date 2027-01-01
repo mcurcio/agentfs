@@ -90,6 +90,13 @@ for check in soon 500ms 0s; do
   refused "a check of $check" \
     "$(branch "\"claim\":\"team-a/data\",\"branch\":\"main\",\"folder\":\"config\",\"check\":\"$check\"")" "check"
 done
+patterns() { # patterns-json
+  branch "\"claim\":\"team-a/data\",\"branch\":\"main\",\"folder\":\"config\",\"patterns\":$1"
+}
+accepted "patterns" "$(patterns '["*","!logs/","\\!odd"]')"
+for list in '["!logs/"]' '[""]' '["# x"]' '["*","!"]' '["a\nb"]'; do
+  refused "the patterns $list" "$(patterns "$list")" "patterns"
+done
 for name in refs/heads/main 'a b' -main agentfs/x agentfs-retry/x; do
   refused "a branch named '$name'" \
     "$(branch "\"claim\":\"team-a/data\",\"branch\":\"$name\",\"folder\":\"config\"")" "branch"
@@ -97,7 +104,7 @@ done
 refused "a folder from the root" "$(branch '"claim":"team-a/data","branch":"main","folder":"/config"')" "folder"
 accepted "a branch and a folder with slashes" \
   "$(branch '"claim":"team-a/data","branch":"live/config","folder":"apps/data","check":"5m"')"
-for key in agentfsFilesBranch AGENTFSFILESFOLDER agentfsfilescheck; do
+for key in agentfsFilesBranch AGENTFSFILESFOLDER agentfsfilescheck agentfsFilesPattern; do
   refused "config.$key" "$(remote "{$URL,\"$key\":\"main\"}" '["*"]')" "give it as filesBranch"
 done
 

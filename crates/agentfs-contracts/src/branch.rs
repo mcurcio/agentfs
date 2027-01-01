@@ -30,6 +30,9 @@ pub struct FilesBranch {
     pub folder: TreeName,
     /// `agentfsFilesCheck`: how often the branch is read.
     pub check: Duration,
+    /// Each `agentfsFilesPattern`, in order: which of the live files the
+    /// branch shows (`agentfs_rules::FilePatterns`); none, every one.
+    pub patterns: Vec<String>,
 }
 
 impl FilesBranch {
@@ -119,7 +122,8 @@ pub enum BranchVerdict {
     /// Nothing of it landed: both sides changed the same lines or entries
     /// of `paths`.
     Conflict { paths: Vec<String> },
-    /// Nothing of it landed: agentfs cannot record its `paths`.
+    /// Nothing of it landed: agentfs cannot record its `paths`, or the
+    /// branch does not show them.
     Unsupported { paths: Vec<String> },
 }
 

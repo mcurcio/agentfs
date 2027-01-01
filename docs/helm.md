@@ -168,7 +168,7 @@ the next push) or uninstalled on its own.
   `name` is no namespace's name); `files` each
   file's contents (the credentials, CA, SSH key and passphrase, known hosts,
   LFS credentials), which end up in the release record; `filesBranch` the
-  branch, folder and check of one claim's [files branch](branches.md)
+  branch, folder, check and patterns of one claim's [files branch](branches.md)
   (`claim`: `<namespace>/<claim>`), started with the claim's next pod. The chart refuses
   what the driver refuses ([runbook](runbooks/remote-objects.md)): a file
   key, `agentfsSshAgent`, `agentfsRootBranch` or an `agentfsFiles...` key in `config` in any letter

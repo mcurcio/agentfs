@@ -68,6 +68,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfsfilesbranch",
     "agentfsfilesfolder",
     "agentfsfilescheck",
+    "agentfsfilespattern",
     "agentfspushinterval",
     "agentfsmaxblobsize",
     "agentfsmaxpushsize",
@@ -416,14 +417,16 @@ impl OperatorSettings {
 
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
     /// `url`), `agentfsRootBranch`, the files branch (`agentfsFilesBranch`,
-    /// `agentfsFilesFolder`, `agentfsFilesCheck`; one remote's at most),
+    /// `agentfsFilesFolder`, `agentfsFilesCheck`, every
+    /// `agentfsFilesPattern`; one remote's at most),
     /// `agentfsPushInterval`, `agentfsMaxBlobSize`, `agentfsMaxPushSize`, the five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
     /// then `agentfs_transport::program::check`. `agentfsForkRemote =
     /// true`, `agentfsPush` other than `branch`, a bad name, relative path,
     /// root branch or proxy, or a refused check: left out.
-    /// Each value is the last set (git's rule). The one decision of which
+    /// Each value is the last set (git's rule), but the patterns, which are
+    /// all read. The one decision of which
     /// remotes a volume mirrors: `Domains::stage` mirrors `mirrored`, and
     /// [`Self::not_built`] reads the same answer.
     pub fn remotes(&self) -> Remotes {
@@ -452,11 +455,17 @@ impl OperatorSettings {
                     .find(|(v, _)| v == &variable.to_ascii_lowercase())
                     .map(|(_, value)| value.clone())
             };
+            let patterns: Vec<String> = values
+                .iter()
+                .filter(|(v, _)| v == "agentfsfilespattern")
+                .map(|(_, value)| value.clone())
+                .collect();
             let Some(url) = last("url") else { continue };
             match remote_spec(
                 &name,
                 &url,
                 &last,
+                &patterns,
                 http_proxy.as_deref(),
                 login_dir.as_deref(),
             ) {
@@ -548,6 +557,7 @@ type Refused = (&'static str, String, String);
 /// none (docs/branches.md).
 fn files_branch(
     last: &dyn Fn(&str) -> Option<String>,
+    patterns: &[String],
     published: Option<&PublishedName>,
 ) -> Result<Option<FilesBranch>, Refused> {
     let (branch, folder, check) = (
@@ -556,7 +566,11 @@ fn files_branch(
         last("agentfsFilesCheck"),
     );
     let Some(name) = branch else {
-        for (key, value) in [("agentfsFilesFolder", folder), ("agentfsFilesCheck", check)] {
+        for (key, value) in [
+            ("agentfsFilesFolder", folder),
+            ("agentfsFilesCheck", check),
+            ("agentfsFilesPattern", patterns.first().cloned()),
+        ] {
             if let Some(value) = value {
                 return Err((key, value, "agentfsFilesBranch is not set".to_owned()));
             }
@@ -601,19 +615,24 @@ fn files_branch(
                 )
             })?,
     };
+    agentfs_rules::FilePatterns::parse(patterns)
+        .map_err(|e| ("agentfsFilesPattern", e.value().to_owned(), e.to_string()))?;
     Ok(Some(FilesBranch {
         branch,
         folder,
         check,
+        patterns: patterns.to_vec(),
     }))
 }
 
 /// One remote's spec from its section's values (`last` answers a
-/// variable's last value), or why it is left out.
+/// variable's last value, `patterns` are its every `agentfsFilesPattern`),
+/// or why it is left out.
 fn remote_spec(
     name: &str,
     url: &str,
     last: &dyn Fn(&str) -> Option<String>,
+    patterns: &[String],
     http_proxy: Option<&str>,
     login_dir: Option<&str>,
 ) -> Result<RemoteSpec, LeftOut> {
@@ -656,7 +675,7 @@ fn remote_spec(
                 .map_err(|e| left_out("agentfsRootBranch", &value, e.to_string()))?,
         ),
     };
-    let branch = files_branch(last, published.as_ref())
+    let branch = files_branch(last, patterns, published.as_ref())
         .map_err(|(variable, value, why)| left_out(variable, &value, why))?;
     let push_interval = match last("agentfsPushInterval") {
         None => None,
@@ -1846,10 +1865,22 @@ mod tests {
         let check = set.mirrored[0].branch.as_ref().unwrap().check;
         assert_eq!(check, Duration::from_secs(300));
         assert_eq!(read("").mirrored[0].branch, None);
+        assert_eq!(branch.patterns, Vec::<String>::new());
+        let some = read(
+            "agentfsFilesBranch = main\n\tagentfsFilesFolder = c\n\tagentfsFilesPattern = *\n\t\
+             agentfsFilesPattern = !logs/",
+        );
+        let some = some.mirrored[0].branch.clone().unwrap();
+        assert_eq!(some.patterns, ["*", "!logs/"]);
         for (keys, named) in [
             ("agentfsFilesBranch = main", "agentfsFilesBranch"),
             ("agentfsFilesFolder = c", "agentfsFilesFolder"),
             ("agentfsFilesCheck = 5m", "agentfsFilesCheck"),
+            ("agentfsFilesPattern = *", "agentfsFilesPattern"),
+            (
+                "agentfsFilesBranch = m\n\tagentfsFilesFolder = c\n\tagentfsFilesPattern = !a",
+                "agentfsFilesPattern",
+            ),
             (
                 "agentfsFilesBranch = refs/x\n\tagentfsFilesFolder = c",
                 "agentfsFilesBranch",

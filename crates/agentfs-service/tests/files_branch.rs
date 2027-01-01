@@ -890,3 +890,100 @@ fn a_merge_waits_for_a_file_held_open() {
     let both = with_line(&with_line(LINES, "six", "SIX"), "two", "TWO");
     live.until_shown(&site, "app.conf", &both);
 }
+
+/// [`FILES`] with the patterns `patterns`.
+fn choosing(patterns: &[&str]) -> String {
+    patterns.iter().fold(FILES.to_owned(), |keys, pattern| {
+        format!("{keys}\n\tagentfsFilesPattern = {pattern}")
+    })
+}
+
+/// The branch shows the files its patterns choose and no others: a save of
+/// another is recorded and makes no publish, and a merge that touches one
+/// lands nothing, its other file included.
+///
+/// Mutations: choose every file → `app.log` is shown; publish when any file
+/// changed → a second publish; admit every path → `new.log` lands.
+#[test]
+fn a_branch_shows_and_takes_only_what_its_patterns_choose() {
+    let site = Site::new();
+    site.settings(&choosing(&["*", "!*.log", "!cache/"]));
+    let live = site.stage();
+    live.mkdir("cache");
+    live.save("cache/a", "x\n");
+    live.save("app.log", "x\n");
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    let files = || git(&site.remote(), &["ls-tree", "-r", "--name-only", "main"]);
+    assert_eq!(files(), "README\nconfig/app.conf");
+
+    let tip = git(&site.remote(), &["rev-parse", "main"]);
+    for n in 0..5 {
+        live.save("app.log", &format!("{n}\n"));
+    }
+    // Past a check of the branch: nothing to publish.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(live.state(), FilesBranchState::UpToDate);
+    assert_eq!(git(&site.remote(), &["rev-parse", "main"]), tip);
+
+    let refused = site.merge(|repo| {
+        edit(repo, "config/app.conf", "two", "TWO");
+        std::fs::write(repo.join("config/new.log"), "theirs\n").unwrap();
+    });
+    let verdict = format!("Agentfs-Verdict: {refused} held unsupported");
+    live.until("its verdict", || site.log().contains(&verdict));
+    live.until_shown(&site, "app.conf", LINES);
+    assert!(site.log().contains("\"new.log\""), "{}", site.log());
+    assert_eq!(live.read("new.log"), None);
+    assert_eq!(live.read("app.conf").unwrap(), LINES);
+
+    site.merge(|repo| edit(repo, "config/app.conf", "two", "TWO"));
+    let edited = with_line(LINES, "two", "TWO");
+    live.until("it is live", || {
+        live.read("app.conf").as_ref() == Some(&edited)
+    });
+    assert_eq!(live.read("app.log").as_deref(), Some("4\n"));
+}
+
+/// Patterns changed between two starts: a file no longer chosen leaves the
+/// branch and stays live, and one chosen now is shown.
+#[test]
+fn changed_patterns_change_the_branch_and_no_live_file() {
+    let site = Site::new();
+    site.settings(&choosing(&["a"]));
+    let live = site.stage();
+    live.save("a", "a\n");
+    live.save("b", "b\n");
+    live.until_shown(&site, "a", "a\n");
+    assert_eq!(site.shown("config/b"), None);
+    drop(live);
+    site.settings(&choosing(&["b"]));
+    let live = site.stage();
+    live.until_shown(&site, "b", "b\n");
+    assert_eq!(site.shown("config/a"), None);
+    assert_eq!(live.read("a").as_deref(), Some("a\n"));
+}
+
+/// A file someone adds where the live files hold one the branch did not show
+/// them is refused, never written over: its author could not see it.
+///
+/// Mutation: admit it → the live file holds theirs.
+#[test]
+fn a_new_file_over_one_the_branch_did_not_show_is_refused() {
+    let site = Site::new();
+    site.settings(&choosing(&["a"]));
+    let live = site.stage();
+    live.save("a", "a\n");
+    live.save("b", "ours\n");
+    live.until_shown(&site, "a", "a\n");
+    drop(live);
+    let refused = site.merge(|repo| std::fs::write(repo.join("config/b"), "theirs\n").unwrap());
+    site.settings(&choosing(&["a", "b"]));
+    let live = site.stage();
+    live.until_shown(&site, "b", "ours\n");
+    assert_eq!(live.read("b").as_deref(), Some("ours\n"));
+    assert!(
+        site.log()
+            .contains(&format!("Agentfs-Verdict: {refused} held unsupported"))
+    );
+}

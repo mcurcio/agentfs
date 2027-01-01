@@ -409,8 +409,8 @@ the watch reads the object again on a backoff.
 and a remote serves many, so the remote's object names the one claim it is
 for. Two data keys, both or neither: `filesBranchClaim`, `<namespace>/<claim>`,
 and `filesBranch`, a `[remote "<remote>"]` section of `agentfsFilesBranch`,
-`agentfsFilesFolder` and `agentfsFilesCheck` alone (the chart's `filesBranch`
-values). At each start of a volume's host the node plugin finds the volume's
+`agentfsFilesFolder`, `agentfsFilesCheck` and `agentfsFilesPattern` alone (the
+chart's `filesBranch` values). At each start of a volume's host the node plugin finds the volume's
 claim from its Bound PersistentVolume, and only the named claim's volume
 includes the section, from `<base>/<volume>/files-branch/<remote>.config`; the
 node's copy of the remote, which every volume reads, does not hold it.

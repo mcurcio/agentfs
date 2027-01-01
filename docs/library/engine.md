@@ -292,7 +292,7 @@ the first match wins:
 | `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
 | `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
 | every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
-| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
+| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `.agentfsFilesPattern`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
 | `remote.<name>.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
 | anything else, a remote's `fetch`, `push` and `mirror` among them | `Other` |
@@ -749,13 +749,16 @@ A change someone else made to a commit's files needs no fork
 | Call | Does |
 |---|---|
 | `plain_files(version)` | Each file and link of a commit that git can hold as a plain file: its path, blob and mode |
+| `plain_changes(from, to)`, `plain_file(version, path)` | What `plain_files` answers differently for `to` than for `from`, at the cost of the folders the change rewrote; and its answer for one path |
 | `plan_outside(from, base, changes, unsupported)` | An `OutsideChange` making `base`'s version of the paths `changes` names what they say, each blob read from the repository `from`; `unsupported()` lists the paths nothing can record, those given and those found |
 | `record_outside(change, source)` | The change as one step, queued for the root; its take settles it on the files branch's row. `Error::Invalid`, nothing recorded, where the volume follows no files branch of `source`'s remote with a commit settled |
 | `outside_queued()` | The sources of the changes still queued |
 
 `plain::PlainRepo` turns those files into one folder of an ordinary branch and
 a branch's commits into the changes they make to it, in a repository of its
-own; it writes no ref.
+own; it writes no ref. `plain::Shown` keeps the files the branch's patterns
+choose from one version to the next (`tree`), and takes out of a commit's
+changes those the branch may not make (`admit`).
 
 ### The domains' store
 
@@ -922,14 +925,15 @@ checks it:
 |---|---|
 | `oracle::disarm()` | Turns the checks off in this process: the landing's allocator test, whose figures the checks' whole readings would add to |
 | `oracle::armed()` | Whether the checks run in this process |
-| `oracle::compared()` | The comparisons made so far, by kind (`Compared`: `fast_forwards`, `refusals`, `starts`, `listings`, `layouts`), so a test shows which check ran |
+| `oracle::compared()` | The comparisons made so far, by kind (`Compared`: `fast_forwards`, `refusals`, `starts`, `listings`, `layouts`, `plains`), so a test shows which check ran |
 
 The checks: every fast-forward the walk decides is compared with
 `agentfs_referee::land`, `touches` and `consulted` over whole snapshots and
 with the bytes the judge's take assembles; every landing on a tree's head
 that the walk leaves to the judge must not be one the judge takes whole; a
 fork's start is compared with the start read from whole snapshots; a
-patch's plan's reads of its base with the base's whole layout; and the
+patch's plan's reads of its base with the base's whole layout; the plain
+files read as a change from another version with both whole layouts; and the
 commit after a head moved to a commit the builder did not write with a
 whole listing of the tree. A disagreement fails the step with
 `Error::OracleDisagrees`.

@@ -48,7 +48,8 @@
 #  10. one claim's files branch (docs/branches.md): of two claims mirrored
 #      to one remote, the one its object names has its live files on the
 #      branch as plain files, and a merge commit there goes live in its
-#      running pod; the other claim's files never reach the branch. The
+#      running pod; the other claim's files never reach the branch, nor a
+#      file the branch's patterns leave out, which is recorded. The
 #      branch taken from the object, the claim's next pod records and
 #      mirrors as before and publishes nothing more.
 #
@@ -566,7 +567,8 @@ shown_remote() { # [helm args...]
     --set-string config.agentfsPushInterval=0 "$@"
 }
 shown_remote --set "filesBranch.claim=$APPS/shown" --set filesBranch.branch=main \
-  --set filesBranch.folder=config --set filesBranch.check=5s
+  --set filesBranch.folder=config --set filesBranch.check=5s \
+  --set-json 'filesBranch.patterns=["*","!*.log"]'
 mirror_class agentfs-shown shown
 for name in shown beside; do
   claim "$APPS" "$name" agentfs-shown
@@ -577,6 +579,7 @@ ka wait --for=condition=Ready pod/shown pod/beside --timeout=300s >/dev/null ||
 until_ok 30 "the plugin gives the claim beside no branch" not_given beside
 assert_eq 1 "$(branches_given)" "one volume on the node has the branch"
 in_pod beside 'printf beside >/data/beside.txt'
+in_pod shown 'printf noise >/data/app.log'
 in_pod shown 'printf "size = 1\n\n\n\ncolor = red\n" >/data/app.conf'
 until_ok 180 "the branch shows the claim's file" branch_shows app.conf $'size = 1\n\n\n\ncolor = red'
 until_ok 180 "the remote holds the other claim's history" any_root_holds beside.txt
@@ -594,6 +597,9 @@ assert_eq 'The app and its settings' "$(git --git-dir "$SHOWN" show main:README.
   "the branch's other files are as they were"
 if branch_file beside.txt >/dev/null; then fail "the other claim's file is on the branch"; fi
 pass "the other claim's files are not on the branch"
+any_root_holds app.log || fail "the file the patterns leave out is not recorded"
+if branch_file app.log >/dev/null; then fail "a file the patterns leave out is on the branch"; fi
+pass "a file the branch's patterns leave out is recorded, and not on the branch"
 ka delete pod shown --wait=true --timeout=180s
 shown_remote --set filesBranch.claim=
 pod_on "$APPS" shown shown

@@ -129,8 +129,8 @@ pub enum Did {
     /// Nothing in the folder changed.
     Elsewhere,
     /// It changed the folder, and nothing of that can be recorded: `lost`
-    /// are the paths agentfs cannot record, none where the change comes to
-    /// nothing in the end.
+    /// are the paths agentfs cannot record or the branch does not show, none
+    /// where the change comes to nothing in the end.
     Unrecordable { lost: Vec<String> },
 }
 
@@ -184,7 +184,10 @@ pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> Stri
                 "changed what the live files had changed too since, in",
                 paths,
             ),
-            BranchVerdict::Unsupported { paths } => ("holds paths agentfs cannot record:", paths),
+            BranchVerdict::Unsupported { paths } => (
+                "holds paths agentfs cannot record, or this branch does not show:",
+                paths,
+            ),
         };
         text.push_str(&format!("\n{} {why} {}.", told.commit, list(paths)));
         if retries.contains(&told.commit) {

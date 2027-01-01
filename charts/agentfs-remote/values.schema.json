@@ -93,6 +93,21 @@
         "check": {
           "type": "string",
           "pattern": "^([1-9][0-9]*(s|m|h))?$"
+        },
+        "patterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(!?[^\\s!#]|\\\\[!#])[^\\r\\n]*$"
+          },
+          "if": {
+            "minItems": 1
+          },
+          "then": {
+            "contains": {
+              "pattern": "^[^!]"
+            }
+          }
         }
       },
       "if": {
