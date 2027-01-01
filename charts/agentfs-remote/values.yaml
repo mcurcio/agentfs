@@ -51,6 +51,11 @@ filesBranch:
   # -- How often the branch is read (`30s`, `5m`); empty: the driver's
   # default, 30 seconds.
   check: ""
+  # -- Which of the volume's files it shows, each a pattern in
+  # `.gitignore`'s syntax: one that matches a folder matches all it holds,
+  # the last match decides, and `!` leaves out (`["*", "!logs/"]`); empty:
+  # every file. A commit that touches another path is refused.
+  patterns: []
 
 # -- Each file's contents, by its key: `agentfsCredentials`,
 # `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,

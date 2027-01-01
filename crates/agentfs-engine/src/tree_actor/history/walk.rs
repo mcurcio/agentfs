@@ -69,14 +69,28 @@ pub(in crate::tree_actor) fn walk(
     tops: &[Top],
     visit: &mut dyn FnMut(Differs) -> Result<()>,
 ) -> Result<()> {
-    let (base, tip) = (repo.read_commit(base)?.tree, repo.read_commit(tip)?.tree);
+    walk_from(repo, Some(base), tip, tops, visit)
+}
+
+/// [`walk`], `base` none for a commit that holds nothing: each leaf of
+/// `tip`.
+///
+/// # Errors
+///
+/// [`walk`]'s.
+pub(in crate::tree_actor) fn walk_from(
+    repo: &TreeGit,
+    base: Option<Oid>,
+    tip: Oid,
+    tops: &[Top],
+    visit: &mut dyn FnMut(Differs) -> Result<()>,
+) -> Result<()> {
+    let tree = |commit: Oid| Ok::<_, Error>(Some((repo.read_commit(commit)?.tree, FOLDER)));
+    let (base, tip) = (base.map_or(Ok(None), tree)?, tree(tip)?);
     if base == tip {
         return Ok(());
     }
-    let (b, t) = (
-        listing(repo, Some((base, FOLDER)))?,
-        listing(repo, Some((tip, FOLDER)))?,
-    );
+    let (b, t) = (listing(repo, base)?, listing(repo, tip)?);
     for top in tops {
         let name = top.name().as_bytes();
         pair(

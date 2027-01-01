@@ -30,6 +30,9 @@ pub struct FilesBranch {
     pub folder: TreeName,
     /// `agentfsFilesCheck`: how often the branch is read.
     pub check: Duration,
+    /// Each `agentfsFilesPattern`, in order: which of the live files the
+    /// branch shows (`agentfs_rules::FilePatterns`); none, every one.
+    pub patterns: Vec<String>,
 }
 
 impl FilesBranch {
@@ -96,6 +99,10 @@ pub struct Publish {
     /// The refused commits whose retry branches its message names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retries: Vec<CommitId>,
+    /// The patterns that chose the files it shows
+    /// ([`FilesBranch::patterns`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
 }
 
 /// A verdict on the branch's commit `commit`, and on `also`, those judged
@@ -119,7 +126,8 @@ pub enum BranchVerdict {
     /// Nothing of it landed: both sides changed the same lines or entries
     /// of `paths`.
     Conflict { paths: Vec<String> },
-    /// Nothing of it landed: agentfs cannot record its `paths`.
+    /// Nothing of it landed: agentfs cannot record its `paths`, or the
+    /// branch does not show them.
     Unsupported { paths: Vec<String> },
 }
 
@@ -316,6 +324,7 @@ mod tests {
             on: commit(2),
             at: 0,
             retries: Vec::new(),
+            patterns: Vec::new(),
         })));
         assert_eq!(row.untold.len(), 1);
         assert!(row.apply(&BranchEvent::Confirmed));

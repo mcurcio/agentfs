@@ -58,7 +58,7 @@ use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil::sync_dir;
 use agentfs_os::inherited_lock::InheritedLock;
 use agentfs_referee::EventNumber;
-pub use apply::{Applied, ApplyPlan, ForkOutcome, PlainFile, PlanError, PlanRefusal};
+pub use apply::{Applied, ApplyPlan, ForkOutcome, PlainFile, PlainSide, PlanError, PlanRefusal};
 pub(crate) use call_path::ActorGuard;
 pub use call_path::{
     Closing, PathStep, Progress, Recording, SavePending, SaveToDecide, StopFailed, StopReport, Then,

@@ -126,6 +126,9 @@ own.
 {{- if .check }}
 {{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesCheck" "value" .check)) }}
 {{- end }}
+{{- range .patterns }}
+{{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesPattern" "value" .)) }}
+{{- end }}
 {{- $_ := set $data "filesBranchClaim" .claim }}
 {{- $_ := set $data "filesBranch" $branch }}
 {{- end }}

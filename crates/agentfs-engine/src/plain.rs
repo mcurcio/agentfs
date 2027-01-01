@@ -10,13 +10,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use agentfs_contracts::branch::{Since, Unsettled};
+use agentfs_contracts::branch::{FilesBranch, Since, Unsettled};
 use agentfs_contracts::paths::{RepoPath, TreeName};
 use agentfs_contracts::replication::CommitId;
+use agentfs_rules::{FilePatterns, PatternError};
 use git2::{Delta, ObjectType, Oid, Repository, Signature, Time, Tree};
 
 use crate::inbox::PatchChange;
-use crate::tree_actor::PlainFile;
+use crate::tree_actor::{self, Recording};
 
 /// Who a publish is written by.
 const AUTHOR: (&str, &str) = ("agentfs", "agentfs@localhost");
@@ -45,6 +46,9 @@ pub struct FolderChanges {
     /// Paths of the folder no file of a volume can be: a submodule, a name
     /// that is not UTF-8 or that git keeps for itself.
     pub unsupported: Vec<String>,
+    /// What the other commit holds at each path of `changes`: what its
+    /// author saw there.
+    pub seen: BTreeMap<TreeName, (CommitId, u32)>,
 }
 
 impl FolderChanges {
@@ -58,6 +62,125 @@ impl FolderChanges {
 /// has no empty directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlainTree(Option<Oid>);
+
+/// The live files a branch shows, those its patterns choose, kept from one
+/// version to the next: a later version reads what changed since, never the
+/// list of the volume's files, and its tree is made again only where one of
+/// them changed.
+pub struct Shown {
+    patterns: FilePatterns,
+    /// The version `files` are of; none before the first.
+    version: Option<CommitId>,
+    /// Each chosen file's blob and git mode.
+    files: BTreeMap<RepoPath, (CommitId, u32)>,
+    /// `files` as one tree, once made.
+    tree: Option<PlainTree>,
+}
+
+impl Shown {
+    /// Those `branch`'s patterns choose, none read yet.
+    ///
+    /// # Errors
+    ///
+    /// [`PatternError`]: patterns the operator settings refuse.
+    pub fn new(branch: &FilesBranch) -> std::result::Result<Self, PatternError> {
+        Ok(Self {
+            patterns: FilePatterns::parse(&branch.patterns)?,
+            version: None,
+            files: BTreeMap::new(),
+            tree: None,
+        })
+    }
+
+    /// Takes those of `theirs`, changes someone made to the folder of a
+    /// commit that stands for `beneath`, that the branch may not make: a
+    /// path no pattern chooses, and one where `beneath` holds a file that is
+    /// neither what its author saw there nor what they made of it. What is
+    /// left is what may land; those taken join its `unsupported`. A removal
+    /// of what `beneath` does not hold takes nothing from anyone and stays:
+    /// it undoes a change that was refused.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of `beneath`.
+    pub fn admit(
+        &self,
+        recording: &Recording,
+        beneath: CommitId,
+        theirs: FolderChanges,
+    ) -> std::result::Result<FolderChanges, tree_actor::Error> {
+        let FolderChanges {
+            changes,
+            mut unsupported,
+            seen,
+        } = theirs;
+        let mut admitted = Vec::with_capacity(changes.len());
+        for change in changes {
+            let path = change.path();
+            let made = match &change {
+                PatchChange::File { to, .. } => to.map(|(blob, mode)| (commit_id(blob), mode)),
+                PatchChange::Dir { .. } => None,
+            };
+            let held = recording.plain_file(beneath, path)?;
+            let may = match held {
+                None if made.is_none() => true,
+                Some(held) if seen.get(path) != Some(&held) && made != Some(held) => false,
+                _ => self.patterns.choose(path.as_str()),
+            };
+            if may {
+                admitted.push(change);
+            } else {
+                unsupported.push(path.as_str().to_owned());
+            }
+        }
+        Ok(FolderChanges {
+            changes: admitted,
+            unsupported,
+            seen,
+        })
+    }
+
+    /// The chosen files of `version` as one plain tree in `repo`.
+    ///
+    /// # Errors
+    ///
+    /// [`ShownError`].
+    pub fn tree(
+        &mut self,
+        recording: &Recording,
+        repo: &PlainRepo,
+        version: CommitId,
+    ) -> std::result::Result<PlainTree, ShownError> {
+        if self.version != Some(version) {
+            for (path, side) in recording.plain_changes(self.version, version)? {
+                if !self.patterns.choose(path.as_str()) {
+                    continue;
+                }
+                self.tree = None;
+                match side {
+                    Some(file) => self.files.insert(path, file),
+                    None => self.files.remove(&path),
+                };
+            }
+            self.version = Some(version);
+        }
+        if let Some(tree) = self.tree {
+            return Ok(tree);
+        }
+        let tree = repo.tree(&self.files)?;
+        self.tree = Some(tree);
+        Ok(tree)
+    }
+}
+
+/// The chosen files could not be read, or their tree not made.
+#[derive(Debug, thiserror::Error)]
+pub enum ShownError {
+    #[error(transparent)]
+    Engine(#[from] tree_actor::Error),
+    #[error(transparent)]
+    Plain(#[from] PlainError),
+}
 
 /// A remote's kept repository, read and written as an ordinary one.
 pub struct PlainRepo {
@@ -95,16 +218,16 @@ impl PlainRepo {
     /// # Errors
     ///
     /// [`PlainError`].
-    pub fn tree(&self, files: &[PlainFile]) -> Result<PlainTree> {
+    pub fn tree(&self, files: &BTreeMap<RepoPath, (CommitId, u32)>) -> Result<PlainTree> {
         let mut root = Dir::default();
-        for file in files {
+        for (path, (blob, mode)) in files {
             let mut at = &mut root;
-            let mut parts = file.path.as_str().split('/').peekable();
+            let mut parts = path.as_str().split('/').peekable();
             while let Some(part) = parts.next() {
                 if parts.peek().is_some() {
                     at = at.dirs.entry(part).or_default();
                 } else {
-                    at.files.insert(part, (oid(file.blob), file.mode));
+                    at.files.insert(part, (oid(*blob), *mode));
                 }
             }
         }
@@ -263,6 +386,7 @@ impl PlainRepo {
             return Ok(FolderChanges {
                 changes: Vec::new(),
                 unsupported: vec![folder.as_str().to_owned()],
+                seen: BTreeMap::new(),
             });
         }
         let tree = |folder: Folder| match folder {
@@ -273,9 +397,10 @@ impl PlainRepo {
             .repo
             .diff_tree_to_tree(tree(old)?.as_ref(), tree(new)?.as_ref(), None)?;
         let mut files: BTreeMap<TreeName, Option<(Oid, u32)>> = BTreeMap::new();
-        let mut unsupported = Vec::new();
+        let (mut unsupported, mut seen) = (Vec::new(), BTreeMap::new());
         for delta in diff.deltas() {
-            let removed = git2::DiffDelta::status(&delta) == Delta::Deleted;
+            let status = git2::DiffDelta::status(&delta);
+            let removed = status == Delta::Deleted;
             let side = if removed {
                 delta.old_file()
             } else {
@@ -293,9 +418,14 @@ impl PlainRepo {
                 None if removed => {}
                 None => unsupported.push(String::from_utf8_lossy(bytes).into_owned()),
                 Some(name) if removed => {
+                    seen.insert(name.clone(), (commit_id(side.id()), mode));
                     files.entry(name).or_insert(None);
                 }
                 Some(name) => {
+                    if status != Delta::Added {
+                        let old = delta.old_file();
+                        seen.insert(name.clone(), (commit_id(old.id()), old.mode().into()));
+                    }
                     files.insert(name, Some((side.id(), mode)));
                 }
             }
@@ -306,6 +436,7 @@ impl PlainRepo {
                 .map(|(path, to)| PatchChange::File { path, to })
                 .collect(),
             unsupported,
+            seen,
         })
     }
 

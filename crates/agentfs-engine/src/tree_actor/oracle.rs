@@ -46,9 +46,10 @@ pub(in crate::tree_actor) enum Check {
     Start,
     Listing,
     Layout,
+    Plain,
 }
 
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The comparisons this process has made, by kind: a test reads them
 /// before and after, so it shows which check ran.
@@ -66,12 +67,20 @@ pub struct Compared {
     /// Patch plans whose reads of their base were compared with its whole
     /// layout.
     pub layouts: u64,
+    /// Plain files read as the change from another version, compared with
+    /// both whole layouts.
+    pub plains: u64,
 }
 
 impl Compared {
     /// Every comparison, of any kind.
     pub fn total(&self) -> u64 {
-        self.fast_forwards + self.refusals + self.starts + self.listings + self.layouts
+        self.fast_forwards
+            + self.refusals
+            + self.starts
+            + self.listings
+            + self.layouts
+            + self.plains
     }
 }
 
@@ -95,6 +104,7 @@ pub fn compared() -> Compared {
         starts: count(Check::Start),
         listings: count(Check::Listing),
         layouts: count(Check::Layout),
+        plains: count(Check::Plain),
     }
 }
 

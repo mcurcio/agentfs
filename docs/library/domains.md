@@ -41,6 +41,11 @@ a component exactly `.git`) or one `info/attributes` marks `-merge` or
 nested repository has no rule of its own: its files are placed as any
 file's ([nested repositories](../trees.md#nested-repositories)).
 
+`FilePatterns::parse(values)` is apart from those rules: a list of patterns
+that names files, and `choose(path)` whether it names one. It decides which
+files a [files branch](../branches.md#which-files-it-shows) shows, never what
+is recorded.
+
 `SQLITE_GROUP_ATTRIBUTES` is the six `info/attributes` lines that make
 SQLite's files database groups (`*.db`, `*.sqlite`, `*.sqlite3` and each
 one's `-*` siblings as `agentfs.commit=fsync agentfs.group=sqlite`), one

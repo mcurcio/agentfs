@@ -51,13 +51,17 @@ branch is made from history, by one writer, and names the version it shows.
   commit is waiting to land ([below](#a-commit-by-someone-else)). Saves made
   meanwhile are published together by the next one, so the branch
   shows the newest files and not every version; history has every version.
-- **Files and links**, with git's executable bit. Left out: a directory with
+- **Files and links** [you choose](#which-files-it-shows), every one unless
+  you do, with git's executable bit. Left out: a directory with
   no file in it, a database agentfs keeps by [members and
   points](trees.md#members-and-points), an untracked file, and any path git
   refuses in a tree (a nested repository's `.git`).
 - **Never forced.** A publish is a fast-forward of the branch's newest
   commit. When someone's commit arrives first, it is judged first and the
   publish is made again on it.
+
+- **Only when it changes.** A save of files the branch does not show is
+  recorded and mirrored, and makes no publish.
 
 A publish's message says what it shows and what became of each commit someone
 else made since the last one:
@@ -68,6 +72,33 @@ Publish the live files
 Agentfs-Shows: <the version of the volume's history>
 Agentfs-Verdict: <commit> landed
 ```
+
+## Which files it shows
+
+Each `agentfsFilesPattern` is one pattern in `.gitignore`'s syntax, naming
+files to show; `!` names files to leave out. With none, every file is shown.
+
+```ini
+	agentfsFilesPattern = /app.yaml
+	agentfsFilesPattern = skills/
+	agentfsFilesPattern = !skills/.cache/
+```
+
+- A pattern that matches a folder matches everything in it, and **the last
+  pattern that matches a file or a folder above it decides**. `*` first, then
+  `!` patterns, shows all but those; without it only what is named is shown.
+  Unlike in a `.gitignore`, a later pattern can take back a file in a folder
+  an earlier one left out.
+- Paths are the volume's, matched case-sensitively: `/app.yaml` is the one at
+  its top, `app.yaml` one in any folder.
+- It chooses what people see, not what is recorded: history holds every file,
+  and every remote that mirrors the volume gets that history. Keep a secret
+  out of history with [the recording rules](recording.md#which-paths-are-recorded),
+  not here.
+- A change of the patterns counts from the host's next start. A file no
+  longer chosen leaves the branch's newest commit, not its older ones, and
+  stays in the volume. A publish recorded before the change and not yet on
+  the branch still goes out first, as it was recorded.
 
 ## A commit by someone else
 
@@ -81,7 +112,7 @@ the workload:
 |---|---|
 | changed lines and files nobody changed live since | All of it lands, beside the live edits: `landed` |
 | changed a line or an entry that was changed live too | Nothing of it lands, not even its other files: `held conflict`, with the paths |
-| holds a path agentfs cannot record: a submodule, a name that is not UTF-8, a name over 255 bytes, a path over 3,072 bytes or 256 names deep, a link with a target Linux would not make, an untracked path, a database's file, or a file in the place of a folder that holds files the branch does not show | Nothing of it lands: `held unsupported`, with the paths |
+| holds a path agentfs cannot record: a submodule, a name that is not UTF-8, a name over 255 bytes, a path over 3,072 bytes or 256 names deep, a link with a target Linux would not make, an untracked path, a database's file, a file in the place of a folder that holds files the branch does not show, a path no `agentfsFilesPattern` chooses, or a file the live files hold otherwise than the commit's author saw it, such as one the branch did not show | Nothing of it lands: `held unsupported`, with the paths |
 | changed nothing outside of what is live already | `landed` |
 | touched nothing in the folder | It is not agentfs's: no verdict, and its files stay |
 
@@ -106,7 +137,8 @@ gets the verdict without it.
 
 **A commit made on top of a refused one** is judged against the refused
 change, as a fork made of a refused fork is: it lands if its own lines are
-free, and the refused change stays refused.
+free, and the refused change stays refused. One that only takes back a file
+the refused commit added lands.
 
 **A branch that merged the files branch and was pushed in its place** (the
 branch's own line then no longer passes through the last commit agentfs
@@ -189,8 +221,10 @@ Nothing else waits for it: history is recorded and mirrored all the same.
 - A mode other than the executable bit, an owner and an empty directory
   cannot be said in git, so they cannot be changed from the branch; a new
   file is owned as the folder above it.
-- Making a plain tree reads the whole version's list of files, at each
-  publish and at each check of whether one is due: its cost grows with the number of files in the volume.
+- The first publish after a start reads the whole version's list of files.
+  Each one after it, and each check of whether one is due, reads what changed
+  since, and makes the branch's tree again only when a file it shows changed.
+  The names of the files it shows are kept in memory.
 - agentfs checks no file's meaning. A change that lands is live, valid for
   the workload or not: check it before the merge.
 - A volume that has followed a files branch holds journal records an older

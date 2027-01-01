@@ -69,6 +69,7 @@ fn follow(v: &Volume, n: u8, version: CommitId) {
         on: commit(n),
         at: 0,
         retries: Vec::new(),
+        patterns: Vec::new(),
     };
     let place = Place {
         remote: "origin".into(),

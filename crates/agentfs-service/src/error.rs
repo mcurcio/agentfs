@@ -43,6 +43,10 @@ pub enum ServiceError {
     /// [`crate::Domains::stage`] could not start a mirror's thread.
     #[error("starting a mirror's thread: {0}")]
     MirrorThread(#[source] std::io::Error),
+    /// [`crate::Domains::stage`] was given a files branch whose patterns
+    /// the operator settings refuse.
+    #[error("a files branch's patterns: {0}")]
+    BranchPatterns(String),
     /// [`crate::Domains::follow_branches`] could not start a files branch's thread.
     #[error("starting a files branch's thread: {0}")]
     BranchThread(#[source] std::io::Error),

@@ -165,7 +165,7 @@ why at each start, `volume <v>: the files branch on remote <remote>: ...`:
 
 | It says | What to do |
 |---|---|
-| `no claim is given it: <why>` | Fix `filesBranch` or `filesBranchClaim`: both keys or neither, a claim written `<namespace>/<claim>`, a section with a branch and a folder and no other key |
+| `no claim is given it: <why>` | Fix `filesBranch` or `filesBranchClaim`: both keys or neither, a claim written `<namespace>/<claim>`, a section with a branch and a folder, patterns that choose a file, and no key that is not a files branch's. A driver older than `agentfsFilesPattern` refuses that key: upgrade the driver first |
 | `it is claim <c>'s, and this volume's is <d>` | Nothing, where `<d>` is another volume on the remote. Otherwise name the claim right |
 | `this volume's claim was not read, so it goes without` | The API was not reached and the claim did not have the branch at this node's last start: restart the workload's pod once the API answers |
 

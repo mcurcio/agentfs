@@ -25,7 +25,7 @@ use git2::Oid;
 
 use super::history::built::BuiltSnapshot;
 use super::history::take::{self as plan, TakeBytes};
-use super::history::{fast_forward, format, message, refs};
+use super::history::{fast_forward, format, message, refs, walk};
 use super::journal::durable::RecordNo;
 use super::journal::{
     ApplyRecord, Change, DecidedFile, PointGroup, PointMember, TAKE_CHUNK, TakeHead, TakeRecord,
@@ -1716,31 +1716,127 @@ impl GroupWrite {
 
 impl Recording {
     /// The files of `version`, any commit of a tree in history, as an
-    /// ordinary git tree would hold them, in path order: each one's blob and
-    /// git mode. Left out: a directory with no file in it, a file history
-    /// keeps by pieces (a database), and any path git refuses (a nested
-    /// repository's `.git`).
+    /// ordinary git tree would hold them: each one's blob and git mode. Left
+    /// out: a directory with no file in it, a file history keeps by pieces
+    /// (a database), and any path git refuses (a nested repository's
+    /// `.git`).
     ///
     /// # Errors
     ///
     /// [`Error::NotFound`] for no commit of history; a failed read.
     pub fn plain_files(&self, version: CommitId) -> Result<Vec<PlainFile>, Error> {
-        let snapshot = self.history().snapshot();
-        let repo = snapshot.repo();
-        let version = oid(version);
-        repo.read_commit(version).map_err(|_| Error::NotFound)?;
-        Ok(layout(repo, version)?
+        let changes = self.plain_changes(None, version)?;
+        Ok(changes
             .into_iter()
-            .filter_map(|(path, held)| match held {
-                Held::File { blob, meta } => Some(PlainFile {
-                    path: RepoPath::new(path).ok()?,
-                    blob: commit_id(blob),
-                    mode: crate::layout::file_mode(&meta),
-                }),
-                Held::Dir(_) | Held::Opaque { .. } => None,
+            .filter_map(|(path, to)| {
+                let (blob, mode) = to?;
+                Some(PlainFile { path, blob, mode })
             })
             .collect())
     }
+
+    /// What [`Self::plain_files`] answers differently for `to` than for
+    /// `from` (none: for a commit with no file): each path, with its blob
+    /// and git mode in `to`, none where `to` has no such file. Costs the
+    /// folders of history the change rewrote, never the files that are the
+    /// same in both.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::plain_files`]'s, for either commit.
+    pub fn plain_changes(
+        &self,
+        from: Option<CommitId>,
+        to: CommitId,
+    ) -> Result<Vec<(RepoPath, PlainSide)>, Error> {
+        let snapshot = self.history().snapshot();
+        let repo = snapshot.repo();
+        for version in from.iter().chain([&to]) {
+            repo.read_commit(oid(*version))
+                .map_err(|_| Error::NotFound)?;
+        }
+        let mut changes = Vec::new();
+        walk::walk_from(
+            repo,
+            from.map(oid),
+            oid(to),
+            &[format::Top::Files],
+            &mut |differs| {
+                if let Ok(path) = RepoPath::new(differs.name) {
+                    let to = differs.tip.map(|(blob, mode)| (commit_id(blob), mode));
+                    changes.push((path, to));
+                }
+                Ok(())
+            },
+        )?;
+        #[cfg(feature = "oracle")]
+        plain_matches_layout(repo, from, to, &changes)?;
+        Ok(changes)
+    }
+
+    /// The file at `path` of `version`, as [`Self::plain_files`] answers it.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::plain_files`]'s.
+    pub fn plain_file(&self, version: CommitId, path: &TreeName) -> Result<PlainSide, Error> {
+        let snapshot = self.history().snapshot();
+        let repo = snapshot.repo();
+        let commit = repo
+            .read_commit(oid(version))
+            .map_err(|_| Error::NotFound)?;
+        if format::keyed(path.as_str()) {
+            return Ok(None);
+        }
+        let at = format::entry_path(Folder::Files.name(), path.as_str());
+        Ok(format::lookup_entry(repo, commit.tree, &at)?
+            .filter(|(_, mode)| *mode != format::FOLDER)
+            .map(|(blob, mode)| (commit_id(blob), mode)))
+    }
+}
+
+/// Test builds with the oracle armed: `changes` between `from` and `to` are
+/// those between their whole layouts.
+///
+/// # Errors
+///
+/// [`Error::OracleDisagrees`]; a failed read.
+#[cfg(feature = "oracle")]
+fn plain_matches_layout(
+    repo: &TreeGit,
+    from: Option<CommitId>,
+    to: CommitId,
+    changes: &[(RepoPath, PlainSide)],
+) -> Result<()> {
+    use super::oracle;
+    if !oracle::armed() {
+        return Ok(());
+    }
+    let whole = |version: CommitId| -> Result<BTreeMap<String, (CommitId, u32)>> {
+        Ok(layout(repo, oid(version))?
+            .into_iter()
+            .filter_map(|(path, held)| match held {
+                Held::File { blob, meta } if RepoPath::new(path.as_str()).is_ok() => {
+                    Some((path, (commit_id(blob), crate::layout::file_mode(&meta))))
+                }
+                _ => None,
+            })
+            .collect())
+    };
+    let mut files = from.map_or(Ok(BTreeMap::new()), whole)?;
+    for (path, side) in changes {
+        match side {
+            Some(file) => files.insert(path.as_str().to_owned(), *file),
+            None => files.remove(path.as_str()),
+        };
+    }
+    if files != whole(to)? {
+        return Err(oracle::disagrees(format!(
+            "the plain files of {to} read from {from:?} are not its layout's"
+        )));
+    }
+    oracle::counted(oracle::Check::Plain);
+    Ok(())
 }
 
 /// One file of a version as an ordinary git tree holds it
@@ -1753,6 +1849,10 @@ pub struct PlainFile {
     /// `100644`, `100755` or `120000`.
     pub mode: u32,
 }
+
+/// A path's blob and git mode in a version; none where it holds no such
+/// file.
+pub type PlainSide = Option<(CommitId, u32)>;
 
 /// Each written file's blob and length, in its records' order.
 pub(super) type WrittenBlobs = Vec<(Oid, u64)>;
@@ -1995,6 +2095,58 @@ fn source_trailer(source: &Source) -> String {
 mod tests {
     use super::*;
     use crate::tree_actor::test_support::{ATTRS, new_actor, writer};
+
+    /// The files a branch shows, asked for the next version: only the
+    /// folders on a changed path are listed, not the volume, and nothing for
+    /// the same version again.
+    ///
+    /// Mutation: read each version from nothing → every folder is listed.
+    #[test]
+    fn what_a_branch_shows_next_is_read_from_what_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let mut v = new_actor(&state);
+        let w = writer("w");
+        let mut save = |path: &str, bytes: &[u8]| {
+            let h = v.write_open(TreeId::Root, path, &w, Some(ATTRS)).unwrap();
+            v.write(h, 0, bytes, false).unwrap();
+            v.close(h).unwrap();
+            commit_id(v.head(TreeId::Root).unwrap())
+        };
+        for n in 0..60 {
+            save(&format!("f{n}"), b"one\n");
+        }
+        let first = save("f0", b"two\n");
+        let second = save("f0", b"three\n");
+        drop(v);
+        let recording = Recording::open(&state, &Default::default()).unwrap();
+        let plain = tmp.path().join("plain.git");
+        let repo = git2::Repository::init_bare(&plain).unwrap();
+        let objects = state.join("history.git/objects");
+        std::fs::write(
+            repo.path().join("objects/info/alternates"),
+            format!("{}\n", objects.display()),
+        )
+        .unwrap();
+        let repo = crate::plain::PlainRepo::open(&plain).unwrap();
+        let branch = agentfs_contracts::branch::FilesBranch {
+            branch: agentfs_contracts::name::PublishedName::parse("main").unwrap(),
+            folder: TreeName::new("config").unwrap(),
+            check: std::time::Duration::from_secs(30),
+            patterns: Vec::new(),
+        };
+        let mut shown = crate::plain::Shown::new(&branch).unwrap();
+        let mut listings = |version| {
+            walk::LISTINGS.with(|n| n.set(0));
+            shown.tree(&recording, &repo, version).unwrap();
+            walk::LISTINGS.with(std::cell::Cell::get)
+        };
+        let (whole, next, same) = (listings(first), listings(second), listings(second));
+        assert!(whole > 20, "{whole}");
+        // Root, `files/` and its two fan-out folders, on each side.
+        assert!(next <= 8, "{next} of {whole}");
+        assert_eq!(same, 0);
+    }
 
     /// A commit read at its paths gives what its whole layout gives at each
     /// of them: directories, files, a link, a keyed path, the root's
