@@ -302,7 +302,7 @@ fn the_index_of_gits_own_clean_ups_goes() {
     let mut both = vec![held[0].clone()];
     both.push(server.blob("one"));
     let one = server.pack_of(&both);
-    server.pack("two", 1);
+    server.pack("two", 2);
     // As git's task writes it; the object of two packs is found in `one`.
     let preferred = one.file_name().unwrap().to_str().unwrap();
     let preferred = format!("--preferred-pack={preferred}");
