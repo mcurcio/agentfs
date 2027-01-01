@@ -311,8 +311,8 @@ chart, and off by default.
     repository at each start, the smallest first, removes the ref locks a
     stop left, and answers `503` for one until it is found whole: every object its
     refs reach is looked up, and each pack is read whole once. A check of 3 million objects takes about half a minute and
-    0.8 GB of memory, and a clean-up that rewrites a repository of 4 million
-    objects 0.9 GB: `server.resources` must hold either beside the pushes.
+    0.8 GB of memory, and a clean-up that merges packs of 1.4 million
+    objects together 0.7 GB: `server.resources` must hold either beside the pushes.
     Each repository has two locations: `/git/<install>/<id>.git` takes only
     the volume's writer logins, with no bound on a push, and
     `/inbox/<install>/<id>.git` only its producer logins, each push bounded
@@ -333,14 +333,15 @@ chart, and off by default.
     but `hasDotgit`), checks that a push is complete by comparing its trees
     with their parents' trees rather than by walking every file
     (`transfer.connectivityCheck auto`), so a push costs what it changes,
-    merges small packs after pushes
-    ([runbook](runbooks/home-server.md#the-servers-disk)), and runs five
+    asks for a clean-up after pushes that leave many loose objects or small
+    packs, and runs five
     hooks: `pre-receive` (`agentfs server-hook pre-receive`), which judges each push whole by its login and
     the repository's role and refuses every deletion
     ([csi](csi.md#10-security)), `post-receive` (`agentfs server-hook
     post-receive`), which wakes the repository's held ref watches once git
     has moved its refs, `pre-auto-gc` (`agentfs server-hook
-    pre-auto-gc`), which skips a clean-up the disk has no room for, and
+    pre-auto-gc`), which is that clean-up
+    ([runbook](runbooks/home-server.md#the-servers-disk)), and
     `reference-transaction` and `receive-report` (`agentfs server-hook`),
     which sync the disk before a push's refs move and before the client hears
     that they did ([csi](csi.md#10-security)). A sync flushes the whole
@@ -349,7 +350,7 @@ chart, and off by default.
     The image takes the `agentfs` binary from the agentfs image named by
     its build argument `AGENTFS_IMAGE`, and builds its own `git` from source,
     the release in `examples/docker/git-server/git-release`, because Debian's
-    has neither that check nor that clean-up.
+    has neither that check nor the one that asks for a clean-up.
   - `admin`, of the agentfs image (`agentfs-csi server-admin serve`), as uid
     65532: it creates repositories and holds their logins' hashes, on a unix
     socket that nginx serves at `/admin/v1/ensure`, `/admin/v1/commit` and

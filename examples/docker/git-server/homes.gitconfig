@@ -5,7 +5,7 @@
 	# its login and the repository's role, and refuses every deletion:
 	# receive.denyDeletes guards only refs/heads/, never a volume's refs.
 	# Its post-receive (hooks/post-receive) wakes the repository's ref
-	# watches, and its pre-auto-gc skips a clean-up the disk has no room
+	# watches, and its pre-auto-gc is the clean-up the settings below ask
 	# for. Its reference-transaction syncs the disk before refs move, and
 	# its receive-report before the client hears that they did.
 	hooksPath = /etc/git-server/hooks
@@ -19,16 +19,18 @@
 	# (git http-backend names REMOTE_USER): which login last moved `line`,
 	# what a rotation's finish reads (agentfs-csi server-admin rotate).
 	logAllRefUpdates = always
-# After a push, git packs the loose objects once about 10,000 wait, and merges
-# packs so that each holds at least twice the objects of the next smaller:
-# a repository keeps few packs, and its large ones are rewritten only when
-# the newer ones have grown to half their number of objects. That is the server's whole
-# clean-up. Each save leaves small loose files, several times their packed
-# size on disk, so it is what bounds the disk. No unreachable object is
-# dropped (gc.pruneExpire) and no reflog entry expires: only the task named
-# here runs. The strategy is gc's, whose one task is off, because git's
-# default one also expires reflogs. maintenance.auto is spelled out because
-# git otherwise lets a repository's own `gc.auto = 0` turn all of it off.
+# After a push, git asks for a clean-up once about 10,000 loose objects wait
+# or a pack holds less than twice the objects of the next smaller. The hook
+# answers it with one of its own and has git run none (hooks/pre-auto-gc):
+# git's would merge every pack once the newer ones hold half the objects of
+# the largest, which reads a repository larger than the page cache many times
+# over. That is the server's whole clean-up. Each save leaves small loose
+# files, several times their packed size on disk, so it is what bounds the
+# disk. No unreachable object is dropped and no reflog entry expires: git
+# looks at no task but the one named here. The strategy is gc's, whose one
+# task is off, because git's default one also expires reflogs, and would ask
+# at every push with an old one. maintenance.auto is spelled out because git
+# otherwise lets a repository's own `gc.auto = 0` turn all of it off.
 [maintenance]
 	auto = true
 	strategy = gc
@@ -37,6 +39,7 @@
 [maintenance "geometric-repack"]
 	enabled = true
 	auto = 10000
+# For a clean-up someone runs by hand: no unreachable object is dropped.
 [gc]
 	pruneExpire = never
 [repack]

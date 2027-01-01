@@ -81,7 +81,7 @@ align repeated lines differently (MODEL.md, finding 42).
 
 The chart's git server runs a newer release of its own
 (`examples/docker/git-server/git-release`), and agentfs-csi's `server_git`
-tests run that one. Outside CI, build it once:
+and agentfs-cli's `server_clean_up` tests run that one. Outside CI, build it once:
 `ci/install-git.sh /opt/agentfs-server-git examples/docker/git-server/git-release`,
 or name another copy in `AGENTFS_SERVER_GIT`. An upgrade takes the list in
 `examples/docker/git-server/fsck.gitconfig` again.

@@ -300,10 +300,23 @@ The server cleans a repository by itself, after a push that finds about
 10,000 loose objects or packs of similar sizes
 (`examples/docker/git-server/homes.gitconfig`): it packs the loose objects
 and merges the small packs, so that each pack holds at least twice the
-objects of the next smaller. A large pack is rewritten only once the newer
-ones hold half its number of objects. It never drops an unreachable object.
-A repository's own `maintenance.*` settings override that; its `gc.auto`
-does not.
+objects of the next smaller. A large pack, of 512 MiB or a million objects
+or more, is never merged again, so a clean-up costs what was pushed since the
+last such pack, however large the repository. It never drops an unreachable object. A repository's own
+`maintenance.*` settings decide when a clean-up is due, and
+`maintenance.auto=false` stops its clean-ups; its `gc.auto` changes nothing.
+
+Each clean-up is two lines in the `git-server` container's log:
+
+```text
+agentfs: <repository>: clean-up started: <n> packs of <b> bytes and <l> loose objects into one, <k> packs left alone
+agentfs: <repository>: clean-up ended after <s> s: wrote <b> bytes
+```
+
+A start with no end was cut short, by a restart or for want of memory. The
+next clean-up does the work again, and nothing is lost: the packs and
+loose objects it merged go only once the disk holds the new pack. A
+clean-up that says `clean-up failed: <why>` leaves them too.
 
 A push of fewer than 500 objects is stored loose until then; a larger one is
 a pack from the start, and git keeps the deltas its sender chose. While that
@@ -331,9 +344,10 @@ at each push that asks again. Pushes still land, but the disk now fills
 faster: grow the claim (below), and the next push cleans up. What a stop cut
 short is removed too, one log line each: a clean-up's lock and a push's
 files at the next start, a clean-up's unfinished packs at the next clean-up
-(`left by an interrupted`). A repository whose loose objects stay above
+(`left by an interrupted`). A merged pack whose index alone was gone stays as a
+file git does not read (`garbage` below). A repository whose loose objects stay above
 10,000 (`count`), or whose packs (`packs`) pass a few dozen, while it takes
-pushes is not being cleaned:
+pushes is not being cleaned. Large packs don't count:
 
 ```sh
 kubectl -n agentfs-csi exec agentfs-git-server-0 -c git-server -- sh -c \

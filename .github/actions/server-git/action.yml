@@ -2,7 +2,8 @@ name: the git server's git
 description: >-
   Builds the release of git the chart's git server runs
   (examples/docker/git-server/git-release) in /opt/agentfs-server-git, off the path, for
-  the tests of the server's settings (agentfs-csi's tests/server_git.rs).
+  the tests of the server's settings (agentfs-csi's tests/server_git.rs,
+  agentfs-cli's tests/server_clean_up.rs).
 runs:
   using: composite
   steps:

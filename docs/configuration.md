@@ -1043,11 +1043,12 @@ section. A subcommand with its own subcommands lists them after it.
   the admin service one notice naming the repository, which answers the
   ref watches held on it ([remotes](remotes.md#ref-watch)). It always
   exits 0: a notice that fails is one line on stderr, and the push stands.
-- `server-hook` `pre-auto-gc` runs before each clean-up after a push. It
-  removes the unfinished packs an interrupted clean-up left, then exits 0,
-  or exits 1, which skips the clean-up, when the disk has no room for the
-  packs it would merge
-  ([runbook](runbooks/home-server.md#the-servers-disk)).
+- `server-hook` `pre-auto-gc` is the clean-up after a push, which git asks
+  for when one is due. It removes the unfinished packs an interrupted
+  clean-up left, then packs the loose objects and merges the small packs,
+  never one of 512 MiB or a million objects or more, when the disk has room
+  ([runbook](runbooks/home-server.md#the-servers-disk)). It always exits 1,
+  so git runs no clean-up of its own.
 - `server-hook` `reference-transaction`, given the step, runs at each step of a change
   of refs. At `prepared` it syncs the repository's disk and exits 1, so no
   ref moves, when the sync fails or an earlier one did; it does nothing at
@@ -1211,7 +1212,7 @@ working directory, which is the caller's, not the view's
 | `--barrier` | | off | `patch submit`: make the patch a barrier: while it is held, every later patch of the volume waits behind it (see [patches](patches.md)); the commit gets the trailer `Agentfs-Barrier: yes` |
 | `--live` | | off | `patch submit`: ask for live landing ([patches](patches.md#live-patches)): the volume lands the patch while it serves, only as a fast-forward of its parent (`--on REV`, else the root's head the remote holds), else holds it `moved`; the commit gets the trailer `Agentfs-Land: live`. The pusher needs the `live` right |
 | `--socket PATH` | | `/run/git-server/admin/admin.sock` | `server-hook post-receive`: the git server's admin socket; with nothing there, no notice is sent |
-| `--shared DIR` | | `/run/git-server/admin` | `server-hook reference-transaction`, `server-hook receive-report`, `server-gate front`, `server-gate open-all`, `server-gate check`: the directory the git server's containers share (`agentfs-csi server-admin --shared` names the same one): the lock of the disk's syncs, and `closed`, written when one failed |
+| `--shared DIR` | | `/run/git-server/admin` | `server-hook reference-transaction`, `server-hook receive-report`, `server-hook pre-auto-gc`, `server-gate front`, `server-gate open-all`, `server-gate check`: the directory the git server's containers share (`agentfs-csi server-admin --shared` names the same one): the lock of the disk's syncs, and `closed`, written when one failed |
 | `--repos DIR` | | `/srv/git/repos` | `server-gate front`, `server-gate open-all`, `server-gate check`: the repositories |
 | `--gate DIR` | | `/run/git-server/gate` | `server-gate front`, `server-gate open-all`, `server-gate check`: which repositories are open, emptied at each start of the server's container |
 | `--backend FILE` | | `/usr/lib/git-core/git-http-backend` | `server-gate front`: git's CGI program |
