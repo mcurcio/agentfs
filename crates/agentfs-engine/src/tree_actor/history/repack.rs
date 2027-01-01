@@ -22,9 +22,9 @@
 //!    alone are named too (`^<pack>`): git walks from every commit it packs
 //!    to give its files names, which its deltas are picked by, and stops
 //!    only at an object of a pack so named. Unnamed, each roll-up walks the
-//!    whole history, however small the packs it takes. A pack of
-//!    [`LARGE_BYTES`] or more is never taken again, so no roll-up walks or
-//!    writes more than the packs under it hold.
+//!    whole history, however small the packs it takes. A large
+//!    pack ([`is_large`]) is never taken again, so no roll-up walks or
+//!    writes more than the small ones hold.
 //!    Few and small ones wait for more ([`due`]): git writes the whole
 //!    index again, every object of the history in it, both after a roll-up
 //!    and at its expiry, however small the packs it rolled up.
@@ -134,7 +134,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use agentfs_git::geometry::roll_up;
+use agentfs_git::geometry::{is_large, roll_up, stdin_packs};
 use agentfs_git::git_child::GitChild;
 use agentfs_git::git_cli::PACK_CONFIG;
 use agentfs_os::inherited_lock::InheritedLock;
@@ -279,15 +279,6 @@ pub(in crate::tree_actor) const REPACK_FROM: usize = 50;
 /// fifty copies; and past it the index writes of a roll-up cost no more than
 /// the packs' own did, up to a million objects.
 const REPACK_BYTES: u64 = 64 << 20;
-
-/// The size from which a pack is left alone for good, as git's
-/// `gc.bigPackThreshold`, where it is set, keeps one: 512 MiB. Merging every pack walks the
-/// whole history with each of its objects in memory, and reads a store
-/// larger than the page cache many times over. The cost is disk: no
-/// deltas between these packs, so a batch that large, such as a rewrite of
-/// most of a large volume, stays a full copy. A file over 64 MiB is one in any
-/// pack ([`PACK_CONFIG`], `core.bigFileThreshold`).
-const LARGE_BYTES: u64 = 512 << 20;
 
 /// Why one run failed: the task logs it and tries again at the next event.
 #[derive(Debug, thiserror::Error)]
@@ -516,7 +507,7 @@ fn steps(
     match memory.midx {
         Midx::InDoubt => {
             drop_index(git_dir)?;
-            let listed = packs(&git_dir.join("objects").join("pack"))?;
+            let listed = whole_packs(&git_dir.join("objects").join("pack"))?;
             if listed.is_empty() {
                 // `multi-pack-index write` fails on a store without packs.
                 memory.midx = Midx::Trusted { pending: false };
@@ -768,24 +759,18 @@ fn sweep(dir: &Path, earlier: &Strays) -> io::Result<()> {
     Ok(())
 }
 
-/// How many of `sizes`, sorted smallest first, a roll-up takes: those
-/// [`roll_up`] picks of the packs under [`LARGE_BYTES`].
-fn taken(sizes: &[u64]) -> usize {
-    roll_up(&sizes[..sizes.partition_point(|size| *size < LARGE_BYTES)])
-}
-
-/// Whether a roll-up of the packs [`taken`] picked, their sizes `picked`,
+/// Whether a roll-up of the packs [`roll_up`] picked, their sizes `picked`,
 /// is worth its index writes now: they are `from` or more, or
 /// [`REPACK_BYTES`] together. The packs not picked are a progression, each
 /// at least twice the one before it, so while roll-ups succeed the store
-/// holds fewer than `from` packs, a few of growing size and one for each
-/// [`LARGE_BYTES`] of history, beside those built during a roll-up and those
+/// holds fewer than `from` packs, a few of growing size and the large ones
+/// ([`is_large`]), beside those built during a roll-up and those
 /// awaiting their expiry.
 fn due(picked: &[u64], from: usize) -> bool {
     !picked.is_empty() && (picked.len() >= from || picked.iter().sum::<u64>() >= REPACK_BYTES)
 }
 
-/// One roll-up of `git_dir`'s store, of the packs [`taken`] picks, once
+/// One roll-up of `git_dir`'s store, of those of its [`packs`] that [`roll_up`] picks, once
 /// [`due`]: true when it wrote a pack and made the multi-pack index prefer
 /// it, so the packs it rolled up expire at a later run. The pack written, if
 /// any, is `rolled`, even when the index write after it fails.
@@ -803,7 +788,7 @@ fn roll_up_once(
         listed.iter().map(|(name, size)| (*size, name)).collect();
     by_size.sort();
     let sizes: Vec<u64> = by_size.iter().map(|(size, _)| *size).collect();
-    let n = taken(&sizes);
+    let n = roll_up(&sizes);
     if !due(&sizes[..n], from) {
         return Ok(Ran::Done(false));
     }
@@ -837,16 +822,7 @@ fn roll(
     alone: &BTreeSet<String>,
     rolled: &mut Option<String>,
 ) -> Result<Ran<bool>, TaskError> {
-    let mut input = String::new();
-    for name in took {
-        input.push_str(name);
-        input.push_str(".pack\n");
-    }
-    for name in alone {
-        input.push('^');
-        input.push_str(name);
-        input.push_str(".pack\n");
-    }
+    let input = stdin_packs(took, alone);
     let out = match command(
         git,
         git_dir,
@@ -912,11 +888,17 @@ fn date_last<'a>(dir: &Path, took: impl Iterator<Item = &'a String>) -> Result<b
     Ok(left_over)
 }
 
-/// The packs listed in `dir` a roll-up may take: each whole one no `.keep`
-/// holds back, with its pack's size.
+/// The packs listed in `dir` a roll-up may take: each whole one that is not
+/// large ([`is_large`]) and no `.keep` holds back, with its pack's size.
 fn packs(dir: &Path) -> Result<Packs, TaskError> {
-    let mut packs = whole_packs(dir)?;
-    packs.retain(|pack, _| !dir.join(format!("{pack}.keep")).exists());
+    let mut packs = Packs::new();
+    for (pack, size) in whole_packs(dir)? {
+        let idx = dir.join(format!("{pack}.idx"));
+        let large = is_large(&idx, size).map_err(io_error("reading", &idx))?;
+        if !large && !dir.join(format!("{pack}.keep")).exists() {
+            packs.insert(pack, size);
+        }
+    }
     Ok(packs)
 }
 
@@ -1035,6 +1017,9 @@ fn command(
 
 #[cfg(test)]
 pub(in crate::tree_actor) mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use agentfs_git::geometry::LARGE_BYTES;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1298,7 +1283,7 @@ exec git "$@""#;
         let mut by_size: Vec<(u64, String)> = packs.into_iter().map(|(n, s)| (s, n)).collect();
         by_size.sort();
         let sizes: Vec<u64> = by_size.iter().map(|(size, _)| *size).collect();
-        by_size[..taken(&sizes)]
+        by_size[..roll_up(&sizes)]
             .iter()
             .map(|(_, name)| name.clone())
             .collect()
@@ -1345,15 +1330,6 @@ exec git "$@""#;
         assert!(due(&[1; REPACK_FROM], REPACK_FROM));
         assert!(!due(&[1, REPACK_BYTES - 2], REPACK_FROM));
         assert!(due(&[1, REPACK_BYTES - 1], REPACK_FROM));
-    }
-
-    /// A pack of [`LARGE_BYTES`] is never taken, whatever waits beside it.
-    #[test]
-    fn a_roll_up_leaves_a_large_pack_alone() {
-        assert_eq!(taken(&[1, 1, LARGE_BYTES / 2, LARGE_BYTES / 2 + 1]), 4);
-        assert_eq!(taken(&[1, 1, LARGE_BYTES - 1, LARGE_BYTES, LARGE_BYTES]), 2);
-        assert_eq!(taken(&[LARGE_BYTES - 1, LARGE_BYTES - 1, LARGE_BYTES]), 2);
-        assert_eq!(taken(&[LARGE_BYTES, LARGE_BYTES]), 0);
     }
 
     /// A wrapper that keeps what each `pack-objects` is asked in
@@ -1441,6 +1417,22 @@ exec git "$@""#;
         git_reads_everything(&git_dir, "after the expiry");
         drop(v);
         fsck(&git_dir, "after the stop");
+    }
+
+    /// A large pack is never one a roll-up may take, whatever waits beside it.
+    #[test]
+    fn a_large_pack_is_never_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_v, large) = a_large_pack(tmp.path());
+        let store = tmp.path().join("history.git/objects/pack");
+        assert!(super::packs(&store).unwrap().contains_key(&large));
+        let pack = store.join(format!("{large}.pack"));
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = File::options().write(true).open(&pack).unwrap();
+        // Sparse: no space used.
+        file.set_len(LARGE_BYTES).unwrap();
+        assert!(!super::packs(&store).unwrap().contains_key(&large));
+        assert!(super::whole_packs(&store).unwrap().contains_key(&large));
     }
 
     /// A pack that holds an object a pack left alone holds too goes, and no

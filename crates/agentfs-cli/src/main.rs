@@ -75,6 +75,7 @@ mod recovery;
 mod reference_tests;
 mod serve_git;
 mod serve_history;
+mod server_clean_up;
 mod server_gate;
 mod server_hook;
 mod start_cmd;
@@ -370,9 +371,13 @@ enum ServerHookCommand {
         #[arg(long, default_value = agentfs_os::durable::SHARED)]
         shared: PathBuf,
     },
-    /// `pre-auto-gc`: before a clean-up, remove what an earlier one left
-    /// unfinished; exit 1 skips a clean-up the disk has no room for.
+    /// `pre-auto-gc`: the clean-up after a push: pack the loose objects and
+    /// merge the small packs, leaving the large ones, when the disk has room.
+    /// Always exits 1, so git runs none of its own.
     PreAutoGc {
+        /// The directory the server's processes share.
+        #[arg(long, default_value = agentfs_os::durable::SHARED)]
+        shared: PathBuf,
         /// Also append what it did to this file.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -752,11 +757,12 @@ fn real_main() -> Result<ExitCode> {
         }
         Command::ServerGate { command } => return server_gate::run(command),
         Command::ServerHook {
-            hook: ServerHookCommand::PreAutoGc { log },
+            hook: ServerHookCommand::PreAutoGc { shared, log },
         } => {
             let git_dir =
                 std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
-            return Ok(server_hook::pre_auto_gc(&git_dir, log.as_deref()));
+            let durable = agentfs_os::durable::Durable::at(shared);
+            return Ok(server_clean_up::run(&git_dir, log.as_deref(), &durable));
         }
         Command::Push {
             remotes,

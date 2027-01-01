@@ -12,10 +12,18 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **The git server's clean-up of a large repository read it many times over.**
+  Once the newer packs held half the objects of the largest, git merged
+  everything into one pack again. On a repository larger than the memory
+  for file caches that read the disk for hours, and could run out of memory
+  and start over. The server now does the clean-up itself, never
+  merges a pack of 512 MiB or a million objects or more, and logs each clean-up's start and end
+  (docs/runbooks/home-server.md, "The server's disk").
+
 - **Each merge of a volume's small packs walked its whole history.** Beside
   a history of ten million objects, merging fifty small packs took 85 s of
   processor time and 1.8 GB of memory; it now takes 6 s and 0.6 GB, and writes
-  a pack of the same size. A pack of 512 MiB or more is no longer merged
+  a pack of the same size. A pack of 512 MiB or a million objects or more is no longer merged
   again, so a large history is never read and written whole; one save that
   large stays a full copy on disk (docs/trees.md, "The repack").
 

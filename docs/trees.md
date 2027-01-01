@@ -1449,7 +1449,8 @@ the private checkouts copied, the checked-out files' maps rebased onto them
      names of the packs left alone: before it writes, it walks from the
      commits it packs to learn its files' names, and it stops that walk only
      at a pack it was told of, so a roll-up's cost follows what it packs, not
-     the history. A pack of 512 MiB or more is never rolled up again, so a
+     the history. A pack of 512 MiB or more, or of a
+     million objects, is never rolled up again, so a
      large history is not merged whole. That costs disk where one batch alone
      is so large, such as a rewrite of most of a large volume's files: it
      stays a full copy, never stored as deltas of another. The
