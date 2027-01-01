@@ -41,9 +41,7 @@ pub(in crate::tree_actor) fn head() -> String {
 /// `None` while the ref does not exist. What is built trails the journal
 /// while history lags.
 pub(in crate::tree_actor) fn built_tip(store: &std::path::Path, name: &str) -> Result<Option<Oid>> {
-    agentfs_git::init();
-    let repo = git2::Repository::open_bare(store)?;
-    match repo.refname_to_id(name) {
+    match agentfs_git::open_shared(store)?.refname_to_id(name) {
         Ok(tip) => Ok(Some(tip)),
         Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
         Err(e) => Err(e.into()),

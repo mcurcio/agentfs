@@ -85,7 +85,7 @@ impl Chain {
         let Some(tip) = self.tip_built(store)? else {
             return Ok(None);
         };
-        let repo = git2::Repository::open_bare(store)?;
+        let repo = agentfs_git::open_shared(store)?;
         let tree = repo.find_commit(tip)?.tree()?;
         let entry = tree
             .get_name(format::ROW_FILE)

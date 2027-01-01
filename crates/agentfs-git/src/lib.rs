@@ -12,10 +12,14 @@ pub mod git_child;
 pub mod git_cli;
 #[cfg(feature = "libgit2")]
 mod setup;
+#[cfg(feature = "libgit2")]
+mod shared;
 pub mod stale_locks;
 
 #[cfg(feature = "libgit2")]
 pub use setup::init;
+#[cfg(feature = "libgit2")]
+pub use shared::open_shared;
 
 /// How long a remote may take to accept a connection: libgit2's limit,
 /// which `init` sets, and the `git` program's.
