@@ -7,8 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The size from which a pack is left alone.
-const LARGE: u64 = 512 << 20;
+use agentfs_git::geometry::LARGE_BYTES;
 
 fn image() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/docker/git-server")
@@ -141,11 +140,16 @@ impl Server {
         let blobs: Vec<String> = (0..count)
             .map(|n| self.blob(&format!("{name} {n}")))
             .collect();
+        (self.pack_of(&blobs), blobs)
+    }
+
+    /// Writes `objects` into a pack of their own.
+    fn pack_of(&self, objects: &[String]) -> PathBuf {
         let base = self.store().join("pack");
         let args = ["pack-objects", "-q", base.to_str().unwrap()];
-        let hash = self.ok(&args, &(blobs.join("\n") + "\n"));
+        let hash = self.ok(&args, &(objects.join("\n") + "\n"));
         self.ok(&["prune-packed", "-q"], "");
-        (self.store().join(format!("pack-{hash}.pack")), blobs)
+        self.store().join(format!("pack-{hash}.pack"))
     }
 
     fn loose(&self, object: &str) -> PathBuf {
@@ -261,7 +265,7 @@ fn a_large_pack_is_never_merged() {
     let file = server.loose(&held);
     let bytes = std::fs::read(&file).unwrap();
     let (large, _) = server.pack("large", 10);
-    grow(&large, LARGE);
+    grow(&large, LARGE_BYTES);
     let (kept, _) = server.pack("kept", 2);
     std::fs::write(kept.with_extension("keep"), "").unwrap();
     let (one, mut blobs) = server.pack("one", 9);
@@ -285,6 +289,41 @@ fn a_large_pack_is_never_merged() {
     server.push("push-2");
     assert_eq!(server.log(), log);
     assert_eq!(server.packs(), packs);
+}
+
+/// The index git's own clean-ups left names packs that go: it goes first, so
+/// every object reads, with agentfs's git too, one of a merged pack and a
+/// pack left alone included.
+/// Mutation: leave the index → red.
+#[test]
+fn the_index_of_gits_own_clean_ups_goes() {
+    let server = Server::new(1000);
+    let (_, held) = server.pack("big", 100);
+    let mut both = vec![held[0].clone()];
+    both.push(server.blob("one"));
+    let one = server.pack_of(&both);
+    server.pack("two", 1);
+    // As git's task writes it; the object of two packs is found in `one`.
+    let preferred = one.file_name().unwrap().to_str().unwrap();
+    let preferred = format!("--preferred-pack={preferred}");
+    server.ok(&["multi-pack-index", "write", &preferred], "");
+    let index = server.store().join("multi-pack-index");
+    assert!(index.exists());
+
+    server.push("push");
+    assert!(!one.exists() && !index.exists(), "{}", server.log());
+    for git in [server_git(), "git".into()] {
+        let read = |args: &[&str]| {
+            let mut git = Command::new(&git);
+            let out = git.arg("--git-dir").arg(&server.repo).args(args);
+            let out = out.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        for object in held.iter().chain(&both) {
+            read(&["cat-file", "blob", object]);
+        }
+        read(&["fsck", "--strict"]);
+    }
 }
 
 /// Nothing goes before the disk is synced, so a clean-up stopped there keeps

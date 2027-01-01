@@ -2646,6 +2646,33 @@ exec git "$@""#;
         assert!(all_objects(&git_dir).is_superset(&objects));
     }
 
+    /// An index in doubt is written again over every pack, those no roll-up
+    /// may take included.
+    #[test]
+    fn an_index_in_doubt_is_written_over_kept_packs_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = stopped_store(tmp.path(), 4);
+        let objects = all_objects(&git_dir).len();
+        for pack in listed(&git_dir) {
+            std::fs::write(git_dir.join(format!("objects/pack/{pack}.keep")), b"").unwrap();
+        }
+        let mut memory = Memory {
+            midx: Midx::InDoubt,
+            ..Memory::default()
+        };
+        let slot = Mutex::new(Slot::default());
+        run_once(
+            Path::new("git"),
+            &git_dir,
+            &slot,
+            &lease(),
+            EAGER,
+            &mut memory,
+        )
+        .unwrap();
+        assert_eq!(indexed_objects(&git_dir), Some(objects as u64));
+    }
+
     /// An index write that fails (here a stale lock, as a write the OOM
     /// killer ended leaves) drops the index and its lock, so the next run
     /// writes it, preferring the roll-up written before the failure, and the

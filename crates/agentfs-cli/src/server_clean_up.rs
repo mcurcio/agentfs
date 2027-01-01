@@ -16,8 +16,8 @@
 //! The steps, under the `maintenance.lock` git holds while the hook runs:
 //! what an interrupted clean-up left goes; the room for the new pack is
 //! checked, since a full disk fails every volume's pushes; the pack is
-//! written; the disk is synced ([`Durable`]); only then the packs it took and
-//! the loose objects a pack holds go. A stop between any two leaves every
+//! written; a multi-pack index goes; the disk is synced ([`Durable`]); only
+//! then the packs it took and the loose objects a pack holds go. A stop between any two leaves every
 //! object in at least one place, and the next clean-up finishes the work. No
 //! object is dropped, reachable or not.
 
@@ -101,8 +101,12 @@ fn clean_up(git_dir: &Path, durable: &Durable, say: &dyn Fn(&str)) -> anyhow::Re
         &input,
     )?;
     let written = (!hash.is_empty()).then(|| format!("pack-{hash}"));
-    durable.sync(git_dir)?;
     let packs = git_dir.join("objects/pack");
+    // git's own clean-up, before this one took its place, left an index that
+    // names the packs about to go: git fails to read an object it finds
+    // there, even one a pack left alone holds too. None is written again.
+    remove(&packs.join("multi-pack-index"))?;
+    durable.sync(git_dir)?;
     for name in &store.taken {
         if Some(name) != written.as_ref() {
             remove_pack(&packs, name)?;
@@ -257,15 +261,19 @@ fn room(git_dir: &Path, store: &Store) -> anyhow::Result<Room> {
 /// finds no index looks for the object in the packs listed anew.
 fn remove_pack(packs: &Path, name: &str) -> anyhow::Result<()> {
     for ext in ["idx", "pack", "rev", "bitmap"] {
-        let path: PathBuf = packs.join(format!("{name}.{ext}"));
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("removing {}", path.display()));
-            }
-            _ => {}
-        }
+        remove(&packs.join(format!("{name}.{ext}")))?;
     }
     Ok(())
+}
+
+/// Removes `file`, if it is there.
+fn remove(file: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", file.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// One git command on the repository, with the server's settings

@@ -344,7 +344,8 @@ at each push that asks again. Pushes still land, but the disk now fills
 faster: grow the claim (below), and the next push cleans up. What a stop cut
 short is removed too, one log line each: a clean-up's lock and a push's
 files at the next start, a clean-up's unfinished packs at the next clean-up
-(`left by an interrupted`). A repository whose loose objects stay above
+(`left by an interrupted`). A merged pack whose index alone was gone stays as a
+file git does not read (`garbage` below). A repository whose loose objects stay above
 10,000 (`count`), or whose packs (`packs`) pass a few dozen, while it takes
 pushes is not being cleaned. Large packs don't count:
 

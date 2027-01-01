@@ -39,6 +39,7 @@
 [maintenance "geometric-repack"]
 	enabled = true
 	auto = 10000
+# For a clean-up someone runs by hand: no unreachable object is dropped.
 [gc]
 	pruneExpire = never
 [repack]

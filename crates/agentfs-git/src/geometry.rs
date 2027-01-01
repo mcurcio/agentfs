@@ -32,8 +32,8 @@ pub fn roll_up(sizes: &[u64]) -> usize {
 pub const LARGE_BYTES: u64 = 512 << 20;
 
 /// The number of objects from which a pack is large ([`is_large`]): git
-/// holds about 350 bytes of memory for each object it packs, so a merge of
-/// the packs under it takes well under 1 GiB. Small records make a pack of
+/// holds up to about 500 bytes of memory for each object it packs, so a merge
+/// of the packs under it, some two million objects at most, takes about 1 GiB. Small records make a pack of
 /// many more objects than its size tells.
 pub const LARGE_OBJECTS: u64 = 1 << 20;
 

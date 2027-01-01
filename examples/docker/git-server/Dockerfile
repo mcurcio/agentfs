@@ -20,7 +20,8 @@
 # another release's binary; the check skipped above is the lint for that
 # missing default. Its git is built from source, the release git-release
 # pins (then its tarball's sha256): Debian's lacks the incremental
-# connectivity check and the geometric clean-up homes.gitconfig turns on. An
+# connectivity check and the geometric task homes.gitconfig has ask for a
+# clean-up. An
 # upgrade changes that file and takes fsck.gitconfig's list again. The build
 # also fails when the binary does not run, or when this image's git is not
 # the release fsck.gitconfig's list was taken from.
