@@ -85,14 +85,13 @@ impl Chain {
         let Some(tip) = self.tip_built(store)? else {
             return Ok(None);
         };
-        let row = agentfs_git::read_shared(store, |repo| {
-            let tree = repo.find_commit(tip)?.tree()?;
-            tree.get_name(format::ROW_FILE)
-                .map(|entry| Ok(repo.find_blob(entry.id())?.content().to_vec()))
-                .transpose()
-        })?
-        .ok_or(super::Error::Format)?;
-        String::from_utf8(row)
+        let repo = agentfs_git::open_shared(store)?;
+        let tree = repo.find_commit(tip)?.tree()?;
+        let entry = tree
+            .get_name(format::ROW_FILE)
+            .ok_or(super::Error::Format)?;
+        let blob = repo.find_blob(entry.id())?;
+        String::from_utf8(blob.content().to_vec())
             .map(Some)
             .map_err(|_| super::Error::Format)
     }

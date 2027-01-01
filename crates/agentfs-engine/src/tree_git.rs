@@ -708,8 +708,8 @@ impl TreeGit {
         let repo = match &mut *slot {
             Some(repo) => repo,
             empty => {
-                agentfs_git::init();
-                empty.insert(Repository::open_bare(&self.path)?)
+                // `write_config` replaces `config` outside this lock.
+                empty.insert(agentfs_git::open_shared(&self.path)?)
             }
         };
         f(repo)

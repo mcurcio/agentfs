@@ -1,69 +1,82 @@
-//! Reading, with no lock, a bare repository another program or thread is
-//! writing ([`read_shared`]).
+//! Opening a bare repository another program or thread may be writing
+//! ([`open_shared`]).
 
 use std::path::Path;
 
-/// How many times a read that met a replaced file is tried. Each attempt is
-/// beaten only by a replacement in the moment between two system calls.
+use git2::{Error, ErrorClass, Repository};
+
+/// How many times the opening is tried. Each attempt is beaten only by a
+/// replacement in the moment between two system calls.
 const ATTEMPTS: u32 = 20;
 
-/// What `read` answers about the bare repository at `store`, which its owner
-/// may be writing: the repository is opened with libgit2 and no lock.
+/// The bare repository at `store`, opened with libgit2 and no lock while its
+/// owner may be writing it.
 ///
-/// The owner replaces a file (`config`, `HEAD`, a ref) whole, by a rename.
+/// The owner replaces `config` whole, by a rename, as its forks come and go.
 /// libgit2 takes a file's size by its name and then opens it, so a
-/// replacement by a shorter file in between is a short read, which it reports
-/// as a failure although both files are sound. Such a read is made again, on a
-/// repository opened anew; `read` may so run more than once.
+/// replacement in between is read at the old one's size: a shorter file as a
+/// failed read, a longer one cut off, which may not parse. Both files are
+/// sound, so the opening is made again. A cut that does parse is taken: it
+/// lacks only branch sections, which agentfs never reads through libgit2.
+/// Refs keep one length, and objects are never replaced.
 ///
 /// # Errors
 ///
-/// libgit2's, from the opening or from `read`.
-pub fn read_shared<T>(
-    store: &Path,
-    read: impl Fn(&git2::Repository) -> Result<T, git2::Error>,
-) -> Result<T, git2::Error> {
+/// libgit2's. A `config` that is really damaged fails every attempt.
+pub fn open_shared(store: &Path) -> Result<Repository, Error> {
     crate::init();
-    let once = || read(&git2::Repository::open_bare(store)?);
     for _ in 1..ATTEMPTS {
-        match once() {
-            Err(e) if is_short_read(&e) => {}
+        match Repository::open_bare(store) {
+            Err(e) if may_be_replaced(&e) => {}
             answer => return answer,
         }
     }
-    once()
+    Repository::open_bare(store)
 }
 
-/// Whether `e` is libgit2's word for a file shorter than its size a moment
-/// before. Its class says only "filesystem", so the message decides
-/// (`git_futils_readbuffer_fd`); the test below fails if it changes.
-fn is_short_read(e: &git2::Error) -> bool {
-    e.class() == git2::ErrorClass::Filesystem && e.message().starts_with("could not read (expected")
+/// Whether `e` is what a file replaced under the read leaves: a short read
+/// (`git_futils_readbuffer_fd`, whose class is only "filesystem", so its
+/// message decides), or a `config` that does not parse.
+fn may_be_replaced(e: &Error) -> bool {
+    match e.class() {
+        ErrorClass::Filesystem => e.message().starts_with("could not read (expected"),
+        ErrorClass::Config => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::*;
 
-    /// A reader beside an owner that keeps replacing `config` by a longer and
-    /// a shorter one, as a volume's forks come and go, never fails.
-    /// Mutation: make the first attempt the only one → red.
+    fn section(branch: &str) -> String {
+        format!("[branch \"{branch}\"]\n\tremote = .\n\tmerge = refs/heads/root\n")
+    }
+
+    /// A reader beside an owner that keeps replacing `config`, as a volume's
+    /// forks come and go, never fails, until the race has been met both ways:
+    /// a shorter file, and a longer one cut inside a section's header.
+    /// Mutations: make the first attempt the only one, or drop either class
+    /// → red.
     #[test]
-    fn a_config_replaced_by_a_shorter_one_never_fails_a_reader() {
+    fn a_config_replaced_under_the_opening_never_fails_a_reader() {
         crate::init();
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store.git");
-        let repo = git2::Repository::init_bare(&store).unwrap();
+        let repo = Repository::init_bare(&store).unwrap();
         let object = repo.blob(b"row\n").unwrap();
         repo.reference("refs/agentfs/row", object, false, "")
             .unwrap();
-        let short = std::fs::read_to_string(store.join("config")).unwrap();
-        let long = format!("{short}[branch \"fork\"]\n\tremote = .\n\tmerge = refs/heads/root\n");
+        let base = std::fs::read_to_string(store.join("config")).unwrap();
+        let short = format!("{base}{}", section("fork-10"));
+        // At the short one's size, this ends one byte into the last header.
+        let long = format!("{base}{}{}", section("fork-1"), section("fork-10"));
         let done = AtomicBool::new(false);
-        let (mut reads, mut bare_failures) = (0, 0);
-        std::thread::scope(|scope| {
+        let (mut shorter, mut cut) = (0, 0);
+        let outcome = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     for text in [&long, &short] {
@@ -73,42 +86,39 @@ mod tests {
                     }
                 }
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            // Until the race has been met often enough to prove something.
-            let outcome = loop {
-                if bare_failures >= 20 || std::time::Instant::now() > deadline {
-                    break Ok(());
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut outcome = Ok(());
+            while outcome.is_ok() && (shorter < 20 || cut < 20) && Instant::now() < deadline {
+                match Repository::open_bare(&store) {
+                    Ok(_) => {}
+                    Err(e) if e.class() == ErrorClass::Config => cut += 1,
+                    Err(e) if may_be_replaced(&e) => shorter += 1,
+                    Err(e) => outcome = Err(format!("a failure of another kind: {e:?}")),
                 }
-                if let Err(e) = git2::Repository::open_bare(&store) {
-                    assert!(is_short_read(&e), "another failure: {e:?}");
-                    bare_failures += 1;
+                let read = open_shared(&store).and_then(|r| r.refname_to_id("refs/agentfs/row"));
+                if read.as_ref() != Ok(&object) {
+                    outcome = Err(format!("the reader failed: {read:?}"));
                 }
-                match read_shared(&store, |repo| repo.refname_to_id("refs/agentfs/row")) {
-                    Ok(read) => assert_eq!(read, object),
-                    Err(e) => break Err(e),
-                }
-                reads += 1;
-            };
+            }
             done.store(true, Ordering::Relaxed);
-            outcome.unwrap();
+            outcome
         });
-        assert!(bare_failures > 0, "the race was never met in {reads} reads");
+        outcome.unwrap();
+        assert!(
+            shorter > 0 && cut > 0,
+            "not met both ways: {shorter}, {cut}"
+        );
     }
 
-    /// Any other failure is answered at once, not tried again.
+    /// A `config` that is really damaged, and a missing store, still fail.
     #[test]
-    fn another_failure_is_answered_at_once() {
+    fn a_damaged_config_and_a_missing_store_still_fail() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store.git");
-        assert!(read_shared(&store, |_| Ok(())).is_err());
-        crate::init();
-        git2::Repository::init_bare(&store).unwrap();
-        let runs = std::cell::Cell::new(0);
-        let missing = read_shared(&store, |repo| {
-            runs.set(runs.get() + 1);
-            repo.refname_to_id("refs/heads/none")
-        });
-        assert_eq!(missing.unwrap_err().code(), git2::ErrorCode::NotFound);
-        assert_eq!(runs.get(), 1);
+        assert!(open_shared(&store).is_err());
+        Repository::init_bare(&store).unwrap();
+        std::fs::write(store.join("config"), "[core").unwrap();
+        let e = open_shared(&store).err().unwrap();
+        assert_eq!(e.class(), ErrorClass::Config);
     }
 }

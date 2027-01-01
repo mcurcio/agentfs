@@ -12,10 +12,10 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
-- **`patch status` or a producer's push could fail once in a while for no
-  reason.** Each reads a served volume's history with no lock, and a fork that
-  ended in that instant made a file shorter under the read, which came back as
-  an I/O error. The read is now made again.
+- **`patch status`, a producer's push or a live patch could fail once in a
+  while for no reason.** Each opens a served volume's history while it is
+  written, and a fork that began or ended in that instant replaced a file under
+  the read, which came back as an I/O error. The store is now opened again.
 
 - **The git server's clean-up of a large repository read it many times over.**
   Once the newer packs held half the objects of the largest, git merged
