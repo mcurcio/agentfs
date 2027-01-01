@@ -11,20 +11,30 @@
 //! what differs, so a start, a move to another node or a lost answer is made
 //! good by the next call. What was asked is kept in memory to ask less.
 //! GitHub keeps no Deployment unique, so each one a commit has in the
-//! environment, whoever made it, gets the status.
+//! environment, whoever made it, gets the status. A `failure` there is final,
+//! as a refusal is: the refused change of a pull request of several may be
+//! older than those shown.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::branch::{Change, ChangeStatus, HostStatus, HostUntold};
 use agentfs_contracts::replication::{CommitId, RemoteSpec};
 use serde_json::{Value, json};
 
-use crate::credentials::{CredentialFile, github_api};
+use crate::credentials::CredentialFile;
+use crate::program::percent_encode;
 use crate::remote_url::{self, Transport};
 
 /// The longest one request takes.
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long GitHub may take to know which pull request a commit came from:
+/// asked again after it, a commit still with none was pushed without one.
+const LATE: Duration = Duration::from_secs(30);
+
+/// The longest wait GitHub is granted; its limits are by the hour.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
 /// The most Deployments one page lists.
 const PAGE: usize = 100;
@@ -40,21 +50,29 @@ pub struct NoGitHub(String);
 /// One repository's Deployments in one environment.
 pub struct GitHub {
     agent: ureq::Agent,
-    /// The repository's API: `https://api.github.com/repos/<owner>/<name>`.
-    repo: String,
+    /// `<owner>/<name>`.
+    repository: String,
     /// Its page.
     site: String,
     branch: String,
     environment: String,
     login: Login,
-    /// The commit each change is shown on, once known.
-    shown_on: HashMap<CommitId, String>,
+    /// Where each change is shown, once asked.
+    shown_on: HashMap<CommitId, ShownOn>,
+    /// [`LATE`], but in a test.
+    late: Duration,
     /// What each commit was last told, or already said.
     told: HashMap<String, State>,
 }
 
-/// Where the token comes from, read again for each request.
-type Login = Box<dyn Fn() -> Result<String, String> + Send>;
+/// The API's URL and the token for it, read again for each request.
+type Login = Box<dyn Fn() -> Result<(String, String), String> + Send>;
+
+enum ShownOn {
+    Commit(String),
+    /// No pull request was known then.
+    NoneAt(Instant),
+}
 
 /// A Deployment's state, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,32 +134,30 @@ impl GitHub {
         let path = repository(url).ok_or_else(|| {
             NoGitHub("the remote's url is not https://<host>/<owner>/<repository>".into())
         })?;
-        let (Some(api), Some(host)) = (github_api(url), remote_url::authority(url)) else {
+        let Some(host) = remote_url::authority(url) else {
             return Err(NoGitHub("the remote's url names no host".into()));
         };
         let agent = crate::http::agent(spec, TIMEOUT).map_err(|e| NoGitHub(e.to_string()))?;
         let file = CredentialFile::new(file, url);
-        let (remote, login_api) = (url.to_owned(), api.clone());
+        let remote = url.to_owned();
         Ok(Self {
             agent,
-            repo: format!("{api}/repos/{path}"),
             site: format!("https://{host}/{path}"),
+            repository: path,
             branch: branch.to_owned(),
             environment: environment.to_owned(),
-            login: Box::new(move || {
-                file.github_token(&remote, &login_api)
-                    .map_err(|e| e.to_string())
-            }),
+            login: Box::new(move || file.github(&remote).map_err(|e| e.to_string())),
             shown_on: HashMap::new(),
+            late: LATE,
             told: HashMap::new(),
         })
     }
 
     /// One request of the repository's `path`, a `POST` with a `body`.
     fn call(&self, path: &str, body: Option<&Value>) -> Result<Value, Failed> {
-        let url = format!("{}/{path}", self.repo);
+        let (api, token) = (self.login)()?;
+        let url = format!("{api}/repos/{}/{path}", self.repository);
         let failed = |e: &dyn std::fmt::Display| format!("{url}: {e}");
-        let token = (self.login)().map_err(|e| failed(&e))?;
         let headers = [
             ("Authorization", format!("Bearer {token}")),
             ("Accept", "application/vnd.github+json".to_owned()),
@@ -176,34 +192,47 @@ impl GitHub {
             return Ok(read.map_err(|e| failed(&e))?);
         }
         let said = read.ok();
-        let said = said.as_ref().and_then(|said| said["message"].as_str());
+        let said = match status {
+            300..400 => Some("moved: the remote's url has to name where it is now"),
+            _ => said.as_ref().and_then(|said| said["message"].as_str()),
+        };
         let why = failed(&format!("{status}: {}", said.unwrap_or("no reason given")));
         Err(match status {
             409 | 422 => Failed::Change(why),
             _ => Failed::All(HostUntold {
                 why,
-                retry_after: asked.or(spent),
+                retry_after: asked.or(spent).map(|wait| wait.min(LONGEST_WAIT)),
             }),
         })
     }
 
     /// The commit whose Deployment shows `change`: the newest one of the
-    /// pull request that merged it into the branch.
-    fn shown_on(&mut self, change: &Change) -> Result<String, Failed> {
-        if let Some(commit) = self.shown_on.get(&change.commit) {
-            return Ok(commit.clone());
-        }
+    /// pull request that merged it into the branch, else its own. None while
+    /// GitHub may still come to know of a pull request, or the change waits.
+    fn shown_on(&mut self, change: &Change) -> Result<Option<String>, Failed> {
+        let missed = match self.shown_on.get(&change.commit) {
+            Some(ShownOn::Commit(commit)) => return Ok(Some(commit.clone())),
+            Some(ShownOn::NoneAt(at)) if at.elapsed() < self.late => return Ok(None),
+            Some(ShownOn::NoneAt(_)) => true,
+            None => false,
+        };
         let pulls = self.call(&format!("commits/{}/pulls", change.commit), None)?;
         let merged = pulls.as_array().into_iter().flatten().find(|pull| {
             pull["merged_at"].is_string() && pull["base"]["ref"] == self.branch.as_str()
         });
-        let head = merged.and_then(|pull| pull["head"]["sha"].as_str());
-        let commit = head.map_or_else(|| change.commit.to_string(), str::to_owned);
-        // GitHub may not know a merge's pull request at once.
-        if head.is_some() || change.status != ChangeStatus::Waiting {
-            self.shown_on.insert(change.commit, commit.clone());
-        }
-        Ok(commit)
+        let own = || change.commit.to_string();
+        let commit = match merged.and_then(|pull| pull["head"]["sha"].as_str()) {
+            Some(head) => head.to_owned(),
+            None if missed && change.status != ChangeStatus::Waiting => own(),
+            None => {
+                let none = ShownOn::NoneAt(Instant::now());
+                self.shown_on.insert(change.commit, none);
+                return Ok(None);
+            }
+        };
+        let known = ShownOn::Commit(commit.clone());
+        self.shown_on.insert(change.commit, known);
+        Ok(Some(commit))
     }
 
     /// The Deployments of `commit` in the environment.
@@ -211,7 +240,7 @@ impl GitHub {
         let found = self.call(
             &format!(
                 "deployments?sha={commit}&environment={}&per_page={PAGE}",
-                encode(&self.environment)
+                percent_encode(&self.environment)
             ),
             None,
         )?;
@@ -231,23 +260,38 @@ impl GitHub {
             })),
         )?;
         let id = made["id"].as_u64();
-        Ok(id.ok_or_else(|| format!("{}: a deployment with no id", self.repo))?)
+        Ok(id.ok_or_else(|| format!("{}: a deployment with no id", self.repository))?)
     }
 
-    /// `status` shown on `commit`.
-    fn tell(&self, commit: &str, state: State, status: &ChangeStatus) -> Result<(), Failed> {
-        let mut deployments = self.deployments(commit)?;
-        if deployments.is_empty() {
-            deployments.push(self.deploy(commit)?);
+    /// `status` shown on `commit`; the state GitHub shows now.
+    fn tell(
+        &self,
+        commit: &str,
+        state: State,
+        status: &ChangeStatus,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<State, Failed> {
+        let path = |id: u64| format!("deployments/{id}/statuses");
+        let deployments = self.deployments(commit)?;
+        if deployments.is_empty() && !stopped() {
+            let id = self.deploy(commit)?;
+            self.call(&path(id), Some(&self.status(state, status)))?;
+            return Ok(state);
         }
+        let mut shown = state;
         for id in deployments {
-            let path = format!("deployments/{id}/statuses");
-            let newest = self.call(&format!("{path}?per_page=1"), None)?;
-            if newest[0]["state"] != state.name() {
-                self.call(&path, Some(&self.status(state, status)))?;
+            if stopped() {
+                break;
+            }
+            let newest = self.call(&format!("{}?per_page=1", path(id)), None)?;
+            let newest = &newest[0]["state"];
+            if *newest == State::Failure.name() {
+                shown = State::Failure;
+            } else if *newest != state.name() {
+                self.call(&path(id), Some(&self.status(state, status)))?;
             }
         }
-        Ok(())
+        Ok(shown)
     }
 
     fn status(&self, state: State, status: &ChangeStatus) -> Value {
@@ -272,17 +316,27 @@ impl GitHub {
 }
 
 impl HostStatus for GitHub {
-    fn show(&mut self, changes: &[Change], stopped: &dyn Fn() -> bool) -> Result<(), HostUntold> {
-        let mut untold = None;
+    fn show(
+        &mut self,
+        changes: &[Change],
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Duration>, HostUntold> {
+        let (mut again, mut untold) = (None, None);
+        self.shown_on
+            .retain(|commit, _| changes.iter().any(|change| change.commit == *commit));
         // Rebased, one pull request is several changes: the worst speaks
         // for it, the newest of those as bad.
         let mut wanted: Vec<(String, State, &ChangeStatus)> = Vec::new();
         for change in changes {
             if stopped() {
-                return Ok(());
+                return Ok(None);
             }
             let commit = match self.shown_on(change) {
-                Ok(commit) => commit,
+                Ok(Some(commit)) => commit,
+                Ok(None) => {
+                    again = Some(self.late);
+                    continue;
+                }
                 // The host no longer has the commit: there is nothing to
                 // show it on.
                 Err(Failed::Change(_)) => continue,
@@ -299,16 +353,19 @@ impl HostStatus for GitHub {
                 None => wanted.push((commit, state, &change.status)),
             }
         }
+        self.told
+            .retain(|commit, _| wanted.iter().any(|(at, ..)| at == commit));
         for (commit, state, status) in wanted {
-            if self.told.get(&commit) == Some(&state) {
+            let told = self.told.get(&commit).copied();
+            if told == Some(state) || told == Some(State::Failure) {
                 continue;
             }
             if stopped() {
-                return Ok(());
+                return Ok(None);
             }
-            match self.tell(&commit, state, status) {
-                Ok(()) => {
-                    self.told.insert(commit, state);
+            match self.tell(&commit, state, status, stopped) {
+                Ok(shown) => {
+                    self.told.insert(commit, shown);
                 }
                 Err(Failed::Change(why)) => {
                     untold.get_or_insert(HostUntold {
@@ -319,7 +376,7 @@ impl HostStatus for GitHub {
                 Err(Failed::All(why)) => return Err(why),
             }
         }
-        untold.map_or(Ok(()), Err)
+        untold.map_or(Ok(again), Err)
     }
 }
 
@@ -338,17 +395,6 @@ fn repository(url: &str) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
     (word(owner) && word(name)).then(|| path.to_owned())
-}
-
-/// `text` in a URL's query: its unreserved characters, every other byte
-/// percent-encoded.
-fn encode(text: &str) -> String {
-    let byte = |b: u8| match b {
-        b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
-        b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
-        b => format!("%{b:02X}"),
-    };
-    text.bytes().map(byte).collect()
 }
 
 /// `text`, its end cut where it is longer than GitHub takes.
@@ -489,14 +535,16 @@ mod tests {
         GitHub {
             agent: ureq::Agent::config_builder()
                 .http_status_as_error(false)
+                .max_redirects(0)
                 .build()
                 .new_agent(),
-            repo: format!("{host}/repos/o/r"),
+            repository: "o/r".into(),
             site: "https://github.com/o/r".into(),
             branch: "main".into(),
             environment: "live site".into(),
-            login: Box::new(|| Ok("a-token".into())),
+            login: Box::new(move || Ok((host.clone(), "a-token".into()))),
             shown_on: HashMap::new(),
+            late: Duration::ZERO,
             told: HashMap::new(),
         }
     }
@@ -523,6 +571,14 @@ mod tests {
         json!({ "merged_at": merged, "base": { "ref": base }, "head": { "sha": head } })
     }
 
+    /// `commit` came from a merged pull request whose newest commit is
+    /// `head`.
+    fn merged(fake: &Arc<Mutex<Fake>>, commit: u8, head: &str) {
+        let pulls = json!([pull(head, "main", Some("2027-01-01"))]);
+        let mut fake = fake.lock().unwrap();
+        fake.pulls.insert(c(commit).to_string(), pulls);
+    }
+
     const GO_ON: &dyn Fn() -> bool = &|| false;
 
     /// A merged pull request's newest commit shows the change, whatever other
@@ -542,9 +598,11 @@ mod tests {
         let waiting = [change(1, ChangeStatus::Waiting)];
         github.show(&waiting, GO_ON).unwrap();
         let why = "x".repeat(200);
-        github
-            .show(&[change(1, live(7)), change(2, refused(8, &why))], GO_ON)
-            .unwrap();
+        let changes = [change(1, live(7)), change(2, refused(8, &why))];
+        // GitHub may yet know of a pull request the second came from.
+        assert!(github.show(&changes, GO_ON).unwrap().is_some());
+        assert_eq!(fake.lock().unwrap().deployments.len(), 1);
+        assert_eq!(github.show(&changes, GO_ON), Ok(None));
         let fake = fake.lock().unwrap();
         assert_eq!(
             fake.says("head"),
@@ -559,24 +617,74 @@ mod tests {
         assert!(fake.tokens.iter().all(|token| token == "Bearer a-token"));
     }
 
+    /// A pull request GitHub knows of late still shows the change, and it is
+    /// asked no sooner than it may know more; a waiting change that has none
+    /// is shown nowhere.
+    #[test]
+    fn a_pull_request_known_late_still_shows_the_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let mut github = serve(&fake);
+        for _ in 0..3 {
+            let waiting = [change(1, ChangeStatus::Waiting)];
+            assert!(github.show(&waiting, GO_ON).unwrap().is_some());
+        }
+        github.late = LATE;
+        let asked = fake.lock().unwrap().asked.len();
+        merged(&fake, 1, "head");
+        let now = [change(1, live(7))];
+        assert_eq!(github.show(&now, GO_ON), Ok(Some(LATE)));
+        assert_eq!(fake.lock().unwrap().asked.len(), asked);
+        github.late = Duration::ZERO;
+        assert_eq!(github.show(&now, GO_ON), Ok(None));
+        let fake = fake.lock().unwrap();
+        assert_eq!(fake.says("head"), [[("success", "Live")]]);
+        assert_eq!(fake.deployments.len(), 1);
+    }
+
+    /// A refusal stays shown once the refused change is older than those
+    /// told, whether this or an earlier host showed it.
+    #[test]
+    fn a_refusal_is_final() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        for n in [1, 2] {
+            merged(&fake, n, "head");
+        }
+        let mut github = serve(&fake);
+        let both = [change(1, refused(7, "no")), change(2, live(7))];
+        github.show(&both, GO_ON).unwrap();
+        github.show(&both[1..], GO_ON).unwrap();
+        serve(&fake).show(&both[1..], GO_ON).unwrap();
+        let fake = fake.lock().unwrap();
+        assert_eq!(fake.says("head"), [[("failure", "Not live: no")]]);
+    }
+
     /// Rebased, a pull request is several changes: the worst speaks for it,
     /// whichever of them was told last.
     #[test]
     fn the_worst_of_a_pull_requests_changes_speaks_for_it() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         for n in [1, 2] {
-            let pulls = json!([pull("head", "main", Some("2027-01-01"))]);
-            fake.lock().unwrap().pulls.insert(c(n).to_string(), pulls);
+            merged(&fake, n, "head");
         }
         let mut github = serve(&fake);
         let second = |status| [change(1, live(7)), change(2, status)];
         github.show(&second(ChangeStatus::Waiting), GO_ON).unwrap();
         github.show(&second(refused(8, "no")), GO_ON).unwrap();
+        for n in [3, 4, 5] {
+            merged(&fake, n, "another");
+        }
+        let three = [
+            change(3, refused(8, "older")),
+            change(4, refused(8, "newer")),
+            change(5, live(8)),
+        ];
+        github.show(&three, GO_ON).unwrap();
         let fake = fake.lock().unwrap();
         assert_eq!(
             fake.says("head"),
             [[("queued", "Not live yet"), ("failure", "Not live: no")]]
         );
+        assert_eq!(fake.says("another"), [[("failure", "Not live: newer")]]);
     }
 
     /// Every Deployment of the commit gets the status, one that says it
@@ -590,6 +698,7 @@ mod tests {
             let one = (at.clone(), "live site".to_owned(), states);
             fake.lock().unwrap().deployments.push(one);
         }
+        merged(&fake, 1, &at);
         let mut github = serve(&fake);
         github.show(&[change(1, live(7))], GO_ON).unwrap();
         let asked = fake.lock().unwrap().asked.len();
@@ -607,6 +716,9 @@ mod tests {
     #[test]
     fn a_refusal_costs_what_it_is_about() {
         let fake = Arc::new(Mutex::new(Fake::default()));
+        for n in [1, 2] {
+            merged(&fake, n, &c(n).to_string());
+        }
         let mut github = serve(&fake);
         let changes = [change(1, live(7)), change(2, live(7))];
         let refuse = |refusal| fake.lock().unwrap().refuse = refusal;
@@ -631,6 +743,13 @@ mod tests {
         refuse(Some(("", limit)));
         let wait = github.show(&changes, GO_ON).unwrap_err().retry_after;
         assert!(wait > Some(Duration::from_secs(500)), "{wait:?}");
+
+        refuse(Some(("", "429 Too Many Requests\r\nRetry-After: 86400")));
+        let wait = github.show(&changes, GO_ON).unwrap_err().retry_after;
+        assert_eq!(wait, Some(LONGEST_WAIT));
+        refuse(Some(("", "301 Moved Permanently\r\nLocation: /else")));
+        let untold = github.show(&changes, GO_ON).unwrap_err();
+        assert!(untold.why.contains("the remote's url"), "{untold}");
 
         refuse(None);
         let asked = fake.lock().unwrap().asked.len();
@@ -671,7 +790,7 @@ mod tests {
                 },
                 proxy: None,
             };
-            GitHub::bind(&spec).unwrap().map(|github| github.repo)
+            GitHub::bind(&spec).unwrap().map(|github| github.site)
         };
         for (url, login) in [
             ("ssh://git@github.com/o/r.git", true),
@@ -684,10 +803,8 @@ mod tests {
             assert!(bind(url, login).is_err(), "{url}");
         }
         if cfg!(feature = "https") {
-            let github = "https://api.github.com/repos/o/r";
-            assert_eq!(bind("https://github.com/o/r.git", true).unwrap(), github);
-            let own = "https://git.example:8443/api/v3/repos/o/r";
-            assert_eq!(bind("https://git.example:8443/o/r/", true).unwrap(), own);
+            let site = bind("https://git.example:8443/o/r.git/", true).unwrap();
+            assert_eq!(site, "https://git.example:8443/o/r");
         }
     }
 
@@ -697,18 +814,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("login");
         std::fs::write(&path, "username=x-access-token\npassword=tok\n").unwrap();
-        let remote = "https://github.com/o/r.git";
-        let file = CredentialFile::new(&path, remote);
-        let api = github_api(remote).unwrap();
-        assert_eq!(file.github_token(remote, &api).unwrap(), "tok");
-        for api in [
-            "https://api.github.com.example",
-            "https://github.com/api/v3",
+        for (host, api) in [
+            ("github.com", "https://api.github.com"),
+            ("octo.ghe.com", "https://api.octo.ghe.com"),
+            ("git.example:8443", "https://git.example:8443/api/v3"),
         ] {
-            assert!(file.github_token(remote, api).is_err(), "{api}");
+            let remote = format!("https://{host}/o/r.git");
+            let file = CredentialFile::new(&path, &remote);
+            assert_eq!(file.github(&remote).unwrap(), (api.into(), "tok".into()));
+            assert!(file.github("https://else.example/o/r.git").is_err());
         }
-        let other = "https://git.example/o/r.git";
-        let api = github_api(other).unwrap();
-        assert!(file.github_token(other, &api).is_err());
     }
 }

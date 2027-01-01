@@ -164,14 +164,20 @@ pub enum ChangeStatus {
 /// the branch and decides nothing: telling it again changes nothing, and a
 /// host that hears nothing leaves the branch as true as before.
 pub trait HostStatus: Send {
-    /// Shows each of `changes`, oldest first and all of them each time: a
-    /// host that shows several as one needs them together. Returns early
-    /// once `stopped`.
+    /// Shows each of `changes`, the branch's recent ones, oldest first, and
+    /// all of those each time: a host that shows several as one needs them
+    /// together. Answers how long until it is to be called again with the
+    /// same ones, where it cannot tell yet how to show them all; none where
+    /// it is done. Returns early once `stopped`.
     ///
     /// # Errors
     ///
     /// [`HostUntold`]: some are not shown; all are told again later.
-    fn show(&mut self, changes: &[Change], stopped: &dyn Fn() -> bool) -> Result<(), HostUntold>;
+    fn show(
+        &mut self,
+        changes: &[Change],
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Duration>, HostUntold>;
 }
 
 /// Why a host does not show every change.

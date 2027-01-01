@@ -903,8 +903,8 @@ fn owner_in(message: &str) -> TipOwner {
 }
 
 /// `text` with every byte but RFC 3986's unreserved ones percent-encoded,
-/// as a URL's userinfo carries it.
-fn percent_encode(text: &str) -> String {
+/// as a URL's userinfo and a query's value carry it.
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

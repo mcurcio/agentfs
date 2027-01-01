@@ -198,11 +198,15 @@ for a remote that is no `https://<host>/<owner>/<repository>`, has no
 It implements `HostStatus` (`agentfs_contracts::branch`): `show(changes,
 stopped)` takes every recent change and its status (`Waiting`, `Live`,
 `Refused`) and sets a Deployment's status for each that GitHub shows otherwise
-([on GitHub](../branches.md#on-github)). `HostUntold` says why it did not,
-with the wait GitHub asked for. It keeps nothing but what it asked, in memory.
+([on GitHub](../branches.md#on-github)). Its answer is the wait before it is to
+be called with the same changes again: 30 seconds where GitHub names no pull
+request for one yet, else none. `HostUntold` says why it did not show one,
+with the wait GitHub asked for, at most an hour. It keeps what it asked and
+told in memory, and asks GitHub again after a start.
 
-The API of `github.com` is at `api.github.com`, that of an Enterprise Server
-at `/api/v3` on its own host. It is the one host the remote's login goes to
+The API of `github.com` is at `api.github.com`, that of `<name>.ghe.com` at
+`api.<name>.ghe.com`, that of an Enterprise Server at `/api/v3` on its own
+host. It is the one host the remote's login goes to
 beside the remote's own. Each request ends in 15 seconds, by the remote's CA
 and proxy, and a redirect is never followed.
 

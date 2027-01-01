@@ -622,12 +622,13 @@ fn files_branch(
     agentfs_rules::FilePatterns::parse(patterns)
         .map_err(|e| ("agentfsFilesPattern", e.value().to_owned(), e.to_string()))?;
     if let Some(name) = environment.as_ref().filter(|name| {
-        name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control)
+        name.trim().is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control)
     }) {
         return Err((
             "agentfsGithubEnvironment",
             name.clone(),
-            "not the name of a GitHub environment: 1 to 255 bytes, such as production".to_owned(),
+            "not the name of a GitHub environment: 1 to 255 characters, such as production"
+                .to_owned(),
         ));
     }
     Ok(Some(FilesBranch {

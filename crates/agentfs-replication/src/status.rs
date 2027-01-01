@@ -16,8 +16,8 @@ use crate::branch::verdicts;
 /// The most changes read: one older keeps what it was last told.
 pub const RECENT: usize = 100;
 
-/// The newest [`RECENT`] changes, oldest first. `publishes` are agentfs's
-/// commits with their messages and `waiting` the changes no publish is made
+/// The newest [`RECENT`] changes, oldest first. `publishes` are the volume's
+/// own commits with their messages and `waiting` the changes no publish is made
 /// on yet, each newest first. A publish is made only once every change
 /// beneath it is settled, so a change beneath one that none tells of is left
 /// out: what became of it is not known.
@@ -52,7 +52,15 @@ pub fn changes(publishes: &[(CommitId, String)], waiting: &[CommitId]) -> Vec<Ch
 mod tests {
     use super::*;
     use crate::branch::message;
-    use agentfs_contracts::branch::{BranchVerdict, Told};
+    use agentfs_contracts::branch::{BranchVerdict, Place, Told};
+
+    fn place() -> Place {
+        Place {
+            remote: "origin".into(),
+            branch: "main".into(),
+            folder: "config".into(),
+        }
+    }
 
     fn c(n: u8) -> CommitId {
         CommitId::from_bytes([n; 20])
@@ -72,8 +80,13 @@ mod tests {
         let held = BranchVerdict::Conflict {
             paths: vec!["a".into()],
         };
-        let first = message(c(90), &[told(1, BranchVerdict::Landed), told(2, held)], &[]);
-        let second = message(c(91), &[told(4, BranchVerdict::Landed)], &[]);
+        let first = message(
+            &place(),
+            c(90),
+            &[told(1, BranchVerdict::Landed), told(2, held)],
+            &[],
+        );
+        let second = message(&place(), c(91), &[told(4, BranchVerdict::Landed)], &[]);
         let publishes = [(c(20), second), (c(10), first)];
         let read = changes(&publishes, &[c(6), c(5)]);
         let commits: Vec<CommitId> = read.iter().map(|change| change.commit).collect();

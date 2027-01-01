@@ -141,22 +141,15 @@ impl CredentialFile {
         })
     }
 
-    /// The token for the API of the GitHub host the file is bound to, the
-    /// one host a credential goes to beside its own: refuses any `api` but
-    /// [`github_api`]'s.
-    pub(crate) fn github_token(
-        &self,
-        remote_url: &str,
-        api: &str,
-    ) -> Result<String, CredentialError> {
-        let expected = github_api(remote_url);
-        if expected.as_deref() != Some(api) {
-            return Err(CredentialError::HostMismatch {
-                expected: expected.as_deref().and_then(authority),
-                got: authority(api),
-            });
-        }
-        Ok(self.credential_for(remote_url, None)?.password)
+    /// Where the API of the GitHub host the file is bound to is, and the
+    /// token for it: the one host a credential goes to beside its own.
+    pub(crate) fn github(&self, remote_url: &str) -> Result<(String, String), CredentialError> {
+        let token = self.credential_for(remote_url, None)?.password;
+        let api = github_api(remote_url).ok_or(CredentialError::HostMismatch {
+            expected: None,
+            got: None,
+        })?;
+        Ok((api, token))
     }
 
     /// How many times the file has been read and parsed.
@@ -173,13 +166,15 @@ impl CredentialFile {
 }
 
 /// Where the API of a GitHub host is, for a remote at `url`: `github.com`'s
-/// is a host of its own, an Enterprise Server's is under its own. None for
-/// a URL with no host.
+/// and a `<name>.ghe.com`'s are hosts of their own, an Enterprise Server's is
+/// under its own. None for a URL with no host.
 pub(crate) fn github_api(url: &str) -> Option<String> {
     let host = authority(url)?;
-    Some(match host.strip_suffix(":443").unwrap_or(&host) {
-        "github.com" => "https://api.github.com".to_owned(),
-        host => format!("https://{host}/api/v3"),
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    Some(if host == "github.com" || host.ends_with(".ghe.com") {
+        format!("https://api.{host}")
+    } else {
+        format!("https://{host}/api/v3")
     })
 }
 

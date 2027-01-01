@@ -331,7 +331,7 @@ const FENCED: &str = "another host holds the home's line; it follows the branch"
 
 impl Worker {
     fn run(mut self) {
-        self.reporter = Reporter::start(&self.spec, &self.kept, self.retry);
+        self.reporter = Reporter::start(&self.spec, self.place.clone(), &self.kept, self.retry);
         let mut bound = None;
         let mut failures = 0u32;
         // The branch's newest commit as last read; none before a read.
@@ -547,7 +547,7 @@ impl Worker {
                     let retries = self.retries(bound, &row)?;
                     let tree = self.plain(&bound.repo, version)?;
                     let at = now();
-                    let message = branch::message(version, &row.untold, &retries);
+                    let message = branch::message(&self.place, version, &row.untold, &retries);
                     let commit = bound
                         .repo
                         .publish(on, &self.files.folder, tree, &message, at)?;
@@ -618,7 +618,7 @@ impl Worker {
             let recording = self.recording()?;
             shown.tree(&recording, &bound.repo, publish.version)?
         };
-        let message = branch::message(publish.version, &row.untold, &publish.retries);
+        let message = branch::message(&self.place, publish.version, &row.untold, &publish.retries);
         let folder = &self.files.folder;
         let made = bound
             .repo
@@ -682,7 +682,13 @@ impl Worker {
         ))?;
         let theirs = repo.changes(settled.commit, judged.commit, &self.files.folder)?;
         let did = if theirs.is_empty() {
-            Did::Elsewhere
+            // One that leaves the folder as it was, such as one that takes
+            // back a path that was refused, is live as it is.
+            if judged.also.is_empty() && !repo.changed(judged.commit, &self.files.folder)? {
+                Did::Elsewhere
+            } else {
+                Did::Unrecordable { lost: Vec::new() }
+            }
         } else {
             let recording = self.recording()?;
             let theirs = self.shown.admit(&recording, settled.beneath, theirs)?;

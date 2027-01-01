@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use agentfs_contracts::branch::{Change, FilesBranch, HostStatus, HostUntold};
+use agentfs_contracts::branch::{HostStatus, HostUntold, Place};
+use agentfs_contracts::paths::TreeName;
 use agentfs_contracts::replication::{CommitId, RemoteSpec, RetrySchedule};
 use agentfs_engine::plain::{PlainError, PlainRepo};
-use agentfs_replication::status;
+use agentfs_replication::{branch, status};
 use agentfs_transport::github::GitHub;
 
 /// The running thread's other end; dropped, the thread ends after the call
@@ -39,34 +40,37 @@ impl Desk {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The commit left, once there is one and `rest` has passed; none once
-    /// stopped.
-    fn take(&self, rest: Duration) -> Option<CommitId> {
+    /// The commit to look at next, once `rest` has passed: the one left, or
+    /// that of `again` when its wait is over. None once stopped.
+    fn take(&self, rest: Duration, again: Option<(CommitId, Duration)>) -> Option<CommitId> {
         let from = Instant::now();
         let mut slot = self.slot();
         loop {
             if slot.stopped {
                 return None;
             }
-            let left = rest.saturating_sub(from.elapsed());
-            slot = if slot.tip.is_none() {
-                self.changed
+            let wait = match (slot.tip, again) {
+                (Some(_), _) => Some(rest),
+                (None, Some((_, wait))) => Some(wait.max(rest)),
+                (None, None) => None,
+            };
+            let left = wait.map(|wait| wait.saturating_sub(from.elapsed()));
+            slot = match left {
+                Some(Duration::ZERO) => {
+                    return slot.tip.take().or(again.map(|(tip, _)| tip));
+                }
+                Some(left) => {
+                    self.changed
+                        .wait_timeout(slot, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .changed
                     .wait(slot)
-                    .unwrap_or_else(PoisonError::into_inner)
-            } else if left.is_zero() {
-                return slot.tip.take();
-            } else {
-                self.changed
-                    .wait_timeout(slot, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
+                    .unwrap_or_else(PoisonError::into_inner),
             };
         }
-    }
-
-    /// `tip` left again, unless a newer one is there.
-    fn again(&self, tip: CommitId) {
-        self.slot().tip.get_or_insert(tip);
     }
 }
 
@@ -74,15 +78,18 @@ impl Reporter {
     /// The reporter of `spec`'s files branch, whose repository is at `kept`;
     /// none where its settings name no place to tell, or one that cannot be
     /// told, which is said and costs the status alone.
-    pub(crate) fn start(spec: &RemoteSpec, kept: &Path, retry: RetrySchedule) -> Option<Self> {
-        let files = spec.branch.clone()?;
-        let at = format!("{} {}", spec.name, files.branch);
+    pub(crate) fn start(
+        spec: &RemoteSpec,
+        place: Place,
+        kept: &Path,
+        retry: RetrySchedule,
+    ) -> Option<Self> {
+        let at = format!("{} {}", place.remote, place.branch);
+        let folder = spec.branch.as_ref()?.folder.clone();
         let started = GitHub::bind(spec)?
             .map_err(|e| e.to_string())
             .and_then(|host| {
-                let name = format!("tree-status-{}", spec.name);
-                Self::tells(name, Box::new(host), at.clone(), files, kept, retry)
-                    .map_err(|e| e.to_string())
+                Self::tells(Box::new(host), place, folder, kept, retry).map_err(|e| e.to_string())
             });
         started
             .inspect_err(|why| eprintln!("tree StatusRefused: {at}: no change is shown: {why}"))
@@ -90,22 +97,21 @@ impl Reporter {
     }
 
     fn tells(
-        name: String,
         host: Box<dyn HostStatus>,
-        at: String,
-        files: FilesBranch,
+        place: Place,
+        folder: TreeName,
         kept: &Path,
         retry: RetrySchedule,
     ) -> std::io::Result<Self> {
         let desk = Arc::new(Desk::default());
+        let name = format!("tree-status-{}", place.remote);
         let worker = Worker {
             host,
-            at,
-            files,
+            place,
+            folder,
             kept: kept.to_owned(),
             retry,
             desk: Arc::clone(&desk),
-            shown: Vec::new(),
             seen: None,
         };
         std::thread::Builder::new()
@@ -139,37 +145,36 @@ enum Failure {
 
 struct Worker {
     host: Box<dyn HostStatus>,
-    /// The remote and the branch, as a line names them.
-    at: String,
-    files: FilesBranch,
+    place: Place,
+    folder: TreeName,
     /// The branch's repository, opened for each reading and not kept open.
     kept: PathBuf,
     retry: RetrySchedule,
     desk: Arc<Desk>,
-    /// What the host was last told whole.
-    shown: Vec<Change>,
-    /// The commit they were read at.
+    /// The commit the host was last told all of.
     seen: Option<CommitId>,
 }
 
 impl Worker {
     fn run(mut self) {
+        let at = format!("{} {}", self.place.remote, self.place.branch);
         let mut failures = 0u32;
         let mut said = None;
-        let mut rest = Duration::ZERO;
-        while let Some(tip) = self.desk.take(rest) {
+        let (mut rest, mut again) = (Duration::ZERO, None);
+        while let Some(tip) = self.desk.take(rest, again) {
             match self.turn(tip) {
-                Ok(()) => {
+                Ok(later) => {
                     if said.take().is_some() {
-                        eprintln!("tree StatusRecovered: {}", self.at);
+                        eprintln!("tree StatusRecovered: {at}");
                     }
                     failures = 0;
                     rest = Duration::ZERO;
+                    again = later.map(|wait| (tip, wait));
                 }
                 Err(e) => {
                     let why = e.to_string();
                     if said.as_ref() != Some(&why) {
-                        eprintln!("tree StatusFailed: {}: {why}; retried", self.at);
+                        eprintln!("tree StatusFailed: {at}: {why}; retried");
                         said = Some(why);
                     }
                     failures = failures.saturating_add(1);
@@ -178,36 +183,32 @@ impl Worker {
                         Failure::Plain(_) => None,
                     };
                     rest = self.retry.delay(failures).max(asked.unwrap_or_default());
-                    self.desk.again(tip);
+                    again = Some((tip, rest));
                 }
             }
         }
     }
 
-    /// The changes the branch at `tip` tells of, shown where they differ
-    /// from the last ones.
-    fn turn(&mut self, tip: CommitId) -> Result<(), Failure> {
+    /// The changes the branch at `tip` tells of, shown; how long until they
+    /// are to be shown again, where the host asks for that.
+    fn turn(&mut self, tip: CommitId) -> Result<Option<Duration>, Failure> {
         if self.seen == Some(tip) {
-            return Ok(());
+            return Ok(None);
         }
-        let log = PlainRepo::open(&self.kept)?.told(tip, &self.files.folder)?;
+        let own = |message: &str| branch::publishes(message, &self.place);
+        let log = PlainRepo::open(&self.kept)?.told(tip, &self.folder, own)?;
         let changes = status::changes(&log.publishes, &log.waiting);
-        if changes != self.shown {
-            let desk = &self.desk;
-            self.host.show(&changes, &|| desk.slot().stopped)?;
-            self.shown = changes;
-        }
-        self.seen = Some(tip);
-        Ok(())
+        let desk = &self.desk;
+        let later = self.host.show(&changes, &|| desk.slot().stopped)?;
+        self.seen = later.is_none().then_some(tip);
+        Ok(later)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentfs_contracts::branch::{BranchVerdict, ChangeStatus, Told};
-    use agentfs_contracts::name::PublishedName;
-    use agentfs_contracts::paths::TreeName;
+    use agentfs_contracts::branch::{BranchVerdict, Change, ChangeStatus, Told};
     use agentfs_replication::branch::message;
     use std::process::Command;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -217,13 +218,18 @@ mod tests {
     const AGENTFS: &str = "agentfs@localhost";
 
     /// A branch in a repository of its own, its newest commit checked out.
-    struct Branch(tempfile::TempDir);
+    struct Branch(tempfile::TempDir, std::cell::Cell<u32>);
 
     impl Branch {
         fn new() -> Self {
-            let branch = Self(tempfile::tempdir().unwrap());
+            let branch = Self(tempfile::tempdir().unwrap(), 1_800_000_000.into());
             branch.git(PERSON, &["init", "-q", "-b", "main"]);
             branch
+        }
+
+        fn clock(&self) -> u32 {
+            self.1.set(self.1.get() - 60);
+            self.1.get()
         }
 
         fn git(&self, who: &str, args: &[&str]) -> String {
@@ -235,6 +241,8 @@ mod tests {
                 .env("GIT_AUTHOR_EMAIL", who)
                 .env("GIT_COMMITTER_NAME", "x")
                 .env("GIT_COMMITTER_EMAIL", who)
+                // Each commit is older than the one before.
+                .env("GIT_COMMITTER_DATE", format!("@{} +0000", self.clock()))
                 .args(args)
                 .output()
                 .unwrap();
@@ -254,11 +262,19 @@ mod tests {
 
         fn publish(&self, told: &[Told]) -> CommitId {
             let version = CommitId::from_bytes([9; 20]);
-            self.commit(AGENTFS, "config/a", &message(version, told, &[]))
+            self.commit(AGENTFS, "config/a", &message(&place(), version, told, &[]))
         }
 
         fn kept(&self) -> PathBuf {
             self.0.path().join(".git")
+        }
+    }
+
+    fn place() -> Place {
+        Place {
+            remote: "origin".into(),
+            branch: "main".into(),
+            folder: "config".into(),
         }
     }
 
@@ -274,7 +290,7 @@ mod tests {
     /// Hands over each call, and answers it as it is told to.
     struct Host {
         calls: Sender<Vec<Change>>,
-        answers: Receiver<Result<(), HostUntold>>,
+        answers: Receiver<Result<Option<Duration>, HostUntold>>,
     }
 
     impl HostStatus for Host {
@@ -282,38 +298,31 @@ mod tests {
             &mut self,
             changes: &[Change],
             _stopped: &dyn Fn() -> bool,
-        ) -> Result<(), HostUntold> {
+        ) -> Result<Option<Duration>, HostUntold> {
             self.calls.send(changes.to_vec()).unwrap();
-            self.answers.recv().unwrap_or(Ok(()))
+            self.answers.recv().unwrap_or(Ok(None))
         }
     }
 
-    type Answers = Sender<Result<(), HostUntold>>;
+    type Answers = Sender<Result<Option<Duration>, HostUntold>>;
 
     fn reporter(branch: &Branch) -> (Reporter, Receiver<Vec<Change>>, Answers) {
         let (calls, called) = channel();
         let (answer, answers) = channel();
-        let files = FilesBranch {
-            branch: PublishedName::parse("main").unwrap(),
-            folder: TreeName::new("config").unwrap(),
-            check: Duration::from_secs(1),
-            patterns: vec![],
-            github_environment: None,
-        };
+        let folder = TreeName::new("config").unwrap();
         let retry = RetrySchedule {
             base: Duration::from_millis(1),
             cap: Duration::from_millis(1),
         };
         let host = Box::new(Host { calls, answers });
-        let at = "origin main".to_owned();
-        let name = "tree-status-x".to_owned();
-        let reporter = Reporter::tells(name, host, at, files, &branch.kept(), retry).unwrap();
+        let reporter = Reporter::tells(host, place(), folder, &branch.kept(), retry).unwrap();
         (reporter, called, answer)
     }
 
     /// The branch's own commits are told: what a publish says of each, and
-    /// those after it that touch the folder as waiting. A commit elsewhere, a
-    /// merged branch's own commits and one a publish passed over are not.
+    /// those after it that touch the folder as waiting, whatever the commits'
+    /// dates. A commit elsewhere, a merged branch's own commits, one a publish
+    /// passed over and what another volume's publish says are not.
     #[test]
     fn it_tells_what_the_branch_says_of_each_change() {
         let branch = Branch::new();
@@ -334,7 +343,7 @@ mod tests {
         let tip: CommitId = branch.git(PERSON, &["rev-parse", "HEAD"]).parse().unwrap();
 
         let (reporter, called, answer) = reporter(&branch);
-        answer.send(Ok(())).unwrap();
+        answer.send(Ok(None)).unwrap();
         reporter.read(tip);
         let told_now = called.recv_timeout(SOON).unwrap();
         let commits: Vec<CommitId> = told_now.iter().map(|change| change.commit).collect();
@@ -345,14 +354,51 @@ mod tests {
         );
         assert_eq!(told_now[2].status, ChangeStatus::Waiting);
 
-        // A publish with nothing to tell about it asks the host nothing.
         let last = branch.publish(&[told(tip, BranchVerdict::Landed)]);
-        answer.send(Ok(())).unwrap();
+        answer.send(Ok(None)).unwrap();
         reporter.read(last);
         let told_now = called.recv_timeout(SOON).unwrap();
         assert_eq!(told_now[2].status, ChangeStatus::Live { told_by: last });
-        reporter.read(branch.publish(&[]));
+        // Nothing new is read: the host is left alone.
+        reporter.read(last);
         assert!(called.recv_timeout(Duration::from_millis(300)).is_err());
+
+        let other = Place {
+            folder: "other".into(),
+            ..place()
+        };
+        let theirs = told(branch.commit(PERSON, "other/a", "x"), BranchVerdict::Landed);
+        let theirs = message(&other, last, &[theirs], &[]);
+        answer.send(Ok(None)).unwrap();
+        reporter.read(branch.commit(AGENTFS, "other/a", &theirs));
+        assert_eq!(called.recv_timeout(SOON).unwrap(), told_now);
+    }
+
+    /// A host that cannot tell yet is called again with the same changes once
+    /// its wait is over, and one that asks for rest gets it.
+    #[test]
+    fn a_host_is_called_again_when_it_asks() {
+        let wait = Duration::from_millis(400);
+        for first in [
+            Ok(Some(wait)),
+            Err(HostUntold {
+                why: "a limit".into(),
+                retry_after: Some(wait),
+            }),
+        ] {
+            let branch = Branch::new();
+            branch.publish(&[]);
+            let tip = branch.commit(PERSON, "config/b", "one");
+            let (reporter, called, answer) = reporter(&branch);
+            answer.send(first).unwrap();
+            answer.send(Ok(None)).unwrap();
+            reporter.read(tip);
+            let once = called.recv_timeout(SOON).unwrap();
+            let begun = Instant::now();
+            assert_eq!(called.recv_timeout(SOON).unwrap(), once);
+            assert!(begun.elapsed() >= wait / 2, "{:?}", begun.elapsed());
+            assert!(called.recv_timeout(wait * 2).is_err());
+        }
     }
 
     /// A host that fails is told again, all of it; one that hangs holds up
@@ -377,7 +423,7 @@ mod tests {
         reporter.read(second);
         drop(reporter);
         assert!(begun.elapsed() < SOON);
-        answer.send(Ok(())).unwrap();
+        answer.send(Ok(None)).unwrap();
         assert!(called.recv_timeout(SOON).is_err(), "called once stopped");
     }
 }

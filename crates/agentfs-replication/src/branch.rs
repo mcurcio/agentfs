@@ -132,7 +132,7 @@ pub fn next(
 /// What a commit being judged did to the folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Did {
-    /// Nothing in the folder changed.
+    /// It is no change to the folder.
     Elsewhere,
     /// It changed the folder, and nothing of that can be recorded: `lost`
     /// are the paths agentfs cannot record or the branch does not show, none
@@ -174,9 +174,9 @@ pub fn retry_branch(commit: CommitId) -> String {
     format!("{RETRY}{commit}")
 }
 
-/// A publish's message: what it shows, the verdict on each commit `untold`
-/// names, and the retry branch of each one in `retries`.
-pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> String {
+/// A publish's message: its `place`, what it shows, the verdict on each
+/// commit `untold` names, and the retry branch of each one in `retries`.
+pub fn message(place: &Place, version: CommitId, untold: &[Told], retries: &[CommitId]) -> String {
     let mut held = untold.iter().filter(|told| told.verdict.held());
     let mut text = match (held.next(), held.next()) {
         (None, _) => String::from("Publish the live files\n"),
@@ -201,7 +201,8 @@ pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> Stri
         }
         text.push('\n');
     }
-    text.push_str(&format!("\nAgentfs-Shows: {version}\n"));
+    text.push_str(&format!("\n{}\n", place_line(place)));
+    text.push_str(&format!("Agentfs-Shows: {version}\n"));
     for told in untold {
         let verdict = match &told.verdict {
             BranchVerdict::Landed => LANDED,
@@ -213,6 +214,21 @@ pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> Stri
         }
     }
     text
+}
+
+/// The line of a publish's message that names its branch and folder, as git
+/// names a path of a branch.
+fn place_line(place: &Place) -> String {
+    let at = format!("{}:{}", place.branch, place.folder);
+    format!("Agentfs-Place: {}", at.escape_debug())
+}
+
+/// Whether `message` is of a publish to `place`'s branch and folder. Another
+/// volume's, or one merged in from another branch, tells nothing of what
+/// became of a change here.
+pub fn publishes(message: &str, place: &Place) -> bool {
+    let line = place_line(place);
+    message.lines().any(|at| at == line)
 }
 
 /// The verdicts a publish's `message` tells, as [`message`] wrote them: each
@@ -449,7 +465,7 @@ mod tests {
                 verdict: BranchVerdict::Landed,
             },
         ];
-        let text = message(c(9), &told, &[c(3)]);
+        let text = message(&place(), c(9), &told, &[c(3)]);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("Refuse 0303030303"), "{text}");
         assert!(text.contains(&format!("Try again: agentfs-retry/{}", c(3))));
@@ -477,7 +493,16 @@ mod tests {
                 (c(5), None),
             ]
         );
-        assert!(!message(c(9), &told, &[]).contains("Try again"));
-        assert!(message(c(9), &[], &[]).starts_with("Publish the live files\n"));
+        assert!(publishes(&text, &place()));
+        for other in [("main", "other"), ("staging", "config")] {
+            let other = Place {
+                branch: other.0.into(),
+                folder: other.1.into(),
+                ..place()
+            };
+            assert!(!publishes(&text, &other), "{other:?}");
+        }
+        assert!(!message(&place(), c(9), &told, &[]).contains("Try again"));
+        assert!(message(&place(), c(9), &[], &[]).starts_with("Publish the live files\n"));
     }
 }

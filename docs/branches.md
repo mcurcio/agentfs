@@ -69,6 +69,7 @@ else made since the last one:
 ```text
 Publish the live files
 
+Agentfs-Place: <branch>:<folder>
 Agentfs-Shows: <the version of the volume's history>
 Agentfs-Verdict: <commit> landed
 ```
@@ -191,21 +192,25 @@ for each change:
 | was refused | `failure`: Not live, and why |
 
 The last two link to agentfs's commit that says so. The remote is an
-`https://` repository on github.com or a GitHub Enterprise Server, and its
-login needs two permissions beside the push: **Deployments: write** and **Pull
+`https://` repository on github.com, ghe.com or a GitHub Enterprise Server,
+and its login needs two permissions beside the push: **Deployments: write** and **Pull
 requests: read**. GitHub makes the environment at the first Deployment.
 
 - **The branch decides and the Deployment repeats it.** agentfs reads the
   verdicts of the branch's newest 100 changes and tells GitHub what it shows
   otherwise, so what a stop or an outage of GitHub kept from it is told later.
-  Nothing of it is kept in the volume.
+  Nothing of it is kept in the volume. A change that was settled before a
+  publish named its branch and folder (`Agentfs-Place`) is not shown.
 - **Nothing waits for GitHub.** A commit lands, a save is published and the
   volume stops as without it. A failed call prints `tree StatusFailed:
   <remote> <branch>: <why>; retried` once for each reason, and `tree
   StatusRecovered` once GitHub shows every change.
 - **A pull request shows one status**, on its newest commit. Merged by rebase
   it is several changes: one refused makes it a `failure`, one waiting
-  `queued`. A commit pushed with no pull request shows its own.
+  `queued`. A `failure` is final: try again with a new pull request.
+- **A commit pushed with no pull request** shows its own status once it is
+  settled, 30 seconds later than a pull request's, as GitHub may know late
+  which one a commit came from.
 - **While nothing serves the volume, GitHub shows nothing new.** A merge made
   then is told once the volume is back.
 - A Deployment another tool made for the same commit and environment gets the
@@ -214,9 +219,14 @@ requests: read**. GitHub makes the environment at the first Deployment.
   someone who may push to the branch could write one that tells a false
   status. What lands does not depend on it.
 
-Another host, an SSH or `http://` remote, or one without `agentfsCredentials`
-prints `tree StatusRefused: <remote> <branch>: …` at the start, and the branch
-is followed without a status.
+An SSH or `http://` remote, or one without `agentfsCredentials`, prints `tree
+StatusRefused: <remote> <branch>: …` at the start, and the branch is followed
+without a status. So is one on a host that is no GitHub: each attempt fails
+there, and `tree StatusFailed` says how.
+
+Each change shown costs GitHub a few requests, up to seven, and each start up
+to three for each of the newest 100 changes. At GitHub's hourly limit agentfs
+waits as long as it asks, at most an hour at a time.
 
 ## On a remote-backed volume
 

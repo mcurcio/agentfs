@@ -713,6 +713,49 @@ fn a_branch_that_took_mains_place_is_judged_as_one() {
     live.until("its verdict", || site.log().contains(&verdict));
 }
 
+/// A change that leaves the live files as they are is told as landed: one
+/// that takes back a path that was refused, and a branch in `main`'s place
+/// that made a change and undid it.
+#[test]
+fn a_change_that_undoes_another_has_its_verdict() {
+    let site = Site::new();
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    drop(live);
+    let person = site.person();
+    let refused = site.merge(|repo| {
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let module = format!("160000,{head},config/module");
+        std::fs::create_dir(repo.join("config/module")).unwrap();
+        git(repo, &["update-index", "--add", "--cacheinfo", &module]);
+    });
+    let undone = site.merge(|repo| {
+        git(repo, &["rm", "-q", "--cached", "config/module"]);
+        std::fs::remove_dir(repo.join("config/module")).unwrap();
+    });
+    let live = site.stage();
+    let verdict = format!("Agentfs-Verdict: {refused} held unsupported");
+    live.until("the refusal", || site.log().contains(&verdict));
+    let verdict = format!("Agentfs-Verdict: {undone} landed");
+    live.until("its undoing", || site.log().contains(&verdict));
+
+    git(&person, &["fetch", "-q", "origin"]);
+    git(&person, &["checkout", "-q", "-B", "side", "origin/main^"]);
+    edit(&person, "config/app.conf", "two", "TWO");
+    let there = site.commit("there");
+    edit(&person, "config/app.conf", "TWO", "two");
+    site.commit("and back");
+    git(
+        &person,
+        &["merge", "-q", "-m", "take main in", "origin/main"],
+    );
+    git(&person, &["push", "-q", "origin", "side:main"]);
+    let verdict = format!("Agentfs-Verdict: {there} landed");
+    live.until("the side's verdict", || site.log().contains(&verdict));
+    live.until_shown(&site, "app.conf", LINES);
+}
+
 /// Whether this process runs a files branch's thread (a thread's name is cut
 /// to 15 bytes).
 fn following() -> bool {
@@ -1123,4 +1166,42 @@ fn a_status_that_cannot_be_shown_costs_the_branch_nothing() {
     live.until_shown(&site, "app.conf", LINES);
     site.merge(|repo| edit(repo, "config/app.conf", "two", "TWO"));
     live.until_shown(&site, "app.conf", &with_line(LINES, "two", "TWO"));
+}
+
+/// The branch's thread hands each reading to the status: the host's API is
+/// asked with the login's token alone, and a host that has no such API
+/// answers for the status and holds up nothing.
+#[cfg(feature = "https")]
+#[test]
+fn a_change_is_told_to_the_remotes_host() {
+    let site = Site::new();
+    let home = agentfs_test_home::TestHome::new().unwrap();
+    let owner = home.path().parent().unwrap().join("o");
+    std::fs::create_dir(&owner).unwrap();
+    std::os::unix::fs::symlink(site.remote(), owner.join("r.git")).unwrap();
+    let front = home.https(Some(("me", "tok"))).unwrap();
+    let login = site.root.path().join("login");
+    std::fs::write(&login, "username=me\npassword=tok\n").unwrap();
+    let url = front.url().replace("home.git", "o/r.git");
+    let keys = format!(
+        "[remote \"origin\"]\n\turl = {url}\n\tagentfsCredentials = {}\n\tagentfsCAInfo = {}\n\t\
+         {FILES}\n\tagentfsGithubEnvironment = live\n",
+        login.display(),
+        front.ca_file().display()
+    );
+    std::fs::write(&site.include, keys).unwrap();
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    site.merge(|repo| edit(repo, "config/app.conf", "two", "TWO"));
+    live.until_shown(&site, "app.conf", &with_line(LINES, "two", "TWO"));
+    let begun = Instant::now();
+    while !front
+        .logins_seen()
+        .iter()
+        .any(|login| login == "Bearer tok")
+    {
+        assert!(begun.elapsed() < SETTLE, "the host was never asked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
