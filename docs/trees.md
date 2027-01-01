@@ -1445,7 +1445,15 @@ the private checkouts copied, the checked-out files' maps rebased onto them
      no object, the ones that roll-up superseded.
   2. The packs `git repack --geometric=2` would pick, by size, go into one new
      pack (`git pack-objects --stdin-packs`, the call geometric repack makes):
-     whole packs, every object, reachable or not. Nothing is deleted. The
+     every object, reachable or not. Nothing is deleted. git is also given the
+     names of the packs left alone: before it writes, it walks from the
+     commits it packs to learn its files' names, and it stops that walk only
+     at a pack it was told of, so a roll-up's cost follows what it packs, not
+     the history. A pack of 512 MiB or more is never rolled up again, so a
+     large history is not merged whole; it keeps one such pack for each
+     512 MiB or so. An object a pack left alone holds as well can keep a
+     rolled-up pack from expiring: the next roll-up that takes that pack
+     writes it whole, without the names, and walks the history once. The
      roll-up runs only with twice the size of the packs it takes free on the
      store's filesystem; otherwise it is skipped and logged (`tree
      RepackFailed: no room for a roll-up ...`), so it never fills the disk the

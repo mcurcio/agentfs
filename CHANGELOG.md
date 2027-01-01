@@ -12,6 +12,13 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **Each merge of a volume's small packs walked its whole history.** Beside
+  a history of ten million objects, merging fifty small packs took 81 s of
+  processor time and 1.8 GB of memory; it now takes 6 s and 0.6 GB, and writes
+  a pack of the same size. A pack of 512 MiB or more is no longer merged
+  again, so a large history is never read and written whole (docs/trees.md,
+  "The repack").
+
 - **A large volume on a disk of its own read many times its history to open.** Network
   disks often come with megabytes of read-ahead, which each of a start's many small
   reads then cost. The node plugin now lowers such a disk's read-ahead to
