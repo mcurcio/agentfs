@@ -1445,13 +1445,22 @@ the private checkouts copied, the checked-out files' maps rebased onto them
      no object, the ones that roll-up superseded.
   2. The packs `git repack --geometric=2` would pick, by size, go into one new
      pack (`git pack-objects --stdin-packs`, the call geometric repack makes):
-     whole packs, every object, reachable or not. Nothing is deleted. The
+     every object, reachable or not. Nothing is deleted. git is also given the
+     names of the packs left alone: before it writes, it walks from the
+     commits it packs to learn its files' names, and it stops that walk only
+     at a pack it was told of, so a roll-up's cost follows what it packs, not
+     the history. A pack of 512 MiB or more is never rolled up again, so a
+     large history is not merged whole. That costs disk where one batch alone
+     is so large, such as a rewrite of most of a large volume's files: it
+     stays a full copy, never stored as deltas of another. The
      roll-up runs only with twice the size of the packs it takes free on the
      store's filesystem; otherwise it is skipped and logged (`tree
      RepackFailed: no room for a roll-up ...`), so it never fills the disk the
      builder and the journal write to.
   3. `git multi-pack-index write --preferred-pack=<the new pack>`, so the
-     packs it rolled up hold no object the index finds there; `objects/pack`
+     packs it rolled up hold no object the index finds there. Those packs are
+     dated 0 first, so git finds an object that a pack left alone holds too in
+     that one, and a shared object does not keep them; `objects/pack`
      is fsynced before any of them can go.
   4. `git commit-graph write --reachable --split` adds the commits built
      since the last roll-up to the store's commit-graph, so a push's
