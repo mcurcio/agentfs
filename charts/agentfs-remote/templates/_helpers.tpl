@@ -32,7 +32,7 @@ files branch's keys refused in `config` in any letter case (docs/runbooks/remote
 {{- if eq (lower $key) "agentfsrootbranch" }}
 {{- fail "config.agentfsRootBranch: a volume's history is never published on a remote of the CSI driver (docs/runbooks/remote-objects.md)" }}
 {{- end }}
-{{- if hasPrefix "agentfsfiles" (lower $key) }}
+{{- if or (hasPrefix "agentfsfiles" (lower $key)) (eq "agentfsgithubenvironment" (lower $key)) }}
 {{- fail (printf "config.%s: a files branch shows one volume, and a remote serves many: give it as filesBranch, with the claim it is for (docs/runbooks/remote-objects.md)" $key) }}
 {{- end }}
 {{- if hasKey $fileKeys (lower $key) }}
@@ -128,6 +128,9 @@ own.
 {{- end }}
 {{- range .patterns }}
 {{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsFilesPattern" "value" .)) }}
+{{- end }}
+{{- if .githubEnvironment }}
+{{- $branch = print $branch (include "agentfs-remote.line" (dict "key" "agentfsGithubEnvironment" "value" .githubEnvironment)) }}
 {{- end }}
 {{- $_ := set $data "filesBranchClaim" .claim }}
 {{- $_ := set $data "filesBranch" $branch }}

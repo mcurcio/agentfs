@@ -15,6 +15,8 @@
 pub mod connection;
 pub mod credentials;
 pub mod failure;
+pub mod github;
+mod http;
 pub mod known_hosts;
 pub mod program;
 pub mod proxy;

@@ -56,6 +56,11 @@ filesBranch:
   # the last match decides, and `!` leaves out (`["*", "!logs/"]`); empty:
   # every file. A commit that touches another path is refused.
   patterns: []
+  # -- The GitHub environment that shows, as a Deployment on each merged pull
+  # request, whether its change is live; empty: GitHub is told nothing. The
+  # remote's credential then also needs GitHub's permissions "Deployments:
+  # write" and "Pull requests: read".
+  githubEnvironment: ""
 
 # -- Each file's contents, by its key: `agentfsCredentials`,
 # `agentfsCAInfo`, `agentfsSshKey`, `agentfsSshKeyPassphrase`,

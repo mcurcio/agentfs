@@ -33,6 +33,9 @@ pub struct FilesBranch {
     /// Each `agentfsFilesPattern`, in order: which of the live files the
     /// branch shows (`agentfs_rules::FilePatterns`); none, every one.
     pub patterns: Vec<String>,
+    /// `agentfsGithubEnvironment`: the GitHub environment that shows what
+    /// became of each change ([`HostStatus`]); none, no host is told.
+    pub github_environment: Option<String>,
 }
 
 impl FilesBranch {
@@ -136,6 +139,48 @@ impl BranchVerdict {
     pub fn held(&self) -> bool {
         !matches!(self, Self::Landed)
     }
+}
+
+/// What the branch says became of one change by someone else: a commit of it
+/// agentfs did not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub commit: CommitId,
+    pub status: ChangeStatus,
+}
+
+/// A change's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeStatus {
+    /// On the branch, and neither live nor refused yet.
+    Waiting,
+    /// In the live files, as the publish `told_by` says.
+    Live { told_by: CommitId },
+    /// Nothing of it landed, as the publish `told_by` says: why.
+    Refused { told_by: CommitId, why: String },
+}
+
+/// Where a remote's host shows people what became of a change. It repeats
+/// the branch and decides nothing: telling it again changes nothing, and a
+/// host that hears nothing leaves the branch as true as before.
+pub trait HostStatus: Send {
+    /// Shows each of `changes`, oldest first and all of them each time: a
+    /// host that shows several as one needs them together. Returns early
+    /// once `stopped`.
+    ///
+    /// # Errors
+    ///
+    /// [`HostUntold`]: some are not shown; all are told again later.
+    fn show(&mut self, changes: &[Change], stopped: &dyn Fn() -> bool) -> Result<(), HostUntold>;
+}
+
+/// Why a host does not show every change.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{why}")]
+pub struct HostUntold {
+    pub why: String,
+    /// The shortest wait the host asks for before it is called again.
+    pub retry_after: Option<Duration>,
 }
 
 /// What moved a files branch's row, each once its row step is durable.

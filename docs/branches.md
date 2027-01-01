@@ -173,6 +173,51 @@ remote-backed volume that is once its home holds the start.
 At a stop nothing waits for the branch: what is due, or waits for the
 interval, is published at the next start.
 
+## On GitHub
+
+A merged pull request can show on its own page whether it is live. Name an
+environment, and agentfs keeps one GitHub
+[Deployment](https://docs.github.com/en/rest/deployments/deployments) to it
+for each change:
+
+```ini
+	agentfsGithubEnvironment = production
+```
+
+| The change | The Deployment says |
+|---|---|
+| is on the branch, and agentfs has not settled it yet | `queued`: Not live yet |
+| landed | `success`: Live |
+| was refused | `failure`: Not live, and why |
+
+The last two link to agentfs's commit that says so. The remote is an
+`https://` repository on github.com or a GitHub Enterprise Server, and its
+login needs two permissions beside the push: **Deployments: write** and **Pull
+requests: read**. GitHub makes the environment at the first Deployment.
+
+- **The branch decides and the Deployment repeats it.** agentfs reads the
+  verdicts of the branch's newest 100 changes and tells GitHub what it shows
+  otherwise, so what a stop or an outage of GitHub kept from it is told later.
+  Nothing of it is kept in the volume.
+- **Nothing waits for GitHub.** A commit lands, a save is published and the
+  volume stops as without it. A failed call prints `tree StatusFailed:
+  <remote> <branch>: <why>; retried` once for each reason, and `tree
+  StatusRecovered` once GitHub shows every change.
+- **A pull request shows one status**, on its newest commit. Merged by rebase
+  it is several changes: one refused makes it a `failure`, one waiting
+  `queued`. A commit pushed with no pull request shows its own.
+- **While nothing serves the volume, GitHub shows nothing new.** A merge made
+  then is told once the volume is back.
+- A Deployment another tool made for the same commit and environment gets the
+  same status.
+- agentfs knows its own commits by their committer, `agentfs@localhost`:
+  someone who may push to the branch could write one that tells a false
+  status. What lands does not depend on it.
+
+Another host, an SSH or `http://` remote, or one without `agentfsCredentials`
+prints `tree StatusRefused: <remote> <branch>: …` at the start, and the branch
+is followed without a status.
+
 ## On a remote-backed volume
 
 A volume whose data sits on a remote (its [home](remotes.md#homes)) has a

@@ -111,6 +111,11 @@
               "pattern": "^[^!]"
             }
           }
+        },
+        "githubEnvironment": {
+          "type": "string",
+          "maxLength": 255,
+          "pattern": "^([^\\s\\x00-\\x1f\\x7f]([^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?)?$"
         }
       },
       "if": {

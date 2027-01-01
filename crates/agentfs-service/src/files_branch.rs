@@ -12,6 +12,9 @@
 //! remote-backed volume nothing is pushed before the home holds the record
 //! of it (`HomeGate`), so a host on another node knows every publish that
 //! may be on the branch; commits land all the same while the home is down.
+//! Where the settings name a place on the host that shows what became of each
+//! change, a second thread tells it (`reporter`), and the first never waits
+//! for it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
@@ -36,6 +39,7 @@ use agentfs_transport::stop::{LOCAL_UPDATE_CAP, PushStop};
 
 use crate::error::ServiceError;
 use crate::home_gate::{HomeGate, Pass, Until};
+use crate::reporter::Reporter;
 
 /// The state area's folder of the branches' own repositories.
 const BRANCHES: &str = "branches";
@@ -133,6 +137,7 @@ impl FilesBranches {
                     .map_err(|e| ServiceError::BranchPatterns(e.to_string()))?,
                 row: None,
                 trouble: Trouble::default(),
+                reporter: None,
                 files,
             };
             branches.running.push(Running {
@@ -292,6 +297,9 @@ struct Worker {
     row: Option<(BranchRow, BuiltPoint)>,
     /// The stop or failure last told, until the branch is up to date.
     trouble: Trouble,
+    /// Who tells the host what became of each change, once started; none
+    /// where nobody is told. It ends with this thread.
+    reporter: Option<Reporter>,
 }
 
 /// What an operator was told is wrong, until the branch is up to date.
@@ -323,6 +331,7 @@ const FENCED: &str = "another host holds the home's line; it follows the branch"
 
 impl Worker {
     fn run(mut self) {
+        self.reporter = Reporter::start(&self.spec, &self.kept, self.retry);
         let mut bound = None;
         let mut failures = 0u32;
         // The branch's newest commit as last read; none before a read.
@@ -501,7 +510,11 @@ impl Worker {
                 Step::Drop => self.record(&BranchEvent::Dropped)?,
                 Step::StartOver => self.record(&BranchEvent::StartedOver)?,
                 Step::Read => {
-                    *read = Some(self.bound(bound)?.remote.fetch_branch(&self.into)?);
+                    let tip = self.bound(bound)?.remote.fetch_branch(&self.into)?;
+                    if let (Some(reporter), Some(tip)) = (&self.reporter, tip) {
+                        reporter.read(tip);
+                    }
+                    *read = Some(tip);
                     fresh = true;
                 }
                 Step::Judge(judged) => {

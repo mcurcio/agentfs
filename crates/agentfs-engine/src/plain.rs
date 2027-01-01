@@ -7,7 +7,7 @@
 //! is named by its commit, and a commit lost with this repository is made
 //! again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::branch::{FilesBranch, Since, Unsettled};
@@ -24,6 +24,10 @@ const AUTHOR: (&str, &str) = ("agentfs", "agentfs@localhost");
 
 /// The most commits judged as one that are named, newest first.
 const NAMED: usize = 20;
+
+/// The most commits read back from a branch's tip for what agentfs told of
+/// others' changes.
+const TOLD_BACK: usize = 2_000;
 
 /// The branch's repository could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +60,17 @@ impl FolderChanges {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.unsupported.is_empty()
     }
+}
+
+/// What a branch tells of the changes others made to the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BranchLog {
+    /// agentfs's own commits and their messages, newest first.
+    pub publishes: Vec<(CommitId, String)>,
+    /// The commits of the branch's own line that changed the folder and that
+    /// no publish is made on yet, newest first; none where no publish was
+    /// found.
+    pub waiting: Vec<CommitId>,
 }
 
 /// A folder's plain tree, or none for a volume with no file to show: git
@@ -361,6 +376,44 @@ impl PlainRepo {
             commit: commit_id(oid(tip)),
             also,
         }))
+    }
+
+    /// What the branch at `tip` tells of others' changes to `folder`, read
+    /// from its newest [`TOLD_BACK`] commits. agentfs's own are known by
+    /// their committer: a host that merges or rebases is its own.
+    ///
+    /// # Errors
+    ///
+    /// [`PlainError`].
+    pub fn told(&self, tip: CommitId, folder: &TreeName) -> Result<BranchLog> {
+        let mut log = BranchLog::default();
+        let mut walk = self.repo.revwalk()?;
+        walk.set_sorting(git2::Sort::TIME)?;
+        walk.push(oid(tip))?;
+        for commit in walk.take(TOLD_BACK) {
+            let commit = self.repo.find_commit(commit?)?;
+            if commit.committer().email_bytes() == AUTHOR.1.as_bytes() {
+                let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
+                log.publishes.push((commit_id(commit.id()), message));
+            }
+        }
+        if log.publishes.is_empty() {
+            return Ok(log);
+        }
+        let mut walk = self.repo.revwalk()?;
+        walk.push(oid(tip))?;
+        for (publish, _) in &log.publishes {
+            walk.hide(oid(*publish))?;
+        }
+        let unpublished = walk.collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        let mut at = Some(oid(tip));
+        while let Some(commit) = at.filter(|at| unpublished.contains(at)) {
+            if self.touches(commit, folder)? {
+                log.waiting.push(commit_id(commit));
+            }
+            at = self.repo.find_commit(commit)?.parent_id(0).ok();
+        }
+        Ok(log)
     }
 
     /// What `to` changed in `folder` from `from`, by each file's path in the

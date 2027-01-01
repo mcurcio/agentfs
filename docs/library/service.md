@@ -231,6 +231,13 @@ landed while they run would move the fork they write (above). `stop_mirrors`
 ends the thread before the stop's build, so nothing is recorded for the branch
 after it; it waits for no publish.
 
+Where the remote names an `agentfsGithubEnvironment`, that thread starts a
+second one, `tree-status-<remote>`, and leaves it the branch's newest commit
+at each read. The second reads the changes there (`PlainRepo::told`,
+`agentfs_replication::status`) and tells them to the host's `HostStatus`. It
+ends with the first, which never waits for it: a call being made at the stop
+is not waited for.
+
 On a [remote-backed volume](../remotes.md#homes) `HomeHost` calls
 `follow_branches()` itself, once its first view is open, and ends the thread
 before the release is built. What the thread would push waits until the home

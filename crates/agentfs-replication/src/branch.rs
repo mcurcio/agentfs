@@ -17,6 +17,12 @@ use agentfs_contracts::branch::{
 };
 use agentfs_contracts::replication::CommitId;
 
+/// The line of a publish's message that tells one commit's verdict.
+const VERDICT: &str = "Agentfs-Verdict: ";
+
+/// A landed commit's verdict there.
+const LANDED: &str = "landed";
+
 /// Why nothing is done to the branch until someone acts on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
@@ -198,15 +204,34 @@ pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> Stri
     text.push_str(&format!("\nAgentfs-Shows: {version}\n"));
     for told in untold {
         let verdict = match &told.verdict {
-            BranchVerdict::Landed => "landed",
+            BranchVerdict::Landed => LANDED,
             BranchVerdict::Conflict { .. } => "held conflict",
             BranchVerdict::Unsupported { .. } => "held unsupported",
         };
         for commit in core::iter::once(&told.commit).chain(&told.also) {
-            text.push_str(&format!("Agentfs-Verdict: {commit} {verdict}\n"));
+            text.push_str(&format!("{VERDICT}{commit} {verdict}\n"));
         }
     }
     text
+}
+
+/// The verdicts a publish's `message` tells, as [`message`] wrote them: each
+/// commit, and why it was refused, none where it landed.
+pub fn verdicts(message: &str) -> Vec<(CommitId, Option<String>)> {
+    let why = |commit: &str| {
+        message
+            .lines()
+            .find_map(|line| line.strip_prefix(commit)?.strip_prefix(' '))
+    };
+    let verdict = |line: &str| {
+        let (commit, verdict) = line.strip_prefix(VERDICT)?.split_once(' ')?;
+        let held = match verdict {
+            LANDED => None,
+            held => Some(String::from(why(commit).unwrap_or(held))),
+        };
+        Some((commit.parse().ok()?, held))
+    };
+    message.lines().filter_map(verdict).collect()
 }
 
 /// A commit's first digits.
@@ -438,6 +463,18 @@ mod tests {
                 &&*format!("Agentfs-Verdict: {} held conflict", c(3)),
                 &&*format!("Agentfs-Verdict: {} held conflict", c(4)),
                 &&*format!("Agentfs-Verdict: {} landed", c(5)),
+            ]
+        );
+        let why = "changed what the live files had changed too since, in";
+        assert_eq!(
+            super::verdicts(&text),
+            [
+                (
+                    c(3),
+                    Some(format!("{why} \"a\\nAgentfs-Verdict: x landed\"."))
+                ),
+                (c(4), Some("held conflict".into())),
+                (c(5), None),
             ]
         );
         assert!(!message(c(9), &told, &[]).contains("Try again"));

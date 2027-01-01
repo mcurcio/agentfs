@@ -1111,3 +1111,16 @@ fn a_recorded_publish_is_made_again_by_the_patterns_it_was_made_by() {
     let commits = git(&site.remote(), &["log", "--format=%H", "main"]);
     assert!(commits.lines().any(|c| c == first.trim()), "{commits}");
 }
+
+/// A remote that is no repository on GitHub costs the status alone: the
+/// branch is followed as it is without the setting.
+#[test]
+fn a_status_that_cannot_be_shown_costs_the_branch_nothing() {
+    let site = Site::new();
+    site.settings(&format!("{FILES}\n\tagentfsGithubEnvironment = live"));
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    site.merge(|repo| edit(repo, "config/app.conf", "two", "TWO"));
+    live.until_shown(&site, "app.conf", &with_line(LINES, "two", "TWO"));
+}

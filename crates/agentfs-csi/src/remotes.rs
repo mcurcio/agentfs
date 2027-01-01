@@ -59,11 +59,12 @@ pub const FILES_BRANCH_CLAIM_KEY: &str = "filesBranchClaim";
 pub const FILES_BRANCH_KEY: &str = "filesBranch";
 
 /// The git keys of a files branch (docs/branches.md).
-pub const FILES_BRANCH_KEYS: [&str; 4] = [
+pub const FILES_BRANCH_KEYS: [&str; 5] = [
     "agentfsFilesBranch",
     "agentfsFilesFolder",
     "agentfsFilesCheck",
     "agentfsFilesPattern",
+    "agentfsGithubEnvironment",
 ];
 
 /// The file keys an object may hold, each the contents of the file the git
@@ -1052,7 +1053,8 @@ mod tests {
         const BRANCH: &str = "[remote \"origin\"]\n\tagentfsFilesBranch = main\n\t\
                               agentfsFilesFolder = config\n\t\
                               agentfsFilesPattern = *\n\t\
-                              agentfsFilesPattern = !logs/\n";
+                              agentfsFilesPattern = !logs/\n\t\
+                              agentfsGithubEnvironment = live\n";
         let root = tempfile::tempdir().unwrap();
         let scratch = root.path().join("scratch");
         let judged = |extra: &[(&str, &str)]| {

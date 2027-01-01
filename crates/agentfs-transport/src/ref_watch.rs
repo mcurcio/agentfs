@@ -25,13 +25,12 @@
 //! level-triggered: each request carries the last list's tag, so a change
 //! the server missed is answered by the next request.
 
-#[cfg(feature = "https")]
-use std::sync::Arc;
 use std::time::Duration;
 
 use agentfs_contracts::replication::RemoteSpec;
 
 use crate::credentials::CredentialFile;
+use crate::http::AgentError;
 use crate::remote_url::{self, Transport};
 
 /// The longest wait a request asks for: under nginx's 300 s proxy timeout,
@@ -100,6 +99,15 @@ pub enum WatchError {
     Failed(String),
 }
 
+impl From<AgentError> for WatchError {
+    fn from(e: AgentError) -> Self {
+        match e {
+            AgentError::NoTls => Self::NoTls,
+            AgentError::Unusable(why) => Self::Failed(why),
+        }
+    }
+}
+
 /// The longest `Retry-After` a busy answer is honoured for: a longer one
 /// waits this long.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -150,23 +158,7 @@ impl RefWatch {
                 "a login is never sent over http://; use https://".into(),
             ));
         }
-        let proxy = match &spec.proxy {
-            Some(proxy) if crate::proxy::git_uses_proxy(remote) => Some(
-                ureq::Proxy::new(&proxy.url)
-                    .map_err(|e| WatchError::Failed(format!("{}: {e}", proxy.key)))?,
-            ),
-            _ => None,
-        };
-        let mut config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .proxy(proxy)
-            .max_redirects(0)
-            .https_only(https)
-            .timeout_global(Some(MAX_WAIT + SLACK));
-        if https {
-            config = with_tls(config, spec)?;
-        }
-        let agent = config.build().new_agent();
+        let agent = crate::http::agent(spec, MAX_WAIT + SLACK)?;
         Ok(Self { url, agent, login })
     }
 
@@ -234,46 +226,6 @@ impl RefWatch {
         }
     }
 }
-
-/// OpenSSL, checking a remote's certificate against `agentfsCAInfo`'s
-/// certificates, else the system's roots.
-#[cfg(feature = "https")]
-fn with_tls(config: Config, spec: &RemoteSpec) -> Result<Config, WatchError> {
-    use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
-    let roots = match &spec.files.ca_info {
-        Some(ca) => {
-            let unreadable =
-                |why: String| WatchError::Failed(format!("agentfsCAInfo {}: {why}", ca.display()));
-            let pem = std::fs::read(ca).map_err(|e| unreadable(e.to_string()))?;
-            let certs: Vec<_> = parse_pem(&pem)
-                .filter_map(|item| match item {
-                    Ok(PemItem::Certificate(cert)) => Some(cert),
-                    _ => None,
-                })
-                .collect();
-            if certs.is_empty() {
-                return Err(unreadable("no certificate".into()));
-            }
-            RootCerts::Specific(Arc::new(certs))
-        }
-        None => RootCerts::PlatformVerifier,
-    };
-    Ok(config.tls_config(
-        TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(roots)
-            .build(),
-    ))
-}
-
-/// No TLS in this build: an `https://` remote's watch is not built.
-#[cfg(not(feature = "https"))]
-fn with_tls(_config: Config, _spec: &RemoteSpec) -> Result<Config, WatchError> {
-    Err(WatchError::NoTls)
-}
-
-/// The agent's settings, as built.
-type Config = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
 
 /// `Authorization: Basic` for `credential`.
 fn basic(credential: &crate::credentials::Credential) -> String {

@@ -168,10 +168,10 @@ the next push) or uninstalled on its own.
   `name` is no namespace's name); `files` each
   file's contents (the credentials, CA, SSH key and passphrase, known hosts,
   LFS credentials), which end up in the release record; `filesBranch` the
-  branch, folder, check and patterns of one claim's [files branch](branches.md)
+  branch, folder, check, patterns and GitHub environment of one claim's [files branch](branches.md)
   (`claim`: `<namespace>/<claim>`), started with the claim's next pod. The chart refuses
   what the driver refuses ([runbook](runbooks/remote-objects.md)): a file
-  key, `agentfsSshAgent`, `agentfsRootBranch` or an `agentfsFiles...` key in `config` in any letter
+  key, `agentfsSshAgent`, `agentfsRootBranch` or a files branch's key in `config` in any letter
   case, `*` beside other namespaces, the name `agentfs-server`, a name no
   Secret can carry, each naming why.
 - `githubAppToken.enabled` makes the External Secrets Operator (ESO 3.x)
