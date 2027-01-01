@@ -2096,6 +2096,58 @@ mod tests {
     use super::*;
     use crate::tree_actor::test_support::{ATTRS, new_actor, writer};
 
+    /// The files a branch shows, asked for the next version: only the
+    /// folders on a changed path are listed, not the volume, and nothing for
+    /// the same version again.
+    ///
+    /// Mutation: read each version from nothing → every folder is listed.
+    #[test]
+    fn what_a_branch_shows_next_is_read_from_what_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let mut v = new_actor(&state);
+        let w = writer("w");
+        let mut save = |path: &str, bytes: &[u8]| {
+            let h = v.write_open(TreeId::Root, path, &w, Some(ATTRS)).unwrap();
+            v.write(h, 0, bytes, false).unwrap();
+            v.close(h).unwrap();
+            commit_id(v.head(TreeId::Root).unwrap())
+        };
+        for n in 0..60 {
+            save(&format!("f{n}"), b"one\n");
+        }
+        let first = save("f0", b"two\n");
+        let second = save("f0", b"three\n");
+        drop(v);
+        let recording = Recording::open(&state, &Default::default()).unwrap();
+        let plain = tmp.path().join("plain.git");
+        let repo = git2::Repository::init_bare(&plain).unwrap();
+        let objects = state.join("history.git/objects");
+        std::fs::write(
+            repo.path().join("objects/info/alternates"),
+            format!("{}\n", objects.display()),
+        )
+        .unwrap();
+        let repo = crate::plain::PlainRepo::open(&plain).unwrap();
+        let branch = agentfs_contracts::branch::FilesBranch {
+            branch: agentfs_contracts::name::PublishedName::parse("main").unwrap(),
+            folder: TreeName::new("config").unwrap(),
+            check: std::time::Duration::from_secs(30),
+            patterns: Vec::new(),
+        };
+        let mut shown = crate::plain::Shown::new(&branch).unwrap();
+        let mut listings = |version| {
+            walk::LISTINGS.with(|n| n.set(0));
+            shown.tree(&recording, &repo, version).unwrap();
+            walk::LISTINGS.with(std::cell::Cell::get)
+        };
+        let (whole, next, same) = (listings(first), listings(second), listings(second));
+        assert!(whole > 20, "{whole}");
+        // Root, `files/` and its two fan-out folders, on each side.
+        assert!(next <= 8, "{next} of {whole}");
+        assert_eq!(same, 0);
+    }
+
     /// A commit read at its paths gives what its whole layout gives at each
     /// of them: directories, files, a link, a keyed path, the root's
     /// metadata, and nothing where it holds nothing.

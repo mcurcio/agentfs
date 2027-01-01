@@ -94,7 +94,7 @@ patterns() { # patterns-json
   branch "\"claim\":\"team-a/data\",\"branch\":\"main\",\"folder\":\"config\",\"patterns\":$1"
 }
 accepted "patterns" "$(patterns '["*","!logs/","\\!odd"]')"
-for list in '["!logs/"]' '[""]' '["# x"]' '["*","!"]' '["a\nb"]'; do
+for list in '["!logs/"]' '[""]' '["# x"]' '["*","!"]' '["a\nb"]' '["/"]' '["*","!//"]'; do
   refused "the patterns $list" "$(patterns "$list")" "patterns"
 done
 for name in refs/heads/main 'a b' -main agentfs/x agentfs-retry/x; do

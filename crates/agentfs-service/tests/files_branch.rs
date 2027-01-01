@@ -987,3 +987,127 @@ fn a_new_file_over_one_the_branch_did_not_show_is_refused() {
             .contains(&format!("Agentfs-Verdict: {refused} held unsupported"))
     );
 }
+
+/// A second commit over one refused for writing over a file its author could
+/// not see is refused too, an edit of that file or its removal: the live
+/// file still holds what neither author saw.
+///
+/// Mutation: compare only files new in the commit → the live file is theirs,
+/// or gone.
+#[test]
+fn a_file_the_branch_did_not_show_outlives_every_commit_over_it() {
+    for second in [Some("theirs two\n"), None] {
+        let site = Site::new();
+        site.settings(&choosing(&["a"]));
+        let live = site.stage();
+        live.save("a", "a\n");
+        live.save("b", "ours\n");
+        live.until_shown(&site, "a", "a\n");
+        drop(live);
+        site.merge(|repo| std::fs::write(repo.join("config/b"), "theirs\n").unwrap());
+        let last = site.merge(|repo| {
+            let b = repo.join("config/b");
+            match second {
+                Some(bytes) => std::fs::write(b, bytes).unwrap(),
+                None => std::fs::remove_file(b).unwrap(),
+            }
+        });
+        site.settings(&choosing(&["a", "b"]));
+        let live = site.stage();
+        live.until_shown(&site, "b", "ours\n");
+        assert_eq!(live.read("b").as_deref(), Some("ours\n"), "{second:?}");
+        let verdict = format!("Agentfs-Verdict: {last} held unsupported");
+        assert!(site.log().contains(&verdict), "{second:?}: {}", site.log());
+    }
+}
+
+/// A commit that takes back a refused file lands, with the rest it changed.
+///
+/// Mutation: refuse every path no pattern chooses → it is refused as well.
+#[test]
+fn undoing_a_refused_file_lands_with_the_rest_of_its_commit() {
+    let site = Site::new();
+    site.settings(&choosing(&["*", "!*.log"]));
+    let live = site.stage();
+    live.save("app.conf", LINES);
+    live.until_shown(&site, "app.conf", LINES);
+    drop(live);
+    let refused = site.merge(|repo| std::fs::write(repo.join("config/x.log"), "x\n").unwrap());
+    let undone = site.merge(|repo| {
+        std::fs::remove_file(repo.join("config/x.log")).unwrap();
+        edit(repo, "config/app.conf", "two", "TWO");
+    });
+    let live = site.stage();
+    let edited = with_line(LINES, "two", "TWO");
+    live.until("its verdict", || {
+        site.log()
+            .contains(&format!("Agentfs-Verdict: {undone} landed"))
+    });
+    assert!(
+        site.log()
+            .contains(&format!("Agentfs-Verdict: {refused} held unsupported"))
+    );
+    assert_eq!(live.read("app.conf").as_ref(), Some(&edited));
+}
+
+/// A file turned into a link by a commit, and back, lands: git tells it as a
+/// removal and an addition of one path.
+///
+/// Mutation: take that file for one its author did not see → refused.
+#[test]
+fn a_file_made_a_link_and_back_lands() {
+    let site = Site::new();
+    let live = site.stage();
+    live.save("a", "a\n");
+    live.save("b", "b\n");
+    live.until("both are shown", || {
+        site.shown("config/a").is_some() && site.shown("config/b").is_some()
+    });
+    let landed = |made: &str| {
+        let verdict = format!("Agentfs-Verdict: {made} ");
+        live.until("its verdict", || site.log().contains(&verdict));
+        assert!(
+            site.log().contains(&format!("{verdict}landed")),
+            "{}",
+            site.log()
+        );
+    };
+    landed(&site.merge(|repo| {
+        std::fs::remove_file(repo.join("config/a")).unwrap();
+        std::os::unix::fs::symlink("b", repo.join("config/a")).unwrap();
+    }));
+    landed(&site.merge(|repo| {
+        std::fs::remove_file(repo.join("config/a")).unwrap();
+        std::fs::write(repo.join("config/a"), "again\n").unwrap();
+    }));
+    assert_eq!(live.read("a").as_deref(), Some("again\n"));
+}
+
+/// A publish recorded under other patterns and lost with the cache is made
+/// again as it was, so one that arrives late is known for agentfs's own.
+///
+/// Mutation: make it with the patterns of now → another commit is sent.
+#[test]
+fn a_recorded_publish_is_made_again_by_the_patterns_it_was_made_by() {
+    let site = Site::new();
+    let pushed = site.root.path().join("pushed");
+    let top = site.root.path().display().to_string();
+    site.settings(&choosing(&["a"]));
+    hook(
+        &site,
+        &format!("echo $new > {top}/pushed.tmp; mv {top}/pushed.tmp {top}/pushed; exit 1"),
+    );
+    let live = site.stage();
+    live.save("a", "a\n");
+    live.save("b", "b\n");
+    live.until("a push is refused", || pushed.exists());
+    drop(live);
+    let first = std::fs::read_to_string(&pushed).unwrap();
+    std::fs::remove_file(site.remote().join("hooks/pre-receive")).unwrap();
+    std::fs::remove_dir_all(site.state().join("branches")).unwrap();
+    site.settings(&choosing(&["b"]));
+    let live = site.stage();
+    live.until_shown(&site, "b", "b\n");
+    let commits = git(&site.remote(), &["log", "--format=%H", "main"]);
+    assert!(commits.lines().any(|c| c == first.trim()), "{commits}");
+}

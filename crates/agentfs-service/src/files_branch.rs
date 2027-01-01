@@ -551,6 +551,7 @@ impl Worker {
                         on,
                         at,
                         retries,
+                        patterns: self.files.patterns.clone(),
                     }))?;
                 }
                 Step::Send(_) if !self.home_holds(Instant::now()) => {
@@ -591,7 +592,19 @@ impl Worker {
         row: &BranchRow,
         publish: &Publish,
     ) -> Result<bool, Failure> {
-        let tree = self.plain(&bound.repo, publish.version)?;
+        let tree = if publish.patterns == self.files.patterns {
+            self.plain(&bound.repo, publish.version)?
+        } else {
+            // Made before the operator changed them.
+            let Ok(mut shown) = Shown::new(&FilesBranch {
+                patterns: publish.patterns.clone(),
+                ..self.files.clone()
+            }) else {
+                return Ok(false);
+            };
+            let recording = self.recording()?;
+            shown.tree(&recording, &bound.repo, publish.version)?
+        };
         let message = branch::message(publish.version, &row.untold, &publish.retries);
         let folder = &self.files.folder;
         let made = bound

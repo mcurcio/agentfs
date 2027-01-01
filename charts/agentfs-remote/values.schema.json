@@ -98,7 +98,10 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^(!?[^\\s!#]|\\\\[!#])[^\\r\\n]*$"
+            "pattern": "^(!?[^\\s!#]|\\\\[!#])[^\\r\\n]*$",
+            "not": {
+              "pattern": "^!?/+\\s*$"
+            }
           },
           "if": {
             "minItems": 1

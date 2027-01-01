@@ -255,6 +255,7 @@ mod tests {
             on: c(1),
             at: 0,
             retries: vec![],
+            patterns: vec![],
         }
     }
 
