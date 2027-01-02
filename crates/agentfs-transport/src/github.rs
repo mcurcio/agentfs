@@ -327,6 +327,9 @@ impl HostStatus for GitHub {
         // Rebased, one pull request is several changes: the worst speaks
         // for it, the newest of those as bad.
         let mut wanted: Vec<(String, State, &ChangeStatus)> = Vec::new();
+        // The publishes that refused a change not known to be any pull
+        // request's yet: it may be one they say landed.
+        let mut unsure = Vec::new();
         for change in changes {
             if stopped() {
                 return Ok(None);
@@ -334,6 +337,9 @@ impl HostStatus for GitHub {
             let commit = match self.shown_on(change) {
                 Ok(Some(commit)) => commit,
                 Ok(None) => {
+                    if let ChangeStatus::Refused { told_by, .. } = change.status {
+                        unsure.push(told_by);
+                    }
                     again = Some(self.late);
                     continue;
                 }
@@ -353,6 +359,10 @@ impl HostStatus for GitHub {
                 None => wanted.push((commit, state, &change.status)),
             }
         }
+        wanted.retain(|(.., status)| match status {
+            ChangeStatus::Live { told_by } => !unsure.contains(told_by),
+            _ => true,
+        });
         self.told
             .retain(|commit, _| wanted.iter().any(|(at, ..)| at == commit));
         for (commit, state, status) in wanted {
@@ -639,6 +649,31 @@ mod tests {
         let fake = fake.lock().unwrap();
         assert_eq!(fake.says("head"), [[("success", "Live")]]);
         assert_eq!(fake.deployments.len(), 1);
+    }
+
+    /// A pull request's refused commit that GitHub knows of late keeps the
+    /// others from showing it live meanwhile; another publish's are shown.
+    #[test]
+    fn a_pull_request_is_not_live_while_a_refusal_has_no_place() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        merged(&fake, 2, "head");
+        merged(&fake, 3, "another");
+        let mut github = serve(&fake);
+        let changes = [
+            change(1, refused(7, "no")),
+            change(2, live(7)),
+            change(3, live(8)),
+        ];
+        assert!(github.show(&changes, GO_ON).unwrap().is_some());
+        assert!(fake.lock().unwrap().says("head").is_empty());
+        assert_eq!(
+            fake.lock().unwrap().says("another"),
+            [[("success", "Live")]]
+        );
+        merged(&fake, 1, "head");
+        assert_eq!(github.show(&changes, GO_ON), Ok(None));
+        let fake = fake.lock().unwrap();
+        assert_eq!(fake.says("head"), [[("failure", "Not live: no")]]);
     }
 
     /// A refusal stays shown once the refused change is older than those
