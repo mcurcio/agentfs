@@ -134,6 +134,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use agentfs_git::commit_graph;
 use agentfs_git::geometry::{is_large, roll_up, stdin_packs};
 use agentfs_git::git_child::GitChild;
 use agentfs_git::git_cli::PACK_CONFIG;
@@ -167,19 +168,6 @@ const FSYNC: [&str; 4] = [
     "core.fsync=pack,pack-metadata",
     "-c",
     "core.fsyncMethod=fsync",
-];
-
-/// The commit-graph's write: the commits the refs reach that no layer
-/// holds yet go into a new layer, and git merges layers as they grow
-/// (`--split`'s own rule). A layer is fsynced before it is renamed in.
-const COMMIT_GRAPH: [&str; 7] = [
-    "-c",
-    "core.fsync=commit-graph",
-    "commit-graph",
-    "write",
-    "--reachable",
-    "--split",
-    "--no-progress",
 ];
 
 /// The roll-up's pack write; the names of the packs it rolls up, and of those
@@ -479,12 +467,12 @@ fn add_to_graph(
     slot: &Mutex<Slot>,
     lease: &InheritedLock,
 ) -> Result<Ran<()>, TaskError> {
-    let ran = command(git, git_dir, slot, lease, &COMMIT_GRAPH, None, false);
+    let ran = command(git, git_dir, slot, lease, &commit_graph::WRITE, None, false);
     match ran {
         Ok(Ran::Done(_)) => Ok(Ran::Done(())),
         Ok(Ran::Stopped) => Ok(Ran::Stopped),
         Err(error) => {
-            if let Err(e) = super::drop_commit_graph(git_dir) {
+            if let Err(e) = commit_graph::remove(git_dir) {
                 eprintln!(
                     "tree RepackFailed: removing the commit-graph of {}: {e}",
                     git_dir.display()

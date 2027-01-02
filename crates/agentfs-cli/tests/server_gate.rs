@@ -348,6 +348,39 @@ fn what_no_ref_needs_does_not_close_a_repository() {
     assert!(server.list_for_a_push().contains("refs/heads/main"));
 }
 
+/// git would take a commit's parents and tree from the graph: a damaged graph
+/// fails a whole repository, and a whole one hides a commit that is gone.
+/// Mutations: leave the damaged graph; read commits from the graph → red.
+#[test]
+fn a_commit_graph_neither_closes_nor_vouches_for_a_repository() {
+    let write = ["commit-graph", "write", "--reachable", "--split"];
+    let server = Server::with_history();
+    server.git(&write);
+    let graphs = server.repo().join("objects/info/commit-graphs");
+    let chain = fs::read_to_string(graphs.join("commit-graph-chain")).unwrap();
+    let layer = graphs.join(format!("graph-{}.graph", chain.trim()));
+    let mut bytes = fs::read(&layer).unwrap();
+    let end = bytes.len() - 20;
+    bytes[end - 40..end].fill(0x5a);
+    fs::remove_file(&layer).unwrap();
+    fs::write(&layer, bytes).unwrap();
+    let out = server.check();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("damaged commit-graph"),
+        "{out:?}"
+    );
+    assert!(!graphs.exists());
+
+    let server = Server::with_history();
+    let commit = server.git(&["rev-parse", "main"]);
+    server.commit("three", "third");
+    server.git(&write);
+    fs::remove_file(server.loose(&commit)).unwrap();
+    let out = server.check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
 #[test]
 fn a_repair_opens_a_damaged_repository() {
     let server = Server::with_history();

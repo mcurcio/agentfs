@@ -1453,11 +1453,41 @@ fn every_git_server_outlives_a_client_that_dies_mid_push() {
         "examples/docker/git-server/nginx-homes.conf",
     ] {
         let text = std::fs::read_to_string(root().join(file)).unwrap();
-        assert!(text.contains("fastcgi_pass "), "{file} runs no git server");
+        assert!(
+            text.contains("fastcgi_pass ") || text.contains("-git.conf;"),
+            "{file} runs no git server"
+        );
         assert!(
             text.lines()
                 .any(|line| line.trim() == "fastcgi_ignore_client_abort on;"),
             "{file}: a client that dies mid-push leaves http-backend spinning"
+        );
+    }
+}
+
+/// While git prepares a long fetch it says so every 5 s, and a client that
+/// hears nothing for its stall limit hangs up and starts the fetch again:
+/// nginx and fcgiwrap each hold that back unless told not to. Each nginx
+/// configuration here that runs git tells both.
+#[test]
+fn every_git_server_passes_on_what_git_says_at_once() {
+    let image = "examples/docker/git-server";
+    for (server, repository) in [
+        ("ci/git-http-server.sh".to_owned(), None),
+        (format!("{image}/nginx.conf"), Some("serve-git.conf")),
+        (format!("{image}/nginx-homes.conf"), Some("homes-git.conf")),
+    ] {
+        let text = std::fs::read_to_string(root().join(&server)).unwrap();
+        let says = |text: &str, line: &str| text.lines().any(|l| l.trim() == line);
+        assert!(says(&text, "fastcgi_buffering off;"), "{server}: nginx");
+        let passes = repository.map_or(text.clone(), |file| {
+            assert!(!text.contains("fastcgi_pass "), "{server} passes by {file}");
+            std::fs::read_to_string(root().join(image).join(file)).unwrap()
+        });
+        assert_eq!(passes.matches("fastcgi_pass ").count(), 1, "{server}");
+        assert!(
+            says(&passes, "fastcgi_param NO_BUFFERING 1;"),
+            "{server}: fcgiwrap"
         );
     }
 }

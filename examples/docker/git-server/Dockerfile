@@ -55,7 +55,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=git /out/usr/ /usr/
 COPY --from=agentfs /usr/local/bin/agentfs /usr/local/bin/agentfs
-COPY nginx.conf nginx-homes.conf homes.gitconfig fsck.gitconfig /etc/git-server/
+COPY nginx.conf nginx-homes.conf serve-git.conf homes-git.conf homes.gitconfig fsck.gitconfig /etc/git-server/
 COPY front /etc/git-server/
 COPY hooks/pre-receive hooks/post-receive hooks/pre-auto-gc hooks/reference-transaction hooks/receive-report /etc/git-server/hooks/
 RUN agentfs --version \

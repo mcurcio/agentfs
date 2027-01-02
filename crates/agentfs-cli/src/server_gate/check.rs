@@ -17,6 +17,7 @@ use std::process::Output;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentfs_contracts::identity::ServerPath;
+use agentfs_git::commit_graph;
 use agentfs_os::durable;
 use agentfs_os::file_lock::{FileLock, Mode};
 use agentfs_os::fsutil::write_json_atomic;
@@ -281,6 +282,10 @@ fn check(server: &Server, git: &Path, repo: &Path, name: &ServerPath) -> Result<
              moved to {ASIDE}/{id}"
         );
     }
+    // git would trust what it says of a commit over the commit.
+    if !commit_graph::settle(repo)? {
+        eprintln!("agentfs: {name}: removed a damaged commit-graph; the next clean-up writes it");
+    }
     let read = read_packs(git, repo, name)?;
     reach(git, repo, &tips)?;
     Ok(Read {
@@ -464,7 +469,15 @@ fn reach(git: &Path, repo: &Path, tips: &[String]) -> Result<(), Stop> {
     asked.write_all((tips.join("\n") + "\n").as_bytes())?;
     asked.rewind()?;
     // `--quiet` looks each object up all the same, and lists none.
-    let args = ["rev-list", "--objects", "--stdin", "--quiet"];
+    // Each commit is read itself: a commit-graph speaks for one that is gone.
+    let args = [
+        "-c",
+        "core.commitGraph=false",
+        "rev-list",
+        "--objects",
+        "--stdin",
+        "--quiet",
+    ];
     run(git, repo, &args, Some(asked)).map(drop)
 }
 

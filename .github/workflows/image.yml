@@ -454,8 +454,8 @@ jobs:
   # "The git server"): built on the agentfs image the build job made (its
   # `agentfs`, the server's pre-receive hook, from AGENTFS_IMAGE), then a push and a refused password in its
   # `serve` mode as a non-root user (uid 33, read-only root filesystem,
-  # htpasswd from a file), then `serve-homes` under power cuts
-  # (ci/e2e-server-power-cut.sh). The chart's `serve-homes` on kind is
+  # htpasswd from a file), then `serve-homes` with a slow fetch
+  # (ci/e2e-server-fetch.sh) and under power cuts (ci/e2e-server-power-cut.sh). The chart's `serve-homes` on kind is
   # f8.yml's e2e-chart-server.
   git-server:
     name: git server image
@@ -499,6 +499,10 @@ jobs:
             echo "::error::the git server accepted a wrong password"; exit 1
           fi
           docker logs git-server 2>&1 | grep 'password mismatch'
+      # serve-homes, its git preparing a fetch for longer than the client
+      # waits in silence; then the client killed.
+      - name: a slow fetch
+        run: sudo ci/e2e-server-fetch.sh
       # serve-homes as the chart runs it: no save it named is lost by a power
       # cut, on either file system; a server without the syncs loses some.
       - name: power cuts

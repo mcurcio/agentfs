@@ -22,15 +22,15 @@ pub(super) mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentfs_contracts::forms::Form;
 use agentfs_forms::keep::Stores;
+use agentfs_git::commit_graph;
 use agentfs_os::inherited_lock::InheritedLock;
 use git2::Oid;
-use sha1::{Digest as _, Sha1};
 
 use super::pointers::Pointers;
 use super::stages::{Timer, Which};
@@ -356,108 +356,30 @@ pub(in crate::tree_actor) fn check_objects(repo: &TreeGit, pointers: &Pointers) 
     })
 }
 
-/// Makes the store's commit-graph sound before anything reads it. Its lock
-/// and its unfinished layers (`tmp_graph_*`) are a killed write's, which git
-/// never removes. A file whose bytes are not the ones its closing checksum
-/// was taken over takes the whole graph with it: git trusts what a graph
-/// says of a commit over the commit itself, so a damaged one would fail
-/// every read of a history that is whole. So does a chain, the list of the
-/// graph's files, that does not name them: git syncs each file but not the
-/// chain, so a power cut can leave it its length and only zeros, which git
-/// reads past but its `fsck` fails on. git does without a graph, and the
-/// next roll-up writes one (repack.rs). A graph that cannot be read or
-/// removed is said, not an error.
+/// Makes the store's commit-graph sound before anything reads it
+/// ([`commit_graph::settle`]): the next roll-up writes one that had to go
+/// (repack.rs). A graph that cannot be read or removed is said, not an
+/// error.
 pub(in crate::tree_actor) fn settle_commit_graph(gitdir: &Path) {
-    let info = gitdir.join("objects").join("info");
-    let graphs = info.join("commit-graphs");
-    let settle = || -> io::Result<()> {
-        let mut files = vec![info.join("commit-graph")];
-        match fs::read_dir(&graphs) {
-            Ok(entries) => {
-                for entry in entries {
-                    files.push(entry?.path());
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut sound = true;
-        for path in files {
-            let name = path.file_name().map(|n| n.to_string_lossy());
-            let name = name.as_deref().unwrap_or_default();
-            if name.starts_with("tmp_graph_") || name == "commit-graph-chain.lock" {
-                fs::remove_file(&path)?;
-            } else if name == "commit-graph-chain" {
-                sound &= chain_holds(&path)?;
-            } else {
-                sound &= checksum_holds(&path);
-            }
-        }
-        if !sound {
+    match commit_graph::settle(gitdir) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "tree RepackFailed: a commit-graph file of {} is damaged; \
+             the next roll-up writes the graph again",
+            gitdir.display()
+        ),
+        Err(e) => {
             eprintln!(
-                "tree RepackFailed: a commit-graph file of {} is damaged; \
-                 the next roll-up writes the graph again",
+                "tree RepackFailed: the commit-graph of {}: {e}",
                 gitdir.display()
             );
-            drop_commit_graph(gitdir)?;
-        }
-        Ok(())
-    };
-    if let Err(e) = settle() {
-        eprintln!("tree RepackFailed: {}: {e}", graphs.display());
-        if let Err(e) = drop_commit_graph(gitdir) {
-            eprintln!("tree RepackFailed: removing {}: {e}", graphs.display());
-        }
-    }
-}
-
-/// Removes the store's commit-graph, in either form git keeps one.
-fn drop_commit_graph(gitdir: &Path) -> io::Result<()> {
-    let gone = |result: io::Result<()>| match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
-    let info = gitdir.join("objects").join("info");
-    gone(fs::remove_file(info.join("commit-graph")))?;
-    gone(fs::remove_dir_all(info.join("commit-graphs")))
-}
-
-/// Whether each line of the commit-graph chain at `path` names a file
-/// beside it, `graph-<hash>.graph`.
-fn chain_holds(path: &Path) -> io::Result<bool> {
-    let chain = fs::read(path)?;
-    Ok(String::from_utf8_lossy(&chain).lines().all(|hash| {
-        hash.len() == 40
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            && path.with_file_name(format!("graph-{hash}.graph")).is_file()
-    }))
-}
-
-/// Whether the file at `path` ends with the SHA-1 of what precedes it, as
-/// git ends each commit-graph file. A file that is not there holds.
-fn checksum_holds(path: &Path) -> bool {
-    fn sums(path: &Path) -> io::Result<bool> {
-        let mut file = File::open(path)?;
-        let Some(body) = file.metadata()?.len().checked_sub(20) else {
-            return Ok(false);
-        };
-        let mut hash = Sha1::new();
-        let mut buffer = vec![0; 64 << 10];
-        let mut content = (&mut file).take(body);
-        loop {
-            let read = content.read(&mut buffer)?;
-            if read == 0 {
-                break;
+            if let Err(e) = commit_graph::remove(gitdir) {
+                eprintln!(
+                    "tree RepackFailed: removing the commit-graph of {}: {e}",
+                    gitdir.display()
+                );
             }
-            hash.update(&buffer[..read]);
         }
-        let mut end = [0; 20];
-        file.read_exact(&mut end)?;
-        Ok(hash.finalize()[..] == end)
-    }
-    match sums(path) {
-        Ok(holds) => holds,
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
 

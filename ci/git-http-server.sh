@@ -191,6 +191,8 @@ $github_api
       # body. Cut short, git http-backend waits for the rest for ever and
       # holds the one fcgiwrap process, so every later request answers 504.
       fastcgi_ignore_client_abort on;
+      # Each byte as git says it, as the image does (nginx.conf there).
+      fastcgi_buffering off;
       fastcgi_pass unix:$dir/fcgiwrap.sock;
       include /etc/nginx/fastcgi_params;
       fastcgi_param SCRIPT_FILENAME $backend;
@@ -198,6 +200,7 @@ $github_api
       fastcgi_param GIT_HTTP_EXPORT_ALL "";
       fastcgi_param PATH_INFO \$1;
       fastcgi_param REMOTE_USER \$remote_user;
+      fastcgi_param NO_BUFFERING 1;
     }
   }
 

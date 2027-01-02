@@ -318,6 +318,17 @@ next clean-up does the work again, and nothing is lost: the packs and
 loose objects it merged go only once the disk holds the new pack. A
 clean-up that says `clean-up failed: <why>` leaves them too.
 
+A clean-up then adds the new commits to the repository's commit-graph, git's
+index of its commits, a few dozen bytes each (`objects/info/commit-graphs`).
+Without it, a fetch from a node that has part of the history reads every
+newer commit itself before it sends anything: on a repository larger than
+the memory for file caches, for so long that the node gives up and asks
+again. git works without one, so a repository that has none yet only answers
+slowly: its next push that asks for a clean-up writes it, even when there is
+nothing to pack. A damaged one is removed at the server's start or the next
+clean-up (`removed a damaged commit-graph`), and that clean-up writes it
+again. `the commit-graph was not written: <why>` is tried again at the next.
+
 A push of fewer than 500 objects is stored loose until then; a larger one is
 a pack from the start, and git keeps the deltas its sender chose. While that
 limit was git's own 100, two files saved together could each time leave one

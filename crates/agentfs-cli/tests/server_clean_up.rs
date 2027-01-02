@@ -183,6 +183,30 @@ impl Server {
             .collect()
     }
 
+    fn graphs(&self) -> PathBuf {
+        self.repo.join("objects/info/commit-graphs")
+    }
+
+    /// How many commits the commit-graph's layers hold, each found whole by
+    /// git: the count that ends a layer's fanout table.
+    fn commits_indexed(&self) -> u32 {
+        self.ok(&["commit-graph", "verify", "--no-progress"], "");
+        let chain = std::fs::read_to_string(self.graphs().join("commit-graph-chain"))
+            .unwrap_or_else(|e| panic!("{e}: {}", self.log()));
+        chain
+            .lines()
+            .map(|hash| {
+                let layer = self.graphs().join(format!("graph-{hash}.graph"));
+                let bytes = std::fs::read(layer).unwrap();
+                // The chunk table follows the 8-byte header, 12 bytes each.
+                let entry = bytes[8..].chunks(12).find(|e| e.starts_with(b"OIDF"));
+                let at = u64::from_be_bytes(entry.unwrap()[4..].try_into().unwrap());
+                let end = usize::try_from(at).unwrap() + 256 * 4;
+                u32::from_be_bytes(bytes[end - 4..end].try_into().unwrap())
+            })
+            .sum()
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("log")).unwrap()
     }
@@ -289,6 +313,52 @@ fn a_large_pack_is_never_merged() {
     server.push("push-2");
     assert_eq!(server.log(), log);
     assert_eq!(server.packs(), packs);
+}
+
+/// Where git asks but a large pack leaves nothing to merge, the repository
+/// gets its first commit-graph, and no other: git asks at every push.
+/// Mutations: write none; write at each → red.
+#[test]
+fn a_repository_with_nothing_to_merge_gets_one_commit_graph() {
+    let server = Server::new(1000);
+    let (large, _) = server.pack("large", 10);
+    grow(&large, LARGE_BYTES);
+    server.pack("small", 10);
+    for push in ["push-1", "push-2"] {
+        server.push(push);
+        assert_eq!(server.commits_indexed(), 1);
+        assert_eq!(server.log(), "");
+    }
+}
+
+/// Each clean-up adds the new commits to the commit-graph, which git then
+/// answers fetches from; what a killed write left goes, and a damaged graph
+/// is written anew.
+/// Mutations: write none; skip the check of it → red.
+#[test]
+fn a_clean_up_keeps_the_commit_graph() {
+    // Each clean-up runs however few objects wait.
+    let server = Server::new(-1);
+    server.push("push-1");
+    assert_eq!(server.commits_indexed(), 1, "{}", server.log());
+
+    let left = ["tmp_graph_x", "commit-graph-chain.lock"].map(|name| server.graphs().join(name));
+    for file in &left {
+        std::fs::write(file, "x").unwrap();
+    }
+    server.push("push-2");
+    assert!(left.iter().all(|file| !file.exists()));
+    assert_eq!(server.commits_indexed(), 2, "{}", server.log());
+    assert!(!server.log().contains("commit-graph"), "{}", server.log());
+
+    let chain = server.graphs().join("commit-graph-chain");
+    let zeros = vec![0; std::fs::read(&chain).unwrap().len()];
+    std::fs::remove_file(&chain).unwrap();
+    std::fs::write(&chain, zeros).unwrap();
+    server.push("push-3");
+    let log = server.log();
+    assert!(log.contains("removed a damaged commit-graph\n"), "{log}");
+    assert_eq!(server.commits_indexed(), 3, "{log}");
 }
 
 /// The index git's own clean-ups left names packs that go: it goes first, so
