@@ -75,9 +75,6 @@ fn clean_up(git_dir: &Path, durable: &Durable, say: &dyn Fn(&str)) -> anyhow::Re
     let store = Store::read(git_dir)?;
     if store.taken.is_empty() && store.loose < loose_limit(git_dir)? {
         // git weighs the large packs too, so it asks though none may merge.
-        if !commit_graph::exists(git_dir) {
-            index_commits(git_dir, say);
-        }
         return Ok(());
     }
     let Room { needed, free } = room(git_dir, &store)?;

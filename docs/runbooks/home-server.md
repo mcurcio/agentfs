@@ -323,11 +323,11 @@ index of its commits, a few dozen bytes each (`objects/info/commit-graphs`).
 Without it, a fetch from a node that has part of the history reads every
 newer commit itself before it sends anything: on a repository larger than
 the memory for file caches, for so long that the node gives up and asks
-again. git works without one, so a repository that has none yet only answers
-slowly: its next push that asks for a clean-up writes it, even when there is
-nothing to pack. A damaged one is removed at the server's start or the next
-clean-up (`removed a damaged commit-graph`), and that clean-up writes it
-again. `the commit-graph was not written: <why>` is tried again at the next.
+again. The server's start writes it for a repository that has none, before it
+opens it. Either removes a damaged one first (`removed a damaged
+commit-graph`) and writes it again. git works without one, only slower, so
+`the commit-graph was not written: <why>` closes nothing and is tried again
+at the next clean-up or start.
 
 A push of fewer than 500 objects is stored loose until then; a larger one is
 a pack from the start, and git keeps the deltas its sender chose. While that

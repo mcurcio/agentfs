@@ -25,42 +25,46 @@ pub const WRITE: [&str; 7] = [
     "--no-progress",
 ];
 
-/// Makes the commit-graph of `gitdir` sound, and says whether it was. Its
-/// lock and its unfinished layers (`tmp_graph_*`) are a killed write's, which
-/// git never removes: no write may be running. A file whose bytes are not the
-/// ones its closing checksum was taken over takes the whole graph with it:
-/// git trusts what a graph says of a commit over the commit itself, so a
-/// damaged one would fail every read of a history that is whole. So does a
-/// chain, the list of the graph's files, that does not name them: git syncs
-/// each file but not the chain, so a power cut can leave it its length and
-/// only zeros, which git reads past but its `fsck` fails on. git does without
-/// a graph, and the next [`WRITE`] makes one.
+/// Makes the commit-graph of `gitdir` sound, and says whether it was: one
+/// that is damaged or cannot be read goes whole. git trusts what a graph says
+/// of a commit over the commit itself, so a damaged one would fail every read
+/// of a history that is whole; it does without one, and the next [`WRITE`]
+/// makes one. What a killed write left goes too, so no write may be running.
 ///
 /// # Errors
 ///
-/// A graph that could not be read or removed.
+/// A graph that had to go and could not be removed.
 pub fn settle(gitdir: &Path) -> io::Result<bool> {
-    let mut sound = checksum_holds(&single(gitdir));
-    match fs::read_dir(layers(gitdir)) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("tmp_graph_") || name == "commit-graph-chain.lock" {
-                    fs::remove_file(entry.path())?;
-                } else if name == "commit-graph-chain" {
-                    sound &= chain_holds(&entry.path())?;
-                } else {
-                    sound &= checksum_holds(&entry.path());
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    let sound = is_sound(gitdir).unwrap_or(false);
     if !sound {
         remove(gitdir)?;
+    }
+    Ok(sound)
+}
+
+/// Whether the bytes of each of the graph's files are those its closing
+/// checksum was taken over, and the chain, the list of them, names files that
+/// are there: git syncs each file but not the chain, so a power cut can leave
+/// it its length and only zeros, which git reads past but its `fsck` fails
+/// on. A killed write's lock and unfinished layers (`tmp_graph_*`), which git
+/// never removes, are removed.
+fn is_sound(gitdir: &Path) -> io::Result<bool> {
+    let mut sound = checksum_holds(&single(gitdir));
+    let entries = match fs::read_dir(layers(gitdir)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(sound),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("tmp_graph_") || name == "commit-graph-chain.lock" {
+            fs::remove_file(entry.path())?;
+        } else if name == "commit-graph-chain" {
+            sound &= chain_holds(&entry.path())?;
+        } else {
+            sound &= checksum_holds(&entry.path());
+        }
     }
     Ok(sound)
 }

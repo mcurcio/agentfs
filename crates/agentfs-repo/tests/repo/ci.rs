@@ -1465,29 +1465,27 @@ fn every_git_server_outlives_a_client_that_dies_mid_push() {
     }
 }
 
-/// While git prepares a long fetch it says so every 5 s, and a client that
-/// hears nothing for its stall limit hangs up and starts the fetch again:
-/// nginx and fcgiwrap each hold that back unless told not to. Each nginx
-/// configuration here that runs git tells both.
+/// While git packs a long fetch it says so, and a client that hears too
+/// little for its stall limit hangs up and starts the fetch again:
+/// nginx and fcgiwrap each hold that back unless told not to. Each
+/// configuration of the git server's image tells both for a fetch, and only
+/// for one: a push whose client died would end before its post-receive hook.
 #[test]
-fn every_git_server_passes_on_what_git_says_at_once() {
-    let image = "examples/docker/git-server";
-    for (server, repository) in [
-        ("ci/git-http-server.sh".to_owned(), None),
-        (format!("{image}/nginx.conf"), Some("serve-git.conf")),
-        (format!("{image}/nginx-homes.conf"), Some("homes-git.conf")),
-    ] {
-        let text = std::fs::read_to_string(root().join(&server)).unwrap();
-        let says = |text: &str, line: &str| text.lines().any(|l| l.trim() == line);
-        assert!(says(&text, "fastcgi_buffering off;"), "{server}: nginx");
-        let passes = repository.map_or(text.clone(), |file| {
-            assert!(!text.contains("fastcgi_pass "), "{server} passes by {file}");
-            std::fs::read_to_string(root().join(image).join(file)).unwrap()
-        });
-        assert_eq!(passes.matches("fastcgi_pass ").count(), 1, "{server}");
-        assert!(
-            says(&passes, "fastcgi_param NO_BUFFERING 1;"),
-            "{server}: fcgiwrap"
-        );
+fn the_git_server_passes_on_what_a_fetch_says_at_once() {
+    for file in ["nginx.conf", "nginx-homes.conf"] {
+        let path = root().join("examples/docker/git-server").join(file);
+        let text = std::fs::read_to_string(path).unwrap();
+        let (_, fetch) = text.split_once("/git-upload-pack)$ {\n").unwrap();
+        let (fetch, _) = fetch.split_once("\n    }\n").unwrap();
+        for line in [
+            "fastcgi_param GIT_CONFIG_KEY_0 uploadpack.keepAlive;",
+            "fastcgi_param GIT_CONFIG_VALUE_0 1;",
+            "fastcgi_buffering off;",
+            "fastcgi_param NO_BUFFERING 1;",
+            "fastcgi_ignore_client_abort off;",
+        ] {
+            assert!(fetch.lines().any(|l| l.trim() == line), "{file}: {line}");
+            assert_eq!(text.matches(line).count(), 1, "{file}: {line}");
+        }
     }
 }

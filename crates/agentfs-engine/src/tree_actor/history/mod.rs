@@ -358,28 +358,16 @@ pub(in crate::tree_actor) fn check_objects(repo: &TreeGit, pointers: &Pointers) 
 
 /// Makes the store's commit-graph sound before anything reads it
 /// ([`commit_graph::settle`]): the next roll-up writes one that had to go
-/// (repack.rs). A graph that cannot be read or removed is said, not an
-/// error.
+/// (repack.rs). One that could not be removed is said, not an error.
 pub(in crate::tree_actor) fn settle_commit_graph(gitdir: &Path) {
+    let store = gitdir.display();
     match commit_graph::settle(gitdir) {
         Ok(true) => {}
         Ok(false) => eprintln!(
-            "tree RepackFailed: a commit-graph file of {} is damaged; \
-             the next roll-up writes the graph again",
-            gitdir.display()
+            "tree RepackFailed: a commit-graph file of {store} is damaged; \
+             the next roll-up writes the graph again"
         ),
-        Err(e) => {
-            eprintln!(
-                "tree RepackFailed: the commit-graph of {}: {e}",
-                gitdir.display()
-            );
-            if let Err(e) = commit_graph::remove(gitdir) {
-                eprintln!(
-                    "tree RepackFailed: removing the commit-graph of {}: {e}",
-                    gitdir.display()
-                );
-            }
-        }
+        Err(e) => eprintln!("tree RepackFailed: removing the commit-graph of {store}: {e}"),
     }
 }
 

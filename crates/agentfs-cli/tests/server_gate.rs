@@ -348,6 +348,19 @@ fn what_no_ref_needs_does_not_close_a_repository() {
     assert!(server.list_for_a_push().contains("refs/heads/main"));
 }
 
+/// A repository opens with a commit-graph, without waiting for a push.
+/// Mutation: write none → red.
+#[test]
+fn a_repository_opens_with_a_commit_graph() {
+    let server = Server::with_history();
+    let chain = "objects/info/commit-graphs/commit-graph-chain";
+    let chain = server.repo().join(chain);
+    assert!(!chain.exists());
+    assert!(server.check().status.success());
+    assert!(chain.exists());
+    server.git(&["commit-graph", "verify"]);
+}
+
 /// git would take a commit's parents and tree from the graph: a damaged graph
 /// fails a whole repository, and a whole one hides a commit that is gone.
 /// Mutations: leave the damaged graph; read commits from the graph → red.
@@ -370,7 +383,7 @@ fn a_commit_graph_neither_closes_nor_vouches_for_a_repository() {
         text(&out.stderr).contains("damaged commit-graph"),
         "{out:?}"
     );
-    assert!(!graphs.exists());
+    server.git(&["commit-graph", "verify"]);
 
     let server = Server::with_history();
     let commit = server.git(&["rev-parse", "main"]);

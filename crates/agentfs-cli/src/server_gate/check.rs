@@ -284,10 +284,19 @@ fn check(server: &Server, git: &Path, repo: &Path, name: &ServerPath) -> Result<
     }
     // git would trust what it says of a commit over the commit.
     if !commit_graph::settle(repo)? {
-        eprintln!("agentfs: {name}: removed a damaged commit-graph; the next clean-up writes it");
+        eprintln!("agentfs: {name}: removed a damaged commit-graph");
     }
     let read = read_packs(git, repo, name)?;
     reach(git, repo, &tips)?;
+    // While nothing else writes the repository, and for one whose only writer
+    // waits for a fetch: no push of its would ask for a clean-up, which keeps
+    // the graph from here on. git answers without one, only slower.
+    if !commit_graph::exists(repo)
+        && let Err(Stop::Damaged(why) | Stop::CouldNotRun(why)) =
+            run(git, repo, &commit_graph::WRITE, None)
+    {
+        eprintln!("agentfs: {name}: the commit-graph was not written: {why}");
+    }
     Ok(Read {
         refs: tips.len(),
         loose,

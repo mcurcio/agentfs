@@ -324,7 +324,8 @@ chart, and off by default.
     answer (a pre-receive judges a whole push; a fetch of a long history
     packs for minutes), and passes on at once what git says while it packs,
     so a client that hangs up after minutes of silence keeps waiting. A
-    fetch whose client is gone ends. nginx answers
+    fetch whose client is gone ends once git next writes to it, and a push
+    whose client is gone runs to its end. nginx answers
     `/healthz` itself, the readiness and liveness probes' path, so a busy
     pool does not unready the one replica; when fcgiwrap or nginx exits, the
     container exits with it (`git-server: fcgiwrap exited (<code>); stopping

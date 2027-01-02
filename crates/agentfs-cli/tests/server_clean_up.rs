@@ -315,22 +315,6 @@ fn a_large_pack_is_never_merged() {
     assert_eq!(server.packs(), packs);
 }
 
-/// Where git asks but a large pack leaves nothing to merge, the repository
-/// gets its first commit-graph, and no other: git asks at every push.
-/// Mutations: write none; write at each → red.
-#[test]
-fn a_repository_with_nothing_to_merge_gets_one_commit_graph() {
-    let server = Server::new(1000);
-    let (large, _) = server.pack("large", 10);
-    grow(&large, LARGE_BYTES);
-    server.pack("small", 10);
-    for push in ["push-1", "push-2"] {
-        server.push(push);
-        assert_eq!(server.commits_indexed(), 1);
-        assert_eq!(server.log(), "");
-    }
-}
-
 /// Each clean-up adds the new commits to the commit-graph, which git then
 /// answers fetches from; what a killed write left goes, and a damaged graph
 /// is written anew.
