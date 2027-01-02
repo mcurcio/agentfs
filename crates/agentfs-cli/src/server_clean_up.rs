@@ -20,6 +20,11 @@
 //! then the packs it took and the loose objects a pack holds go. A stop between any two leaves every
 //! object in at least one place, and the next clean-up finishes the work. No
 //! object is dropped, reachable or not.
+//!
+//! A clean-up then adds the new commits to the repository's commit-graph
+//! ([`commit_graph`]). Without one, git answers a fetch from a clone that has
+//! part of the history by reading every newer commit itself, which on a
+//! repository larger than the page cache outlasts the client's wait.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -27,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
+use agentfs_git::commit_graph;
 use agentfs_git::geometry::{is_large, object_count, roll_up, stdin_packs};
 use agentfs_os::durable::Durable;
 use anyhow::Context as _;
@@ -62,6 +68,9 @@ pub(crate) fn run(git_dir: &Path, log: Option<&Path>, durable: &Durable) -> Exit
 fn clean_up(git_dir: &Path, durable: &Durable, say: &dyn Fn(&str)) -> anyhow::Result<()> {
     for name in sweep(git_dir)? {
         say(&format!("removed {name}, left by an interrupted clean-up"));
+    }
+    if !commit_graph::settle(git_dir).context("the commit-graph")? {
+        say("removed a damaged commit-graph");
     }
     let store = Store::read(git_dir)?;
     if store.taken.is_empty() && store.loose < loose_limit(git_dir)? {
@@ -121,7 +130,17 @@ fn clean_up(git_dir: &Path, durable: &Durable, say: &dyn Fn(&str)) -> anyhow::Re
         "clean-up ended after {} s: wrote {bytes} bytes",
         started.elapsed().as_secs()
     ));
+    index_commits(git_dir, say);
     Ok(())
+}
+
+/// Adds the commits no layer of the commit-graph holds yet. A failure is
+/// said, no more: git reads the commits themselves, and the next clean-up
+/// writes them.
+fn index_commits(git_dir: &Path, say: &dyn Fn(&str)) {
+    if let Err(e) = git(git_dir, &commit_graph::WRITE, "") {
+        say(&format!("the commit-graph was not written: {e:#}"));
+    }
 }
 
 /// Removes the unfinished packs and the multi-pack index's lock from the
@@ -280,7 +299,7 @@ fn remove(file: &Path) -> anyhow::Result<()> {
 /// (homes.gitconfig bounds its memory) and `input` on its standard input;
 /// what it printed, trimmed.
 fn git(git_dir: &Path, args: &[&str], input: &str) -> anyhow::Result<String> {
-    let what = args[0];
+    let what = args.join(" ");
     let mut child = Command::new("git")
         .arg("--git-dir")
         .arg(git_dir)

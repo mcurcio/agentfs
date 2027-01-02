@@ -12,6 +12,14 @@ design was reviewed on 2026-10-12.
 
 ### Fixed
 
+- **A node that had an old part of a large volume's history could wait for the
+  rest without end.** To answer, the chart's git server read each newer commit by
+  itself from its disk, in silence, until the node gave up and asked again,
+  while the first answer was still being prepared. The server now keeps git's
+  commit-graph, an index of the commits, from its start on; passes on at once
+  what git says while it packs a fetch; and stops packing for a client that is
+  gone (docs/runbooks/home-server.md, "The server's disk").
+
 - **`patch status`, a producer's push or a live patch could fail once in a
   while for no reason.** Each opens a served volume's history while it is
   written, and a fork that began or ended in that instant replaced a file under

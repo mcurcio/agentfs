@@ -149,6 +149,7 @@ fn server_names_match_chart_and_cel() {
 
     // nginx: the repository's path and its login file from one capture.
     let nginx = read("examples/docker/git-server/nginx-homes.conf");
+    let repository = read("examples/docker/git-server/homes-git.conf");
     let id = claim_id("pvc-1");
     let path = ServerPath::of(InstallId::parse("east").unwrap(), id);
     let id = id.0.hyphenated();
@@ -180,16 +181,26 @@ fn server_names_match_chart_and_cel() {
     assert_has(
         "nginx-homes.conf",
         &nginx,
+        "map $door $door_role {\n    git writer;\n    inbox producer;\n  }",
+    );
+    assert_has(
+        "nginx-homes.conf",
+        &nginx,
+        "auth_basic_user_file /srv/git/logins/$install/$id.$door_role;",
+    );
+    assert_has(
+        "nginx-homes.conf",
+        &nginx,
         "location ~ ^/inbox/([a-z0-9][a-z0-9-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)\\.git(/.*)?$",
     );
     assert_has(
-        "nginx-homes.conf",
-        &nginx,
+        "homes-git.conf",
+        &repository,
         "fastcgi_param GIT_PROJECT_ROOT /srv/git/repos;",
     );
     assert_has(
-        "nginx-homes.conf",
-        &nginx,
+        "homes-git.conf",
+        &repository,
         "fastcgi_param PATH_INFO /$install/$id.git$rest;",
     );
     for path in [ENSURE_PATH, COMMIT_PATH, REVOKE_PATH] {

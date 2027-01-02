@@ -1453,11 +1453,39 @@ fn every_git_server_outlives_a_client_that_dies_mid_push() {
         "examples/docker/git-server/nginx-homes.conf",
     ] {
         let text = std::fs::read_to_string(root().join(file)).unwrap();
-        assert!(text.contains("fastcgi_pass "), "{file} runs no git server");
+        assert!(
+            text.contains("fastcgi_pass ") || text.contains("-git.conf;"),
+            "{file} runs no git server"
+        );
         assert!(
             text.lines()
                 .any(|line| line.trim() == "fastcgi_ignore_client_abort on;"),
             "{file}: a client that dies mid-push leaves http-backend spinning"
         );
+    }
+}
+
+/// While git packs a long fetch it says so, and a client that hears too
+/// little for its stall limit hangs up and starts the fetch again:
+/// nginx and fcgiwrap each hold that back unless told not to. Each
+/// configuration of the git server's image tells both for a fetch, and only
+/// for one: a push whose client died would end before its post-receive hook.
+#[test]
+fn the_git_server_passes_on_what_a_fetch_says_at_once() {
+    for file in ["nginx.conf", "nginx-homes.conf"] {
+        let path = root().join("examples/docker/git-server").join(file);
+        let text = std::fs::read_to_string(path).unwrap();
+        let (_, fetch) = text.split_once("/git-upload-pack)$ {\n").unwrap();
+        let (fetch, _) = fetch.split_once("\n    }\n").unwrap();
+        for line in [
+            "fastcgi_param GIT_CONFIG_KEY_0 uploadpack.keepAlive;",
+            "fastcgi_param GIT_CONFIG_VALUE_0 1;",
+            "fastcgi_buffering off;",
+            "fastcgi_param NO_BUFFERING 1;",
+            "fastcgi_ignore_client_abort off;",
+        ] {
+            assert!(fetch.lines().any(|l| l.trim() == line), "{file}: {line}");
+            assert_eq!(text.matches(line).count(), 1, "{file}: {line}");
+        }
     }
 }
