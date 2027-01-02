@@ -166,8 +166,15 @@ Whoever syncs keeps the time of its own last start: the crate reads no clock.
 branch's record (`agentfs_contracts::branch::BranchRow`), what the branch
 holds (`Tip`) and whether it shows the live files; `settled_without_change`
 settles a commit that leaves nothing to queue, and `message` writes a
-publish's message from the record. It asks no port: its driver, the service's,
-reads the facts and carries the step out.
+publish's message from the record, which `verdicts` reads back. It asks no
+port: its driver, the service's, reads the facts and carries the step out.
+
+`agentfs_replication::status::changes(publishes, waiting)` reads what the
+branch says became of each of its newest 100 changes (`Change`: a commit, and
+`Waiting`, `Live` or `Refused`) from the volume's own publishes there
+(`branch::publishes` knows them by the branch and folder their message names)
+and the commits no publish is made on yet. A host is told that and nothing
+else, through the port `HostStatus` (`agentfs_contracts::branch`).
 
 A remote-backed volume's home ([remotes](../remotes.md#homes)) is never a
 mirror. Every write to it moves the volume's `line`, leased: the home's

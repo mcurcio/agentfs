@@ -179,7 +179,7 @@ def main():
               sorted((key.lower(), value.strip('"')) for key, value in got), sorted(want.items()))
 
     branch = {"claim": "team-a/data", "branch": "main", "folder": 'a "b"', "check": "5m",
-              "patterns": ["*", "!logs/", "\\#odd"]}
+              "patterns": ["*", "!logs/", "\\#odd"], "githubEnvironment": "live site"}
     objs = render(out, "branch", merged(files=plain_files, filesBranch=branch))
     data = objs.get(("Secret", OBJECT), {}).get("data", {})
     check("branch: the files branch and its claim, in keys of their own", data, {
@@ -187,7 +187,8 @@ def main():
         "filesBranch": (f'[remote "{NAME}"]\n\tagentfsFilesBranch = "main"\n'
                         '\tagentfsFilesFolder = "a \\"b\\""\n\tagentfsFilesCheck = "5m"\n'
                         '\tagentfsFilesPattern = "*"\n\tagentfsFilesPattern = "!logs/"\n'
-                        '\tagentfsFilesPattern = "\\\\#odd"\n'),
+                        '\tagentfsFilesPattern = "\\\\#odd"\n'
+                        '\tagentfsGithubEnvironment = "live site"\n'),
     })
 
     csi = {"server": {"enabled": True}}

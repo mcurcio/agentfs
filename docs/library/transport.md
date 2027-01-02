@@ -34,7 +34,7 @@ the `PATH` at bind.
 
 A remote is a `RemoteSpec` (shared kernel): its name, the push URL (`pushurl`,
 else `url`), the published name (`agentfsRootBranch`), the files branch
-(`agentfsFilesBranch` and its folder, check and patterns), the paths of its
+(`agentfsFilesBranch` and its folder, check, patterns and GitHub environment), the paths of its
 credential files (`CredentialFiles`) and its proxy. It holds paths, never a
 secret's bytes.
 
@@ -188,6 +188,27 @@ with none after a backoff. A login is never sent
 over `http://`, a redirect is never followed, and an `https://` watch never
 leaves `https`.
 The watch is `ureq`, blocking, one request at a time.
+
+## A change's status on GitHub
+
+`github::GitHub::bind(&spec)` is the one caller of GitHub's API: none where
+the remote's files branch names no `agentfsGithubEnvironment`, and `NoGitHub`
+for a remote that is no `https://<host>/<owner>/<repository>`, has no
+`agentfsCredentials`, or is asked for in a build without the `https` feature.
+It implements `HostStatus` (`agentfs_contracts::branch`): `show(changes,
+stopped)` takes every recent change and its status (`Waiting`, `Live`,
+`Refused`) and sets a Deployment's status for each that GitHub shows otherwise
+([on GitHub](../branches.md#on-github)). Its answer is the wait before it is to
+be called with the same changes again: 5 to 20 seconds where GitHub names no
+pull request for one yet, else none. `HostUntold` says why it did not show one,
+with the wait GitHub asked for, at most an hour. It keeps what it asked and
+told in memory, and asks GitHub again after a start.
+
+The API of `github.com` is at `api.github.com`, that of `<name>.ghe.com` at
+`api.<name>.ghe.com`, that of an Enterprise Server at `/api/v3` on its own
+host. It is the one host the remote's login goes to
+beside the remote's own. Each request ends in 15 seconds, by the remote's CA
+and proxy, and a redirect is never followed.
 
 ## Failures and the stop
 

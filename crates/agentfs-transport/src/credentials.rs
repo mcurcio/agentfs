@@ -141,6 +141,17 @@ impl CredentialFile {
         })
     }
 
+    /// Where the API of the GitHub host the file is bound to is, and the
+    /// token for it: the one host a credential goes to beside its own.
+    pub(crate) fn github(&self, remote_url: &str) -> Result<(String, String), CredentialError> {
+        let token = self.credential_for(remote_url, None)?.password;
+        let api = github_api(remote_url).ok_or(CredentialError::HostMismatch {
+            expected: None,
+            got: None,
+        })?;
+        Ok((api, token))
+    }
+
     /// How many times the file has been read and parsed.
     pub fn reloads(&self) -> usize {
         self.file.reloads()
@@ -152,6 +163,19 @@ impl CredentialFile {
             .load(|bytes| parse(&utf8(path, bytes)?))
             .map_err(|e| flatten(path, e))
     }
+}
+
+/// Where the API of a GitHub host is, for a remote at `url`: `github.com`'s
+/// and a `<name>.ghe.com`'s are hosts of their own, an Enterprise Server's is
+/// under its own. None for a URL with no host.
+pub(crate) fn github_api(url: &str) -> Option<String> {
+    let host = authority(url)?;
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    Some(if host == "github.com" || host.ends_with(".ghe.com") {
+        format!("https://api.{host}")
+    } else {
+        format!("https://{host}/api/v3")
+    })
 }
 
 /// Refuses a URL whose authority is not the one a file is bound to.

@@ -519,6 +519,13 @@ design was reviewed on 2026-10-12.
   its next node. A volume that used one cannot be opened by
   an older release.
 
+- **A merged pull request shows on GitHub whether it is live.** Where the
+  remote of a files branch names an environment (`agentfsGithubEnvironment`,
+  `filesBranch.githubEnvironment` of the remote chart), agentfs keeps a
+  Deployment to it for each change: queued, live, or refused with the reason.
+  The login then needs Deployments: write and Pull requests: read. Nothing
+  waits for GitHub ([docs](docs/branches.md#on-github)).
+
 - **What git costs, how long requests take and how big the store is.** Tree
   volumes export each `git` command's runs, time, processor time and bytes
   written (`agentfs.git.runs`, `.time`, `.cpu_time`, `.written`), the

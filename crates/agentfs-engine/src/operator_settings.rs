@@ -69,6 +69,7 @@ pub const BUILT_KEYS: &[&str] = &[
     "agentfsfilesfolder",
     "agentfsfilescheck",
     "agentfsfilespattern",
+    "agentfsgithubenvironment",
     "agentfspushinterval",
     "agentfsmaxblobsize",
     "agentfsmaxpushsize",
@@ -418,7 +419,8 @@ impl OperatorSettings {
     /// Every `[remote "<name>"]` with a `url`, in name order: `pushurl` (else
     /// `url`), `agentfsRootBranch`, the files branch (`agentfsFilesBranch`,
     /// `agentfsFilesFolder`, `agentfsFilesCheck`, every
-    /// `agentfsFilesPattern`; one remote's at most),
+    /// `agentfsFilesPattern`, `agentfsGithubEnvironment`; one remote's at
+    /// most),
     /// `agentfsPushInterval`, `agentfsMaxBlobSize`, `agentfsMaxPushSize`, the five credential paths (absolute),
     /// `proxy` (else `http.proxy`; empty: none; through
     /// `agentfs_transport::proxy::for_remote`, the recording engine's rule),
@@ -560,16 +562,18 @@ fn files_branch(
     patterns: &[String],
     published: Option<&PublishedName>,
 ) -> Result<Option<FilesBranch>, Refused> {
-    let (branch, folder, check) = (
+    let (branch, folder, check, environment) = (
         last("agentfsFilesBranch"),
         last("agentfsFilesFolder"),
         last("agentfsFilesCheck"),
+        last("agentfsGithubEnvironment"),
     );
     let Some(name) = branch else {
         for (key, value) in [
             ("agentfsFilesFolder", folder),
             ("agentfsFilesCheck", check),
             ("agentfsFilesPattern", patterns.first().cloned()),
+            ("agentfsGithubEnvironment", environment),
         ] {
             if let Some(value) = value {
                 return Err((key, value, "agentfsFilesBranch is not set".to_owned()));
@@ -617,11 +621,22 @@ fn files_branch(
     };
     agentfs_rules::FilePatterns::parse(patterns)
         .map_err(|e| ("agentfsFilesPattern", e.value().to_owned(), e.to_string()))?;
+    if let Some(name) = environment.as_ref().filter(|name| {
+        name.trim().is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control)
+    }) {
+        return Err((
+            "agentfsGithubEnvironment",
+            name.clone(),
+            "not the name of a GitHub environment: 1 to 255 characters, such as production"
+                .to_owned(),
+        ));
+    }
     Ok(Some(FilesBranch {
         branch,
         folder,
         check,
         patterns: patterns.to_vec(),
+        github_environment: environment,
     }))
 }
 
@@ -1872,11 +1887,23 @@ mod tests {
         );
         let some = some.mirrored[0].branch.clone().unwrap();
         assert_eq!(some.patterns, ["*", "!logs/"]);
+        assert_eq!(some.github_environment, None);
+        let told = read(
+            "agentfsFilesBranch = main\n\tagentfsFilesFolder = c\n\t\
+             agentfsGithubEnvironment = live site",
+        );
+        let told = told.mirrored[0].branch.clone().unwrap();
+        assert_eq!(told.github_environment.as_deref(), Some("live site"));
         for (keys, named) in [
             ("agentfsFilesBranch = main", "agentfsFilesBranch"),
             ("agentfsFilesFolder = c", "agentfsFilesFolder"),
             ("agentfsFilesCheck = 5m", "agentfsFilesCheck"),
             ("agentfsFilesPattern = *", "agentfsFilesPattern"),
+            ("agentfsGithubEnvironment = x", "agentfsGithubEnvironment"),
+            (
+                "agentfsFilesBranch = m\n\tagentfsFilesFolder = c\n\tagentfsGithubEnvironment =",
+                "agentfsGithubEnvironment",
+            ),
             (
                 "agentfsFilesBranch = m\n\tagentfsFilesFolder = c\n\tagentfsFilesPattern = !a",
                 "agentfsFilesPattern",

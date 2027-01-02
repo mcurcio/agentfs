@@ -2134,6 +2134,7 @@ mod tests {
             folder: TreeName::new("config").unwrap(),
             check: std::time::Duration::from_secs(30),
             patterns: Vec::new(),
+            github_environment: None,
         };
         let mut shown = crate::plain::Shown::new(&branch).unwrap();
         let mut listings = |version| {

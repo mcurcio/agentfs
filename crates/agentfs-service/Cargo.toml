@@ -44,6 +44,8 @@ tempfile = "3.27.0"
 tiny_http = "0.12.0"
 
 [features]
+# The test of a files branch's status on an https:// host (links OpenSSL).
+https = ["agentfs-transport/https"]
 # Test builds only: the engine's and the service's failpoints, and the take
 # worker's gate (`AGENTFS_TAKE_GATE`). Never in a release or image.
 failpoints = ["agentfs-engine/failpoints", "agentfs-failpoints/failpoints"]

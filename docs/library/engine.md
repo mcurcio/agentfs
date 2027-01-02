@@ -292,7 +292,7 @@ the first match wins:
 | `BUILT_PATCH_KEYS`: `agentfs.patchRemote`, `agentfs.patchFetchTimeout` | none: tree volumes build them |
 | `agentfs.patchAccept` | none at `cleanMerge` (the last value set), else `Patches` |
 | every other `agentfs.patch*`, `agentfsPusher.*` | `Patches` |
-| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `.agentfsFilesPattern`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
+| `BUILT_KEYS`: `remote.<name>.pushurl`, `.agentfsCredentials`, `.agentfsSshKey`, `.agentfsSshKeyPassphrase`, `.agentfsSshAgent`, `.agentfsKnownHosts`, `.proxy`, `.agentfsRootBranch`, `.agentfsPushInterval`, `.agentfsMaxBlobSize`, `.agentfsMaxPushSize`, `.agentfsFilesBranch`, `.agentfsFilesFolder`, `.agentfsFilesCheck`, `.agentfsFilesPattern`, `.agentfsGithubEnvironment`, `http.proxy` and `agentfs.loginDir` | none: tree volumes build them |
 | `remote.<name>.agentfsPush`, `.agentfsForkRemote`, `agentfs.pushInterval`, `agentfs.forkRefs` | `Push` |
 | `remote.<name>.url` | by `remotes()`: `Alarms` or `Push` |
 | anything else, a remote's `fetch`, `push` and `mirror` among them | `Other` |

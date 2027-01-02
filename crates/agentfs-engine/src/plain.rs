@@ -7,7 +7,7 @@
 //! is named by its commit, and a commit lost with this repository is made
 //! again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use agentfs_contracts::branch::{FilesBranch, Since, Unsettled};
@@ -24,6 +24,10 @@ const AUTHOR: (&str, &str) = ("agentfs", "agentfs@localhost");
 
 /// The most commits judged as one that are named, newest first.
 const NAMED: usize = 20;
+
+/// The most commits read back from a branch's tip for what agentfs told of
+/// others' changes, whatever the branch's length.
+const TOLD_BACK: usize = 2_000;
 
 /// The branch's repository could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +60,17 @@ impl FolderChanges {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.unsupported.is_empty()
     }
+}
+
+/// What a branch tells of the changes others made to the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BranchLog {
+    /// The volume's own publishes and their messages, newest first.
+    pub publishes: Vec<(CommitId, String)>,
+    /// The commits of the branch's own line that changed the folder and that
+    /// no publish is made on yet, newest first: the newest [`NAMED`], as many
+    /// as one verdict names, and none where no publish was found.
+    pub waiting: Vec<CommitId>,
 }
 
 /// A folder's plain tree, or none for a volume with no file to show: git
@@ -180,6 +195,36 @@ pub enum ShownError {
     Engine(#[from] tree_actor::Error),
     #[error(transparent)]
     Plain(#[from] PlainError),
+}
+
+/// `tip` and what is beneath it in `near`, each commit before its parents,
+/// whatever their dates.
+fn newest_first(near: &BTreeMap<Oid, Vec<Oid>>, tip: Oid) -> Vec<Oid> {
+    let mut children: BTreeMap<Oid, usize> = BTreeMap::new();
+    let mut next = vec![tip];
+    let mut seen = BTreeSet::from([tip]);
+    while let Some(commit) = next.pop() {
+        for parent in near.get(&commit).into_iter().flatten() {
+            *children.entry(*parent).or_default() += 1;
+            if near.contains_key(parent) && seen.insert(*parent) {
+                next.push(*parent);
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(seen.len());
+    next.push(tip);
+    while let Some(commit) = next.pop() {
+        order.push(commit);
+        for parent in near.get(&commit).into_iter().flatten() {
+            if let Some(left) = children.get_mut(parent) {
+                *left -= 1;
+                if *left == 0 && near.contains_key(parent) {
+                    next.push(*parent);
+                }
+            }
+        }
+    }
+    order
 }
 
 /// A remote's kept repository, read and written as an ordinary one.
@@ -361,6 +406,78 @@ impl PlainRepo {
             commit: commit_id(oid(tip)),
             also,
         }))
+    }
+
+    /// What the branch at `tip` tells of others' changes to `folder`, read
+    /// from the [`TOLD_BACK`] commits nearest to it. The volume's own
+    /// publishes are agentfs's commits (known by their committer: a host
+    /// that merges or rebases is its own) whose message is `own`.
+    ///
+    /// # Errors
+    ///
+    /// [`PlainError`].
+    pub fn told(
+        &self,
+        tip: CommitId,
+        folder: &TreeName,
+        own: impl Fn(&str) -> bool,
+    ) -> Result<BranchLog> {
+        let near = self.near(oid(tip))?;
+        let mut log = BranchLog::default();
+        for commit in newest_first(&near, oid(tip)) {
+            let commit = self.repo.find_commit(commit)?;
+            if commit.committer().email_bytes() != AUTHOR.1.as_bytes() {
+                continue;
+            }
+            let message = String::from_utf8_lossy(commit.message_bytes()).into_owned();
+            if own(&message) {
+                log.publishes.push((commit_id(commit.id()), message));
+            }
+        }
+        // Each publish is made on the branch as it was: the newest stands
+        // on all the others.
+        let Some((newest, _)) = log.publishes.first() else {
+            return Ok(log);
+        };
+        let published: BTreeSet<Oid> = newest_first(&near, oid(*newest)).into_iter().collect();
+        let mut at = Some(oid(tip));
+        while let Some(commit) = at.filter(|at| !published.contains(at)) {
+            let Some(parents) = near.get(&commit) else {
+                break;
+            };
+            if log.waiting.len() < NAMED && self.touches(commit, folder)? {
+                log.waiting.push(commit_id(commit));
+            }
+            at = parents.first().copied();
+        }
+        Ok(log)
+    }
+
+    /// The [`TOLD_BACK`] commits nearest to `tip`, each with its parents.
+    fn near(&self, tip: Oid) -> Result<BTreeMap<Oid, Vec<Oid>>> {
+        let mut near = BTreeMap::new();
+        let mut next = VecDeque::from([tip]);
+        while let Some(commit) = next.pop_front() {
+            if near.len() == TOLD_BACK {
+                break;
+            }
+            if near.contains_key(&commit) {
+                continue;
+            }
+            let parents: Vec<Oid> = self.repo.find_commit(commit)?.parent_ids().collect();
+            next.extend(&parents);
+            near.insert(commit, parents);
+        }
+        Ok(near)
+    }
+
+    /// Whether `commit` itself changed `folder`, from its first parent.
+    ///
+    /// # Errors
+    ///
+    /// [`PlainError`].
+    pub fn changed(&self, commit: CommitId, folder: &TreeName) -> Result<bool> {
+        self.touches(oid(commit), folder)
     }
 
     /// What `to` changed in `folder` from `from`, by each file's path in the

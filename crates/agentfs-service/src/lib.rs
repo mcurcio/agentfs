@@ -33,6 +33,7 @@ mod launch;
 mod mirrors;
 mod patches;
 mod recover;
+mod reporter;
 mod shared;
 mod takes;
 

@@ -455,6 +455,7 @@ dependencies = [
  "agentfs-test-home",
  "base64 0.23.1",
  "rustix",
+ "serde_json",
  "sha1_smol",
  "sha2",
  "tempfile",

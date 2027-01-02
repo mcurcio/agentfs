@@ -147,6 +147,7 @@ on his answer.
 - **Guidance**, 2026-10-28. "Couldn’t branches of branches be rolled up before they are merged into the “main” branch? This is not really a unique concept — it’s just how git normally works."
 - **Guidance**, 2026-10-29. A checkpoint cuts "one commit per change intent".
 - **Guidance**, 2026-10-15. "i dont want to invent new protocols where they might already exist".
+- **Guidance**, 2027-01-01. Of a workflow file in each repository that showed merged pull requests as live: "Shouldn’t the agentfs GitHub integration do this natively?" On a card "Should agentfs itself show on GitHub when a change is live?", picked "Yes, as an optional part of agentfs" (worded by the agent), and approved its module design (https://claude.ai/artifact/CLGSSEjMZca7fwpM41qnvR): "Looks good". Applies to: `agentfs-transport` `github.rs`, `agentfs-service` `reporter.rs`, `docs/branches.md` "On GitHub".
 
 ## Forks as a product
 

@@ -15,6 +15,7 @@ pub mod branch;
 mod lease;
 mod mirror;
 mod pace;
+pub mod status;
 
 pub use lease::{CreateRefused, HomeLease, Judged, Landed, LeaseError, TakeRefused, WriteResult};
 pub use mirror::{Mirror, Offered, Wait, Woke, settles};

@@ -17,6 +17,12 @@ use agentfs_contracts::branch::{
 };
 use agentfs_contracts::replication::CommitId;
 
+/// The line of a publish's message that tells one commit's verdict.
+const VERDICT: &str = "Agentfs-Verdict: ";
+
+/// A landed commit's verdict there.
+const LANDED: &str = "landed";
+
 /// Why nothing is done to the branch until someone acts on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
@@ -126,7 +132,7 @@ pub fn next(
 /// What a commit being judged did to the folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Did {
-    /// Nothing in the folder changed.
+    /// It is no change to the folder.
     Elsewhere,
     /// It changed the folder, and nothing of that can be recorded: `lost`
     /// are the paths agentfs cannot record or the branch does not show, none
@@ -168,9 +174,9 @@ pub fn retry_branch(commit: CommitId) -> String {
     format!("{RETRY}{commit}")
 }
 
-/// A publish's message: what it shows, the verdict on each commit `untold`
-/// names, and the retry branch of each one in `retries`.
-pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> String {
+/// A publish's message: its `place`, what it shows, the verdict on each
+/// commit `untold` names, and the retry branch of each one in `retries`.
+pub fn message(place: &Place, version: CommitId, untold: &[Told], retries: &[CommitId]) -> String {
     let mut held = untold.iter().filter(|told| told.verdict.held());
     let mut text = match (held.next(), held.next()) {
         (None, _) => String::from("Publish the live files\n"),
@@ -195,18 +201,53 @@ pub fn message(version: CommitId, untold: &[Told], retries: &[CommitId]) -> Stri
         }
         text.push('\n');
     }
-    text.push_str(&format!("\nAgentfs-Shows: {version}\n"));
+    text.push_str(&format!("\n{}\n", place_line(place)));
+    text.push_str(&format!("Agentfs-Shows: {version}\n"));
     for told in untold {
         let verdict = match &told.verdict {
-            BranchVerdict::Landed => "landed",
+            BranchVerdict::Landed => LANDED,
             BranchVerdict::Conflict { .. } => "held conflict",
             BranchVerdict::Unsupported { .. } => "held unsupported",
         };
         for commit in core::iter::once(&told.commit).chain(&told.also) {
-            text.push_str(&format!("Agentfs-Verdict: {commit} {verdict}\n"));
+            text.push_str(&format!("{VERDICT}{commit} {verdict}\n"));
         }
     }
     text
+}
+
+/// The line of a publish's message that names its branch and folder, as git
+/// names a path of a branch.
+fn place_line(place: &Place) -> String {
+    let at = format!("{}:{}", place.branch, place.folder);
+    format!("Agentfs-Place: {}", at.escape_debug())
+}
+
+/// Whether `message` is of a publish to `place`'s branch and folder. Another
+/// volume's, or one merged in from another branch, tells nothing of what
+/// became of a change here.
+pub fn publishes(message: &str, place: &Place) -> bool {
+    let line = place_line(place);
+    message.lines().any(|at| at == line)
+}
+
+/// The verdicts a publish's `message` tells, as [`message`] wrote them: each
+/// commit, and why it was refused, none where it landed.
+pub fn verdicts(message: &str) -> Vec<(CommitId, Option<String>)> {
+    let why = |commit: &str| {
+        message
+            .lines()
+            .find_map(|line| line.strip_prefix(commit)?.strip_prefix(' '))
+    };
+    let verdict = |line: &str| {
+        let (commit, verdict) = line.strip_prefix(VERDICT)?.split_once(' ')?;
+        let held = match verdict {
+            LANDED => None,
+            held => Some(String::from(why(commit).unwrap_or(held))),
+        };
+        Some((commit.parse().ok()?, held))
+    };
+    message.lines().filter_map(verdict).collect()
 }
 
 /// A commit's first digits.
@@ -424,7 +465,7 @@ mod tests {
                 verdict: BranchVerdict::Landed,
             },
         ];
-        let text = message(c(9), &told, &[c(3)]);
+        let text = message(&place(), c(9), &told, &[c(3)]);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("Refuse 0303030303"), "{text}");
         assert!(text.contains(&format!("Try again: agentfs-retry/{}", c(3))));
@@ -440,7 +481,28 @@ mod tests {
                 &&*format!("Agentfs-Verdict: {} landed", c(5)),
             ]
         );
-        assert!(!message(c(9), &told, &[]).contains("Try again"));
-        assert!(message(c(9), &[], &[]).starts_with("Publish the live files\n"));
+        let why = "changed what the live files had changed too since, in";
+        assert_eq!(
+            super::verdicts(&text),
+            [
+                (
+                    c(3),
+                    Some(format!("{why} \"a\\nAgentfs-Verdict: x landed\"."))
+                ),
+                (c(4), Some("held conflict".into())),
+                (c(5), None),
+            ]
+        );
+        assert!(publishes(&text, &place()));
+        for other in [("main", "other"), ("staging", "config")] {
+            let other = Place {
+                branch: other.0.into(),
+                folder: other.1.into(),
+                ..place()
+            };
+            assert!(!publishes(&text, &other), "{other:?}");
+        }
+        assert!(!message(&place(), c(9), &told, &[]).contains("Try again"));
+        assert!(message(&place(), c(9), &[], &[]).starts_with("Publish the live files\n"));
     }
 }

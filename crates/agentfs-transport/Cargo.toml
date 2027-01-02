@@ -22,13 +22,15 @@ rustix = { version = "1.1.5", features = ["process"] }
 # known_hosts key blobs and hashed host names, credential files, and
 # OpenSSH private key headers.
 base64 = "0.23.1"
+# GitHub's API (github.rs).
+serde_json = "1.0.154"
 # SHA-1 for the HMAC-SHA1 of hashed known_hosts entries; pure Rust, no
 # dependencies.
 sha1_smol = "1"
 # SHA-256 fingerprints of host keys; pure Rust.
 sha2 = "0.11"
 thiserror = "2.0.21"
-# The ref watch (ref_watch.rs): one blocking request at a time, no tokio;
+# The ref watch (ref_watch.rs) and GitHub's API (github.rs): one blocking request at a time, no tokio;
 # pure Rust with no TLS unless the `https` feature adds native-tls
 # (OpenSSL, as the recording engine's https feature does).
 ureq = { version = "3.4", default-features = false }
@@ -36,9 +38,9 @@ ureq = { version = "3.4", default-features = false }
 uuid = { version = "1", default-features = false, features = ["std"] }
 
 [features]
-# The ref watch of an https:// remote: ureq's native-tls (OpenSSL), with
+# The ref watch and the GitHub status of an https:// remote: ureq's native-tls (OpenSSL), with
 # the remote's CA file or the system's roots. Without it, an https://
-# remote's watch is not built and its live patches land at the next start.
+# remote's are not built: no GitHub status, and its live patches land at the next start.
 https = ["ureq/native-tls"]
 
 [dev-dependencies]
