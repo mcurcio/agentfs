@@ -199,8 +199,8 @@ It implements `HostStatus` (`agentfs_contracts::branch`): `show(changes,
 stopped)` takes every recent change and its status (`Waiting`, `Live`,
 `Refused`) and sets a Deployment's status for each that GitHub shows otherwise
 ([on GitHub](../branches.md#on-github)). Its answer is the wait before it is to
-be called with the same changes again: 30 seconds where GitHub names no pull
-request for one yet, else none. `HostUntold` says why it did not show one,
+be called with the same changes again: 5 to 20 seconds where GitHub names no
+pull request for one yet, else none. `HostUntold` says why it did not show one,
 with the wait GitHub asked for, at most an hour. It keeps what it asked and
 told in memory, and asks GitHub again after a start.
 

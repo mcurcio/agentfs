@@ -209,7 +209,7 @@ requests: read**. GitHub makes the environment at the first Deployment.
   it is several changes: one refused makes it a `failure`, one waiting
   `queued`. A `failure` is final: try again with a new pull request.
 - **A commit pushed with no pull request** shows its own status once it is
-  settled, 30 seconds later than a pull request's, as GitHub may know late
+  settled, 35 seconds later than a pull request's, as GitHub may know late
   which one a commit came from.
 - **While nothing serves the volume, GitHub shows nothing new.** A merge made
   then is told once the volume is back.
@@ -224,8 +224,8 @@ StatusRefused: <remote> <branch>: …` at the start, and the branch is followed
 without a status. So is one on a host that is no GitHub: each attempt fails
 there, and `tree StatusFailed` says how.
 
-Each change shown costs GitHub a few requests, up to seven, and each start up
-to three for each of the newest 100 changes. At GitHub's hourly limit agentfs
+Each change shown costs GitHub a few requests, up to ten, and each start up to
+six for each of the newest 100 changes. At GitHub's hourly limit agentfs
 waits as long as it asks, at most an hour at a time.
 
 ## On a remote-backed volume

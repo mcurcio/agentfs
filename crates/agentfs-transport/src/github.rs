@@ -29,9 +29,13 @@ use crate::remote_url::{self, Transport};
 /// The longest one request takes.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long GitHub may take to know which pull request a commit came from:
-/// asked again after it, a commit still with none was pushed without one.
-const LATE: Duration = Duration::from_secs(30);
+/// GitHub may know late which pull request a commit came from: it is asked
+/// again after this long, then after twice as long each time.
+const SOON: Duration = Duration::from_secs(5);
+
+/// How often it is asked until a commit still with no pull request was pushed
+/// without one: over 35 seconds.
+const ASKS: u32 = 4;
 
 /// The longest wait GitHub is granted; its limits are by the hour.
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
@@ -59,8 +63,8 @@ pub struct GitHub {
     login: Login,
     /// Where each change is shown, once asked.
     shown_on: HashMap<CommitId, ShownOn>,
-    /// [`LATE`], but in a test.
-    late: Duration,
+    /// [`SOON`], but in a test.
+    soon: Duration,
     /// What each commit was last told, or already said.
     told: HashMap<String, State>,
 }
@@ -70,8 +74,8 @@ type Login = Box<dyn Fn() -> Result<(String, String), String> + Send>;
 
 enum ShownOn {
     Commit(String),
-    /// No pull request was known then.
-    NoneAt(Instant),
+    /// No pull request was known, when last asked and how often.
+    NoneAt(Instant, u32),
 }
 
 /// A Deployment's state, worst first.
@@ -148,7 +152,7 @@ impl GitHub {
             environment: environment.to_owned(),
             login: Box::new(move || file.github(&remote).map_err(|e| e.to_string())),
             shown_on: HashMap::new(),
-            late: LATE,
+            soon: SOON,
             told: HashMap::new(),
         })
     }
@@ -207,32 +211,41 @@ impl GitHub {
     }
 
     /// The commit whose Deployment shows `change`: the newest one of the
-    /// pull request that merged it into the branch, else its own. None while
-    /// GitHub may still come to know of a pull request, or the change waits.
-    fn shown_on(&mut self, change: &Change) -> Result<Option<String>, Failed> {
-        let missed = match self.shown_on.get(&change.commit) {
-            Some(ShownOn::Commit(commit)) => return Ok(Some(commit.clone())),
-            Some(ShownOn::NoneAt(at)) if at.elapsed() < self.late => return Ok(None),
-            Some(ShownOn::NoneAt(_)) => true,
-            None => false,
+    /// pull request that merged it into the branch, else its own. While
+    /// GitHub may still come to know of a pull request, or the change waits
+    /// with none, how long until it is asked again.
+    fn shown_on(&mut self, change: &Change) -> Result<Result<String, Duration>, Failed> {
+        let soon = self.soon;
+        let wait = |asks: u32| soon * (1 << (asks.clamp(1, ASKS - 1) - 1));
+        let asks = match self.shown_on.get(&change.commit) {
+            Some(ShownOn::Commit(commit)) => return Ok(Ok(commit.clone())),
+            Some(ShownOn::NoneAt(at, asks)) => {
+                let left = wait(*asks).saturating_sub(at.elapsed());
+                if !left.is_zero() {
+                    return Ok(Err(left));
+                }
+                asks.saturating_add(1)
+            }
+            None => 1,
         };
         let pulls = self.call(&format!("commits/{}/pulls", change.commit), None)?;
         let merged = pulls.as_array().into_iter().flatten().find(|pull| {
             pull["merged_at"].is_string() && pull["base"]["ref"] == self.branch.as_str()
         });
-        let own = || change.commit.to_string();
         let commit = match merged.and_then(|pull| pull["head"]["sha"].as_str()) {
             Some(head) => head.to_owned(),
-            None if missed && change.status != ChangeStatus::Waiting => own(),
+            None if asks >= ASKS && change.status != ChangeStatus::Waiting => {
+                change.commit.to_string()
+            }
             None => {
-                let none = ShownOn::NoneAt(Instant::now());
+                let none = ShownOn::NoneAt(Instant::now(), asks);
                 self.shown_on.insert(change.commit, none);
-                return Ok(None);
+                return Ok(Err(wait(asks)));
             }
         };
         let known = ShownOn::Commit(commit.clone());
         self.shown_on.insert(change.commit, known);
-        Ok(Some(commit))
+        Ok(Ok(commit))
     }
 
     /// The Deployments of `commit` in the environment.
@@ -321,7 +334,7 @@ impl HostStatus for GitHub {
         changes: &[Change],
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Duration>, HostUntold> {
-        let (mut again, mut untold) = (None, None);
+        let (mut again, mut untold) = (None::<Duration>, None);
         self.shown_on
             .retain(|commit, _| changes.iter().any(|change| change.commit == *commit));
         // Rebased, one pull request is several changes: the worst speaks
@@ -335,12 +348,12 @@ impl HostStatus for GitHub {
                 return Ok(None);
             }
             let commit = match self.shown_on(change) {
-                Ok(Some(commit)) => commit,
-                Ok(None) => {
+                Ok(Ok(commit)) => commit,
+                Ok(Err(wait)) => {
                     if let ChangeStatus::Refused { told_by, .. } = change.status {
                         unsure.push(told_by);
                     }
-                    again = Some(self.late);
+                    again = Some(again.map_or(wait, |again| again.min(wait)));
                     continue;
                 }
                 // The host no longer has the commit: there is nothing to
@@ -554,7 +567,7 @@ mod tests {
             environment: "live site".into(),
             login: Box::new(move || Ok((host.clone(), "a-token".into()))),
             shown_on: HashMap::new(),
-            late: Duration::ZERO,
+            soon: Duration::ZERO,
             told: HashMap::new(),
         }
     }
@@ -610,8 +623,10 @@ mod tests {
         let why = "x".repeat(200);
         let changes = [change(1, live(7)), change(2, refused(8, &why))];
         // GitHub may yet know of a pull request the second came from.
-        assert!(github.show(&changes, GO_ON).unwrap().is_some());
-        assert_eq!(fake.lock().unwrap().deployments.len(), 1);
+        for _ in 1..ASKS {
+            assert!(github.show(&changes, GO_ON).unwrap().is_some());
+            assert_eq!(fake.lock().unwrap().deployments.len(), 1);
+        }
         assert_eq!(github.show(&changes, GO_ON), Ok(None));
         let fake = fake.lock().unwrap();
         assert_eq!(
@@ -634,17 +649,18 @@ mod tests {
     fn a_pull_request_known_late_still_shows_the_change() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let mut github = serve(&fake);
-        for _ in 0..3 {
-            let waiting = [change(1, ChangeStatus::Waiting)];
+        let waiting = [change(1, ChangeStatus::Waiting)];
+        for _ in 0..=ASKS {
             assert!(github.show(&waiting, GO_ON).unwrap().is_some());
         }
-        github.late = LATE;
+        github.soon = SOON;
         let asked = fake.lock().unwrap().asked.len();
         merged(&fake, 1, "head");
         let now = [change(1, live(7))];
-        assert_eq!(github.show(&now, GO_ON), Ok(Some(LATE)));
+        let wait = github.show(&now, GO_ON).unwrap().unwrap();
+        assert!(wait > SOON * 3 && wait <= SOON * 4, "{wait:?}");
         assert_eq!(fake.lock().unwrap().asked.len(), asked);
-        github.late = Duration::ZERO;
+        github.soon = Duration::ZERO;
         assert_eq!(github.show(&now, GO_ON), Ok(None));
         let fake = fake.lock().unwrap();
         assert_eq!(fake.says("head"), [[("success", "Live")]]);
